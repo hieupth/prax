@@ -27,6 +27,7 @@ use cordis_core::{Context, Plugin};
 use prax_agent_registry::AgentRegistryPlugin;
 use prax_agent_registry::registry::AgentRegistryService;
 use prax_approval::ApprovalPlugin;
+use prax_builtin_tools::BuiltinToolsPlugin;
 use prax_contract::auth::PrincipalId;
 use prax_contract::llm::ModelClientService;
 use prax_contract::terminal::TerminalExecutorService;
@@ -43,14 +44,12 @@ use prax_permission_policy::policy::{Effect, Policy, Rule};
 use prax_sessions::checkpoint::CheckpointPolicyService;
 use prax_sessions::core::SessionCore;
 use prax_sessions::{CheckpointPolicyPlugin, PersistencePlugin, SessionPlugin};
-use prax_shell::bash_plugin::ToolShellPlugin;
 use prax_shell::terminal::TerminalService;
 use prax_shell::terminal_plugin::TerminalPlugin;
 use prax_system_prompt::SystemPromptPlugin;
 use prax_system_prompt::prompt::SystemPromptService;
 use prax_tools::ToolExecutorPlugin;
 use prax_tools::executor::ToolExecutorService;
-use prax_tools::files_plugin::ToolFilesPlugin;
 use prax_tools::registry::ToolRegistryService;
 use prax_tools::registry_plugin::ToolsPlugin;
 
@@ -96,14 +95,11 @@ async fn prax_boot_and_run(turn: Option<String>) -> Result<(), String> {
     registry.register_plugin("approval", ApprovalPlugin);
     registry.register_plugin("checkpoint-policy", CheckpointPolicyPlugin);
     registry.register_plugin("agent-registry", AgentRegistryPlugin);
-    registry.register_plugin("terminal", TerminalPlugin::new());
+    registry.register_plugin("terminal", TerminalPlugin::with_default_cwd(&workspace));
     registry.register_plugin(
         "permission-policy",
         PermissionPlugin::new(Policy::from_rules(
-            vec![
-                Rule::exact("tool-files/*", Effect::Allow),
-                Rule::exact("tool-shell/bash", Effect::Allow),
-            ],
+            vec![Rule::exact("builtin/*", Effect::Allow)],
             Effect::Deny,
         )),
     );
@@ -154,22 +150,18 @@ async fn prax_boot_and_run(turn: Option<String>) -> Result<(), String> {
             .join(", ")
     );
 
-    // The two tool providers publish no service of their own (they only
-    // register INTO the tool registry), so they cannot ride the profile
-    // plan — applied directly, exactly like the upstream binary. The
-    // registry is already live at this point.
-    let files = ToolFilesPlugin::new(&workspace);
-    let files_input = files.prepare(()).expect("file tools prepare is infallible");
-    files
-        .apply(ctx.clone(), &files_input)
+    // The built-in tool collection publishes no service of its own (it
+    // only registers INTO the tool registry), so it cannot ride the
+    // profile plan — applied directly, exactly like the upstream binary.
+    // The registry and every seam it resolves are live at this point.
+    let builtin = BuiltinToolsPlugin::new(&workspace);
+    let builtin_input = builtin
+        .prepare(())
+        .expect("builtin tools prepare is infallible");
+    builtin
+        .apply(ctx.clone(), &builtin_input)
         .await
-        .map_err(|error| format!("file tools failed: {error:?}"))?;
-    let shell = ToolShellPlugin::deferred();
-    let shell_input = shell.prepare(()).expect("tool-shell prepare is infallible");
-    shell
-        .apply(ctx.clone(), &shell_input)
-        .await
-        .map_err(|error| format!("tool-shell failed: {error:?}"))?;
+        .map_err(|error| format!("builtin tools failed: {error:?}"))?;
 
     let result = match turn {
         None => Ok(()),

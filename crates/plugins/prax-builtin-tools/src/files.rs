@@ -3,10 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::registry::{ToolDefinition, ToolImpl};
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolOutcome};
+use prax_tools::registry::{ToolDefinition, ToolImpl};
+
+use crate::invalid;
 
 /// Failure specific to file tools.
 #[derive(Debug, thiserror::Error)]
@@ -32,7 +34,13 @@ impl WorkspaceRoot {
         Self { root: root.into() }
     }
 
-    fn resolve(&self, relative: &str) -> Result<PathBuf, FileError> {
+    /// The confined root itself.
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn resolve(&self, relative: &str) -> Result<PathBuf, FileError> {
         let candidate = self.root.join(relative);
         let normalized = normalize(&candidate);
         if !normalized.starts_with(&self.root) {
@@ -58,7 +66,7 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// The `tool-files/read` tool.
+/// The `builtin/read` tool.
 #[derive(Debug)]
 pub struct ReadTool {
     root: WorkspaceRoot,
@@ -72,7 +80,7 @@ impl ReadTool {
     }
 }
 
-/// The `tool-files/write` tool (atomic tmp+rename).
+/// The `builtin/write` tool (atomic tmp+rename).
 #[derive(Debug)]
 pub struct WriteTool {
     root: WorkspaceRoot,
@@ -86,7 +94,7 @@ impl WriteTool {
     }
 }
 
-/// The `tool-files/edit` tool (unique old→new replacement).
+/// The `builtin/edit` tool (unique old→new replacement, Rust linted).
 #[derive(Debug)]
 pub struct EditTool {
     root: WorkspaceRoot,
@@ -100,16 +108,17 @@ impl EditTool {
     }
 }
 
+/// Reads are bounded so one huge file cannot drown the model context.
 const READ_LIMIT_BYTES: u64 = 512 * 1024;
 
 impl ToolImpl for ReadTool {
     fn definition(&self) -> ToolDefinition {
-        file_definition("read", "Read one text file from the workspace")
+        file_definition("read", "Read one text file from the workspace", &["path"])
     }
 
     fn invoke(&self, arguments: serde_json::Value) -> ToolOutcome {
         let Some(path) = arguments.get("path").and_then(|value| value.as_str()) else {
-            return missing_path();
+            return invalid("read requires a `path` string");
         };
         let Ok(resolved) = self.root.resolve(path) else {
             return escape();
@@ -134,7 +143,11 @@ impl ToolImpl for ReadTool {
 
 impl ToolImpl for WriteTool {
     fn definition(&self) -> ToolDefinition {
-        file_definition("write", "Write one text file (atomic replace)")
+        file_definition(
+            "write",
+            "Write one text file (atomic replace)",
+            &["path", "content"],
+        )
     }
 
     fn invoke(&self, arguments: serde_json::Value) -> ToolOutcome {
@@ -179,7 +192,9 @@ impl ToolImpl for EditTool {
     fn definition(&self) -> ToolDefinition {
         file_definition(
             "edit",
-            "Replace one unique text span in a file (refuses ambiguous matches)",
+            "Replace one unique text span in a file (refuses ambiguous matches; \
+             lints Rust after the edit)",
+            &["path", "old", "new"],
         )
     }
 
@@ -221,18 +236,23 @@ impl ToolImpl for EditTool {
                 if let Err(error) = std::fs::write(&tmp, &updated) {
                     return io_failed(&resolved, &error.to_string());
                 }
-                match std::fs::rename(&tmp, &resolved) {
-                    Ok(()) => ToolOutcome::Succeeded {
-                        value: serde_json::json!({ "replaced": 1 }),
-                        content: vec![ContentBlock::Text {
-                            text: format!("edited {path}: one span replaced"),
-                        }],
-                        provenance: file_provenance("edit"),
-                    },
-                    Err(error) => {
-                        let _ = std::fs::remove_file(&tmp);
-                        io_failed(&resolved, &error.to_string())
-                    }
+                if let Err(error) = std::fs::rename(&tmp, &resolved) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return io_failed(&resolved, &error.to_string());
+                }
+                // Feedback-agentic (SWE-agent): an edit that breaks the
+                // syntax is reported with its location immediately, so
+                // the model fixes it in the next call instead of three
+                // tool calls later.
+                let note = lint_note(&resolved, &updated);
+                let text = match note {
+                    Some(note) => format!("edited {path}: one span replaced\n{note}"),
+                    None => format!("edited {path}: one span replaced"),
+                };
+                ToolOutcome::Succeeded {
+                    value: serde_json::json!({ "replaced": 1 }),
+                    content: vec![ContentBlock::Text { text }],
+                    provenance: file_provenance("edit"),
                 }
             }
             many => invalid(&format!(
@@ -243,22 +263,48 @@ impl ToolImpl for EditTool {
     }
 }
 
-fn file_definition(name: &str, description: &str) -> ToolDefinition {
+/// Parse-check a Rust file; `None` when it parses (or is not Rust).
+fn lint_note(path: &Path, updated: &str) -> Option<String> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+        return None;
+    }
+    match syn::parse_file(updated) {
+        Ok(_) => None,
+        Err(error) => {
+            let start = error.span().start();
+            Some(format!(
+                "note: the file no longer parses after this edit — \
+                 line {}, column {}: {error}; fix the syntax before building",
+                start.line, start.column
+            ))
+        }
+    }
+}
+
+fn file_definition(name: &str, description: &str, required: &[&str]) -> ToolDefinition {
+    let mut properties = serde_json::Map::new();
+    properties.insert("path".to_owned(), serde_json::json!({ "type": "string" }));
+    if name == "write" {
+        properties.insert(
+            "content".to_owned(),
+            serde_json::json!({ "type": "string" }),
+        );
+    }
+    if name == "edit" {
+        properties.insert("old".to_owned(), serde_json::json!({ "type": "string" }));
+        properties.insert("new".to_owned(), serde_json::json!({ "type": "string" }));
+    }
+    let required: Vec<&str> = required.to_vec();
     ToolDefinition::new(
         NamespacedName {
-            namespace: "tool-files".to_owned(),
+            namespace: "builtin".to_owned(),
             name: name.to_owned(),
         },
         description,
         serde_json::json!({
             "type": "object",
-            "properties": {
-                "path": { "type": "string" },
-                "content": { "type": "string" },
-                "old": { "type": "string" },
-                "new": { "type": "string" },
-            },
-            "required": ["path"],
+            "properties": properties,
+            "required": required,
         }),
     )
     .with_scheduling(Scheduling::Parallel)
@@ -266,7 +312,7 @@ fn file_definition(name: &str, description: &str) -> ToolDefinition {
 
 fn file_provenance(action: &str) -> Provenance {
     Provenance {
-        provider: format!("tool-files/{action}"),
+        provider: format!("builtin/{action}"),
         operation: None,
         policy: None,
     }
@@ -283,21 +329,6 @@ fn escape() -> ToolOutcome {
     }
 }
 
-fn missing_path() -> ToolOutcome {
-    invalid("a `path` string is required")
-}
-
-fn invalid(reason: &str) -> ToolOutcome {
-    ToolOutcome::Failed {
-        error: Error::InvalidInput {
-            detail: prax_contract::error::SafeString(reason.to_owned()),
-        },
-        content: vec![ContentBlock::Text {
-            text: reason.to_owned(),
-        }],
-    }
-}
-
 fn too_large(size: u64) -> ToolOutcome {
     invalid(&format!(
         "file is {size} bytes; the read limit is {READ_LIMIT_BYTES}"
@@ -305,14 +336,7 @@ fn too_large(size: u64) -> ToolOutcome {
 }
 
 fn io_failed(path: &Path, reason: &str) -> ToolOutcome {
-    ToolOutcome::Failed {
-        error: Error::InvalidInput {
-            detail: prax_contract::error::SafeString(format!("{}: {reason}", path.display())),
-        },
-        content: vec![ContentBlock::Text {
-            text: format!("{}: {reason}", path.display()),
-        }],
-    }
+    invalid(&format!("{}: {reason}", path.display()))
 }
 
 /// Register read/write/edit into a registry under one workspace root.
@@ -321,7 +345,7 @@ fn io_failed(path: &Path, reason: &str) -> ToolOutcome {
 ///
 /// The registry's conflict error when a name is taken.
 pub fn register_all(
-    registry: &crate::registry::ToolRegistryService,
+    registry: &prax_tools::registry::ToolRegistryService,
     root: WorkspaceRoot,
 ) -> Result<(), Error> {
     registry.register(Arc::new(ReadTool { root: root.clone() }))?;

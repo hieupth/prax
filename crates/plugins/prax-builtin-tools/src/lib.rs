@@ -1,0 +1,233 @@
+//! prax-builtin-tools — the built-in tool collection: the agent's one
+//! door into files, search, and the shell.
+//!
+//! # What this crate is
+//!
+//! Five tool families under the `builtin` namespace, designed for the
+//! agent rather than the human (the SWE-agent insight, arXiv 2405.15793:
+//! interface design alone moved SWE-bench from ~4% to 12.5%):
+//!
+//! - `builtin/read` / `builtin/write` / `builtin/edit` — workspace files,
+//!   confined to one root, atomic writes, edits that refuse ambiguity
+//!   instead of guessing — and **lint Rust after edit** so a broken
+//!   change is reported with its location immediately
+//! - `builtin/view` — a windowed file view with line numbers (bounded)
+//! - `builtin/run` — the ONE gated command door: permission policy →
+//!   `ask` ⇒ approval by the contract decider (absent ⇒ deny) →
+//!   dispatch-time revalidation → checkpoint ledger → the contract
+//!   `terminal-executor` seam. The shell context is keyed by session, so
+//!   `cd`/`export` persist across calls of one conversation
+//! - `builtin/find` / `builtin/search` — glob and content search over
+//!   the workspace (gitignore-aware, bounded, `X of Y` counts)
+//!
+//! Every seam is contract-owned; this crate never names the engine
+//! behind the terminal seam, so a sandbox or PTY engine can replace it
+//! without touching a line here.
+//!
+//! # How to check this crate
+//!
+//! ```text
+//! cargo test -p prax-builtin-tools
+//! cargo clippy -p prax-builtin-tools --all-targets -- -D warnings
+//! ```
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use cordis_core::{Context, Plugin};
+use prax_approval::approval::ApprovalService;
+use prax_contract::error::Error;
+use prax_contract::llm::ContentBlock;
+use prax_contract::terminal::TerminalExecutorService;
+use prax_contract::tool::{NamespacedName, ToolDefinition, ToolImpl, ToolOutcome};
+use prax_permission_policy::PermissionPolicyService;
+use prax_sessions::checkpoint::CheckpointPolicyService;
+use prax_tools::registry::ToolRegistryService;
+
+mod files;
+mod find;
+mod run;
+mod search;
+mod view;
+
+pub use files::{EditTool, FileError, ReadTool, WorkspaceRoot, WriteTool, register_all};
+pub use find::FindTool;
+pub use run::{Always, RunTool};
+pub use search::SearchTool;
+pub use view::ViewTool;
+
+/// Failure while applying the plugin.
+#[derive(Debug, thiserror::Error)]
+#[error("builtin-tools plugin failed: {0}")]
+pub struct BuiltinToolsPluginError(pub String);
+
+/// Cordis plugin registering the built-in tools. Apply post-boot: it
+/// publishes no service of its own (it only registers INTO the tool
+/// registry), so it cannot be profile-selected — the composition root
+/// applies it after `tools`, `terminal`, `permission-policy`,
+/// `approval`, `checkpoint-policy`, and (when present) the gateway's
+/// approval-decider bridge.
+#[derive(Clone)]
+pub struct BuiltinToolsPlugin {
+    workspace_root: PathBuf,
+}
+
+/// Prepared input: the sealed root.
+pub struct BuiltinToolsInput {
+    workspace_root: PathBuf,
+}
+
+impl std::fmt::Debug for BuiltinToolsPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuiltinToolsPlugin").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for BuiltinToolsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuiltinToolsInput").finish_non_exhaustive()
+    }
+}
+
+impl BuiltinToolsPlugin {
+    /// Register the built-in tools confined to `workspace_root`.
+    #[must_use]
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+        }
+    }
+}
+
+impl Plugin for BuiltinToolsPlugin {
+    type Config = ();
+    type Input = BuiltinToolsInput;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = BuiltinToolsPluginError;
+
+    fn prepare(&self, (): ()) -> Result<BuiltinToolsInput, std::convert::Infallible> {
+        Ok(BuiltinToolsInput {
+            workspace_root: self.workspace_root.clone(),
+        })
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; registration is synchronous"
+    )]
+    async fn apply(&self, ctx: Context, input: &BuiltinToolsInput) -> Result<(), Self::ApplyError> {
+        let missing = |what: &str| {
+            BuiltinToolsPluginError(format!(
+                "builtin-tools needs {what}; spawn its plugin first"
+            ))
+        };
+        let registry = ctx
+            .try_service::<ToolRegistryService>()
+            .map_err(|_| missing("a tool registry"))?;
+        let executor = ctx
+            .try_service::<TerminalExecutorService>()
+            .map_err(|_| missing("the terminal-executor seam (spawn `terminal` first)"))?;
+        let policy = ctx
+            .try_service::<PermissionPolicyService>()
+            .map_err(|_| missing("a permission policy"))?;
+        let approval = ctx
+            .try_service::<ApprovalService>()
+            .map_err(|_| missing("an approval service"))?;
+        let checkpoint = ctx
+            .try_service::<CheckpointPolicyService>()
+            .map_err(|_| missing("a checkpoint policy"))?;
+        // Optional on purpose: without a gateway there is nobody to ask,
+        // and `ask` verdicts deny by default — the safe direction.
+        let decider = ctx
+            .try_service::<prax_contract::approval::ApprovalDeciderService>()
+            .ok()
+            .map(|service| Arc::clone(&service.decider));
+
+        let root = WorkspaceRoot::new(input.workspace_root.clone());
+        files::register_all(&registry, root.clone())
+            .map_err(|error| BuiltinToolsPluginError(error.to_string()))?;
+        let run = RunTool::new(Arc::clone(&executor.executor), policy, approval, checkpoint);
+        if let Some(decider) = decider {
+            run.attach_decider(decider);
+        }
+        let tools: Vec<Arc<dyn ToolImpl>> = vec![
+            Arc::new(ViewTool::new(input.workspace_root.clone())),
+            Arc::new(FindTool::new(root.clone())),
+            Arc::new(SearchTool::new(root)),
+            Arc::new(run),
+        ];
+        for tool in tools {
+            registry
+                .register(tool)
+                .map_err(|error| BuiltinToolsPluginError(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+/// The shared `builtin/<name>` definition: object schema, parallel by
+/// default (the run tool opts into `Exclusive` itself).
+pub(crate) fn builtin_definition(
+    name: &str,
+    description: &str,
+    required: &[&str],
+) -> ToolDefinition {
+    let mut properties = serde_json::Map::new();
+    properties.insert("path".to_owned(), serde_json::json!({ "type": "string" }));
+    properties.insert(
+        "pattern".to_owned(),
+        serde_json::json!({ "type": "string" }),
+    );
+    properties.insert("glob".to_owned(), serde_json::json!({ "type": "string" }));
+    properties.insert("start".to_owned(), serde_json::json!({ "type": "integer" }));
+    properties.insert("end".to_owned(), serde_json::json!({ "type": "integer" }));
+    properties.insert(
+        "command".to_owned(),
+        serde_json::json!({ "type": "string" }),
+    );
+    properties.insert(
+        "timeout_ms".to_owned(),
+        serde_json::json!({ "type": "integer", "minimum": 1 }),
+    );
+    ToolDefinition::new(
+        NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: name.to_owned(),
+        },
+        description,
+        serde_json::json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        }),
+    )
+}
+
+/// A successful single-text outcome.
+pub(crate) fn ok(text: String) -> ToolOutcome {
+    ToolOutcome::Succeeded {
+        value: serde_json::json!({ "ok": true }),
+        content: vec![ContentBlock::Text { text }],
+        provenance: builtin_provenance(),
+    }
+}
+
+/// An invalid-argument failure with actionable feedback.
+pub(crate) fn invalid(reason: &str) -> ToolOutcome {
+    ToolOutcome::Failed {
+        error: Error::InvalidInput {
+            detail: prax_contract::error::SafeString(reason.to_owned()),
+        },
+        content: vec![ContentBlock::Text {
+            text: reason.to_owned(),
+        }],
+    }
+}
+
+pub(crate) fn builtin_provenance() -> prax_contract::tool::Provenance {
+    prax_contract::tool::Provenance {
+        provider: "builtin".to_owned(),
+        operation: None,
+        policy: None,
+    }
+}

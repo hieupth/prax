@@ -1,16 +1,19 @@
-//! prax-shell — the model's one door into a shell: the per-agent
-//! persistent terminal engine and the `tool-shell/bash` tool with its
-//! guard chain. One crate because the tool without its engine (and the
-//! engine without its tool) is half a subsystem.
+//! prax-shell — the terminal engine: per-agent persistent bash contexts
+//! behind the contract `terminal-executor` seam.
 //!
 //! # What this crate is
 //!
-//! - `terminal`: persistent per-agent bash contexts, process-group
-//!   reaping, bounded output
-//! - [`terminal_plugin`]: the Cordis wrapper publishing the terminal
-//! - `bash`: the `tool-shell/bash` tool — permission, approval,
-//!   checkpoint, dispatch, honest settlement
-//! - [`bash_plugin`]: the Cordis wrapper registering the tool
+//! The engine only: persistent per-agent bash state (cwd and exports
+//! survive across commands), process-group reaping on timeout, bounded
+//! output. [`terminal_plugin`] publishes it both as the concrete
+//! `prax/terminal` service and as the contract
+//! `prax/terminal-executor` seam — command tools (`builtin/run`)
+//! resolve the seam and never name this crate, so a sandbox or PTY
+//! engine can replace this one without touching a consumer.
+//!
+//! The bash TOOL that used to live here moved to `prax-builtin-tools`
+//! (`builtin/run`) — the engine stays swappable precisely because the
+//! tool does not live in its pocket.
 //!
 //! # How to check this crate
 //!
@@ -19,7 +22,5 @@
 //! cargo clippy -p prax-shell --all-targets -- -D warnings
 //! ```
 
-pub mod bash;
-pub mod bash_plugin;
 pub mod terminal;
 pub mod terminal_plugin;

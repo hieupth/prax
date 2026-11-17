@@ -6,14 +6,17 @@
 use std::sync::{Arc, Mutex};
 
 use prax_approval::approval::ApprovalService;
+use prax_builtin_tools::{Always, RunTool};
+use prax_contract::approval::Decision as ApprovalDecision;
 use prax_contract::llm::{ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelRoute};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, TurnEndReason};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
 use prax_llm_openai_provider::client::AssembledAttempt;
+use prax_permission_policy::PermissionPolicyService;
 use prax_sessions::checkpoint::CheckpointPolicyService;
 use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
-use prax_shell::bash::{Always, ApprovalDecision, BashTool};
 use prax_shell::terminal::TerminalService;
+use prax_shell::terminal_plugin::ConcreteTerminalExecutor;
 use prax_system_prompt::prompt::SystemPromptService;
 use prax_tools::executor::ToolExecutorService;
 use prax_tools::registry::ToolRegistryService;
@@ -77,21 +80,25 @@ fn rig(model: Arc<dyn ModelClient>) -> (Arc<ReactDriver>, Arc<SessionCore>, Sess
 
     let registry = Arc::new(ToolRegistryService::new());
     let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions)));
-    let bash = Arc::new(BashTool::new(
-        Arc::new(TerminalService::default()),
-        Arc::new(prax_permission_policy::policy::Policy::from_rules(
-            vec![prax_permission_policy::policy::Rule::exact(
-                "tool-shell/bash",
-                prax_permission_policy::policy::Effect::Allow,
-            )],
-            prax_permission_policy::policy::Effect::Deny,
-        )),
+    let run = Arc::new(RunTool::new(
+        Arc::new(ConcreteTerminalExecutor {
+            engine: Arc::new(TerminalService::default()),
+        }),
+        Arc::new(PermissionPolicyService {
+            policy: Arc::new(prax_permission_policy::policy::Policy::from_rules(
+                vec![prax_permission_policy::policy::Rule::exact(
+                    "builtin/run",
+                    prax_permission_policy::policy::Effect::Allow,
+                )],
+                prax_permission_policy::policy::Effect::Deny,
+            )),
+        }),
         Arc::new(ApprovalService::new(Arc::clone(&sessions))),
         Arc::clone(&checkpoint),
     ));
-    bash.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
-    let bash_impl: Arc<dyn prax_tools::registry::ToolImpl> = bash;
-    registry.register(bash_impl).expect("bash registers");
+    run.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    let run_impl: Arc<dyn prax_tools::registry::ToolImpl> = run;
+    registry.register(run_impl).expect("run registers");
 
     let executor = Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
     let prompt = Arc::new(SystemPromptService::new("Prax".to_owned()));

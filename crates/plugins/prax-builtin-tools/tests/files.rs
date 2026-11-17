@@ -1,7 +1,7 @@
 //! File tools: confinement, atomicity, ambiguity refusal.
 
+use prax_builtin_tools::{EditTool, ReadTool, WorkspaceRoot, WriteTool, register_all};
 use prax_contract::tool::ToolOutcome;
-use prax_tools::files::{EditTool, ReadTool, WorkspaceRoot, WriteTool, register_all};
 use prax_tools::registry::{ToolImpl, ToolRegistryService};
 
 fn temp_root(tag: &str) -> WorkspaceRoot {
@@ -91,7 +91,7 @@ fn register_all_installs_three_tools() {
         .collect();
     assert_eq!(
         names,
-        vec!["tool-files/edit", "tool-files/read", "tool-files/write"],
+        vec!["builtin/edit", "builtin/read", "builtin/write"],
         "sorted namespace order: {names:?}"
     );
 }

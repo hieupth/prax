@@ -22,6 +22,7 @@ prax-llm-openai-provider = { workspace = true }
 prax-approval = { workspace = true }
 prax-permission-policy = { workspace = true }
 prax-shell = { workspace = true }
+prax-builtin-tools = { workspace = true }
 
 [lints]
 workspace = true

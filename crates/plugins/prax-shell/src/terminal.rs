@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -61,6 +62,9 @@ const RC_SENTINEL: &str = "__PRAX_RC__";
 pub struct TerminalService {
     agents: Mutex<BTreeMap<String, AgentShell>>,
     output_bound: usize,
+    /// Where a fresh agent context starts; `None` means `$HOME` (the
+    /// historical default).
+    default_cwd: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +98,27 @@ impl TerminalService {
         Self {
             agents: Mutex::new(BTreeMap::new()),
             output_bound,
+            default_cwd: None,
+        }
+    }
+
+    /// Like [`new`](Self::new) with the default output bound, but every
+    /// fresh agent context starts in `default_cwd` instead of `$HOME` —
+    /// the workspace baseline a coding agent expects.
+    #[must_use]
+    pub fn with_default_cwd(default_cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            agents: Mutex::new(BTreeMap::new()),
+            output_bound: OUTPUT_BOUND_BYTES,
+            default_cwd: Some(default_cwd.into()),
+        }
+    }
+
+    /// The cwd a not-yet-seen agent starts in.
+    fn initial_cwd(&self) -> String {
+        match &self.default_cwd {
+            Some(cwd) => cwd.to_string_lossy().into_owned(),
+            None => Self::home_default(),
         }
     }
 
@@ -121,7 +146,7 @@ impl TerminalService {
         let shell = agents
             .entry(agent.0.to_string())
             .or_insert_with(|| AgentShell {
-                cwd: TerminalService::home_default(),
+                cwd: self.initial_cwd(),
                 env: BTreeMap::new(),
             });
         shell.env.insert(key.to_owned(), value.to_owned());
@@ -150,7 +175,7 @@ impl TerminalService {
             agents
                 .entry(agent.0.to_string())
                 .or_insert_with(|| AgentShell {
-                    cwd: TerminalService::home_default(),
+                    cwd: self.initial_cwd(),
                     env: BTreeMap::new(),
                 })
                 .clone()

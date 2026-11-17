@@ -1,0 +1,383 @@
+//! Integration tests for the builtin tools: find/search/view plus the
+//! run tool's guard chain, ledger settlement, presentation, and
+//! session-keyed shell persistence (against the real engine).
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use prax_approval::approval::ApprovalService;
+use prax_builtin_tools::{Always, FindTool, RunTool, SearchTool, ViewTool, WorkspaceRoot};
+use prax_contract::approval::Decision as ApprovalDecision;
+use prax_contract::session::SessionId;
+use prax_contract::terminal::{TerminalExecutor, TerminalFailure, TerminalOutput};
+use prax_contract::tool::{ToolImpl, ToolOutcome};
+use prax_permission_policy::PermissionPolicyService;
+use prax_permission_policy::policy::{Effect, Policy, Rule};
+use prax_sessions::checkpoint::CheckpointPolicyService;
+use prax_sessions::core::{EventSink, InMemorySink, SessionCore};
+
+// ---------- fixtures ----------
+
+/// A workspace tree:
+/// ```text
+/// src/main.rs      — mentions `fn main`
+/// src/lib.rs       — plain
+/// docs/note.md     — mentions `needle`
+/// target/junk.rs   — gitignored, must never surface
+/// .hidden.rs       — hidden, must never surface
+/// ```
+fn fixture(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("prax-builtin-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(root.join("docs")).expect("mkdir docs");
+    std::fs::create_dir_all(root.join("target")).expect("mkdir target");
+    std::fs::write(root.join(".gitignore"), "target/\n").expect("gitignore");
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() {\n    println!(\"hi\");\n}\n",
+    )
+    .expect("main");
+    std::fs::write(root.join("src/lib.rs"), "pub fn nothing() {}\n").expect("lib");
+    std::fs::write(root.join("docs/note.md"), "the needle is here\n").expect("note");
+    std::fs::write(root.join("target/junk.rs"), "fn ignored() {}\n").expect("junk");
+    std::fs::write(root.join(".hidden.rs"), "fn hidden() {}\n").expect("hidden");
+    root
+}
+
+fn succeeded_text(outcome: ToolOutcome) -> String {
+    match outcome {
+        ToolOutcome::Succeeded { content, .. } => match content.first() {
+            Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
+            _ => panic!("no text block in success"),
+        },
+        other => panic!("expected success, got {other:?}"),
+    }
+}
+
+fn failed_text(outcome: &ToolOutcome) -> String {
+    match outcome {
+        ToolOutcome::Failed { content, .. } => match content.first() {
+            Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
+            _ => panic!("no text block in failure"),
+        },
+        other => panic!("expected failure, got {other:?}"),
+    }
+}
+
+// ---------- find ----------
+
+#[test]
+fn find_matches_rust_files_and_honors_gitignore() {
+    let root = fixture("find");
+    let tool = FindTool::new(WorkspaceRoot::new(root));
+    let text = succeeded_text(tool.invoke(serde_json::json!({ "pattern": "**/*.rs" })));
+    assert!(text.contains("src/lib.rs"), "lib listed: {text}");
+    assert!(text.contains("src/main.rs"), "main listed: {text}");
+    assert!(
+        !text.contains("junk"),
+        "gitignored target/ excluded: {text}"
+    );
+    assert!(!text.contains("hidden"), "hidden file excluded: {text}");
+    assert!(text.contains("2 file(s)"), "counted X of Y: {text}");
+}
+
+#[test]
+fn find_rejects_bad_glob_with_feedback() {
+    let tool = FindTool::new(WorkspaceRoot::new(fixture("findbad")));
+    let text = failed_text(&tool.invoke(serde_json::json!({ "pattern": "[unclosed" })));
+    assert!(
+        text.contains("not a valid glob"),
+        "says why and what to do: {text}"
+    );
+}
+
+#[test]
+fn find_no_match_says_so() {
+    let tool = FindTool::new(WorkspaceRoot::new(fixture("findnone")));
+    let text = failed_text(&tool.invoke(serde_json::json!({ "pattern": "**/*.zzz" })));
+    assert!(text.contains("no file matches"), "{text}");
+}
+
+// ---------- search ----------
+
+#[test]
+fn search_finds_content_with_file_line() {
+    let root = fixture("search");
+    let tool = SearchTool::new(WorkspaceRoot::new(root));
+    let text = succeeded_text(tool.invoke(serde_json::json!({ "pattern": "fn main" })));
+    assert!(text.contains("src/main.rs:1:"), "file:line format: {text}");
+    assert!(!text.contains("junk"), "gitignored excluded: {text}");
+}
+
+#[test]
+fn search_glob_filter_and_feedback() {
+    let root = fixture("searchglob");
+    let tool = SearchTool::new(WorkspaceRoot::new(root));
+    let text =
+        succeeded_text(tool.invoke(serde_json::json!({ "pattern": "needle", "glob": "**/*.md" })));
+    assert!(text.contains("docs/note.md:1:"), "{text}");
+
+    let text = failed_text(&tool.invoke(serde_json::json!({ "pattern": "(unclosed" })));
+    assert!(text.contains("not a valid regex"), "{text}");
+
+    let text = failed_text(&tool.invoke(serde_json::json!({ "pattern": "definitely-absent" })));
+    assert!(text.contains("no line matches"), "{text}");
+}
+
+// ---------- view ----------
+
+#[test]
+fn view_windows_with_line_numbers_and_count() {
+    let root = fixture("view");
+    let long = "line\n".repeat(150);
+    std::fs::write(root.join("big.txt"), long).expect("big");
+    let tool = ViewTool::new(root);
+    let text = succeeded_text(tool.invoke(serde_json::json!({ "path": "big.txt" })));
+    assert!(text.contains("   1 | line"), "numbered lines: {text}");
+    assert!(text.contains("of 150"), "X of Y count: {text}");
+    let text = succeeded_text(
+        tool.invoke(serde_json::json!({ "path": "big.txt", "start": 145, "end": 150 })),
+    );
+    assert!(text.contains(" 145 | line"), "window honored: {text}");
+}
+
+// ---------- run: guard chain, settlement, presentation ----------
+
+/// A scripted terminal seam: records every (agent, command) it received
+/// and answers from a queue.
+struct StubExecutor {
+    calls: Mutex<Vec<(String, String)>>,
+    answer: TerminalOutput,
+}
+
+impl TerminalExecutor for StubExecutor {
+    fn run(
+        &self,
+        agent: &prax_contract::session::AgentId,
+        command: &str,
+        _timeout: Duration,
+    ) -> Result<TerminalOutput, TerminalFailure> {
+        self.calls
+            .lock()
+            .expect("stub lock poisoned")
+            .push((agent.0.to_string(), command.to_owned()));
+        Ok(self.answer.clone())
+    }
+}
+
+fn stub(exit: i32, output: &str) -> Arc<StubExecutor> {
+    Arc::new(StubExecutor {
+        calls: Mutex::new(Vec::new()),
+        answer: TerminalOutput {
+            output: output.to_owned(),
+            exit_code: Some(exit),
+            timed_out: false,
+            truncated: false,
+        },
+    })
+}
+
+struct Rig {
+    approval: Arc<ApprovalService>,
+    checkpoint: Arc<CheckpointPolicyService>,
+    session: SessionId,
+}
+
+fn rig() -> Rig {
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let sessions = Arc::new(SessionCore::new(sink));
+    let now = prax_sessions::core::now_millis();
+    let session = sessions.create(None, now).expect("session").id();
+    Rig {
+        approval: Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+        checkpoint: Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions))),
+        session,
+    }
+}
+
+fn policy_service(effect: Effect) -> Arc<PermissionPolicyService> {
+    Arc::new(PermissionPolicyService {
+        policy: Arc::new(Policy::from_rules(
+            vec![Rule::exact("builtin/run", effect)],
+            Effect::Deny,
+        )),
+    })
+}
+
+fn run_with(rig: &Rig, effect: Effect, executor: Arc<StubExecutor>) -> RunTool {
+    RunTool::new(
+        executor,
+        policy_service(effect),
+        Arc::clone(&rig.approval),
+        Arc::clone(&rig.checkpoint),
+    )
+}
+
+fn session_of(rig: &Rig) -> &SessionId {
+    &rig.session
+}
+
+#[test]
+fn run_allowed_executes_with_session_keyed_context() {
+    let rig = rig();
+    let executor = stub(0, "hello\n");
+    let tool = run_with(&rig, Effect::Allow, Arc::clone(&executor));
+    let outcome = tool
+        .invoke_with_session(
+            session_of(&rig),
+            &serde_json::json!({ "command": "echo hello" }),
+        )
+        .expect("run handles sessions");
+    let text = succeeded_text(outcome);
+    assert!(text.starts_with("exit: 0"), "exit code first: {text}");
+    assert!(text.contains("hello"), "{text}");
+    // The shell context is keyed by the SESSION: persistence across
+    // calls of one conversation depends on exactly this key.
+    let calls = executor.calls.lock().expect("stub lock poisoned");
+    assert_eq!(calls[0].0, rig.session.0.to_string(), "session-keyed shell");
+}
+
+#[test]
+fn run_denied_by_policy_and_ask_without_decider() {
+    let deny_rig = rig();
+    let executor = stub(0, "");
+    let tool = run_with(&deny_rig, Effect::Deny, Arc::clone(&executor));
+    let outcome = tool
+        .invoke_with_session(
+            session_of(&deny_rig),
+            &serde_json::json!({ "command": "rm -rf /" }),
+        )
+        .expect("run handles sessions");
+    assert!(
+        matches!(outcome, ToolOutcome::Failed { .. }),
+        "denied outright"
+    );
+    assert!(
+        executor
+            .calls
+            .lock()
+            .expect("stub lock poisoned")
+            .is_empty(),
+        "nothing spawned on deny"
+    );
+
+    // Ask without a decider attached => deny-by-default.
+    let ask_rig = rig();
+    let executor = stub(0, "");
+    let tool = run_with(&ask_rig, Effect::Ask, Arc::clone(&executor));
+    let outcome = tool
+        .invoke_with_session(
+            session_of(&ask_rig),
+            &serde_json::json!({ "command": "cargo build" }),
+        )
+        .expect("run handles sessions");
+    assert!(
+        matches!(outcome, ToolOutcome::Failed { .. }),
+        "ask without decider denies"
+    );
+    assert!(
+        executor
+            .calls
+            .lock()
+            .expect("stub lock poisoned")
+            .is_empty(),
+        "nothing spawned on unanswered ask"
+    );
+}
+
+#[test]
+fn run_ask_with_decider_allow_once_executes() {
+    let rig = rig();
+    let executor = stub(0, "built\n");
+    let tool = run_with(&rig, Effect::Ask, Arc::clone(&executor));
+    tool.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    let outcome = tool
+        .invoke_with_session(
+            session_of(&rig),
+            &serde_json::json!({ "command": "cargo build" }),
+        )
+        .expect("run handles sessions");
+    let text = succeeded_text(outcome);
+    assert!(text.contains("built"), "{text}");
+}
+
+#[test]
+fn run_nonzero_exit_fails_but_shows_output_tail() {
+    let rig = rig();
+    let long: String = "x".repeat(5000);
+    let executor = stub(1, &long);
+    let tool = run_with(&rig, Effect::Allow, Arc::clone(&executor));
+    let outcome = tool
+        .invoke_with_session(session_of(&rig), &serde_json::json!({ "command": "false" }))
+        .expect("run handles sessions");
+    assert!(
+        matches!(outcome, ToolOutcome::Failed { .. }),
+        "nonzero exit settles failed"
+    );
+    let text = failed_text(&outcome);
+    assert!(text.starts_with("exit: 1"), "{text}");
+    assert!(
+        text.contains("truncated to last 4000 chars"),
+        "bounded tail: {text}"
+    );
+}
+
+// ---------- run: persistence against the REAL engine ----------
+
+/// Adapter: the concrete engine wearing the contract seam, exactly like
+/// the terminal plugin's private adapter at publication time.
+struct EngineSeam {
+    engine: Arc<prax_shell::terminal::TerminalService>,
+}
+
+impl TerminalExecutor for EngineSeam {
+    fn run(
+        &self,
+        agent: &prax_contract::session::AgentId,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<TerminalOutput, TerminalFailure> {
+        let outcome = self
+            .engine
+            .run(agent, command, timeout)
+            .map_err(|error| TerminalFailure::Spawn(error.to_string()))?;
+        Ok(TerminalOutput {
+            output: outcome.output,
+            exit_code: outcome.exit_code,
+            timed_out: outcome.timed_out,
+            truncated: outcome.truncated,
+        })
+    }
+}
+
+#[test]
+fn run_cd_persists_across_calls_of_one_session() {
+    let rig = rig();
+    let base = fixture("persist");
+    let engine = Arc::new(prax_shell::terminal::TerminalService::with_default_cwd(
+        &base,
+    ));
+    let tool = RunTool::new(
+        Arc::new(EngineSeam { engine }),
+        policy_service(Effect::Allow),
+        Arc::clone(&rig.approval),
+        Arc::clone(&rig.checkpoint),
+    );
+    let cd = tool
+        .invoke_with_session(
+            session_of(&rig),
+            &serde_json::json!({ "command": "cd src" }),
+        )
+        .expect("run handles sessions");
+    assert!(matches!(cd, ToolOutcome::Succeeded { .. }), "cd ran");
+    let pwd = succeeded_text(
+        tool.invoke_with_session(session_of(&rig), &serde_json::json!({ "command": "pwd" }))
+            .expect("run handles sessions"),
+    );
+    assert!(
+        pwd.contains("src"),
+        "cwd persisted across calls (session-keyed context): {pwd}"
+    );
+}

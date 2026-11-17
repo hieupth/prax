@@ -51,6 +51,7 @@
 //! cargo clippy -p prax-terminal-linux --all-targets -- -D warnings
 //! ```
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
@@ -65,7 +66,10 @@ pub struct TerminalPluginError(pub String);
 
 /// Cordis plugin publishing the terminal service.
 #[derive(Debug, Clone, Default)]
-pub struct TerminalPlugin;
+pub struct TerminalPlugin {
+    /// Where fresh agent contexts start; `None` means `$HOME`.
+    default_cwd: Option<PathBuf>,
+}
 
 /// Prepared input: the sealed service.
 #[derive(Debug)]
@@ -74,10 +78,20 @@ pub struct TerminalInput {
 }
 
 impl TerminalPlugin {
-    /// Publish with the default output bound (256 KiB).
+    /// Publish with the default output bound (256 KiB); fresh agent
+    /// contexts start in `$HOME`.
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self { default_cwd: None }
+    }
+
+    /// Publish with fresh agent contexts starting in `default_cwd` —
+    /// the workspace baseline a coding agent expects.
+    #[must_use]
+    pub fn with_default_cwd(default_cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            default_cwd: Some(default_cwd.into()),
+        }
     }
 }
 
@@ -86,8 +100,17 @@ impl TerminalPlugin {
 /// `prax/terminal-executor` slot, translating the engine's outcome and
 /// error kinds into the contract vocabulary. Kept here, at publication,
 /// so consumers never learn the concrete type exists.
-struct ConcreteTerminalExecutor {
-    engine: Arc<TerminalService>,
+pub struct ConcreteTerminalExecutor {
+    /// The engine being adapted onto the contract seam.
+    pub engine: Arc<TerminalService>,
+}
+
+impl std::fmt::Debug for ConcreteTerminalExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConcreteTerminalExecutor")
+            .field("engine", &self.engine)
+            .finish()
+    }
 }
 
 impl prax_contract::terminal::TerminalExecutor for ConcreteTerminalExecutor {
@@ -122,8 +145,12 @@ impl Plugin for TerminalPlugin {
     type ApplyError = TerminalPluginError;
 
     fn prepare(&self, (): ()) -> Result<TerminalInput, std::convert::Infallible> {
+        let service = match &self.default_cwd {
+            Some(cwd) => TerminalService::with_default_cwd(cwd.clone()),
+            None => TerminalService::default(),
+        };
         Ok(TerminalInput {
-            service: Arc::new(TerminalService::default()),
+            service: Arc::new(service),
         })
     }
 

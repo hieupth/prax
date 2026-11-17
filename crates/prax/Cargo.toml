@@ -14,6 +14,7 @@ prax-contract = { workspace = true }
 prax-sessions = { workspace = true }
 prax-system-prompt = { workspace = true }
 prax-tools = { workspace = true }
+prax-builtin-tools = { workspace = true }
 prax-approval = { workspace = true }
 prax-permission-policy = { workspace = true }
 prax-shell = { workspace = true }
