@@ -15,6 +15,16 @@ prax-sessions = { workspace = true }
 prax-system-prompt = { workspace = true }
 prax-tools = { workspace = true }
 prax-builtin-tools = { workspace = true }
+prax-compaction = { workspace = true }
+prax-mcp-manager = { workspace = true }
+prax-orchestration = { workspace = true }
+prax-skill = { workspace = true }
+prax-sandbox-linux = { workspace = true }
+prax-tool-selector-cactus = { workspace = true }
+prax-frontend-gateway = { workspace = true }
+axum = { workspace = true }
+toml = "0.8"
+uuid = { workspace = true }
 prax-approval = { workspace = true }
 prax-permission-policy = { workspace = true }
 prax-shell = { workspace = true }
