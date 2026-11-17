@@ -1,0 +1,383 @@
+//! Streaming-provider tests against a scripted local SSE server — no
+//! network, no flakiness, exact wire bytes.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use prax_contract::llm::ProviderRequestId;
+use prax_contract::llm::{
+    ContentBlock, FailureKind, FinishReason, LlmChunk, LlmRequest, ModelRoute, RequestMessage,
+};
+use prax_contract::tool::Generation;
+use prax_llm_openai_provider::client::StartFailure;
+use prax_llm_openai_provider::routes::{Flavor, RouteConfig, Routes};
+use prax_llm_openai_provider::service::LlmService;
+
+/// A one-shot HTTP server: answers every connection with the same status
+/// line, headers, and body, and counts requests.
+async fn spawn_server(status: &str, headers: &str, body: &str) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let count = Arc::new(AtomicUsize::new(0));
+    let status = status.to_owned();
+    let headers = headers.to_owned();
+    let body = body.to_owned();
+    let counter = Arc::clone(&count);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let status = status.clone();
+            let headers = headers.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                // Drain the request (headers + body) so the client is not
+                // racing a closed socket, then answer and close.
+                let mut request = vec![0_u8; 65_536];
+                let mut read = 0;
+                while read < request.len() {
+                    match socket.read(&mut request[read..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            read += n;
+                            let head = &request[..read];
+                            let header_end = head.windows(4).position(|w| w == b"\r\n\r\n");
+                            if let Some(end) = header_end {
+                                let head_text = String::from_utf8_lossy(&head[..end]);
+                                if let Some(length) = head_text
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("content-length:"))
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                                {
+                                    if read >= end + 4 + length {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let response = format!("{status}\r\n{headers}\r\n\r\n{body}");
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (addr, count)
+}
+
+fn service_for(addr: SocketAddr, env: &str) -> LlmService {
+    // SAFETY: tests serialize on the per-test runtime; no other thread
+    // reads the environment concurrently.
+    unsafe { std::env::set_var(env, "test-key") };
+    LlmService::new(Routes::new(vec![RouteConfig {
+        name: "mock".to_owned(),
+        base_url: format!("http://{addr}"),
+        api_key_env: env.to_owned(),
+        model: "mock-model".to_owned(),
+        flavor: Flavor::OpenAi,
+    }]))
+    .expect("builds")
+}
+
+fn request() -> LlmRequest {
+    LlmRequest {
+        model_route: ModelRoute {
+            provider: "mock".to_owned(),
+            model: "mock-model".to_owned(),
+        },
+        messages: vec![RequestMessage::User {
+            content: vec![ContentBlock::Text {
+                text: "hello".to_owned(),
+            }],
+        }],
+        tool_schemas: vec![],
+        generation: Generation(0),
+        timeout: std::time::Duration::from_secs(5),
+        request_id: ProviderRequestId("test".to_owned()),
+    }
+}
+
+async fn collect(service: &LlmService) -> (Vec<LlmChunk>, Result<(), String>) {
+    let mut stream = service.stream(request()).await.expect("starts");
+    let mut chunks = Vec::new();
+    loop {
+        match stream.next_chunk().await {
+            Ok(Some(chunk)) => chunks.push(chunk),
+            Ok(None) => return (chunks, Ok(())),
+            Err(failure) => return (chunks, Err(failure.message.to_string())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn happy_text_stream_assembles() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (addr, requests) =
+        spawn_server("HTTP/1.1 200 OK", "content-type: text/event-stream", body).await;
+    let service = service_for(addr, "PRAX_TEST_LLM_KEY_1");
+    let (chunks, outcome) = collect(&service).await;
+    assert_eq!(outcome, Ok(()), "healthy stream ends cleanly");
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "exactly one POST per attempt"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(LlmChunk::Finish {
+            reason: FinishReason::Stop
+        })
+    ));
+    let mut stream = service.stream(request()).await.expect("starts");
+    while stream.next_chunk().await.expect("chunks").is_some() {}
+    let assembled = stream.attempt_mut().assemble().expect("assembles");
+    assert_eq!(
+        assembled.content,
+        vec![ContentBlock::Text {
+            text: "Hello".to_owned()
+        }]
+    );
+    assert_eq!(
+        assembled.usage.map(|usage| (usage.input, usage.output)),
+        Some((5, 2)),
+        "usage parsed from the final frame"
+    );
+}
+
+#[tokio::test]
+async fn tool_call_fragments_assemble_into_valid_json() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"tool-shell/bash\",\"arguments\":\"{\\\"cmd\\\"\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":\\\"ls\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (addr, _requests) =
+        spawn_server("HTTP/1.1 200 OK", "content-type: text/event-stream", body).await;
+    let service = service_for(addr, "PRAX_TEST_LLM_KEY_2");
+    let mut stream = service.stream(request()).await.expect("starts");
+    while stream.next_chunk().await.expect("chunks").is_some() {}
+    let assembled = stream.attempt_mut().assemble().expect("assembles");
+    assert!(matches!(assembled.finish, FinishReason::ToolCalls));
+    let ContentBlock::ToolCall {
+        id,
+        name,
+        arguments,
+    } = &assembled.content[0]
+    else {
+        panic!("expected a tool call block, got {:?}", assembled.content);
+    };
+    assert_eq!(id.0, "call_1");
+    assert_eq!(name, "tool-shell/bash");
+    assert_eq!(arguments, "{\"cmd\":\"ls\"}");
+}
+
+#[tokio::test]
+async fn transport_close_without_done_is_typed_failure() {
+    // A finish_reason is present, but [DONE] never arrives and the
+    // connection closes: not a complete attempt.
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let (addr, _requests) =
+        spawn_server("HTTP/1.1 200 OK", "content-type: text/event-stream", body).await;
+    let service = service_for(addr, "PRAX_TEST_LLM_KEY_3");
+    let (chunks, outcome) = collect(&service).await;
+    assert_eq!(
+        outcome,
+        Err("transport closed before the terminal frame".to_owned()),
+        "missing [DONE] must fail typed"
+    );
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, LlmChunk::Finish { .. })),
+        "no Finish may be fabricated from a truncated stream"
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_maps_with_retry_after() {
+    let (addr, _requests) = spawn_server(
+        "HTTP/1.1 429 Too Many Requests",
+        "retry-after: 7\ncontent-type: application/json",
+        "{\"error\":\"slow down\"}",
+    )
+    .await;
+    let service = service_for(addr, "PRAX_TEST_LLM_KEY_4");
+    let failure = service.stream(request()).await.expect_err("429 refuses");
+    assert_eq!(failure.kind, FailureKind::RateLimited);
+    assert_eq!(failure.retry_after, Some(std::time::Duration::from_secs(7)));
+}
+
+#[tokio::test]
+async fn context_overflow_is_recognized() {
+    let (addr, _requests) = spawn_server(
+        "HTTP/1.1 400 Bad Request",
+        "content-type: application/json",
+        "{\"error\":{\"message\":\"This model's maximum context length is 4096 tokens\"}}",
+    )
+    .await;
+    let service = service_for(addr, "PRAX_TEST_LLM_KEY_5");
+    let failure = service.stream(request()).await.expect_err("400 refuses");
+    assert_eq!(failure.kind, FailureKind::ContextOverflow);
+}
+
+#[tokio::test]
+async fn missing_route_and_missing_key_are_start_failures() {
+    let service = LlmService::new(Routes::new(vec![])).expect("builds");
+    let failure = service.stream(request()).await.expect_err("unknown route");
+    assert_eq!(failure.kind, FailureKind::InvalidRequest);
+
+    let (addr, _requests) = spawn_server(
+        "HTTP/1.1 200 OK",
+        "content-type: text/event-stream",
+        "data: [DONE]\n\n",
+    )
+    .await;
+    // SAFETY: same single-threaded test context as above.
+    unsafe { std::env::remove_var("PRAX_TEST_LLM_KEY_MISSING") };
+    let service = LlmService::new(Routes::new(vec![RouteConfig {
+        name: "mock".to_owned(),
+        base_url: format!("http://{addr}"),
+        api_key_env: "PRAX_TEST_LLM_KEY_MISSING".to_owned(),
+        model: "m".to_owned(),
+        flavor: Flavor::OpenAi,
+    }]))
+    .expect("builds");
+    let failure: StartFailure = service.stream(request()).await.expect_err("no key");
+    assert_eq!(failure.kind, FailureKind::Unauthorized);
+}
+
+#[tokio::test]
+#[ignore = "live endpoint: run with PRAX_LIVE=1 and GLM_API_KEY set"]
+async fn live_glm_roundtrip() {
+    if std::env::var("PRAX_LIVE").is_err() {
+        return;
+    }
+    let service = LlmService::new(Routes::glm_default()).expect("builds");
+    let request = LlmRequest {
+        model_route: ModelRoute {
+            provider: "glm".to_owned(),
+            model: "glm-4.7".to_owned(),
+        },
+        messages: vec![RequestMessage::User {
+            content: vec![ContentBlock::Text {
+                text: "Reply with the single word: pong".to_owned(),
+            }],
+        }],
+        tool_schemas: vec![],
+        generation: Generation(0),
+        timeout: std::time::Duration::from_secs(60),
+        request_id: ProviderRequestId("live-test".to_owned()),
+    };
+    let mut stream = service.stream(request).await.expect("starts against GLM");
+    let mut text = String::new();
+    while let Some(chunk) = stream.next_chunk().await.expect("streams") {
+        if let LlmChunk::TextDelta { fragment, .. } = chunk {
+            text.push_str(&fragment);
+        }
+    }
+    assert!(!text.is_empty(), "GLM answered something: {text:?}");
+}
+
+#[tokio::test]
+async fn hung_connection_times_out_as_timeout_kind() {
+    // A listener that accepts but NEVER responds: the request must fail
+    // within its own timeout (not hang forever), classified retryable so
+    // the run-keeper can try again.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            // Hold the socket open, send nothing, never close.
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                drop(socket);
+            });
+        }
+    });
+    // SAFETY: single-threaded test context, no concurrent env readers.
+    unsafe { std::env::set_var("PRAX_TEST_LLM_KEY_HANG", "test-key") };
+    let service = LlmService::new(Routes::new(vec![RouteConfig {
+        name: "mock".to_owned(),
+        base_url: format!("http://{addr}"),
+        api_key_env: "PRAX_TEST_LLM_KEY_HANG".to_owned(),
+        model: "m".to_owned(),
+        flavor: Flavor::OpenAi,
+    }]))
+    .expect("builds");
+
+    let started = std::time::Instant::now();
+    let failure = service
+        .stream(LlmRequest {
+            timeout: std::time::Duration::from_secs(1),
+            ..request()
+        })
+        .await
+        .expect_err("hung endpoint must time out");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "must fail within the request timeout, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        failure.kind,
+        FailureKind::Timeout,
+        "named honestly; run-keeper retries it"
+    );
+}
+
+#[tokio::test]
+async fn zero_timeout_is_an_explicit_contract_violation() {
+    // Zero is rejected loudly, naming the declared default — never
+    // silently substituted, never left to hang.
+    // SAFETY: single-threaded test context, no concurrent env readers.
+    unsafe { std::env::set_var("PRAX_TEST_LLM_KEY_ZERO", "test-key") };
+    let service = LlmService::new(Routes::new(vec![RouteConfig {
+        name: "mock".to_owned(),
+        base_url: "http://127.0.0.1:1".to_owned(), // never reached
+        api_key_env: "PRAX_TEST_LLM_KEY_ZERO".to_owned(),
+        model: "m".to_owned(),
+        flavor: Flavor::OpenAi,
+    }]))
+    .expect("builds");
+
+    let started = std::time::Instant::now();
+    let failure = service
+        .stream(LlmRequest {
+            timeout: std::time::Duration::ZERO, // explicit violation
+            ..request()
+        })
+        .await
+        .expect_err("zero timeout must refuse");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(200),
+        "the refusal is immediate, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(failure.kind, FailureKind::InvalidRequest);
+    assert!(
+        failure.message.contains("120s"),
+        "the error names the declared default: {}",
+        failure.message
+    );
+}

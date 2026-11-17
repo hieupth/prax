@@ -1,0 +1,143 @@
+//! prax-permission-policy — allow / ask / deny for exact tool calls.
+//!
+//! # What this crate is
+//!
+//! The permission plugin: every tool call is checked against an ordered
+//! rule list before dispatch, and again at dispatch time (the decision
+//! carries a fingerprint, so a policy change between "checked" and
+//! "dispatched" is caught instead of silently waved through). The default
+//! is **deny**: an unknown tool, a malformed call, or no matching rule
+//! never becomes an implicit allow.
+//!
+//! Two properties the tests pin down:
+//!
+//! - **first match wins** — rules are evaluated in order, like a firewall
+//!   list; put specific exceptions before broad grants;
+//! - **children never get more than their parent** — delegating an agent
+//!   intersects the child's policy with the parent's effective decision
+//!   ([`Policy::ceiling`]), so a subagent cannot unlock what its parent
+//!   was denied.
+//!
+//! # Reading order
+//!
+//! 1. `policy` — `Decision`, `Rule`, `Policy::decide`, `Policy::ceiling`
+//! 2. this module — `PermissionPlugin`: Cordis wiring publishing the
+//!    policy as the `prax/permission-policy` service
+//!
+//! # Quick tour
+//!
+//! ```
+//! use prax_contract::tool::NamespacedName;
+//! use prax_permission_policy::policy::{Decision, Effect, Policy, Rule};
+//!
+//! let policy = Policy::from_rules(
+//!     vec![
+//!         Rule::exact("tool-files/read", Effect::Allow),
+//!         Rule::exact("tool-shell/bash", Effect::Ask),
+//!     ],
+//!     Effect::Deny,
+//! );
+//!
+//! let read = policy.decide(&NamespacedName { namespace: "tool-files".into(), name: "read".into() });
+//! assert!(matches!(read, Decision::Allow));
+//! let bash = policy.decide(&NamespacedName { namespace: "tool-shell".into(), name: "bash".into() });
+//! assert!(matches!(bash, Decision::Ask { .. }));
+//! let unknown = policy.decide(&NamespacedName { namespace: "mcp".into(), name: "anything".into() });
+//! assert!(matches!(unknown, Decision::Deny { .. }), "default is deny");
+//! ```
+//!
+//! # How to check this crate
+//!
+//! ```text
+//! cargo test -p prax-permission-policy
+//! cargo clippy -p prax-permission-policy --all-targets -- -D warnings
+//! ```
+
+pub mod policy;
+
+use std::sync::Arc;
+
+use cordis_core::{Context, Plugin};
+use prax_contract::service::PermissionPolicy as PermissionPolicyName;
+
+use crate::policy::Policy;
+
+/// The published policy value (`prax/permission-policy`). Consumers ask
+/// it to [`decide`](Policy::decide) each call and re-check the
+/// fingerprint at dispatch.
+pub struct PermissionPolicyService {
+    /// The sealed policy.
+    pub policy: Arc<Policy>,
+}
+
+impl std::fmt::Debug for PermissionPolicyService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PermissionPolicyService")
+            .field("rules", &self.policy.rule_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for PermissionPolicyService {
+    const NAME: &'static str = <PermissionPolicyName as cordis_core::Service>::NAME;
+}
+
+/// Failure while publishing the service.
+#[derive(Debug, thiserror::Error)]
+#[error("permission plugin failed: {0}")]
+pub struct PermissionPluginError(pub String);
+
+/// Cordis plugin publishing a fixed policy (composed by the host from the
+/// trusted profile; runtime policy editing is deliberately absent).
+#[derive(Debug, Clone)]
+pub struct PermissionPlugin {
+    policy: Arc<Policy>,
+}
+
+/// Prepared input: the sealed policy.
+pub struct PermissionInput {
+    policy: Arc<Policy>,
+}
+
+impl std::fmt::Debug for PermissionInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PermissionInput").finish_non_exhaustive()
+    }
+}
+
+impl PermissionPlugin {
+    /// Publish `policy`.
+    #[must_use]
+    pub fn new(policy: Policy) -> Self {
+        Self {
+            policy: Arc::new(policy),
+        }
+    }
+}
+
+impl Plugin for PermissionPlugin {
+    type Config = ();
+    type Input = PermissionInput;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = PermissionPluginError;
+
+    fn prepare(&self, (): ()) -> Result<PermissionInput, std::convert::Infallible> {
+        Ok(PermissionInput {
+            policy: Arc::clone(&self.policy),
+        })
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
+    )]
+    async fn apply(&self, ctx: Context, input: &PermissionInput) -> Result<(), Self::ApplyError> {
+        let service = PermissionPolicyService {
+            policy: Arc::clone(&input.policy),
+        };
+        let _publication = ctx
+            .provide(Arc::new(service))
+            .map_err(|error| PermissionPluginError(error.to_string()))?;
+        Ok(())
+    }
+}

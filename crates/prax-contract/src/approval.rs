@@ -28,6 +28,7 @@
 
 use std::sync::Arc;
 
+use crate::session::SessionId;
 use uuid::Uuid;
 
 /// What a human (or an authorized client acting for one) may decide.
@@ -40,11 +41,29 @@ pub enum Decision {
     Reject,
 }
 
+/// One pending ask, carrying what the asking tool honestly knows: where
+/// the approval ledger lives, which exact operation wants authority,
+/// what it does, and until when a human may answer. The digest is what
+/// makes a decision replayable — a frontend approves a HASH, not a
+/// string it was shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalAsk {
+    /// Session the asking tool's approval ledger writes through; also
+    /// how a cancel finds the asks still waiting for THIS turn.
+    pub session: SessionId,
+    /// Hash of the exact operation being approved.
+    pub operation_hash: String,
+    /// Human-readable summary of what will happen.
+    pub summary: String,
+    /// Epoch millis when the ask stops being answerable; expiry is deny.
+    pub expires_at: u64,
+}
+
 /// How an `ask` verdict gets answered. Tests decide instantly; a
 /// gateway rounds the request to a human.
 pub trait ApprovalDecider: Send + Sync {
-    /// Decide one pending request from its summary.
-    fn decide(&self, summary: &str) -> Decision;
+    /// Decide one pending ask from what the asking tool disclosed.
+    fn decide(&self, ask: &ApprovalAsk) -> Decision;
 }
 
 /// The publishable wrapper for an [`ApprovalDecider`] under the

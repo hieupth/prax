@@ -1,0 +1,305 @@
+//! The first end-to-end chat: script the model, run everything else for
+//! real — permission, ledger, executor, terminal, session store.
+
+use std::sync::{Arc, Mutex};
+
+use prax_approval::approval::ApprovalService;
+use prax_contract::llm::{
+    ContentBlock, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelRoute,
+};
+use prax_contract::session::{AgentId, SessionEventData, SessionId};
+use prax_durable_react_agent_loop::driver::{
+    BackoffPolicy, DriverError, ModelClient, ReactDriver, TurnReport,
+};
+use prax_llm_openai_provider::client::AssembledAttempt;
+use prax_permission_policy::policy::{Effect, Policy, Rule};
+use prax_sessions::checkpoint::CheckpointPolicyService;
+use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
+use prax_shell::bash::{Always, ApprovalDecision, BashTool};
+use prax_shell::terminal::TerminalService;
+use prax_system_prompt::prompt::SystemPromptService;
+use prax_tools::executor::ToolExecutorService;
+use prax_tools::registry::ToolRegistryService;
+
+/// A scripted model: pops one response per call.
+struct ScriptedModel {
+    responses: Mutex<Vec<Result<AssembledAttempt, LlmFailure>>>,
+}
+
+impl std::fmt::Debug for ScriptedModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptedModel").finish_non_exhaustive()
+    }
+}
+
+impl ModelClient for ScriptedModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let next = self.responses.lock().expect("script lock poisoned").pop();
+            next.unwrap_or_else(|| Ok(text_attempt("done", FinishReason::Stop)))
+        })
+    }
+}
+
+fn text_attempt(text: &str, finish: FinishReason) -> AssembledAttempt {
+    AssembledAttempt {
+        content: vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        finish,
+        usage: None,
+        chunks: Vec::new(),
+    }
+}
+
+fn tool_attempt(command: &str) -> AssembledAttempt {
+    AssembledAttempt {
+        content: vec![ContentBlock::ToolCall {
+            id: prax_contract::tool::ToolCallId("call-1".to_owned()),
+            name: "tool-shell/bash".to_owned(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+        }],
+        finish: FinishReason::ToolCalls,
+        usage: None,
+        chunks: Vec::new(),
+    }
+}
+
+fn rate_limited(retry_after_ms: u64) -> LlmFailure {
+    LlmFailure {
+        message: prax_contract::error::SafeString("slow down".to_owned()),
+        code: prax_contract::error::ProviderFailureCode("429".to_owned()),
+        kind: FailureKind::RateLimited,
+        status: Some(429),
+        provider_request_id: None,
+        retry_after: Some(std::time::Duration::from_millis(retry_after_ms)),
+    }
+}
+
+/// The full rig, minus the model: real policy/approval/ledger/terminal/
+/// registry/executor/session wiring, with bash allowed.
+fn rig(model: Arc<dyn ModelClient>) -> (ReactDriver, Arc<SessionCore>, SessionId) {
+    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let session = sessions.create(None, now_millis()).expect("session").id();
+
+    let registry = Arc::new(ToolRegistryService::new());
+    let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions)));
+    let bash = Arc::new(BashTool::new(
+        Arc::new(TerminalService::default()),
+        Arc::new(Policy::from_rules(
+            vec![Rule::exact("tool-shell/bash", Effect::Allow)],
+            Effect::Deny,
+        )),
+        Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+        Arc::clone(&checkpoint),
+    ));
+    bash.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    let bash_impl: Arc<dyn prax_tools::registry::ToolImpl> = bash;
+    registry.register(bash_impl).expect("bash registers");
+
+    let executor = Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+    let prompt = Arc::new(SystemPromptService::new("Prax".to_owned()));
+
+    let driver = ReactDriver::new(
+        Arc::clone(&sessions),
+        registry,
+        executor,
+        prompt,
+        model,
+        ModelRoute {
+            provider: "scripted".to_owned(),
+            model: "scripted".to_owned(),
+        },
+        BackoffPolicy {
+            base: std::time::Duration::from_millis(1),
+            ceiling: std::time::Duration::from_millis(5),
+            max_attempts: 5,
+        },
+    );
+    (driver, sessions, session)
+}
+
+#[tokio::test]
+async fn first_chat_bash_then_answer() {
+    // The model asks bash to greet, then answers with the observed text.
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![
+            Ok(text_attempt(
+                "the shell said: prax-live",
+                FinishReason::Stop,
+            )),
+            Ok(tool_attempt("echo prax-live")),
+        ]),
+    });
+    let cloned: Arc<ScriptedModel> = Arc::clone(&model);
+    let scripted: Arc<dyn ModelClient> = cloned;
+    let (driver, sessions, session) = rig(scripted);
+    let agent = AgentId(uuid::Uuid::new_v4());
+
+    let report: TurnReport = driver
+        .run_turn(agent, &session, "run echo and tell me")
+        .await
+        .expect("turn completes");
+
+    assert_eq!(report.steps, 2, "one tool step, one final step");
+    assert_eq!(report.final_text, "the shell said: prax-live");
+    // The scripted model saw the tool result in its second request.
+    assert_eq!(
+        model.responses.lock().expect("script").len(),
+        0,
+        "both calls consumed"
+    );
+
+    // The log tells the whole story in order.
+    let events = sessions.open(&session).expect("opens").events(None);
+    let tags: Vec<String> = events
+        .iter()
+        .map(|event| prax_contract::wire::tag_of(&event.data))
+        .collect();
+    assert_eq!(tags.first().map(String::as_str), Some("user/message"));
+    assert_eq!(tags.get(1).map(String::as_str), Some("turn/start"));
+    assert_eq!(tags.get(2).map(String::as_str), Some("step/start"));
+    assert_eq!(tags.get(3).map(String::as_str), Some("assistant/message"));
+    assert_eq!(tags.get(4).map(String::as_str), Some("tool/call"));
+    // The tool result carries the REAL bash output.
+    let tool_result = events.iter().find_map(|event| match &event.data {
+        SessionEventData::ToolResult { outcome, .. } => Some(outcome.clone()),
+        _ => None,
+    });
+    let Some(prax_contract::tool::ToolOutcome::Succeeded { content, .. }) = tool_result else {
+        panic!("bash must settle succeeded");
+    };
+    assert!(
+        format!("{content:?}").contains("prax-live"),
+        "real terminal output flows back"
+    );
+    assert_eq!(tags.last().map(String::as_str), Some("turn/end"));
+}
+
+#[tokio::test]
+async fn run_keeper_retries_rate_limits_until_success() {
+    // Two 429s (with a 1ms server hint), then success.
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![
+            Ok(text_attempt("made it", FinishReason::Stop)),
+            Err(rate_limited(1)),
+            Err(rate_limited(1)),
+        ]),
+    });
+    let (driver, _sessions, session) = rig(model);
+    let report = driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "hi")
+        .await
+        .expect("keeps going through the rate limit");
+    assert_eq!(report.final_text, "made it");
+}
+
+#[tokio::test]
+async fn fatal_model_errors_surface_immediately() {
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![Err(LlmFailure {
+            message: prax_contract::error::SafeString("no key".to_owned()),
+            code: prax_contract::error::ProviderFailureCode("401".to_owned()),
+            kind: FailureKind::Unauthorized,
+            status: Some(401),
+            provider_request_id: None,
+            retry_after: None,
+        })]),
+    });
+    let (driver, _sessions, session) = rig(model);
+    let error = driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "hi")
+        .await
+        .expect_err("401 must not be retried");
+    assert!(
+        matches!(error, DriverError::ModelFatal { .. }),
+        "got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn exhausted_budget_surfaces_the_last_failure() {
+    let always_limited = || rate_limited(1);
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![
+            Err(always_limited()),
+            Err(always_limited()),
+            Err(always_limited()),
+            Err(always_limited()),
+            Err(always_limited()),
+        ]),
+    });
+    let (driver, _sessions, session) = rig(model);
+    let error = driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "hi")
+        .await
+        .expect_err("budget must run out");
+    assert!(
+        matches!(error, DriverError::ModelExhausted { attempts, .. } if attempts >= 4),
+        "got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_closes_a_crashed_turn_and_finishes_it() {
+    // First drive: model only ever calls bash, turn hits the step cap…
+    // simpler: script two tool calls then a crash-shaped stop: the turn
+    // ends mid-flight by construction — we simulate the crash by pausing
+    // the model after the tool step. Instead, use the step cap path: the
+    // turn closes itself; the resume test needs an OPEN turn, so build
+    // one by hand: run until tool step, drop the driver mid-loop is not
+    // possible with the scripted seam — so craft the log directly.
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![Ok(text_attempt("resumed!", FinishReason::Stop))]),
+    });
+    let (driver, sessions, session) = rig(model);
+    let handle = sessions.open(&session).expect("opens");
+    // A crashed turn: user message, turn/start, step/start, tool settled,
+    // but no step/end and no turn/end.
+    handle
+        .append(
+            vec![
+                SessionEventData::UserMessage {
+                    message: prax_contract::llm::RequestMessage::User {
+                        content: vec![prax_contract::llm::ContentBlock::Text {
+                            text: "crashed mid-step".to_owned(),
+                        }],
+                    },
+                    surface: prax_contract::session::DerivedSurface {
+                        op: prax_contract::session::SurfaceOp::Append,
+                        source_event_seqs: vec![],
+                    },
+                },
+                SessionEventData::TurnStart {
+                    turn: prax_contract::session::TurnId(1),
+                },
+                SessionEventData::StepStart {
+                    turn: prax_contract::session::TurnId(1),
+                    step: prax_contract::session::StepId(1),
+                },
+            ],
+            now_millis(),
+        )
+        .expect("crash-shaped log");
+
+    let report = driver
+        .resume(AgentId(uuid::Uuid::new_v4()), &session)
+        .await
+        .expect("resume completes")
+        .expect("an open turn existed");
+    assert_eq!(report.final_text, "resumed!");
+    // The repaired log is fully bracketed.
+    let events = sessions.open(&session).expect("opens").events(None);
+    let tags: Vec<String> = events
+        .iter()
+        .map(|event| prax_contract::wire::tag_of(&event.data))
+        .collect();
+    assert_eq!(tags.last().map(String::as_str), Some("turn/end"));
+    let step_ends = tags.iter().filter(|tag| tag.as_str() == "step/end").count();
+    assert!(step_ends >= 2, "the dangling step was closed: {tags:?}");
+}

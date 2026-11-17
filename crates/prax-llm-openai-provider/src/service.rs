@@ -1,0 +1,335 @@
+//! The published Llm service: HTTP transport over the routes table.
+
+use prax_contract::llm::ProviderRequestId;
+use prax_contract::llm::{FailureKind, LlmChunk, LlmRequest, RequestMessage, ToolSchema};
+
+use std::time::Duration;
+
+use crate::client::{Attempt, StartFailure};
+use crate::routes::Routes;
+
+/// The Llm service (`prax/llm`): resolves a route, performs exactly one
+/// POST per attempt, and streams parsed chunks.
+pub struct LlmService {
+    http: reqwest::Client,
+    routes: Routes,
+}
+
+impl std::fmt::Debug for LlmService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmService")
+            .field("routes", &self.routes.names())
+            .finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for LlmService {
+    const NAME: &'static str = <prax_contract::service::Llm as cordis_core::Service>::NAME;
+}
+
+impl LlmService {
+    /// Build the service over a routes table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StartFailure`] only if the HTTP client cannot be built
+    /// (a TLS backend problem).
+    pub fn new(routes: Routes) -> Result<Self, StartFailure> {
+        // Global ceiling: even a request that forgot its own timeout can
+        // never hang the caller forever (per-request timeouts below are
+        // the primary bound; this is the belt-and-braces).
+        Ok(Self {
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(180))
+                .build()
+                .map_err(|error| StartFailure {
+                    kind: FailureKind::Other,
+                    message: error.to_string(),
+                    status: None,
+                    retry_after: None,
+                })?,
+            routes,
+        })
+    }
+
+    /// Begin one streaming attempt: a single POST whose response body is
+    /// consumed through [`StreamingAttempt::next_chunk`].
+    ///
+    /// # Errors
+    ///
+    /// [`StartFailure`] when the route is unknown, the key environment
+    /// variable is missing, or the endpoint answers with a non-2xx
+    /// status (typed: 401 → `Unauthorized`, 429 → `RateLimited` with the
+    /// `Retry-After` hint, context-length 400 → `ContextOverflow`).
+    pub async fn stream(&self, request: LlmRequest) -> Result<StreamingAttempt, StartFailure> {
+        let route = self
+            .routes
+            .resolve(&request.model_route.provider)
+            .ok_or_else(|| StartFailure {
+                kind: FailureKind::InvalidRequest,
+                message: format!("no llm route named `{}`", request.model_route.provider),
+                status: None,
+                retry_after: None,
+            })?;
+        let key = std::env::var(&route.api_key_env).map_err(|_| StartFailure {
+            kind: FailureKind::Unauthorized,
+            message: format!("environment variable `{}` is not set", route.api_key_env),
+            status: None,
+            retry_after: None,
+        })?;
+
+        // Zero is an EXPLICIT contract violation (the declared default
+        // lives in `prax_contract::llm::DEFAULT_TIMEOUT`): reject it
+        // loudly instead of silently substituting.
+        request.validate().map_err(|error| StartFailure {
+            kind: FailureKind::InvalidRequest,
+            message: error.to_string(),
+            status: None,
+            retry_after: None,
+        })?;
+        let url = format!("{}/chat/completions", route.base_url);
+        let body = request_body(&request, &route.model);
+        let response = self
+            .http
+            .post(&url)
+            .bearer_auth(key)
+            // The attempt's own budget bounds the whole request — a
+            // connection that opens but never responds fails within it
+            // instead of hanging the caller (and the turn) forever.
+            .timeout(request.timeout)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                // A request that produced NOTHING and timed out is a dead
+                // connection, not a consumed attempt — named honestly as
+                // Timeout; the run-keeper retries it.
+                let kind = if error.is_timeout() {
+                    FailureKind::Timeout
+                } else {
+                    FailureKind::TransportClosed
+                };
+                StartFailure {
+                    kind,
+                    message: error.to_string(),
+                    status: None,
+                    retry_after: None,
+                }
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(start_failure_from_status(response, status.as_u16()).await);
+        }
+
+        let request_id = ProviderRequestId(format!("req-{}", uuid::Uuid::new_v4()));
+        Ok(StreamingAttempt {
+            response,
+            attempt: Attempt::new(route.clone(), request_id),
+            parser: crate::sse::SseParser::new(),
+            pending: Vec::new(),
+            done: false,
+        })
+    }
+}
+
+/// A live streaming attempt. Pull chunks until `Ok(None)`; the last chunk
+/// before `None` is always `Finish` on a healthy stream.
+pub struct StreamingAttempt {
+    response: reqwest::Response,
+    attempt: Attempt,
+    parser: crate::sse::SseParser,
+    pending: Vec<LlmChunk>,
+    done: bool,
+}
+
+impl std::fmt::Debug for StreamingAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingAttempt")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamingAttempt {
+    /// The next live chunk, or `None` when the stream ended.
+    ///
+    /// # Errors
+    ///
+    /// [`prax_contract::llm::LlmFailure`] with
+    /// [`FailureKind::TransportClosed`] when the transport dies before
+    /// the `[DONE]` terminal frame — the attempt must not be completed by
+    /// re-POSTing.
+    pub async fn next_chunk(&mut self) -> Result<Option<LlmChunk>, prax_contract::llm::LlmFailure> {
+        loop {
+            if let Some(chunk) = self.pending.pop() {
+                if matches!(chunk, LlmChunk::Finish { .. }) {
+                    self.done = true;
+                }
+                return Ok(Some(chunk));
+            }
+            if self.done {
+                return Ok(None);
+            }
+            let bytes =
+                self.response
+                    .chunk()
+                    .await
+                    .map_err(|error| prax_contract::llm::LlmFailure {
+                        message: prax_contract::error::SafeString(format!(
+                            "transport closed before the terminal frame: {error}"
+                        )),
+                        code: prax_contract::error::ProviderFailureCode("transport".to_owned()),
+                        kind: FailureKind::TransportClosed,
+                        status: None,
+                        provider_request_id: None,
+                        retry_after: None,
+                    })?;
+            let Some(bytes) = bytes else {
+                // Body ended without [DONE]: the provider's terminal frame
+                // never arrived. Even a seen finish reason does not make
+                // this a complete attempt.
+                self.done = true;
+                return Err(prax_contract::llm::LlmFailure {
+                    message: prax_contract::error::SafeString(
+                        "transport closed before the terminal frame".to_owned(),
+                    ),
+                    code: prax_contract::error::ProviderFailureCode("transport".to_owned()),
+                    kind: FailureKind::TransportClosed,
+                    status: None,
+                    provider_request_id: None,
+                    retry_after: None,
+                });
+            };
+            let events = self.parser.feed(&bytes);
+            self.pending = self.feed_events(events)?;
+            self.pending.reverse();
+        }
+    }
+
+    fn feed_events(
+        &mut self,
+        events: Vec<crate::sse::SseEvent>,
+    ) -> Result<Vec<LlmChunk>, prax_contract::llm::LlmFailure> {
+        let mut chunks = Vec::new();
+        for event in events {
+            if let Some(chunk) = self.attempt.feed_event(event)? {
+                chunks.push(chunk);
+            }
+        }
+        Ok(chunks)
+    }
+
+    /// The mutable attempt (for assembly after the stream ends).
+    pub fn attempt_mut(&mut self) -> &mut Attempt {
+        &mut self.attempt
+    }
+}
+
+async fn start_failure_from_status(response: reqwest::Response, status: u16) -> StartFailure {
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
+    let body = response.text().await.unwrap_or_default();
+    let kind = match status {
+        401 | 403 => FailureKind::Unauthorized,
+        429 => FailureKind::RateLimited,
+        400 | 413 if body.contains("context") || body.contains("maximum context") => {
+            FailureKind::ContextOverflow
+        }
+        400 | 413 | 422 => FailureKind::InvalidRequest,
+        _ if status >= 500 => FailureKind::Other,
+        _ => FailureKind::InvalidRequest,
+    };
+    StartFailure {
+        kind,
+        message: format!("endpoint answered {status}: {}", truncate(&body, 200)),
+        status: Some(status),
+        retry_after,
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        text.to_owned()
+    } else {
+        format!("{}…", &text[..max])
+    }
+}
+
+fn request_body(request: &LlmRequest, model: &str) -> serde_json::Value {
+    let messages: Vec<serde_json::Value> = request
+        .messages
+        .iter()
+        .map(wire_message)
+        .filter(|message| !message.is_null())
+        .collect();
+    let tools: Vec<serde_json::Value> = request.tool_schemas.iter().map(wire_tool).collect();
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if !tools.is_empty() {
+        body["tools"] = serde_json::Value::Array(tools);
+    }
+    body
+}
+
+fn wire_message(message: &RequestMessage) -> serde_json::Value {
+    match message {
+        RequestMessage::System { text } => {
+            serde_json::json!({ "role": "system", "content": text })
+        }
+        RequestMessage::User { content } => serde_json::json!({
+            "role": "user",
+            "content": join_text(content),
+        }),
+        RequestMessage::Assistant { content } => serde_json::json!({
+            "role": "assistant",
+            "content": join_text(content),
+        }),
+        RequestMessage::ToolResult {
+            call,
+            content,
+            is_error,
+        } => serde_json::json!({
+            "role": "tool",
+            "tool_call_id": call.0,
+            "content": join_text(content),
+            "prax_is_error": is_error,
+        }),
+        // Future contract roles are dropped from the wire request rather
+        // than guessed at (null entries are filtered above).
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn join_text(blocks: &[prax_contract::llm::ContentBlock]) -> String {
+    let mut text = String::new();
+    for block in blocks {
+        if let prax_contract::llm::ContentBlock::Text { text: part } = block {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(part);
+        }
+    }
+    text
+}
+
+fn wire_tool(schema: &ToolSchema) -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": schema.name.to_string(),
+            "description": schema.description,
+            "parameters": schema.parameters,
+        }
+    })
+}

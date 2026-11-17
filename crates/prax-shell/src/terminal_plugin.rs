@@ -1,0 +1,152 @@
+//! prax-terminal-linux — per-agent persistent bash contexts.
+//!
+//! # What this crate is
+//!
+//! The terminal plugin: every agent gets its own shell context — working
+//! directory and exported variables survive across commands — while each
+//! command runs in its **own process group** so a timeout reaps the whole
+//! tree, and output is bounded (256 KiB default) so one chatty command
+//! cannot blow the model's context.
+//!
+//! What this M1 engine deliberately is **not**: a full PTY. There is no
+//! interactive stdin, no terminal emulation — commands are batch bash
+//! invocations with context carried between them. A real PTY layer can
+//! land behind the same service without changing callers.
+//!
+//! Alongside the concrete service, the plugin publishes the CONTRACT
+//! terminal seam (`prax/terminal-executor`): plugins that run commands
+//! (the ACI tools) resolve that slot, never this crate — plugins never
+//! depend on plugins (audit V-12). The shell's own tool keeps its
+//! concrete engine; that dependency is its own plugin, which is allowed.
+//!
+//! # Reading order
+//!
+//! 1. `terminal` — `TerminalService::run`, `TerminalOutcome`
+//! 2. this module — the Cordis wiring
+//!
+//! # Quick tour
+//!
+//! ```
+//! use prax_contract::session::AgentId;
+//! use prax_shell::terminal::TerminalService;
+//! use std::sync::Arc;
+//! use std::time::Duration;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let terminal = Arc::new(TerminalService::default());
+//! let agent = AgentId(uuid::Uuid::new_v4());
+//!
+//! // Context persists across calls:
+//! terminal.run(&agent, "cd /tmp && export NOTE=hi", Duration::from_secs(5))?;
+//! let outcome = terminal.run(&agent, "pwd", Duration::from_secs(5))?;
+//! assert!(outcome.output.contains("/tmp"), "cwd persisted: {}", outcome.output);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # How to check this crate
+//!
+//! ```text
+//! cargo test -p prax-terminal-linux
+//! cargo clippy -p prax-terminal-linux --all-targets -- -D warnings
+//! ```
+
+use std::sync::Arc;
+
+use cordis_core::{Context, Plugin};
+use prax_contract::service::Terminal as TerminalName;
+
+use crate::terminal::TerminalService;
+
+/// Failure while publishing the service.
+#[derive(Debug, thiserror::Error)]
+#[error("terminal plugin failed: {0}")]
+pub struct TerminalPluginError(pub String);
+
+/// Cordis plugin publishing the terminal service.
+#[derive(Debug, Clone, Default)]
+pub struct TerminalPlugin;
+
+/// Prepared input: the sealed service.
+#[derive(Debug)]
+pub struct TerminalInput {
+    service: Arc<TerminalService>,
+}
+
+impl TerminalPlugin {
+    /// Publish with the default output bound (256 KiB).
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+/// The concrete engine wearing the contract seam (audit V-12): a thin
+/// adapter that publishes [`TerminalService`] under the
+/// `prax/terminal-executor` slot, translating the engine's outcome and
+/// error kinds into the contract vocabulary. Kept here, at publication,
+/// so consumers never learn the concrete type exists.
+struct ConcreteTerminalExecutor {
+    engine: Arc<TerminalService>,
+}
+
+impl prax_contract::terminal::TerminalExecutor for ConcreteTerminalExecutor {
+    fn run(
+        &self,
+        agent: &prax_contract::session::AgentId,
+        command: &str,
+        timeout: std::time::Duration,
+    ) -> Result<prax_contract::terminal::TerminalOutput, prax_contract::terminal::TerminalFailure>
+    {
+        use crate::terminal::TerminalError;
+        use prax_contract::terminal::{TerminalFailure, TerminalOutput};
+        match self.engine.run(agent, command, timeout) {
+            Ok(outcome) => Ok(TerminalOutput {
+                output: outcome.output,
+                exit_code: outcome.exit_code,
+                timed_out: outcome.timed_out,
+                truncated: outcome.truncated,
+            }),
+            Err(error) => Err(match error {
+                TerminalError::Spawn(detail) => TerminalFailure::Spawn(detail),
+                TerminalError::Wait(detail) => TerminalFailure::Wait(detail),
+            }),
+        }
+    }
+}
+
+impl Plugin for TerminalPlugin {
+    type Config = ();
+    type Input = TerminalInput;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = TerminalPluginError;
+
+    fn prepare(&self, (): ()) -> Result<TerminalInput, std::convert::Infallible> {
+        Ok(TerminalInput {
+            service: Arc::new(TerminalService::default()),
+        })
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
+    )]
+    async fn apply(&self, ctx: Context, input: &TerminalInput) -> Result<(), Self::ApplyError> {
+        let _publication = ctx
+            .provide(Arc::clone(&input.service))
+            .map_err(|error| TerminalPluginError(error.to_string()))?;
+        // The contract slot alongside the concrete service: command
+        // plugins resolve THIS (audit V-12), so a future engine behind
+        // the same seam swaps in without touching them.
+        let executor = prax_contract::terminal::TerminalExecutorService {
+            executor: Arc::new(ConcreteTerminalExecutor {
+                engine: Arc::clone(&input.service),
+            }),
+        };
+        let _contract_slot = ctx
+            .provide(Arc::new(executor))
+            .map_err(|error| TerminalPluginError(error.to_string()))?;
+        let _ = <TerminalName as cordis_core::Service>::NAME;
+        Ok(())
+    }
+}

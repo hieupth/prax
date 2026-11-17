@@ -1,0 +1,17 @@
+[package]
+name = "prax-approval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+cordis-core = { workspace = true }
+prax-contract = { workspace = true }
+prax-sessions = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

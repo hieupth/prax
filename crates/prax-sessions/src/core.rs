@@ -1,0 +1,544 @@
+//! The session core: creation, append, live subscription, projection.
+//!
+//! Ported behavior (DSH `packages/core/session/src/index.ts`):
+//!
+//! - `seq` is assigned by **contiguity**: an accepted event's seq equals
+//!   the log length before it, so accepted batches never leave gaps.
+//! - a batch is validated **whole** before anything commits — a failing
+//!   append leaves log and projection untouched.
+//! - **reentrant append is refused**: an observer notified during publish
+//!   cannot append to the same session on the same thread (DSH throws
+//!   "session append cannot reenter").
+//! - observer failures are contained: a broken subscriber never fails the
+//!   commit that already happened.
+//!
+//! Deliberate differences from DSH (porting notes, see PORTING.md):
+//! transition-level validation grows with the agent loop instead of being
+//! ported wholesale now; crash repair of unanswered tool calls is the
+//! loop's job, not the session's.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use prax_contract::session::{
+    SESSION_FORMAT_VERSION, SessionEvent, SessionEventData, SessionHeader, Timestamp,
+};
+use prax_contract::session::{SessionId, SessionSeq};
+use tokio::sync::broadcast;
+
+/// The contract-layer wire error folds into the session error: callers
+/// of the store see one error type, while the codec stays plugin-free.
+impl From<prax_contract::session::WireError> for SessionError {
+    fn from(error: prax_contract::session::WireError) -> Self {
+        match error {
+            prax_contract::session::WireError::NotSerializable { detail } => {
+                SessionError::NotSerializable { detail }
+            }
+            prax_contract::session::WireError::BadWire { detail } => {
+                SessionError::BadWire { detail }
+            }
+            prax_contract::session::WireError::UnknownMandatoryVariant(tag) => {
+                SessionError::BadWire {
+                    detail: format!("unknown mandatory tag {tag}"),
+                }
+            }
+            // The wire error is non_exhaustive — future codec failures
+            // land as generic bad-wire data until callers know them.
+            _ => SessionError::BadWire {
+                detail: error.to_string(),
+            },
+        }
+    }
+}
+
+/// Failure of a session operation.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionError {
+    /// The batch payload cannot be represented on the wire, so it may not
+    /// enter the log.
+    #[error("event is not wire-serializable: {detail}")]
+    NotSerializable {
+        /// Why serialization failed.
+        detail: String,
+    },
+    /// A log line does not match the wire format.
+    #[error("bad wire data: {detail}")]
+    BadWire {
+        /// What was wrong with the line.
+        detail: String,
+    },
+    /// An append was attempted from inside the publish path of the same
+    /// session on the same thread.
+    #[error("session append cannot reenter while another append is being published")]
+    ReentrantAppend,
+    /// The persistence backend refused or failed.
+    #[error("persistence failed: {detail}")]
+    Persistence {
+        /// Backend diagnostic.
+        detail: String,
+    },
+    /// No session exists under this id.
+    #[error("unknown session")]
+    UnknownSession,
+}
+
+/// Where a session's committed events are durably stored. Implemented by
+/// the JSONL backend plugin; tests use an in-memory sink.
+pub trait EventSink: Send + Sync {
+    /// Persist one already-validated batch of wire lines, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's failure; the session treats it as a refused
+    /// commit (the log does not advance).
+    fn append_lines(&self, session: SessionId, lines: &[String]) -> Result<(), SessionError>;
+
+    /// Reload every stored line for one session, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's failure (a corrupted middle of the log is a
+    /// hard stop; a torn tail should already have been truncated).
+    fn load_lines(&self, session: SessionId) -> Result<Vec<String>, SessionError>;
+}
+
+/// An in-memory [`EventSink`]: durable within the process, gone with it.
+/// Useful for tests and for sessions explicitly configured as volatile.
+#[derive(Debug, Default)]
+pub struct InMemorySink {
+    logs: Mutex<BTreeMap<String, Vec<String>>>,
+}
+
+impl InMemorySink {
+    /// An empty sink.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl EventSink for InMemorySink {
+    fn append_lines(&self, session: SessionId, lines: &[String]) -> Result<(), SessionError> {
+        let mut logs = self.logs.lock().expect("in-memory sink lock poisoned");
+        logs.entry(session.0.to_string())
+            .or_default()
+            .extend_from_slice(lines);
+        Ok(())
+    }
+
+    fn load_lines(&self, session: SessionId) -> Result<Vec<String>, SessionError> {
+        Ok(self
+            .logs
+            .lock()
+            .expect("in-memory sink lock poisoned")
+            .get(&session.0.to_string())
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+thread_local! {
+    /// Sessions currently publishing on this thread; guards against
+    /// reentrant appends from observer callbacks (DSH parity).
+    static PUBLISHING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The live state of one session log.
+struct LogState {
+    header: SessionHeader,
+    events: Vec<SessionEvent>,
+}
+
+impl LogState {
+    fn next_seq(&self) -> SessionSeq {
+        SessionSeq(u64::try_from(self.events.len()).expect("event count fits u64"))
+    }
+}
+
+/// A live session handle: the only way to append or read one session.
+///
+/// Cloning gives another handle to the *same* log; one append at a time
+/// (the append lock), batch-atomic. The state lock guards only the event
+/// vector, so readers never wait on persistence I/O.
+#[derive(Clone)]
+pub struct SessionHandle {
+    append_lock: Arc<Mutex<()>>,
+    state: Arc<Mutex<LogState>>,
+    sink: Arc<dyn EventSink>,
+    live: broadcast::Sender<SessionEvent>,
+    /// Volatile in-flight token fragments: published straight from the
+    /// model stream, never ledgered (no seq, no sink, no replay).
+    transient: broadcast::Sender<prax_contract::session::AssistantDelta>,
+    id: SessionId,
+}
+
+impl std::fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionHandle")
+            .field("id", &self.id)
+            .field("seq", &self.seq())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionHandle {
+    /// The session identity.
+    #[must_use]
+    pub fn id(&self) -> SessionId {
+        SessionId(self.id.0)
+    }
+
+    /// The header (format version, creation time, parent).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session lock is poisoned.
+    #[must_use]
+    pub fn header(&self) -> SessionHeader {
+        self.state
+            .lock()
+            .expect("session lock poisoned")
+            .header
+            .clone()
+    }
+
+    /// The committed event count (equal to the next seq).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session lock is poisoned.
+    #[must_use]
+    pub fn seq(&self) -> SessionSeq {
+        self.state.lock().expect("session lock poisoned").next_seq()
+    }
+
+    /// Commit a batch of events atomically: validate every payload, assign
+    /// contiguous seqs, persist, then publish. A failure at any step leaves
+    /// the log exactly as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::NotSerializable`] refuses the whole batch before any
+    /// commit; [`SessionError::Persistence`] rolls back the in-memory log;
+    /// [`SessionError::ReentrantAppend`] refuses same-thread reentry from
+    /// an observer.
+    pub fn append(
+        &self,
+        batch: Vec<SessionEventData>,
+        now: Timestamp,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        PUBLISHING.with(|publishing| {
+            // Bind to a named local so the borrow ends before `borrow_mut`
+            // (a borrow in an `if` condition would live to the statement end).
+            let reentrant = publishing
+                .borrow()
+                .iter()
+                .any(|id| id == &self.id.0.to_string());
+            if reentrant {
+                return Err(SessionError::ReentrantAppend);
+            }
+            publishing.borrow_mut().push(self.id.0.to_string());
+            let guard = ReentrancyGuard {
+                id: self.id.0.to_string(),
+            };
+            let committed = self.append_inner(batch, now);
+            drop(guard);
+            committed
+        })
+    }
+
+    fn append_inner(
+        &self,
+        batch: Vec<SessionEventData>,
+        now: Timestamp,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        // Under the append lock: assign seqs, wire-serialize the WHOLE
+        // batch, persist, then commit in memory — any failure leaves log
+        // and projection untouched. The state lock is held only for the
+        // tiny commit extend, never across sink I/O.
+        let _append = self.append_lock.lock().expect("append lock poisoned");
+        let base = self.state.lock().expect("session lock poisoned").next_seq();
+        let events: Vec<SessionEvent> = batch
+            .into_iter()
+            .enumerate()
+            .map(|(index, data)| SessionEvent {
+                seq: SessionSeq(base.0 + u64::try_from(index).expect("index fits u64")),
+                time: now,
+                data,
+            })
+            .collect();
+        let lines: Vec<String> = events
+            .iter()
+            .map(prax_contract::wire::to_line)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        self.sink.append_lines(SessionId(self.id.0), &lines)?;
+        self.state
+            .lock()
+            .expect("session lock poisoned")
+            .events
+            .extend(events.iter().cloned());
+
+        // Publish; observer failures must not undo the commit.
+        for event in &events {
+            let _ = self.live.send(event.clone());
+        }
+        Ok(events)
+    }
+
+    /// Committed events with `seq >= from` (all events when `None`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session lock is poisoned.
+    #[must_use]
+    pub fn events(&self, from: Option<SessionSeq>) -> Vec<SessionEvent> {
+        let state = self.state.lock().expect("session lock poisoned");
+        match from {
+            Some(from) => state
+                .events
+                .iter()
+                .filter(|event| event.seq >= from)
+                .cloned()
+                .collect(),
+            None => state.events.clone(),
+        }
+    }
+
+    /// Subscribe to live commits from now on. The channel holds a bounded
+    /// backlog: a subscriber that falls further behind receives `RecvError`
+    /// with `TryRecvError::Lagged`-style gaps — treat live feed as
+    /// best-effort and re-read [`events`](Self::events) (the durable truth)
+    /// after any gap.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
+        self.live.subscribe()
+    }
+
+    /// Subscribe to the transient token-delta feed (lossy, live only —
+    /// a late subscriber simply sees nothing until the next fragment).
+    #[must_use]
+    pub fn subscribe_transient(
+        &self,
+    ) -> broadcast::Receiver<prax_contract::session::AssistantDelta> {
+        self.transient.subscribe()
+    }
+
+    /// Publish one transient delta. Synchronous and lock-free by
+    /// design: the model loop calls it per fragment without touching
+    /// the append lock or the ledger.
+    pub fn publish_transient(&self, delta: prax_contract::session::AssistantDelta) {
+        // A send failure only means nobody is listening right now —
+        // exactly the lossy contract.
+        let _ = self.transient.send(delta);
+    }
+
+    /// The model-visible projection of the committed log.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session lock is poisoned.
+    #[must_use]
+    pub fn projection(&self) -> crate::projection::Projection {
+        crate::projection::fold(&self.state.lock().expect("session lock poisoned").events)
+    }
+}
+
+/// Pops the session id from the reentrancy stack when dropped, even on
+/// early return.
+struct ReentrancyGuard {
+    id: String,
+}
+
+impl Drop for ReentrancyGuard {
+    fn drop(&mut self) {
+        PUBLISHING.with(|publishing| {
+            // Bind outside the `if let`: an `if let` scrutinee borrow would
+            // live through the whole block and clash with `borrow_mut`.
+            let position = publishing.borrow().iter().position(|id| id == &self.id);
+            if let Some(position) = position {
+                publishing.borrow_mut().remove(position);
+            }
+        });
+    }
+}
+
+/// The registry of live sessions; this is the value published as the
+/// `prax/session-store` Cordis service.
+pub struct SessionCore {
+    sessions: Mutex<BTreeMap<String, SessionHandle>>,
+    sink: Arc<dyn EventSink>,
+}
+
+impl std::fmt::Debug for SessionCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCore").finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for SessionCore {
+    const NAME: &'static str = <prax_contract::service::SessionStore as cordis_core::Service>::NAME;
+}
+
+impl SessionCore {
+    /// Build a core over one sink. Every session created or opened here
+    /// persists through it.
+    #[must_use]
+    pub fn new(sink: Arc<dyn EventSink>) -> Self {
+        Self {
+            sessions: Mutex::new(BTreeMap::new()),
+            sink,
+        }
+    }
+
+    /// Create a fresh session (optionally under a parent, for subagent
+    /// lineage) and commit its header.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session-core lock is poisoned.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first persistence failure; nothing is registered then.
+    pub fn create(
+        &self,
+        parent: Option<SessionId>,
+        now: Timestamp,
+    ) -> Result<SessionHandle, SessionError> {
+        let id_value = uuid::Uuid::new_v4();
+        let id = SessionId(id_value);
+        let header = SessionHeader {
+            version: SESSION_FORMAT_VERSION,
+            id,
+            created_at: now,
+            parent_session: parent,
+        };
+        let handle = SessionHandle {
+            append_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(LogState {
+                header: header.clone(),
+                events: Vec::new(),
+            })),
+            sink: Arc::clone(&self.sink),
+            live: broadcast::channel(256).0,
+            transient: broadcast::channel(256).0,
+            id: SessionId(id_value),
+        };
+        let header_line =
+            serde_json::to_string(&header).map_err(|error| SessionError::Persistence {
+                detail: error.to_string(),
+            })?;
+        self.sink.append_lines(
+            SessionId(id_value),
+            &[serde_json::json!({ "header": serde_json::from_str::<serde_json::Value>(&header_line)
+                .map_err(|error| SessionError::Persistence { detail: error.to_string() })? })
+            .to_string()],
+        )?;
+        self.sessions
+            .lock()
+            .expect("session core lock poisoned")
+            .insert(id_value.to_string(), handle.clone());
+        Ok(handle)
+    }
+
+    /// Open a session by id: a live one, or restored from the sink.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session-core lock is poisoned.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::UnknownSession`] when nothing is stored under the
+    /// id; [`SessionError::Persistence`] when the stored log cannot be
+    /// replayed.
+    pub fn open(&self, id: &SessionId) -> Result<SessionHandle, SessionError> {
+        if let Some(handle) = self
+            .sessions
+            .lock()
+            .expect("session core lock poisoned")
+            .get(&id.0.to_string())
+        {
+            return Ok(handle.clone());
+        }
+        let id_value = id.0;
+        let lines = self.sink.load_lines(SessionId(id_value))?;
+        let mut header: Option<SessionHeader> = None;
+        let mut events = Vec::with_capacity(lines.len());
+        for line in &lines {
+            let value: serde_json::Value =
+                serde_json::from_str(line).map_err(|error| SessionError::Persistence {
+                    detail: format!("corrupt log line: {error}"),
+                })?;
+            if value.get("header").is_some() {
+                header = Some(serde_json::from_value(value["header"].clone()).map_err(
+                    |error| SessionError::Persistence {
+                        detail: format!("corrupt header: {error}"),
+                    },
+                )?);
+            } else {
+                events.push(prax_contract::wire::from_line(line)?);
+            }
+        }
+        let Some(header) = header else {
+            return Err(SessionError::UnknownSession);
+        };
+        let handle = SessionHandle {
+            append_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(LogState { header, events })),
+            sink: Arc::clone(&self.sink),
+            live: broadcast::channel(256).0,
+            transient: broadcast::channel(256).0,
+            id: SessionId(id_value),
+        };
+        self.sessions
+            .lock()
+            .expect("session core lock poisoned")
+            .insert(id_value.to_string(), handle.clone());
+        Ok(handle)
+    }
+}
+
+/// The durable-storage service value: what the persistence plugin
+/// publishes and the session plugin consumes. Defined here because the
+/// session crate owns the [`EventSink`] seam; backend crates only
+/// construct it.
+pub struct SessionPersistenceService {
+    /// The sink every new session persists through.
+    pub sink: Arc<dyn EventSink>,
+}
+
+impl std::fmt::Debug for SessionPersistenceService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionPersistenceService")
+            .finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for SessionPersistenceService {
+    const NAME: &'static str =
+        <prax_contract::service::SessionPersistence as cordis_core::Service>::NAME;
+}
+
+/// Wall-clock now, in epoch milliseconds.
+#[must_use]
+pub fn now_millis() -> Timestamp {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_u64, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    Timestamp(millis)
+}
+
+/// A once-initialized global in-memory sink for plugins that run without a
+/// persistence backend (documented as volatile).
+pub fn volatile_sink() -> Arc<dyn EventSink> {
+    static SINK: OnceLock<Arc<InMemorySink>> = OnceLock::new();
+    let concrete: Arc<InMemorySink> =
+        Arc::clone(SINK.get_or_init(|| Arc::new(InMemorySink::new())));
+    let sink: Arc<dyn EventSink> = concrete;
+    sink
+}
