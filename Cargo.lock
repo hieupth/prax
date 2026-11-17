@@ -586,8 +586,19 @@ dependencies = [
 name = "prax"
 version = "0.1.0"
 dependencies = [
+ "cordis-core",
+ "prax-agent-registry",
+ "prax-approval",
  "prax-contract",
  "prax-core",
+ "prax-durable-react-agent-loop",
+ "prax-llm-openai-provider",
+ "prax-permission-policy",
+ "prax-sessions",
+ "prax-shell",
+ "prax-system-prompt",
+ "prax-tools",
+ "tokio",
 ]
 
 [[package]]
