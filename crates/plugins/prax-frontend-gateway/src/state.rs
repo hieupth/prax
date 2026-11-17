@@ -1,0 +1,417 @@
+//! Gateway state: shared services, the human-approval bridge, notices.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use prax_agent_registry::registry::{Admission, AdmittedCommand, AgentRegistryService};
+use prax_approval::approval::{ApprovalService, Decision as ApprovalDecision};
+use prax_contract::approval::{ApprovalAsk, ApprovalDecider};
+use prax_contract::auth::{CommandId, PrincipalId};
+use prax_contract::session::{AgentId, SessionId};
+use prax_contract::session::{SessionEventData, Timestamp};
+use prax_durable_react_agent_loop::driver::ReactDriver;
+use prax_sessions::core::{SessionCore, SessionError, now_millis};
+
+/// How long a human may answer before the bridge denies. Declared
+/// default; `PRAX_APPROVAL_BRIDGE_TIMEOUT_SECS` overrides it for live
+/// drills/tests that cannot wait 5 minutes.
+pub const APPROVAL_BRIDGE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Resolve the effective approval TTL (env override or the default).
+#[must_use]
+pub fn approval_bridge_timeout() -> Duration {
+    std::env::var("PRAX_APPROVAL_BRIDGE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(APPROVAL_BRIDGE_TIMEOUT, Duration::from_secs)
+}
+
+/// One pending approval as the frontend sees it.
+///
+/// FE-A5 status: this carries what the server honestly has — the bridge
+/// id, the summary, the expiry, and the operation digest the approval is
+/// bound to. The remaining FE-A5 fields (scope, risk tier, decision
+/// token) have NO server source yet; none are invented here, and the
+/// gap stays recorded in `docs/uat/CLAUDE-CODE-PARITY.md` until the
+/// approval contract grows them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ApprovalNotice {
+    /// Bridge id the frontend answers with.
+    pub approval: String,
+    /// What wants to run.
+    pub summary: String,
+    /// Epoch millis when it stops being answerable.
+    pub expires_at: u64,
+    /// Hash of the exact operation the decision binds to (from the
+    /// asker's `ApprovalAsk`); a decision made against this digest is
+    /// replayable and mismatch-proof at dispatch recheck.
+    pub operation_hash: String,
+}
+
+/// The answer a frontend posts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalAnswer {
+    /// Permit once.
+    Allow,
+    /// Reject.
+    Reject,
+}
+
+/// Failure of a gateway operation.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum GatewayError {
+    /// Unknown agent.
+    #[error("unknown agent")]
+    UnknownAgent,
+    /// The session store refused.
+    #[error("session store: {0}")]
+    Session(#[from] SessionError),
+    /// The approval bridge timed out (already answered deny).
+    #[error("approval timed out; denied")]
+    ApprovalTimeout,
+}
+
+/// Everything the handlers share.
+pub struct GatewayState {
+    /// Session store (create + event reads).
+    pub sessions: Arc<SessionCore>,
+    /// Agent registry (idempotent admission).
+    pub agents: Arc<AgentRegistryService>,
+    /// Approval service (durable decisions).
+    pub approvals: Arc<ApprovalService>,
+    /// The driver (turns run as spawned tasks).
+    pub driver: Arc<ReactDriver>,
+    /// Static bearer token; `None` disables auth (tests, loopback).
+    pub token: Option<String>,
+    /// The principal every authenticated caller maps to in M1.
+    pub principal: PrincipalId,
+    pending: Mutex<BTreeMap<String, PendingBridge>>,
+    notices: tokio::sync::broadcast::Sender<ApprovalNotice>,
+    /// Post-turn context compaction (None until attached).
+    compaction: Option<Arc<prax_compaction::compact::CompactionService>>,
+}
+
+impl std::fmt::Debug for PendingBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingBridge").finish_non_exhaustive()
+    }
+}
+
+struct PendingBridge {
+    reply: std::sync::mpsc::SyncSender<ApprovalAnswer>,
+    notice: ApprovalNotice,
+    /// The asking tool's session — how a turn cancel finds the asks
+    /// still waiting for THIS turn (the asker knows its session; agent
+    /// identity is the registry's, one mapping away).
+    session: SessionId,
+}
+
+impl std::fmt::Debug for GatewayState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayState")
+            .field("token", &self.token.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GatewayState {
+    /// Build over the live services; auth token from
+    /// `PRAX_GATEWAY_TOKEN` when set.
+    #[must_use]
+    pub fn new(
+        sessions: Arc<SessionCore>,
+        agents: Arc<AgentRegistryService>,
+        approvals: Arc<ApprovalService>,
+        driver: Arc<ReactDriver>,
+    ) -> Self {
+        let (notices, _) = tokio::sync::broadcast::channel(64);
+        Self {
+            sessions,
+            agents,
+            approvals,
+            driver,
+            token: std::env::var("PRAX_GATEWAY_TOKEN").ok(),
+            principal: PrincipalId("operator".to_owned()),
+            pending: Mutex::new(BTreeMap::new()),
+            notices,
+            compaction: None,
+        }
+    }
+
+    /// Subscribe to approval notices.
+    #[must_use]
+    pub fn approval_feed(&self) -> tokio::sync::broadcast::Receiver<ApprovalNotice> {
+        self.notices.subscribe()
+    }
+
+    /// The currently pending approvals, snapshot form. This is the
+    /// reliable consumption contract (polling); the SSE feed is
+    /// best-effort live push on top.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the approval bridge lock is poisoned.
+    pub fn pending_approvals(&self) -> Vec<ApprovalNotice> {
+        self.pending
+            .lock()
+            .expect("approval bridge lock poisoned")
+            .values()
+            .map(|bridge| bridge.notice.clone())
+            .collect()
+    }
+
+    /// The decider installed as the tool-shell global: register a pending
+    /// approval, announce it, and block (bounded) for the human answer.
+    /// Timeout — or any wiring failure — is deny.
+    #[must_use]
+    pub fn decider_bridge(self: &Arc<Self>) -> Arc<HumanDecider> {
+        Arc::new(HumanDecider {
+            gateway: Arc::clone(self),
+        })
+    }
+
+    /// A human answered a pending approval: true when the answer was
+    /// delivered (unknown ids and double answers are idempotent no-ops).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the approval bridge lock is poisoned.
+    pub fn respond(&self, approval: &str, answer: ApprovalAnswer) -> bool {
+        let pending = self
+            .pending
+            .lock()
+            .expect("approval bridge lock poisoned")
+            .remove(approval);
+        match pending {
+            Some(bridge) => bridge.reply.send(answer).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Reject every ask still waiting for `session`'s turn (CC-B-13:
+    /// a cancelled turn must not leave an approval hanging). Each
+    /// rejected bridge unblocks the tool thread, which then records the
+    /// durable `ApprovalEvent::Decided{rejected}` through the approval
+    /// service — the same deny path a human "reject" takes. Returns how
+    /// many asks were rejected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the approval bridge lock is poisoned.
+    pub fn reject_pending_for(&self, session: &SessionId) -> usize {
+        let mut pending = self.pending.lock().expect("approval bridge lock poisoned");
+        let ids: Vec<String> = pending
+            .iter()
+            .filter(|(_, bridge)| &bridge.session == session)
+            .map(|(approval, _)| approval.clone())
+            .collect();
+        let mut count = 0;
+        for id in ids {
+            if let Some(bridge) = pending.remove(&id) {
+                // A send fails only when the asking thread is already
+                // gone; either way nothing is left pending here.
+                let _ = bridge.reply.send(ApprovalAnswer::Reject);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Create a fresh session.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::Session`] when the store refuses.
+    pub fn create_session(&self) -> Result<SessionId, GatewayError> {
+        Ok(self.sessions.create(None, now_millis())?.id())
+    }
+
+    /// Create an agent with its session.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::UnknownAgent`] or the registry's session error.
+    pub fn create_agent(&self) -> Result<AgentId, GatewayError> {
+        let entry = self
+            .agents
+            .create(self.principal.clone(), now_millis())
+            .map_err(|_| GatewayError::UnknownAgent)?;
+        Ok(entry.id)
+    }
+
+    /// Submit a user message idempotently; when first-admitted, spawn the
+    /// turn. Returns whether this call admitted (true) or replayed
+    /// (false — the original admission still stands).
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::UnknownAgent`] for an unknown agent.
+    pub fn submit_message(
+        self: &Arc<Self>,
+        agent: &AgentId,
+        command_id: CommandId,
+        text: String,
+    ) -> Result<bool, GatewayError> {
+        let entry = self
+            .agents
+            .get(agent)
+            .map_err(|_| GatewayError::UnknownAgent)?;
+        let admission = self
+            .agents
+            .submit(AdmittedCommand {
+                principal: self.principal.clone(),
+                agent: AgentId(agent.0),
+                command: command_id,
+            })
+            .map_err(|_| GatewayError::UnknownAgent)?;
+        if admission == Admission::Duplicate {
+            return Ok(false);
+        }
+        let driver = Arc::clone(&self.driver);
+        let agent = AgentId(agent.0);
+        let session = entry.session;
+        let gateway = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = driver.run_turn(agent, &session, &text).await;
+            // Maintenance: compact when the session crossed the token
+            // threshold (best-effort — never fails anything user-facing).
+            if let Some(compaction) = gateway.compaction.as_ref()
+                && let Ok(handle) = gateway.sessions.open(&session)
+                && compaction.should_compact(&handle)
+            {
+                let _ = compaction.compact(&handle);
+            }
+        });
+        Ok(true)
+    }
+
+    /// The agent's session id (for frontends that follow events).
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::UnknownAgent`].
+    pub fn agent_session(&self, agent: &AgentId) -> Result<SessionId, GatewayError> {
+        let entry = self
+            .agents
+            .get(agent)
+            .map_err(|_| GatewayError::UnknownAgent)?;
+        Ok(entry.session)
+    }
+
+    /// Cancel the agent's in-flight turn (CC-F-08 server side): flip the
+    /// driver's token, then reject every ask still pending for the
+    /// turn's session so a tool blocked on a human cannot outlive the
+    /// turn it belongs to. The drive loop commits the honest
+    /// `turn/end{reason:interrupted}`; the rejected asks settle through
+    /// the asker's own deny path. `false` = no turn was running.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::UnknownAgent`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the approval bridge lock is poisoned.
+    pub fn cancel_turn(&self, agent: &AgentId) -> Result<bool, GatewayError> {
+        let cancelled = self.driver.cancel_turn(agent);
+        if cancelled {
+            let session = self.agent_session(agent)?;
+            self.reject_pending_for(&session);
+        }
+        Ok(cancelled)
+    }
+
+    /// Whether the agent's session has an open turn right now.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::UnknownAgent`] or the session store's error.
+    pub fn agent_busy(&self, agent: &AgentId) -> Result<bool, GatewayError> {
+        let entry = self
+            .agents
+            .get(agent)
+            .map_err(|_| GatewayError::UnknownAgent)?;
+        let session = self.sessions.open(&entry.session)?;
+        let mut open = false;
+        for event in session.events(None) {
+            match event.data {
+                SessionEventData::TurnStart { .. } => open = true,
+                SessionEventData::TurnEnd { .. } => open = false,
+                _ => {}
+            }
+        }
+        Ok(open)
+    }
+}
+
+/// The bridge decider: bash asks, humans answer.
+pub struct HumanDecider {
+    gateway: Arc<GatewayState>,
+}
+
+impl std::fmt::Debug for HumanDecider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HumanDecider").finish_non_exhaustive()
+    }
+}
+
+impl ApprovalDecider for HumanDecider {
+    fn decide(&self, ask: &ApprovalAsk) -> ApprovalDecision {
+        let approval = uuid::Uuid::new_v4().to_string();
+        let ttl = approval_bridge_timeout();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        // The asker's expiry and the bridge's TTL both bound answerability;
+        // the notice advertises the tighter of the two — never a window
+        // the bridge would deny anyway.
+        let bridge_expires = now_millis()
+            .0
+            .saturating_add(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX));
+        let notice = ApprovalNotice {
+            approval,
+            summary: ask.summary.clone(),
+            expires_at: ask.expires_at.min(bridge_expires),
+            operation_hash: ask.operation_hash.clone(),
+        };
+        self.gateway
+            .pending
+            .lock()
+            .expect("approval bridge lock poisoned")
+            .insert(
+                notice.approval.clone(),
+                PendingBridge {
+                    reply: reply_tx,
+                    notice: notice.clone(),
+                    session: SessionId(ask.session.0),
+                },
+            );
+        let _ = self.gateway.notices.send(notice);
+        // Blocks the executor thread until answered, rejected by a turn
+        // cancel, or timed out; timeout is deny either way.
+        match reply_rx.recv_timeout(ttl) {
+            Ok(ApprovalAnswer::Allow) => ApprovalDecision::AllowOnce,
+            Ok(ApprovalAnswer::Reject) | Err(_) => ApprovalDecision::Reject,
+        }
+    }
+}
+
+/// Timestamp helper (exported for handler tests).
+#[must_use]
+pub fn now() -> Timestamp {
+    now_millis()
+}
+
+impl GatewayState {
+    /// Attach post-turn compaction (maintenance — never fatal).
+    #[must_use]
+    pub fn with_compaction(
+        mut self,
+        service: Arc<prax_compaction::compact::CompactionService>,
+    ) -> Self {
+        self.compaction = Some(service);
+        self
+    }
+}

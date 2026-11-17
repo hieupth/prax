@@ -1,0 +1,96 @@
+//! The `task` tool: delegation through the manager, correlation exact.
+
+use std::sync::Arc;
+
+use prax_contract::orchestration::SubagentStop;
+use prax_contract::session::{AgentId, SessionId};
+use prax_contract::tool::ToolOutcome;
+use prax_orchestration::manager::{Budget, ChildOutcome, SubagentManagerService};
+use prax_orchestration::subagents::ChildExecutor;
+use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
+use prax_tools::registry::ToolImpl;
+
+struct ScriptedChild {
+    output: &'static str,
+}
+
+impl ChildExecutor for ScriptedChild {
+    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> ChildOutcome {
+        ChildOutcome {
+            activation: job.activation,
+            stop: SubagentStop::Completed,
+            output: self.output.to_owned(),
+        }
+    }
+}
+
+fn rig(
+    output: &'static str,
+) -> (
+    prax_orchestration::task_tool::TaskTool,
+    Arc<SessionCore>,
+    SessionId,
+) {
+    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let session = sessions.create(None, now_millis()).expect("session").id();
+    let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
+    let tool = prax_orchestration::task_tool::TaskTool::new(
+        Arc::clone(&manager),
+        Arc::new(ScriptedChild { output }),
+        0,
+        Budget::default(),
+    );
+    (tool, sessions, session)
+}
+
+#[test]
+fn task_returns_the_child_output_and_ledgers_lineage() {
+    let (tool, sessions, session) = rig("the analysis is done");
+    let outcome = tool
+        .invoke_with_session(
+            &session,
+            &serde_json::json!({ "prompt": "analyze the dataset" }),
+        )
+        .expect("tool settles");
+    let ToolOutcome::Succeeded { content, .. } = &outcome else {
+        panic!("expected success, got {outcome:?}");
+    };
+    assert!(
+        format!("{content:?}").contains("the analysis is done"),
+        "child output flows back"
+    );
+    let events = sessions.open(&session).expect("opens").events(None);
+    let tags: Vec<String> = events
+        .iter()
+        .map(|event| prax_contract::wire::tag_of(&event.data))
+        .collect();
+    assert_eq!(
+        tags,
+        vec![
+            "subagent/activated".to_owned(),
+            "subagent/settled".to_owned()
+        ],
+        "ledger: {tags:?}"
+    );
+}
+
+#[test]
+fn task_at_max_depth_fails_honestly() {
+    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let session = sessions.create(None, now_millis()).expect("session").id();
+    let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
+    let tool = prax_orchestration::task_tool::TaskTool::new(
+        Arc::clone(&manager),
+        Arc::new(ScriptedChild { output: "never" }),
+        prax_orchestration::manager::max_depth(),
+        Budget::default(),
+    );
+    let outcome = tool
+        .invoke_with_session(&session, &serde_json::json!({ "prompt": "go deeper" }))
+        .expect("tool settles with a failure");
+    assert!(
+        matches!(outcome, ToolOutcome::Failed { .. }),
+        "depth ceiling is an honest failure"
+    );
+    let _ = AgentId(uuid::Uuid::new_v4());
+}

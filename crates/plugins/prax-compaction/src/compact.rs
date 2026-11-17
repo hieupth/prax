@@ -1,0 +1,155 @@
+//! The compaction engine: thresholds, markers, safe boundaries.
+
+use std::sync::Arc;
+
+use prax_contract::session::CompactionId;
+use prax_contract::session::Summarizer;
+use prax_contract::session::{SessionEventData, Timestamp};
+use prax_sessions::core::{SessionError, SessionHandle, now_millis};
+
+/// Compaction failure.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CompactionError {
+    /// The session store refused.
+    #[error("session store: {0}")]
+    Session(#[from] SessionError),
+    /// Compaction landed at an unsafe boundary (a tool call is awaiting
+    /// settlement — never compact mid-step).
+    #[error("cannot compact: a tool call is awaiting settlement")]
+    UnsafeBoundary,
+    /// Nothing to compact (fewer events than the minimum).
+    #[error("nothing to compact: the log is too short")]
+    TooShort,
+}
+
+/// When compaction triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionPolicy {
+    /// Compact when the accumulated token usage crosses this.
+    pub threshold_tokens: u64,
+    /// Never compact a log shorter than this many events.
+    pub min_events: usize,
+}
+
+impl Default for CompactionPolicy {
+    fn default() -> Self {
+        Self {
+            threshold_tokens: 24_576, // ~25k tokens
+            min_events: 8,
+        }
+    }
+}
+
+/// The compaction service.
+pub struct CompactionService {
+    summarizer: Arc<dyn Summarizer>,
+    policy: CompactionPolicy,
+}
+
+impl std::fmt::Debug for CompactionService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactionService")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompactionService {
+    /// Build over the session store with a summarizer and policy.
+    #[must_use]
+    pub fn new(summarizer: Arc<dyn Summarizer>, policy: CompactionPolicy) -> Self {
+        Self { summarizer, policy }
+    }
+
+    /// Whether the session has crossed the token threshold.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session lock is poisoned.
+    #[must_use]
+    pub fn should_compact(&self, session: &SessionHandle) -> bool {
+        let events = session.events(None);
+        if events.len() < self.policy.min_events {
+            return false;
+        }
+        total_tokens(&events) >= self.policy.threshold_tokens
+    }
+
+    /// Compact now: verify the boundary is safe, produce the summary,
+    /// commit the marker. The log is **never** rewritten — the marker
+    /// is an event.
+    ///
+    /// # Errors
+    ///
+    /// [`CompactionError::UnsafeBoundary`] mid-step; [`CompactionError::TooShort`]
+    /// for a short log; the session store's refusal.
+    pub fn compact(&self, session: &SessionHandle) -> Result<CompactionId, CompactionError> {
+        let events = session.events(None);
+        if events.len() < self.policy.min_events {
+            return Err(CompactionError::TooShort);
+        }
+        if !at_safe_boundary(&events) {
+            return Err(CompactionError::UnsafeBoundary);
+        }
+        let through_seq = events
+            .last()
+            .map_or(prax_contract::session::SessionSeq(0), |event| {
+                prax_contract::session::SessionSeq(event.seq.0)
+            });
+        let summary = self.summarizer.summarize(&events);
+        let compaction = CompactionId(uuid::Uuid::new_v4());
+        session.append(
+            vec![SessionEventData::Compaction {
+                compaction: CompactionId(compaction.0),
+                through_seq,
+                summary,
+            }],
+            now_millis(),
+        )?;
+        Ok(compaction)
+    }
+}
+
+/// Whether the log ends at a step boundary (no open `ToolCall` awaiting
+/// its `ToolResult`).
+fn at_safe_boundary(events: &[prax_contract::session::SessionEvent]) -> bool {
+    use prax_contract::session::SessionEventData;
+    let mut open_calls = std::collections::BTreeSet::new();
+    for event in events {
+        match &event.data {
+            SessionEventData::ToolCall { call, .. } => {
+                open_calls.insert(call.0.clone());
+            }
+            SessionEventData::ToolResult { call, .. } => {
+                open_calls.remove(&call.0);
+            }
+            _ => {}
+        }
+    }
+    open_calls.is_empty()
+}
+
+fn total_tokens(events: &[prax_contract::session::SessionEvent]) -> u64 {
+    use prax_contract::session::SessionEventData;
+    events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::AssistantMessage {
+                usage: Some(usage), ..
+            } => Some(
+                // Cache-read tokens ARE context tokens: a caching
+                // provider reports them separately from `input`, and
+                // ignoring them made the threshold unreachable.
+                usage.input + usage.output + usage.cache_read.unwrap_or(0),
+            ),
+            _ => None,
+        })
+        .sum()
+}
+
+/// The timestamp helper re-exported for callers.
+#[must_use]
+pub fn timestamp() -> Timestamp {
+    now_millis()
+}

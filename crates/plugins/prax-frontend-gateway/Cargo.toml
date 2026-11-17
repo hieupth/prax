@@ -1,0 +1,37 @@
+[package]
+name = "prax-frontend-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+cordis-core = { workspace = true }
+prax-contract = { workspace = true }
+prax-compaction = { workspace = true }
+prax-agent-registry = { workspace = true }
+prax-approval = { workspace = true }
+prax-durable-react-agent-loop = { workspace = true }
+prax-sessions = { workspace = true }
+axum = { workspace = true }
+futures-util = { workspace = true }
+tokio-stream = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tower-http = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+prax-shell = { workspace = true }
+prax-llm-openai-provider = { workspace = true }
+prax-system-prompt = { workspace = true }
+prax-permission-policy = { workspace = true }
+prax-tools = { workspace = true }
+prax-builtin-tools = { workspace = true }
+
+[lints]
+workspace = true

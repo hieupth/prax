@@ -1,0 +1,1031 @@
+//! Gateway behavior over real HTTP: admission idempotency, gap-free SSE,
+//! the approval round-trip, auth.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::serve;
+use futures_util::StreamExt;
+use prax_agent_registry::registry::AgentRegistryService;
+use prax_approval::approval::ApprovalService;
+use prax_builtin_tools::RunTool;
+use prax_contract::llm::{ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelRoute};
+use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
+use prax_frontend_gateway::http::router;
+use prax_frontend_gateway::state::GatewayState;
+use prax_llm_openai_provider::client::AssembledAttempt;
+use prax_permission_policy::PermissionPolicyService;
+use prax_permission_policy::policy::{Effect, Policy, Rule};
+use prax_sessions::checkpoint::CheckpointPolicyService;
+use prax_sessions::core::{InMemorySink, SessionCore};
+use prax_shell::terminal::TerminalService;
+use prax_shell::terminal_plugin::ConcreteTerminalExecutor;
+use prax_system_prompt::prompt::SystemPromptService;
+use prax_tools::executor::ToolExecutorService;
+use prax_tools::registry::ToolRegistryService;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyMode {
+    AllowBash,
+    AskBash,
+}
+
+/// Model that answers with one fixed text attempt.
+struct EchoModel;
+
+impl ModelClient for EchoModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::Text {
+                    text: "echo model says hi".to_owned(),
+                }],
+                finish: FinishReason::Stop,
+                usage: None,
+                chunks: Vec::new(),
+            })
+        })
+    }
+}
+
+/// Model that first calls bash (triggering an ASK approval), then stops.
+/// Per-instance counter: parallel tests cannot steal each other's steps
+/// (the old static counter made the approval test flake).
+struct AskBashModel {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl AskBashModel {
+    fn new() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ModelClient for AskBashModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                Ok(AssembledAttempt {
+                    content: vec![ContentBlock::ToolCall {
+                        id: prax_contract::tool::ToolCallId("call-1".to_owned()),
+                        name: "builtin/run".to_owned(),
+                        arguments: serde_json::json!({ "command": "echo approved-flow" })
+                            .to_string(),
+                    }],
+                    finish: FinishReason::ToolCalls,
+                    usage: None,
+                    chunks: Vec::new(),
+                })
+            } else {
+                Ok(AssembledAttempt {
+                    content: vec![ContentBlock::Text {
+                        text: "bash done".to_owned(),
+                    }],
+                    finish: FinishReason::Stop,
+                    usage: None,
+                    chunks: Vec::new(),
+                })
+            }
+        })
+    }
+}
+
+async fn spawn_gateway(
+    model: Arc<dyn ModelClient>,
+    policy_mode: PolicyMode,
+) -> (String, Arc<GatewayState>) {
+    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let agents = Arc::new(AgentRegistryService::new(Arc::clone(&sessions)));
+    let approvals = Arc::new(ApprovalService::new(Arc::clone(&sessions)));
+
+    let registry = Arc::new(ToolRegistryService::new());
+    let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions)));
+    let policy = match policy_mode {
+        PolicyMode::AskBash => {
+            Policy::from_rules(vec![Rule::exact("builtin/run", Effect::Ask)], Effect::Deny)
+        }
+        PolicyMode::AllowBash => Policy::from_rules(
+            vec![Rule::exact("builtin/run", Effect::Allow)],
+            Effect::Deny,
+        ),
+    };
+    let bash = Arc::new(RunTool::new(
+        Arc::new(ConcreteTerminalExecutor {
+            engine: Arc::new(TerminalService::default()),
+        }),
+        Arc::new(PermissionPolicyService {
+            policy: Arc::new(policy),
+        }),
+        Arc::clone(&approvals),
+        Arc::clone(&checkpoint),
+    ));
+
+    let executor = Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+    let prompt = Arc::new(SystemPromptService::new("Prax".to_owned()));
+    let driver = Arc::new(ReactDriver::new(
+        Arc::clone(&sessions),
+        Arc::clone(&registry),
+        executor,
+        prompt,
+        model,
+        ModelRoute {
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+        },
+        BackoffPolicy::default(),
+    ));
+
+    let state = Arc::new(GatewayState::new(sessions, agents, approvals, driver));
+    // The bridge attaches to THIS bash instance — parallel tests each
+    // get their own decider (the process-global would be overwritten by
+    // the next test's spawn).
+    bash.attach_decider(state.decider_bridge());
+    let bash_impl: Arc<dyn prax_tools::registry::ToolImpl> = bash;
+    registry.register(bash_impl).expect("bash registers");
+
+    let app = router(Arc::clone(&state)).inner;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = serve(listener, app).await;
+    });
+    (format!("http://{addr}"), state)
+}
+
+async fn post_json(
+    client: &reqwest::Client,
+    url: &str,
+    body: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let response = client.post(url).json(&body).send().await.expect("posts");
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+    (status, json)
+}
+
+#[tokio::test]
+async fn agent_status_exposes_its_session_id() {
+    let (base, _state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+    let (_, agent) = post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    let agent_id = agent["agent_id"].as_str().expect("id").to_owned();
+    let status = client
+        .get(format!("{base}/v1/agents/{agent_id}/status"))
+        .send()
+        .await
+        .expect("gets")
+        .json::<serde_json::Value>()
+        .await
+        .expect("json");
+    assert!(
+        status["session_id"]
+            .as_str()
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()),
+        "frontends need the agent's session to follow events: {status}"
+    );
+}
+
+#[tokio::test]
+async fn sessions_and_agents_create_over_http() {
+    let (base, _state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+    let (status, body) = post_json(
+        &client,
+        &format!("{base}/v1/sessions"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body.get("session_id").is_some());
+
+    let (status, body) =
+        post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    assert_eq!(status, 200);
+    assert!(body.get("agent_id").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_admission_is_idempotent() {
+    let (base, _state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+    let (_, agent) = post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    let agent_id = agent["agent_id"].as_str().expect("id").to_owned();
+
+    let body = serde_json::json!({ "command_id": "cmd-1", "text": "hello" });
+    let (first_status, first) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/messages"),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(first_status, 200);
+    assert_eq!(first["admitted"], serde_json::json!(true));
+
+    let (_, second) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/messages"),
+        body,
+    )
+    .await;
+    assert_eq!(
+        second["duplicate"],
+        serde_json::json!(true),
+        "replay admits nothing"
+    );
+
+    // One turn only: busy goes true then false.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let status = client
+        .get(format!("{base}/v1/agents/{agent_id}/status"))
+        .send()
+        .await
+        .expect("gets")
+        .json::<serde_json::Value>()
+        .await
+        .expect("json");
+    assert_eq!(status["busy"], serde_json::json!(false), "turn finished");
+}
+
+#[tokio::test]
+async fn sse_replays_history_from_cursor() {
+    let (base, state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+    let session = state.create_session().expect("session");
+    let handle = state.sessions.open(&session).expect("opens");
+    handle
+        .append(
+            vec![prax_contract::session::SessionEventData::TurnStart {
+                turn: prax_contract::session::TurnId(1),
+            }],
+            prax_sessions::core::now_millis(),
+        )
+        .expect("appends");
+
+    let mut stream = client
+        .get(format!("{base}/v1/sessions/{}/events", session.0))
+        .send()
+        .await
+        .expect("opens SSE")
+        .bytes_stream();
+    let mut seen = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+            Ok(Some(chunk)) => {
+                seen.push_str(&String::from_utf8_lossy(&chunk.expect("chunk")));
+                if seen.contains("turn/start") && seen.contains("user/message").not_yet() {
+                    // first event is enough for catch-up proof here
+                    break;
+                }
+                if seen.contains("turn/start") {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        seen.contains("turn/start"),
+        "committed history replays over SSE: {seen}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_round_trip_over_http() {
+    let (base, state) = spawn_gateway(Arc::new(AskBashModel::new()), PolicyMode::AskBash).await;
+    let client = reqwest::Client::new();
+    let (_, agent) = post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    let agent_id = agent["agent_id"].as_str().expect("id").to_owned();
+
+    // Subscribe BEFORE the message: broadcast does not replay, and the
+    // ask fires within microseconds of admission.
+    let mut feed = state.approval_feed();
+    let body = serde_json::json!({ "command_id": "cmd-ask", "text": "run echo" });
+    let (status, admitted) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/messages"),
+        body,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(admitted["admitted"], serde_json::json!(true));
+
+    let notice = tokio::time::timeout(Duration::from_secs(5), feed.recv())
+        .await
+        .expect("an ask surfaces as a notice")
+        .expect("notice arrives");
+    assert!(notice.summary.contains("echo approved-flow"));
+
+    let (status, delivered) = post_json(
+        &client,
+        &format!("{base}/v1/approvals/{}/respond", notice.approval),
+        serde_json::json!({ "decision": "allow" }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(delivered["delivered"], serde_json::json!(true));
+
+    // Double-respond is an idempotent no-op.
+    let (_, again) = post_json(
+        &client,
+        &format!("{base}/v1/approvals/{}/respond", notice.approval),
+        serde_json::json!({ "decision": "reject" }),
+    )
+    .await;
+    assert_eq!(again["delivered"], serde_json::json!(false));
+
+    // The turn finishes (bash ran through the human-approved ask).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let status = client
+            .get(format!("{base}/v1/agents/{agent_id}/status"))
+            .send()
+            .await
+            .expect("gets")
+            .json::<serde_json::Value>()
+            .await
+            .expect("json");
+        if status["busy"] == serde_json::json!(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Tiny helper trait so the SSE test can express "not yet".
+trait NotYet {
+    fn not_yet(&self) -> bool;
+}
+impl NotYet for bool {
+    fn not_yet(&self) -> bool {
+        !*self
+    }
+}
+
+/// The pending-approvals snapshot is the reliable contract: an ask
+/// appears in the list while the turn waits, and answering it over HTTP
+/// unblocks the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_pending_list_round_trip() {
+    let (base, _state) = spawn_gateway(Arc::new(AskBashModel::new()), PolicyMode::AskBash).await;
+    let client = reqwest::Client::new();
+    let (_, agent) = post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    let agent_id = agent["agent_id"].as_str().expect("id").to_owned();
+
+    let body = serde_json::json!({ "command_id": "cmd-pending-list", "text": "run echo" });
+    let (status, admitted) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/messages"),
+        body,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(admitted["admitted"], serde_json::json!(true));
+
+    // Poll the snapshot until the ask surfaces.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut notice = serde_json::Value::Null;
+    while notice.is_null() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ask never appeared in the pending list"
+        );
+        let response = client
+            .get(format!("{base}/v1/approvals/pending"))
+            .send()
+            .await
+            .expect("gets");
+        assert_eq!(response.status().as_u16(), 200);
+        let value: serde_json::Value = response.json().await.expect("json");
+        if let Some(found) = value["pending"].as_array().and_then(|list| list.first()) {
+            notice = found.clone();
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let approval = notice["approval"].as_str().expect("bridge id").to_owned();
+    assert!(
+        notice["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("echo"),
+        "notice carries the command: {notice}"
+    );
+
+    let (status, delivered) = post_json(
+        &client,
+        &format!("{base}/v1/approvals/{approval}/respond"),
+        serde_json::json!({ "decision": "allow" }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(delivered["delivered"], serde_json::json!(true));
+
+    // The turn settles once answered.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let status = client
+            .get(format!("{base}/v1/agents/{agent_id}/status"))
+            .send()
+            .await
+            .expect("gets")
+            .json::<serde_json::Value>()
+            .await
+            .expect("json");
+        if status["busy"] == serde_json::json!(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Sanity: the tokio-stream [`BroadcastStream`] wrapper itself must deliver
+/// an item sent right after subscription (isolates wrapper vs handler).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broadcast_stream_wrapper_delivers() {
+    let (tx, rx) = tokio::sync::broadcast::channel::<usize>(64);
+    let mut stream = tokio_stream::wrappers::BroadcastStream::new(rx);
+    let sender = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(42);
+    });
+    let item = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
+    assert!(item.is_ok(), "wrapper delivers: {item:?}");
+    assert_eq!(item.expect("timed out").expect("open").expect("ok"), 42);
+    let _ = sender.await;
+}
+
+/// Same wrapper test, but the send happens on a plain std thread — the
+/// exact context the tool executor's `decide()` runs in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broadcast_stream_wrapper_delivers_from_std_thread() {
+    let (tx, rx) = tokio::sync::broadcast::channel::<usize>(64);
+    let mut stream = tokio_stream::wrappers::BroadcastStream::new(rx);
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        let sent = tx.send(42);
+        eprintln!("[dbg] std-thread send result: {sent:?}");
+    });
+    let item = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
+    assert!(item.is_ok(), "wrapper delivers from std thread: {item:?}");
+    let _ = handle.join();
+}
+
+/// A model whose live stream forwards text fragments through the
+/// `complete_with` observer (the delta path a real provider takes).
+struct DeltaModel;
+
+impl ModelClient for DeltaModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        unreachable!("complete_with is the path under test")
+    }
+
+    fn complete_with<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+        on_chunk: &'a (dyn Fn(&prax_contract::llm::LlmChunk) + Send + Sync),
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            on_chunk(&prax_contract::llm::LlmChunk::TextDelta {
+                index: 0,
+                fragment: "Hel".to_owned(),
+            });
+            on_chunk(&prax_contract::llm::LlmChunk::TextDelta {
+                index: 0,
+                fragment: "lo".to_owned(),
+            });
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::Text {
+                    text: "Hello".to_owned(),
+                }],
+                finish: FinishReason::Stop,
+                usage: None,
+                chunks: Vec::new(),
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assistant_deltas_stream_but_never_ledger() {
+    let (base, state) = spawn_gateway(Arc::new(DeltaModel), PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+    let (_, agent) = post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    let agent_id = agent["agent_id"].as_str().expect("id").to_owned();
+    let status = client
+        .get(format!("{base}/v1/agents/{agent_id}/status"))
+        .send()
+        .await
+        .expect("status");
+    let session_id = status.json::<serde_json::Value>().await.expect("json")["session_id"]
+        .as_str()
+        .expect("session")
+        .to_owned();
+
+    // Subscribe BEFORE the turn: transient deltas have no replay.
+    let mut stream = client
+        .get(format!("{base}/v1/sessions/{session_id}/events"))
+        .send()
+        .await
+        .expect("sse")
+        .bytes_stream();
+    let body = serde_json::json!({ "command_id": "cmd-delta", "text": "say hello" });
+    let (_, admitted) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/messages"),
+        body,
+    )
+    .await;
+    assert_eq!(admitted["admitted"], serde_json::json!(true));
+
+    let mut seen = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline
+        && !(seen.contains("assistant/delta") && seen.contains("assistant/message"))
+    {
+        match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+            Ok(Some(chunk)) => seen.push_str(&String::from_utf8_lossy(&chunk.expect("chunk"))),
+            _ => break,
+        }
+    }
+    assert!(
+        seen.contains("assistant/delta") && seen.contains("\"fragment\":\"Hel\""),
+        "transient deltas rode the SSE stream: {seen}"
+    );
+
+    // The settle wins and the ledger NEVER contains the delta tag.
+    let agent_uuid = uuid::Uuid::parse_str(&agent_id).expect("agent uuid");
+    let session = state
+        .agent_session(&prax_contract::session::AgentId(agent_uuid))
+        .expect("agent session");
+    let handle = state.sessions.open(&session).expect("opens");
+    let ledger_text = format!("{:?}", handle.events(None));
+    assert!(
+        !ledger_text.contains("assistant/delta"),
+        "the transient feed must never ledger"
+    );
+}
+
+/// The committed-events JSON page (`fetchEventPage` seam): paging
+/// `after=<last returned seq>` continues gap-free, and `has_more`
+/// tells the truth on every page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_json_page_is_gap_free_with_honest_has_more() {
+    let (base, state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+    let (_, created) = post_json(
+        &client,
+        &format!("{base}/v1/sessions"),
+        serde_json::json!({}),
+    )
+    .await;
+    let session_uuid = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    let session = prax_contract::session::SessionId(
+        uuid::Uuid::parse_str(&session_uuid).expect("session uuid"),
+    );
+    let handle = state.sessions.open(&session).expect("opens");
+    for turn in 1_u64..=7 {
+        handle
+            .append(
+                vec![prax_contract::session::SessionEventData::TurnStart {
+                    turn: prax_contract::session::TurnId(turn),
+                }],
+                prax_sessions::core::now_millis(),
+            )
+            .expect("appends");
+    }
+
+    let page = |after: u64, limit: u32| {
+        let client = &client;
+        let base = &base;
+        let session_uuid = &session_uuid;
+        async move {
+            client
+                .get(format!("{base}/v1/sessions/{session_uuid}/events.json"))
+                .query(&[("after", after.to_string()), ("limit", limit.to_string())])
+                .send()
+                .await
+                .expect("gets")
+                .json::<serde_json::Value>()
+                .await
+                .expect("json")
+        }
+    };
+
+    let first = page(0, 3).await;
+    let seqs_of = |body: &serde_json::Value| -> Vec<u64> {
+        body["events"]
+            .as_array()
+            .expect("events array")
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line.as_str().expect("wire line"))
+                    .expect("line json")["seq"]
+                    .as_u64()
+                    .expect("seq")
+            })
+            .collect()
+    };
+    assert_eq!(seqs_of(&first), vec![0, 1, 2], "first page");
+    assert_eq!(first["has_more"], serde_json::json!(true));
+
+    let second = page(2, 3).await;
+    assert_eq!(
+        seqs_of(&second),
+        vec![3, 4, 5],
+        "second page continues, no gap, no overlap"
+    );
+    assert_eq!(second["has_more"], serde_json::json!(true));
+
+    let third = page(5, 3).await;
+    assert_eq!(seqs_of(&third), vec![6], "final page");
+    assert_eq!(third["has_more"], serde_json::json!(false));
+}
+
+/// Poll the agent until its turn settles (busy=false), bounded — used
+/// by both cancel round-trips.
+async fn wait_until_idle(client: &reqwest::Client, base: &str, agent_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = client
+            .get(format!("{base}/v1/agents/{agent_id}/status"))
+            .send()
+            .await
+            .expect("gets")
+            .json::<serde_json::Value>()
+            .await
+            .expect("json");
+        if status["busy"] == serde_json::json!(false) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the cancelled turn never settled: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// CC-F-08 + CC-B-13 over HTTP: a turn blocked on a human approval is
+/// cancelled — the ask is rejected through the approval service's deny
+/// path, and the drive loop settles `turn/end{reason:interrupted}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_rejects_pending_approval_and_settles_interrupted() {
+    let (base, state) = spawn_gateway(Arc::new(AskBashModel::new()), PolicyMode::AskBash).await;
+    let client = reqwest::Client::new();
+    let (_, agent) = post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    let agent_id = agent["agent_id"].as_str().expect("id").to_owned();
+
+    let body = serde_json::json!({ "command_id": "cmd-cancel", "text": "run echo" });
+    let (_, admitted) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/messages"),
+        body,
+    )
+    .await;
+    assert_eq!(admitted["admitted"], serde_json::json!(true));
+
+    // Wait for the ask; the notice now carries the operation digest.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut notice = serde_json::Value::Null;
+    while notice.is_null() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ask never appeared in the pending list"
+        );
+        let value: serde_json::Value = client
+            .get(format!("{base}/v1/approvals/pending"))
+            .send()
+            .await
+            .expect("gets")
+            .json()
+            .await
+            .expect("json");
+        if let Some(found) = value["pending"].as_array().and_then(|list| list.first()) {
+            notice = found.clone();
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let hash = notice["operation_hash"]
+        .as_str()
+        .expect("digest")
+        .to_owned();
+    assert_eq!(
+        hash.len(),
+        16,
+        "the ask carries the operation digest: {notice}"
+    );
+
+    let (_, cancelled) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/cancel"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        cancelled["cancelled"],
+        serde_json::json!(true),
+        "an in-flight turn cancels: {cancelled}"
+    );
+
+    // The turn settles busy=false promptly (the bridge was unblocked,
+    // never left to time out).
+    wait_until_idle(&client, &base, &agent_id).await;
+
+    // The log: the pending ask was decided (rejected) and the turn ends
+    // with the explicit interrupted reason.
+    let agent_uuid = uuid::Uuid::parse_str(&agent_id).expect("agent uuid");
+    let session = state
+        .agent_session(&prax_contract::session::AgentId(agent_uuid))
+        .expect("agent session");
+    let events = state.sessions.open(&session).expect("opens").events(None);
+    assert_eq!(
+        events.last().map(|event| &event.data),
+        Some(&prax_contract::session::SessionEventData::TurnEnd {
+            turn: prax_contract::session::TurnId(1),
+            reason: prax_contract::session::TurnEndReason::Interrupted,
+        }),
+        "interrupted settles last"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::Approval(
+                prax_contract::session::ApprovalEvent::Decided { outcome, .. }
+            ) if *outcome == prax_contract::session::ApprovalOutcome::Rejected
+        )),
+        "the pending ask was decided rejected, not left hanging"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::ToolResult { outcome, .. }
+            if matches!(outcome, prax_contract::tool::ToolOutcome::Failed { .. })
+        )),
+        "the tool settled denied"
+    );
+}
+
+/// A model that streams one fragment, then stalls forever — the HTTP
+/// cancel must cut the stream and settle the turn.
+struct StalledStreamModel {
+    streamed: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl std::fmt::Debug for StalledStreamModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StalledStreamModel").finish_non_exhaustive()
+    }
+}
+
+impl ModelClient for StalledStreamModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        unreachable!("complete_with is the path under test")
+    }
+
+    fn complete_with<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+        on_chunk: &'a (dyn Fn(&prax_contract::llm::LlmChunk) + Send + Sync),
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            on_chunk(&prax_contract::llm::LlmChunk::TextDelta {
+                index: 0,
+                fragment: "half a".to_owned(),
+            });
+            if let Some(signal) = self
+                .streamed
+                .lock()
+                .expect("stream signal lock poisoned")
+                .take()
+            {
+                let _ = signal.send(());
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            unreachable!("the stall is dropped before completing")
+        })
+    }
+}
+
+/// Cancelling a mid-stream turn over HTTP settles it interrupted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_mid_stream_over_http_settles_interrupted() {
+    let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+    let model = Arc::new(StalledStreamModel {
+        streamed: Mutex::new(Some(signal_tx)),
+    });
+    let (base, state) = spawn_gateway(model, PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+    let (_, agent) = post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    let agent_id = agent["agent_id"].as_str().expect("id").to_owned();
+
+    let (_, admitted) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/messages"),
+        serde_json::json!({ "command_id": "cmd-stall", "text": "talk slowly" }),
+    )
+    .await;
+    assert_eq!(admitted["admitted"], serde_json::json!(true));
+
+    // The fragment is out — the stream is stalled.
+    tokio::time::timeout(Duration::from_secs(5), signal_rx)
+        .await
+        .expect("the model streamed")
+        .expect("signal");
+
+    let (_, cancelled) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/cancel"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(cancelled["cancelled"], serde_json::json!(true));
+
+    wait_until_idle(&client, &base, &agent_id).await;
+
+    let agent_uuid = uuid::Uuid::parse_str(&agent_id).expect("agent uuid");
+    let session = state
+        .agent_session(&prax_contract::session::AgentId(agent_uuid))
+        .expect("agent session");
+    let events = state.sessions.open(&session).expect("opens").events(None);
+    assert_eq!(
+        events.last().map(|event| &event.data),
+        Some(&prax_contract::session::SessionEventData::TurnEnd {
+            turn: prax_contract::session::TurnId(1),
+            reason: prax_contract::session::TurnEndReason::Interrupted,
+        }),
+        "interrupted settles last"
+    );
+}
+
+/// Committed SSE frames carry `id: <seq>` (Last-Event-ID fuel);
+/// transient delta frames stay id-less — they must never anchor a
+/// cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_frames_carry_sse_ids_deltas_do_not() {
+    let (base, _state) = spawn_gateway(Arc::new(DeltaModel), PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+    let (_, agent) = post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    let agent_id = agent["agent_id"].as_str().expect("id").to_owned();
+    let session_id = client
+        .get(format!("{base}/v1/agents/{agent_id}/status"))
+        .send()
+        .await
+        .expect("status")
+        .json::<serde_json::Value>()
+        .await
+        .expect("json")["session_id"]
+        .as_str()
+        .expect("session")
+        .to_owned();
+
+    // Subscribe BEFORE the turn: an empty log means every frame arrives
+    // live, with nothing in the catch-up prefix.
+    let mut stream = client
+        .get(format!("{base}/v1/sessions/{session_id}/events"))
+        .send()
+        .await
+        .expect("sse")
+        .bytes_stream();
+    let (_, admitted) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/messages"),
+        serde_json::json!({ "command_id": "cmd-ids", "text": "say hello" }),
+    )
+    .await;
+    assert_eq!(admitted["admitted"], serde_json::json!(true));
+
+    let mut seen = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline && !seen.contains("turn/start") {
+        match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+            Ok(Some(chunk)) => seen.push_str(&String::from_utf8_lossy(&chunk.expect("chunk"))),
+            _ => break,
+        }
+    }
+    assert!(seen.contains("assistant/delta"), "deltas arrived: {seen}");
+    for frame in seen.split("\n\n") {
+        let is_delta = frame.contains("assistant/delta");
+        let is_committed = frame.contains("turn/start") || frame.contains("user/message");
+        if is_delta {
+            assert!(
+                !frame.contains("id:"),
+                "a transient delta frame must be id-less: {frame:?}"
+            );
+        }
+        if is_committed {
+            assert!(
+                frame.contains("id:"),
+                "a committed frame must carry its seq as the SSE id: {frame:?}"
+            );
+        }
+    }
+}
+
+/// The dev-loopback CORS posture: loopback origins preflight clean with
+/// auth+content-type allowed; a non-loopback origin gets no allow
+/// headers at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cors_allows_loopback_origins_only() {
+    let (base, _state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+
+    let preflight = |origin: &str| {
+        let client = &client;
+        let base = base.clone();
+        let origin = origin.to_owned();
+        async move {
+            client
+                .request(reqwest::Method::OPTIONS, format!("{base}/v1/agents"))
+                .header("Origin", &origin)
+                .header("Access-Control-Request-Method", "POST")
+                .header(
+                    "Access-Control-Request-Headers",
+                    "authorization, content-type",
+                )
+                .send()
+                .await
+                .expect("preflights")
+        }
+    };
+
+    for origin in ["http://localhost:5173", "http://127.0.0.1:4173"] {
+        let response = preflight(origin).await;
+        let allow = response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        assert_eq!(
+            allow.as_deref(),
+            Some(origin),
+            "loopback origin {origin} is allowed"
+        );
+    }
+    for origin in [
+        "http://localhost.evil.com:5173",
+        "http://127.0.0.10:8",
+        "https://example.com",
+    ] {
+        let response = preflight(origin).await;
+        assert!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none(),
+            "non-loopback origin {origin} must get no allow headers"
+        );
+    }
+
+    // A real (simple) GET with a loopback Origin is answered with CORS
+    // headers, so the browser hands the response to the SPA.
+    let response = client
+        .get(format!("{base}/v1/approvals/pending"))
+        .header("Origin", "http://localhost:5173")
+        .send()
+        .await
+        .expect("gets");
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("http://localhost:5173"),
+        "simple GET carries the loopback allow"
+    );
+}

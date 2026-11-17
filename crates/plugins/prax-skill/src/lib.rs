@@ -1,0 +1,294 @@
+//! prax-skill — packaged instructions the model loads on demand.
+//!
+//! # What this crate is
+//!
+//! The skills plugin: it scans `.prax/skills/*/SKILL.md` (frontmatter
+//! `name` + `description`, body = instructions, sibling files =
+//! resources), lists the catalogue in the system prompt by **name and
+//! description only** (token discipline — bodies never load wholesale),
+//! and registers one `skill` tool. Calling the tool with a name returns
+//! that skill's full instructions and resource list into the
+//! conversation — exactly when the model asks for it.
+//!
+//! A skill is **instructions plus files, never code**: nothing executes
+//! on load. Broken skills (bad frontmatter, empty body) are skipped
+//! with a reported reason; one bad skill never hides the rest.
+//!
+//! # Reading order
+//!
+//! 1. [`discovery`] — `discover`, `Skill`, `prompt_section`
+//! 2. this module — the `skill` tool + Cordis wiring
+//!
+//! # Quick tour
+//!
+//! ```no_run
+//! use prax_skill::discovery::{discover, prompt_section};
+//!
+//! let root = std::path::Path::new(".");
+//! let (skills, errors) = discover(root);
+//! assert!(errors.is_empty(), "broken skills report, not crash: {errors:?}");
+//! let section = prompt_section(&skills);
+//! // The section is empty with no skills — a valid state.
+//! println!("{section}");
+//! ```
+//!
+//! # How to check this crate
+//!
+//! ```text
+//! cargo test -p prax-skill
+//! cargo clippy -p prax-skill --all-targets -- -D warnings
+//! ```
+
+pub mod discovery;
+
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use cordis_core::{Context, Plugin};
+use prax_contract::error::Error;
+use prax_contract::llm::ContentBlock;
+use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolOutcome};
+use prax_tools::registry::{ToolDefinition, ToolImpl, ToolRegistryService};
+
+use crate::discovery::{Skill, SkillError};
+
+/// Failure while publishing the service.
+#[derive(Debug, thiserror::Error)]
+#[error("skill plugin failed: {0}")]
+pub struct SkillPluginError(pub String);
+
+/// The live skill catalogue (rescanned per snapshot; a broken or new
+/// skill only affects the NEXT step, never an in-flight one).
+pub struct SkillCatalog {
+    root: PathBuf,
+    inner: RwLock<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    skills: std::collections::BTreeMap<String, Skill>,
+    errors: Vec<SkillError>,
+}
+
+impl std::fmt::Debug for SkillCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkillCatalog")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SkillCatalog {
+    /// A catalogue over a workspace root.
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        let catalog = Self {
+            root,
+            inner: RwLock::new(Inner::default()),
+        };
+        catalog.rescan();
+        catalog
+    }
+
+    /// Rescan the workspace; skipped skills are collected, never fatal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the catalogue lock is poisoned.
+    pub fn rescan(&self) {
+        let (skills, errors) = discovery::discover(&self.root);
+        let mut inner = self.inner.write().expect("skill catalog lock poisoned");
+        inner.skills = skills;
+        inner.errors = errors;
+    }
+
+    /// Load one skill's full payload (instructions + resources).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the catalogue lock is poisoned.
+    #[must_use]
+    pub fn load(&self, name: &str) -> Option<LoadedSkill> {
+        let inner = self.inner.read().expect("skill catalog lock poisoned");
+        let skill = inner.skills.get(name)?;
+        let mut resources = BTreeMap::new();
+        let dir = self.root.join(".prax").join("skills").join(name);
+        for resource in &skill.resources {
+            if let Ok(text) = std::fs::read_to_string(dir.join(resource)) {
+                resources.insert(resource.clone(), text);
+            }
+        }
+        Some(LoadedSkill {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            instructions: skill.instructions.clone(),
+            resources,
+        })
+    }
+
+    /// The catalogue as a system-prompt section (names + descriptions).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the catalogue lock is poisoned.
+    #[must_use]
+    pub fn prompt_section(&self) -> String {
+        let inner = self.inner.read().expect("skill catalog lock poisoned");
+        discovery::prompt_section(&inner.skills)
+    }
+
+    /// Skipped skills and why (operator diagnostics).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the catalogue lock is poisoned.
+    #[must_use]
+    pub fn errors(&self) -> Vec<SkillError> {
+        self.inner
+            .read()
+            .expect("skill catalog lock poisoned")
+            .errors
+            .clone()
+    }
+}
+
+/// A fully loaded skill, as the `skill` tool returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSkill {
+    /// Invocation id.
+    pub name: String,
+    /// Frontmatter description.
+    pub description: String,
+    /// The instruction body.
+    pub instructions: String,
+    /// Resource files by relative name.
+    pub resources: std::collections::BTreeMap<String, String>,
+}
+
+use std::collections::BTreeMap;
+
+/// The `skill` tool implementation.
+struct SkillTool {
+    catalog: Arc<SkillCatalog>,
+}
+
+impl ToolImpl for SkillTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            NamespacedName {
+                namespace: "skill".to_owned(),
+                name: "skill".to_owned(),
+            },
+            "Load one skill's full instructions and resources by name",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                },
+                "required": ["name"],
+            }),
+        )
+        .with_scheduling(Scheduling::Parallel)
+    }
+
+    fn invoke(&self, arguments: serde_json::Value) -> ToolOutcome {
+        let Some(name) = arguments.get("name").and_then(|value| value.as_str()) else {
+            return invalid("the `skill` tool requires a `name` string");
+        };
+        match self.catalog.load(name) {
+            Some(skill) => {
+                use std::fmt::Write as _;
+                let mut body = format!(
+                    "# skill: {} — {}\n\n{}",
+                    skill.name, skill.description, skill.instructions
+                );
+                for (file, text) in &skill.resources {
+                    let _ = write!(body, "\n\n--- resource: {file} ---\n{text}");
+                }
+                ToolOutcome::Succeeded {
+                    value: serde_json::json!({
+                        "name": skill.name,
+                        "resources": skill.resources.keys().collect::<Vec<_>>(),
+                    }),
+                    content: vec![ContentBlock::Text { text: body }],
+                    provenance: Provenance {
+                        provider: "skill".to_owned(),
+                        operation: None,
+                        policy: None,
+                    },
+                }
+            }
+            None => invalid(&format!(
+                "no skill named `{name}`; call with a name from the available-skills list"
+            )),
+        }
+    }
+}
+
+fn invalid(reason: &str) -> ToolOutcome {
+    ToolOutcome::Failed {
+        error: Error::InvalidInput {
+            detail: prax_contract::error::SafeString(reason.to_owned()),
+        },
+        content: vec![ContentBlock::Text {
+            text: reason.to_owned(),
+        }],
+    }
+}
+
+/// Cordis plugin registering the `skill` tool over a workspace root.
+/// Resolve after `tools`.
+#[derive(Debug, Clone)]
+pub struct SkillPlugin {
+    root: PathBuf,
+}
+
+/// Prepared input: the sealed catalogue.
+pub struct SkillInput {
+    catalog: Arc<SkillCatalog>,
+}
+
+impl std::fmt::Debug for SkillInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkillInput").finish_non_exhaustive()
+    }
+}
+
+impl SkillPlugin {
+    /// Discover skills under `<root>/.prax/skills`.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+}
+
+impl Plugin for SkillPlugin {
+    type Config = ();
+    type Input = SkillInput;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = SkillPluginError;
+
+    fn prepare(&self, (): ()) -> Result<SkillInput, std::convert::Infallible> {
+        Ok(SkillInput {
+            catalog: Arc::new(SkillCatalog::new(self.root.clone())),
+        })
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; registration is synchronous"
+    )]
+    async fn apply(&self, ctx: Context, input: &SkillInput) -> Result<(), Self::ApplyError> {
+        let registry = ctx.try_service::<ToolRegistryService>().map_err(|error| {
+            SkillPluginError(format!(
+                "skills register into the tool registry; spawn `tools` first: {error}"
+            ))
+        })?;
+        registry
+            .register(Arc::new(SkillTool {
+                catalog: Arc::clone(&input.catalog),
+            }))
+            .map_err(|error| SkillPluginError(error.to_string()))?;
+        Ok(())
+    }
+}
