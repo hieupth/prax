@@ -23,6 +23,7 @@ members = [
     "crates/plugins/prax-sandbox-linux",
     "crates/plugins/prax-frontend-gateway",
     "crates/prax-tui",
+    "crates/prax-scenarios",
 ]
 
 [workspace.package]
@@ -67,6 +68,7 @@ prax-tool-subagent-control = { path = "crates/plugins/prax-tool-subagent-control
 prax-frontend-gateway = { path = "crates/plugins/prax-frontend-gateway" }
 prax = { path = "crates/prax" }
 prax-tui = { path = "crates/prax-tui" }
+prax-scenarios = { path = "crates/prax-scenarios" }
 ratatui = "0.29"
 crossterm = "0.28"
 unicode-width = "0.2"

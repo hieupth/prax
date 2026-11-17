@@ -1283,6 +1283,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "prax-scenarios"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "prax",
+ "prax-agent-registry",
+ "prax-contract",
+ "prax-durable-react-agent-loop",
+ "prax-sessions",
+ "tokio",
+]
+
+[[package]]
 name = "prax-sessions"
 version = "0.1.0"
 dependencies = [
