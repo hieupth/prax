@@ -22,6 +22,7 @@ members = [
     "crates/plugins/prax-mcp-manager",
     "crates/plugins/prax-sandbox-linux",
     "crates/plugins/prax-frontend-gateway",
+    "crates/prax-tui",
 ]
 
 [workspace.package]
@@ -64,6 +65,11 @@ prax-skill = { path = "crates/plugins/prax-skill" }
 prax-orchestration = { path = "crates/plugins/prax-orchestration" }
 prax-tool-subagent-control = { path = "crates/plugins/prax-tool-subagent-control" }
 prax-frontend-gateway = { path = "crates/plugins/prax-frontend-gateway" }
+prax = { path = "crates/prax" }
+prax-tui = { path = "crates/prax-tui" }
+ratatui = "0.29"
+crossterm = "0.28"
+unicode-width = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 nix = { version = "0.29", features = ["process", "signal", "fs"] }
 base64 = "0.22"

@@ -1,0 +1,27 @@
+[package]
+name = "prax-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+cordis-core = { workspace = true }
+prax = { workspace = true }
+prax-contract = { workspace = true }
+prax-sessions = { workspace = true }
+prax-agent-registry = { workspace = true }
+prax-durable-react-agent-loop = { workspace = true }
+prax-core = { workspace = true }
+ratatui = "0.29"
+crossterm = "0.28"
+unicode-width = "0.2"
+uuid = { workspace = true }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[lints]
+workspace = true
