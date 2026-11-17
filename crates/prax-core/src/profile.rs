@@ -5,6 +5,34 @@
 //! Host's first fail-closed gate — an invalid profile never reaches the
 //! loader, so no partial system can start.
 
+// ---------------------------------------------------------------------------
+// GROUP — THE OPERATOR'S WISH
+//
+// Function: what the operator asks for, as plain data: which plugin
+// provides which service (`selections` — spawn order follows this order),
+// and which services the boot cannot live without (`required`). Plus the
+// four-rule validation that rejects a bad wish before anything spawns.
+//
+// Situation: three real breakages, all observed against boot_toy —
+// (A) a selection names a service that is not in the catalogue:
+//      "profile rejected: selection targets unknown service `toy/other`"
+// (B) a selection names a plugin key that was never registered:
+//      "unknown plugin key `greeter`"
+// (C) two selections pick two providers for one service:
+//      "profile rejected: service `toy/greeter` has two selected providers;
+//       single-provider cardinality is violated"
+// In every case NOT ONE fiber had spawned yet — validate runs first.
+//
+// Mechanism:
+// 1. For each selection, in order: the service must be a known catalogue
+//    name; the plugin key must exist in the registry; no service may
+//    already have a provider (single-provider cardinality).
+// 2. After the loop: every service in `required` must have been selected.
+// 3. The plugin's `config` is JSON carried as data — typed validation of
+//    that config happens later, inside the plugin's own prepare step,
+//    never here.
+// ---------------------------------------------------------------------------
+
 use std::collections::BTreeSet;
 
 use crate::error::HostError;

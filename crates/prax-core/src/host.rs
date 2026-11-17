@@ -1,4 +1,36 @@
 //! Host boot, readiness, and teardown (docs/core/prax.md §3–§5).
+
+// ---------------------------------------------------------------------------
+// GROUP — THE BOOT TRANSACTION
+//
+// Function: one fail-closed transaction that either delivers a fully
+// working system (`Ok(Host)` with a live context and roster) or leaves
+// nothing behind — plus the matching deterministic teardown.
+//
+// Situation: observed against boot_toy — a valid profile boots and the
+// roster prints; a probe for a service nobody provides
+// (`published::<Missing>("toy/missing")`) fails AFTER the plugin spawned:
+// the error surfaces as `Error: Readiness { service: "toy/missing" }` and
+// the already-spawned greeter is rolled back SILENTLY (the rollback's own
+// errors are swallowed — the original cause is what the operator needs).
+//
+// Mechanism (five steps, in order):
+// 1. VALIDATE — the profile's four rules; a violation returns Err with
+//    nothing spawned.
+// 2. PLAN — selections merge into a loader plan with ONE entry per
+//    plugin (a plugin publishes every service of its selections in a
+//    single apply; a second application would collide with itself).
+// 3. EXECUTE — the loader resolves each entry through the registry,
+//    spawns its fiber, and the plugin's apply publishes its services
+//    onto the context.
+// 4. READINESS — every probe must OBSERVE its service on the live
+//    context (the same type-based lookup a consumer will use); a missing
+//    service is a failed boot, never a degraded one.
+// 5. DELIVER or ROLLBACK — any failure disposes already-spawned fibers
+//    in reverse spawn order and reports the original error.
+// `shutdown` is the same rollback on demand: reverse order, keep going
+// past individual failures, report the first one.
+// ---------------------------------------------------------------------------
 //!
 //! Boot is one fail-closed transaction: validate the profile, build a
 //! `cordis-loader` plan, execute it, collect the delivered fiber handles in

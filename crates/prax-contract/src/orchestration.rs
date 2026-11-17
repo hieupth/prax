@@ -9,9 +9,34 @@
 //! belong to the `subagents` and `workflow` plugins; this module carries the
 //! settlement vocabulary the session events commit.
 
+// ---------------------------------------------------------------------------
+// GROUP — ORCHESTRATION
+//
+// Function: the agent's children: one subagent activation
+// (`ActivationId`), one workflow run (`WorkflowRunId`), and one node
+// occurrence within a run (`WorkflowNodeId`), plus the settlement shapes
+// the session events commit.
+//
+// Situation: the main agent hits a subtask worth delegating — spawn a
+// subagent, or run a workflow whose branches execute in parallel. Mid-run,
+// the process restarts; afterwards two branches of the same node retry.
+//
+// Mechanism:
+// 1. Each subagent activation gets an `ActivationId` at spawn time,
+//    stable across restart. Parent/child linkage is recorded in session
+//    events — the log stays the single source of truth for ancestry; the
+//    id itself carries no hierarchy.
+// 2. Each workflow run gets a `WorkflowRunId`; each occurrence of a node
+//    within it gets a `WorkflowNodeId` — so the same logical node,
+//    executed twice by a retry, remains two distinct settlements.
+// 3. All three are random Uuids rather than counters: children run in
+//    parallel, so there is no global sequence to count with.
+// ---------------------------------------------------------------------------
+
 use serde::{Deserialize, Serialize};
 
 use crate::llm::ContentBlocks;
+use uuid::Uuid;
 
 /// How a subagent run stopped. A closed set: plugins must not mint new
 /// outcomes (report detail through `diagnostic` instead).
@@ -106,8 +131,30 @@ pub trait ChildTurnRunner: Send + Sync {
     /// The turn refused to run or died past its retry budget.
     fn run_child_turn(
         &self,
-        agent: crate::id::AgentId,
-        session: &crate::id::SessionId,
+        agent: crate::session::AgentId,
+        session: &crate::session::SessionId,
         task: &str,
     ) -> Result<ChildTurnReport, String>;
 }
+
+/// Identity of one subagent activation, stable across restart; ancestry is
+/// recorded by the session events (contract §7).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ActivationId(
+    /// Unique activation identity.
+    pub Uuid,
+);
+
+/// Identity of one workflow run, stable across restart (contract §7).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct WorkflowRunId(
+    /// Unique run identity.
+    pub Uuid,
+);
+
+/// Identity of one node settlement inside a workflow run (contract §7).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct WorkflowNodeId(
+    /// Unique node-occurrence identity.
+    pub Uuid,
+);

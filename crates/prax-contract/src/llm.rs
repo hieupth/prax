@@ -8,6 +8,29 @@
 //! frame — transport close without it is an error even if a finish reason
 //! was observed.
 
+// ---------------------------------------------------------------------------
+// GROUP — MODEL BOUNDARY
+//
+// Function: one model interaction: a request (`LlmRequest`), the stream of
+// chunks that answer it, the assembly rules for tool-call fragments, and
+// the provider-side correlation id (`ProviderRequestId`).
+//
+// Situation: mid-step, the driver sends one request per network attempt
+// and the provider streams chunks back; a tool call arrives in argument
+// fragments, the stream hiccups, and a failure must be matched back to
+// the exact request that caused it.
+//
+// Mechanism:
+// 1. One `LlmRequest` per network attempt; `LlmChunk`s stream back and
+//    `Finish` is the terminal frame — transport close without it is an
+//    error even when a finish reason was observed.
+// 2. Tool-call arguments arrive as fragments; a call is executable only
+//    once complete and schema-valid (the rules live in the types below).
+// 3. Each network attempt carries a `ProviderRequestId` so a
+//    provider-side failure or log line can be matched back to the exact
+//    request that caused it.
+// ---------------------------------------------------------------------------
+
 use serde::{Deserialize, Serialize};
 
 use std::future::Future;
@@ -15,8 +38,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::error::ProviderFailureCode;
-use crate::id::{Generation, ProviderRequestId, ToolCallId};
 use crate::tool::NamespacedName;
+use crate::tool::{Generation, ToolCallId};
 
 /// Which provider and model a request routes to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,3 +439,11 @@ impl std::fmt::Debug for ModelClientService {
 impl cordis_core::Service for ModelClientService {
     const NAME: &'static str = <crate::service::ModelClient as cordis_core::Service>::NAME;
 }
+
+/// Identity of one provider-side request, for correlation in failures and
+/// logs (contract §3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ProviderRequestId(
+    /// Opaque provider request id.
+    pub String,
+);

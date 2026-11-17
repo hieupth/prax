@@ -15,8 +15,8 @@
 //! losslessly, so a log written by a newer build still replays; whether an
 //! unknown event may be skipped is the reader's decision via `ignorable`.
 
-use crate::id::{AttemptId, SessionSeq, StepId, TurnId};
 use crate::session::tags as tag;
+use crate::session::{AttemptId, SessionSeq, StepId, TurnId};
 use crate::session::{SessionEvent, SessionEventData};
 
 use crate::session::WireError;
@@ -254,7 +254,7 @@ fn data_from_wire(
         tag::TOOL_CALL => SessionEventData::ToolCall {
             turn: TurnId(u64_field(&data, "turn")?),
             step: StepId(u64_field(&data, "step")?),
-            call: crate::id::ToolCallId(
+            call: crate::tool::ToolCallId(
                 field(&data, "call")?
                     .as_str()
                     .ok_or_else(|| bad("`call` must be a string"))?
@@ -272,7 +272,7 @@ fn data_from_wire(
         tag::TOOL_RESULT => SessionEventData::ToolResult {
             turn: TurnId(u64_field(&data, "turn")?),
             step: StepId(u64_field(&data, "step")?),
-            call: crate::id::ToolCallId(
+            call: crate::tool::ToolCallId(
                 field(&data, "call")?
                     .as_str()
                     .ok_or_else(|| bad("`call` must be a string"))?
@@ -442,13 +442,14 @@ mod tests {
 
     #[test]
     fn tool_call_and_operation_round_trip() {
+        use crate::auth::PrincipalId;
         use crate::error::PolicyRef;
-        use crate::id::{AgentId, OperationId, PrincipalId};
+        use crate::session::{AgentId, OperationId};
         let events = vec![
             SessionEventData::ToolCall {
                 turn: TurnId(1),
                 step: StepId(1),
-                call: crate::id::ToolCallId("call_1".to_owned()),
+                call: crate::tool::ToolCallId("call_1".to_owned()),
                 name: "tool-shell/bash".to_owned(),
                 arguments: "{\"cmd\":\"ls\"}".to_owned(),
             },
@@ -459,7 +460,7 @@ mod tests {
                 policy: PolicyRef("policy:1".to_owned()),
                 parent: (
                     AgentId(uuid::Uuid::new_v4()),
-                    crate::id::SessionId(uuid::Uuid::new_v4()),
+                    crate::session::SessionId(uuid::Uuid::new_v4()),
                 ),
             }),
         ];

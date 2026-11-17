@@ -10,11 +10,37 @@
 //! `AbortSignal`s; the ported contract is that caller cancellation can never
 //! be detached — the mechanism is not copied).
 
+// ---------------------------------------------------------------------------
+// GROUP — TOOLS
+//
+// Function: the tool registry and executor boundary: a frozen per-step
+// snapshot (`ToolSnapshot` + `Generation`), one validated `ToolBatch`,
+// scheduling rules, and how each call settles (`ToolOutcome`).
+//
+// Situation: mid-step, the model streams back a tool call ("run
+// `cargo test`"); the provider stream hiccups; meanwhile an operator
+// reloads a tool plugin.
+//
+// Mechanism:
+// 1. Tool-call arguments arrive as fragments (see the llm module); a call
+//    (`ToolCallId` — provider-issued, or minted by the streaming
+//    assembler when the provider omits one) is executable only once
+//    complete.
+// 2. The registry bumps its `Generation` counter on every
+//    (re)registration. A step freezes the snapshot and generation it
+//    saw; a handle from an older generation fails with StaleGeneration
+//    instead of silently using changed tools. The reload above therefore
+//    affects only steps that start after it.
+// 3. The executor receives one batch, validates each call, schedules
+//    bounded parallel-safe calls and exclusive effectful calls, preserves
+//    model call order in results, and settles each accepted call.
+// ---------------------------------------------------------------------------
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, PolicyRef, Receipt};
-use crate::id::{AgentId, Generation, OperationId, SessionId, StepId, ToolCallId, TurnId};
 use crate::llm::{ContentBlocks, ToolSchema};
+use crate::session::{AgentId, OperationId, SessionId, StepId, TurnId};
 
 /// Re-exported so callers can name the matching version (the batch carries
 /// the token by design; dropping it would invent a second cancellation
@@ -116,7 +142,7 @@ pub struct Provenance {
 /// # Examples
 ///
 /// ```
-/// use prax_contract::id::OperationId;
+/// use prax_contract::session::OperationId;
 /// use prax_contract::tool::ToolOutcome;
 ///
 /// let rejected = ToolOutcome::NotStarted; // refused before dispatch
@@ -259,7 +285,7 @@ pub trait ToolImpl: Send + Sync {
     /// the default and the executor falls back to [`invoke`](Self::invoke).
     fn invoke_with_session(
         &self,
-        session: &crate::id::SessionId,
+        session: &crate::session::SessionId,
         arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
         let _ = (session, arguments);
@@ -277,3 +303,23 @@ pub struct Registration {
     /// The generation this registration belongs to.
     pub generation: Generation,
 }
+
+/// Identity of one model-issued tool call. Provider-issued, or synthesized by
+/// the streaming assembler when the provider omits one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ToolCallId(
+    /// Opaque provider call id.
+    pub String,
+);
+
+/// Frozen registration generation (contract §5). A tool snapshot and model
+/// configuration are frozen per step; later plugin reloads affect only
+/// subsequent steps, and stale handles fail with
+/// [`StaleGeneration`](crate::error::Error::StaleGeneration).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct Generation(
+    /// Monotone generation counter owned by the registry.
+    pub u64,
+);

@@ -19,7 +19,8 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::private::PlainInternal;
-use crate::id::{Generation, OperationId, SessionId, SessionSeq};
+use crate::session::{OperationId, SessionId, SessionSeq};
+use crate::tool::Generation;
 
 /// A message that is safe to show to an untrusted client. The constructor
 /// cannot verify safety; the caller guarantees the content is sanitized.
@@ -397,7 +398,7 @@ impl EffectStatus {
 ///
 /// ```
 /// use prax_contract::error::{EffectStatus, Receipt};
-/// use prax_contract::id::OperationId;
+/// use prax_contract::session::OperationId;
 ///
 /// let outcomes = [
 ///     EffectStatus::NotStarted,

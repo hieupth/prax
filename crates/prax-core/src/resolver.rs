@@ -1,4 +1,29 @@
 //! Plugin registry: the Host's vetted set of loadable plugins.
+
+// ---------------------------------------------------------------------------
+// GROUP — THE VETTED SET
+//
+// Function: the map `resolution key → factory` — the ONLY source of
+// loadable plugins. Everything in it is linked-in code the operator
+// chose at build time; nothing is discovered at runtime.
+//
+// Situation: a profile references plugin key "greeter", but the binary
+// never linked such a plugin (or it was commented out of the registry
+// setup). The wish dies at validate with `unknown plugin key` — the
+// unvetted code never gets a chance to run. Conversely: every key that
+// IS in this map was put there by operator-written setup code.
+//
+// Mechanism:
+// 1. `register_plugin` wraps a cloneable plugin into a factory
+//    `(JSON config) → PreparedPlugin` via cordis-loader's
+//    `prepare_plugin_json`: config validation happens inside the
+//    plugin's own prepare, never in the Host.
+// 2. During boot, the loader asks `resolve(request)` per plan entry;
+//    `Ok(None)` means "not my key", which the loader treats as an
+//    unresolved reference.
+// 3. External plugin loading (code the binary was not built with) is a
+//    separate, future trust decision — deliberately not here.
+// ---------------------------------------------------------------------------
 //!
 //! The registry maps a resolution key to a factory that prepares one plugin
 //! from its JSON source configuration (the `cordis-loader`

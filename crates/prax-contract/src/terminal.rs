@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::id::AgentId;
+use crate::session::AgentId;
 
 /// What one command execution left behind. Only what a seam consumer may
 /// observe: the working directory is the engine's private state (bash's

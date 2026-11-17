@@ -7,34 +7,44 @@
 //! running code** — no HTTP, no processes, no files, no model calls. Think of
 //! it as a dictionary plus grammar: it defines what a sentence *may* look
 //! like, never what happens when you say one. Behavior lives in plugin
-//! crates (not written yet); a Host crate composes those plugins.
+//! crates; a Host crate composes those plugins.
 //!
 //! Because the types are the product, everything here is plain data that
 //! round-trips through JSON: if you can construct it, you can serialize it,
 //! store it, and read it back losslessly.
 //!
-//! # Reading order
+//! # Reading order — by domain, along the life of one command
 //!
-//! 1. [`id`] — the nouns: who and what (`SessionId`, `TurnId`, …)
-//! 2. [`error`] — what can go wrong, and how external effects settle
-//!    ([`EffectStatus`](error::EffectStatus) is the heart: an operation was
-//!    either never started, settled, or its outcome is *unknown* — never
-//!    silently "probably fine")
-//! 3. [`session`] — the durable event log: one header, then an ordered,
-//!    gap-free list of [`SessionEvent`](session::SessionEvent)s
-//! 4. [`llm`] — one model request and the chunks that stream back
-//! 5. [`tool`] — one batch of validated tool calls and how each settles
-//! 6. [`orchestration`] — how subagents and workflows stop
-//! 7. [`service`] — the 22 typed Cordis service names plugins rendezvous by
+//! 1. [`auth`] — the edge: who is asking, what scope the command may touch,
+//!    and whether this exact ask arrived before
+//! 2. [`session`] — the durable ledger: agent → session log → gap-free event
+//!    cursor, turns/steps/attempts inside it, the external-effect ledger,
+//!    and the compaction seam
+//! 3. [`llm`] — one model request, the chunks that stream back, and the
+//!    provider-side correlation id
+//! 4. [`tool`] — the tool registry and executor boundary: a batch of
+//!    validated calls, how each settles, and the frozen registration
+//!    generation
+//! 5. [`approval`] — the human-decision seam: an `ask` verdict bound to one
+//!    operation, decided at most once
+//! 6. [`orchestration`] — subagents and workflows: how children spawn and
+//!    stop
+//! 7. [`terminal`] — the terminal-executor seam plugins rendezvous by
+//!
+//! Technical modules beside the domains: [`error`] (the one stable error
+//! taxonomy and how effects settle — [`EffectStatus`](error::EffectStatus)
+//! is the heart: never started, settled, or *unknown*, never silently
+//! "probably fine"), [`service`] (the 22 typed Cordis service names), and
+//! [`wire`] (the one-JSON-object-per-line log format).
 //!
 //! # Quick tour
 //!
 //! Build a two-event slice of a session log and put it on the wire:
 //!
 //! ```
-//! use prax_contract::id::{SessionId, SessionSeq, TurnId};
 //! use prax_contract::session::{
-//!     SessionEventData, SessionEvent, SessionHeader, Timestamp, SESSION_FORMAT_VERSION,
+//!     SessionEventData, SessionEvent, SessionHeader, SessionId, SessionSeq, Timestamp, TurnId,
+//!     SESSION_FORMAT_VERSION,
 //! };
 //!
 //! let header = SessionHeader {
@@ -67,9 +77,8 @@
 //! [`Service`]: cordis_core::Service
 
 pub mod approval;
-pub mod compaction;
+pub mod auth;
 pub mod error;
-pub mod id;
 pub mod llm;
 pub mod orchestration;
 pub mod service;

@@ -3,7 +3,32 @@
 //! operator preset). Contract-owned so neither side depends on the
 //! other (audit V-06).
 
+// ---------------------------------------------------------------------------
+// GROUP — APPROVAL: the human-decision seam
+//
+// Function: the `ask` verdict contract shared by the tool that asks and
+// whoever can answer, plus the `ApprovalId` that binds one decision
+// request to the exact operation it concerns.
+//
+// Situation: the agent decides to run a shell command — an effect on the
+// world outside the process — and the permission policy answers "Ask".
+// Someone must decide, at most once, before the command may run.
+//
+// Mechanism:
+// 1. The asking tool opens a request; `ApprovalId` binds the exact
+//    decision — operation hash + principal + scope + expiry — and is
+//    decided at most once; the expiry in the binding is what lets a
+//    stale pending decision settle instead of hanging forever.
+// 2. The decider sees what the ledger recorded — session, exact digest,
+//    summary, expiry — never more, never less; `AllowOnce` is the only
+//    permit an approval can grant, everything else collapses to Reject.
+// 3. No decider attached (no gateway, a test, an operator preset)?
+//    Deny-by-default — the safe direction.
+// ---------------------------------------------------------------------------
+
 use std::sync::Arc;
+
+use uuid::Uuid;
 
 /// What a human (or an authorized client acting for one) may decide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,3 +68,11 @@ impl cordis_core::Service for ApprovalDeciderService {
     const NAME: &'static str =
         <crate::service::ApprovalDeciderBridge as cordis_core::Service>::NAME;
 }
+
+/// Identity of one policy decision request. Bound to an operation hash,
+/// principal, scope, and expiry; decided at most once (contract §6).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ApprovalId(
+    /// Unique approval identity.
+    pub Uuid,
+);

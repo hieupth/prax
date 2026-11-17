@@ -15,12 +15,48 @@
 //! The session plugin owns append validation and commit; this module is data
 //! and vocabulary only.
 
+// ---------------------------------------------------------------------------
+// GROUP — SESSION & CONVERSATION TIMELINE
+//
+// Function: the hierarchy of the durable conversation: agent → session
+// log → gap-free event cursor; inside each turn → step → model attempt;
+// the external-effect ledger (`OperationId`); compaction included as just
+// another event plus the `Summarizer` seam that produces its summaries.
+//
+// Situation: the command starts a turn; events begin flowing into the
+// durable log. Later the process crashes and restarts, and the frontend
+// reconnects asking "what did I miss?"
+//
+// Mechanism:
+// 1. `AgentId` names the loop's driver; `SessionId` names its one
+//    append-only log. The two are deliberately distinct — an agent is not
+//    its session.
+// 2. Every committed event takes `SessionSeq` = the log length before it
+//    (0, 1, 2, ... — gap-free by construction). A reconnect replays
+//    "everything after cursor N"; because seq has no holes, that replay
+//    is provably complete.
+// 3. Inside the log: one `TurnId` per user-request→answer cycle, one
+//    `StepId` per think/act step within it, one `AttemptId` per model
+//    call within a step — a retry inside a step gets its own AttemptId.
+// 4. Every intent to cause an external effect enters the ledger with an
+//    `OperationId` — minted before dispatch, durable across restarts,
+//    never reused for a different payload. After a crash, an operation
+//    without a receipt is reported as `EffectStatus::UnknownEffect`
+//    (error module) — recorded as a fact, never guessed away.
+// 5. When the log grows too large, `CompactionId` marks a compaction
+//    event: the log is never rewritten — the summary (produced through
+//    the `Summarizer` seam below) is appended.
+//
+// All identities here are replay-stable: after the restart, every id
+// names exactly what it named before, so the whole conversation replays.
+// ---------------------------------------------------------------------------
+
 use serde::{Deserialize, Serialize};
 
-use crate::id::{
-    ActivationId, AgentId, ApprovalId, AttemptId, OperationId, PrincipalId, SessionId, SessionSeq,
-    StepId, TurnId, WorkflowNodeId, WorkflowRunId,
-};
+use crate::approval::ApprovalId;
+use crate::auth::PrincipalId;
+use crate::orchestration::{ActivationId, WorkflowNodeId, WorkflowRunId};
+use uuid::Uuid;
 
 /// Milliseconds since the Unix epoch, as committed with an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -383,7 +419,7 @@ pub enum SessionEventData {
         /// Owning step.
         step: StepId,
         /// The model's call id.
-        call: crate::id::ToolCallId,
+        call: crate::tool::ToolCallId,
         /// Namespaced tool name.
         name: String,
         /// Raw model arguments (validated before execution, §3).
@@ -396,7 +432,7 @@ pub enum SessionEventData {
         /// Owning step.
         step: StepId,
         /// The call being settled.
-        call: crate::id::ToolCallId,
+        call: crate::tool::ToolCallId,
         /// How it settled.
         outcome: crate::tool::ToolOutcome,
         /// Surface projection instruction.
@@ -406,7 +442,7 @@ pub enum SessionEventData {
     /// plus events after `through_seq`. The log is never rewritten.
     Compaction {
         /// The compaction identity.
-        compaction: crate::id::CompactionId,
+        compaction: crate::session::CompactionId,
         /// Everything at or before this seq is summarized.
         through_seq: SessionSeq,
         /// The structured summary.
@@ -486,7 +522,7 @@ pub mod tags {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::id::ToolCallId;
+    use crate::tool::ToolCallId;
     use uuid::Uuid;
 
     #[test]
@@ -544,9 +580,9 @@ mod tests {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AssistantDelta {
     /// The turn the fragment belongs to.
-    pub turn: crate::id::TurnId,
+    pub turn: crate::session::TurnId,
     /// The step (model attempt) the fragment belongs to.
-    pub step: crate::id::StepId,
+    pub step: crate::session::StepId,
     /// The text fragment as it arrived from the model.
     pub fragment: String,
 }
@@ -572,4 +608,84 @@ pub enum WireError {
     /// A tag this build does not know carried `ignorable: false`.
     #[error("unknown session event tag: {0}")]
     UnknownMandatoryVariant(String),
+}
+
+/// Driver of an agent loop. Separate from [`SessionId`] even when one agent
+/// owns exactly one session (contract §1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct AgentId(
+    /// Unique agent identity.
+    pub Uuid,
+);
+
+/// Identity of one canonical, append-only session log.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct SessionId(
+    /// Unique session identity.
+    pub Uuid,
+);
+
+/// Monotone committed event cursor within one session. Immutable and ordered;
+/// accepted append batches have no gaps (contract §4). Contiguity is the
+/// assignment rule: an accepted event's seq equals the log length before it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct SessionSeq(
+    /// Committed event ordinal; `u64` cannot be negative, so no sentinel
+    /// (upstream uses `-1`; Prax uses `Option<SessionSeq>` instead).
+    pub u64,
+);
+
+/// Identity of one `ReAct` turn inside a session. Replay-stable: once committed,
+/// a turn keeps its identity across restarts.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct TurnId(
+    /// Turn number, monotone within a session.
+    pub u64,
+);
+
+/// Identity of one `ReAct` step inside a turn. Replay-stable.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct StepId(
+    /// Step number, monotone within a turn.
+    pub u64,
+);
+
+/// Identity of one model attempt inside a step (contract §4: a settled
+/// non-user-visible attempt is committed as `assistant/attempt`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct AttemptId(
+    /// Attempt number, monotone within a step.
+    pub u64,
+);
+
+/// Identity of one compaction marker (contract §4: the log is never
+/// rewritten; a compaction is an event).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CompactionId(
+    /// Unique compaction identity.
+    pub Uuid,
+);
+
+/// Identity of one external-effect intent recorded in the operation ledger
+/// (contract §4). Durable across restarts and never reused for a different
+/// payload.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct OperationId(
+    /// Unique operation identity.
+    pub Uuid,
+);
+
+/// The summary seam: how the structured summary is produced. Production
+/// calls the LLM; tests script it.
+pub trait Summarizer: Send + Sync {
+    /// Produce a structured summary of the compacted prefix.
+    fn summarize(&self, events: &[crate::session::SessionEvent]) -> String;
 }
