@@ -1,0 +1,232 @@
+//! The user-sim rig: real plugins, scripted model, fresh workspace.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use cordis_core::Plugin as _;
+use prax_approval::approval::ApprovalService;
+use prax_builtin_tools::BuiltinToolsPlugin;
+use prax_contract::llm::{
+    ContentBlock, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelClient, ModelRoute,
+};
+use prax_contract::session::SessionId;
+use prax_durable_react_agent_loop::driver::{BackoffPolicy, ReactDriver};
+use prax_llm_openai_provider::client::AssembledAttempt;
+use prax_permission_policy::PermissionPolicyService;
+use prax_permission_policy::policy::{Effect, Policy, Rule};
+use prax_sessions::checkpoint::CheckpointPolicyService;
+use prax_sessions::core::{EventSink, InMemorySink, SessionCore};
+use prax_shell::terminal::TerminalService;
+use prax_shell::terminal_plugin::ConcreteTerminalExecutor;
+use prax_system_prompt::prompt::SystemPromptService;
+use prax_tools::executor::ToolExecutorService;
+use prax_tools::registry::ToolRegistryService;
+
+/// A scripted model: plays responses in PUSH ORDER (first pushed
+/// = first returned — FIFO, unlike the upstream rig's LIFO `pop`,
+/// which was a footgun); when the script runs dry it answers "done"
+/// (so a miscounted script fails the flow loudly, not by hanging).
+pub struct ScriptedModel {
+    /// The queued responses in play order.
+    pub responses: Mutex<std::collections::VecDeque<Result<AssembledAttempt, LlmFailure>>>,
+}
+
+impl std::fmt::Debug for ScriptedModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptedModel").finish_non_exhaustive()
+    }
+}
+
+impl ModelClient for ScriptedModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let next = self
+                .responses
+                .lock()
+                .expect("script lock poisoned")
+                .pop_front();
+            next.unwrap_or_else(|| Ok(text_attempt("done", FinishReason::Stop)))
+        })
+    }
+}
+
+/// A text-only assistant response.
+#[must_use]
+pub fn text_attempt(text: &str, finish: FinishReason) -> AssembledAttempt {
+    AssembledAttempt {
+        content: vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        finish,
+        usage: None,
+        chunks: Vec::new(),
+    }
+}
+
+/// An assistant response calling one tool with one JSON argument.
+#[must_use]
+pub fn tool_attempt(tool: &str, args: &serde_json::Value) -> AssembledAttempt {
+    AssembledAttempt {
+        content: vec![ContentBlock::ToolCall {
+            id: prax_contract::tool::ToolCallId(format!("call-{}", uuid::Uuid::new_v4())),
+            name: tool.to_owned(),
+            arguments: args.to_string(),
+        }],
+        finish: FinishReason::ToolCalls,
+        usage: None,
+        chunks: Vec::new(),
+    }
+}
+
+/// A hard provider failure.
+#[must_use]
+pub fn failure(message: &str) -> LlmFailure {
+    LlmFailure {
+        message: prax_contract::error::SafeString(message.to_owned()),
+        code: prax_contract::error::ProviderFailureCode("500".to_owned()),
+        kind: FailureKind::Other,
+        status: None,
+        retry_after: None,
+        provider_request_id: None,
+    }
+}
+
+/// Everything one simulated conversation needs.
+#[expect(
+    missing_debug_implementations,
+    reason = "Context/Host-like assembly handle; Debug adds nothing"
+)]
+pub struct Sim {
+    /// The driver under test.
+    pub driver: Arc<ReactDriver>,
+    /// The scripted model (push responses BEFORE running the turn).
+    pub model: Arc<ScriptedModel>,
+    /// The live tool registry (direct assertions).
+    pub registry: Arc<ToolRegistryService>,
+    /// The approval service (direct assertions).
+    pub approval: Arc<ApprovalService>,
+    /// The session core (replay assertions).
+    pub sessions: Arc<SessionCore>,
+    /// The conversation's session.
+    pub session: SessionId,
+    /// The agent id the driver uses (session-keyed, like production).
+    pub agent: prax_contract::session::AgentId,
+    /// The workspace root (a fresh temp dir per sim).
+    pub workspace: PathBuf,
+}
+
+impl Sim {
+    /// A fresh sim: temp workspace, real engine + builtin tools wired
+    /// to the script, `builtin/run` allowed, everything else denied.
+    ///
+    /// # Panics
+    ///
+    /// Panics on filesystem failures creating the workspace.
+    pub async fn new(tag: &str) -> Self {
+        let workspace =
+            std::env::temp_dir().join(format!("prax-user-sim-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(&workspace).expect("workspace mkdir");
+
+        let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+        let sessions = Arc::new(SessionCore::new(sink));
+        let session = sessions
+            .create(None, prax_sessions::core::now_millis())
+            .expect("session")
+            .id();
+
+        let registry = Arc::new(ToolRegistryService::new());
+        let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions)));
+        let approval = Arc::new(ApprovalService::new(Arc::clone(&sessions)));
+        let executor = Arc::new(ConcreteTerminalExecutor {
+            engine: Arc::new(TerminalService::with_default_cwd(&workspace)),
+        });
+
+        // Mount the builtin tools through the plugin's real apply: the
+        // plugin resolves its seams (registry, executor seam, policy,
+        // approval, checkpoint) from a live context — exactly what the
+        // assembler does after boot.
+        let ctx = cordis_core::Context::new();
+        let _seat_registry = ctx
+            .provide(Arc::clone(&registry))
+            .expect("provide registry");
+        let _seat_executor = ctx
+            .provide(Arc::new(prax_contract::terminal::TerminalExecutorService {
+                executor,
+            }))
+            .expect("provide executor");
+        let _seat_policy = ctx
+            .provide(Arc::new(PermissionPolicyService {
+                policy: Arc::new(Policy::from_rules(
+                    vec![Rule::exact("builtin/*", Effect::Allow)],
+                    Effect::Deny,
+                )),
+            }))
+            .expect("provide policy");
+        let _seat_approval = ctx
+            .provide(Arc::clone(&approval))
+            .expect("provide approval");
+        let _seat_checkpoint = ctx
+            .provide(Arc::clone(&checkpoint))
+            .expect("provide checkpoint");
+
+        let builtin = BuiltinToolsPlugin::new(workspace.clone());
+        let builtin_input = builtin.prepare(()).expect("infallible prepare");
+        builtin
+            .apply(ctx, &builtin_input)
+            .await
+            .expect("builtin tools mount");
+
+        let model = Arc::new(ScriptedModel {
+            responses: Mutex::new(std::collections::VecDeque::new()),
+        });
+        let model_handle = Arc::clone(&model);
+        // Move-and-coerce: `Arc::clone(&model)` would infer T before
+        // the unsizing coercion and fail to typecheck.
+        let model_client: Arc<dyn ModelClient> = model;
+        let driver = Arc::new(ReactDriver::new(
+            Arc::clone(&sessions),
+            Arc::clone(&registry),
+            Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2)),
+            Arc::new(SystemPromptService::new("sim".to_owned())),
+            model_client,
+            ModelRoute {
+                provider: "sim".to_owned(),
+                model: "scripted".to_owned(),
+            },
+            BackoffPolicy::default(),
+        ));
+        let agent = prax_contract::session::AgentId(session.0);
+
+        Self {
+            driver,
+            model: model_handle,
+            registry,
+            approval,
+            sessions,
+            session,
+            agent,
+            workspace,
+        }
+    }
+
+    /// Run one user message to settlement.
+    ///
+    /// # Errors
+    ///
+    /// Driver failures, as human-readable strings.
+    pub async fn turn(
+        &self,
+        text: &str,
+    ) -> Result<prax_durable_react_agent_loop::driver::TurnReport, String> {
+        self.driver
+            .run_turn(self.agent.clone(), &self.session, text)
+            .await
+            .map_err(|error| format!("turn failed: {error:?}"))
+    }
+}

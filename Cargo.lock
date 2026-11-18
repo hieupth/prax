@@ -1400,6 +1400,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "prax-user-sim"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "prax-approval",
+ "prax-builtin-tools",
+ "prax-contract",
+ "prax-durable-react-agent-loop",
+ "prax-llm-openai-provider",
+ "prax-permission-policy",
+ "prax-sessions",
+ "prax-shell",
+ "prax-system-prompt",
+ "prax-tools",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"

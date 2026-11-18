@@ -1,0 +1,26 @@
+[package]
+name = "prax-user-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+cordis-core = { workspace = true }
+prax-contract = { workspace = true }
+prax-sessions = { workspace = true }
+prax-system-prompt = { workspace = true }
+prax-tools = { workspace = true }
+prax-builtin-tools = { workspace = true }
+prax-approval = { workspace = true }
+prax-permission-policy = { workspace = true }
+prax-shell = { workspace = true }
+prax-llm-openai-provider = { workspace = true }
+prax-durable-react-agent-loop = { workspace = true }
+uuid = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
