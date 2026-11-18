@@ -1,6 +1,30 @@
 # BUGS BACKLOG — adversarial hunt 2026-11-18
 
-Confirmed: 73 (STATUS updated as fixed). Lows unverified: 19.
+Confirmed: 73. Lows unverified: 19.
+
+## Fix status after wave 1 (commit bf58fb6..current)
+
+FIXED (20 findings across 7 classes): view end<start underflow ×2 ·
+executor first-only scheduling ×2 · executor panic-join drop ×2 ·
+files tmp collision · files empty-root · files raw-root ×2 ·
+shell sentinel adoption-on-timeout (critical) · shell env injection ·
+shell `&;` · shell PATH · run settle-drop · run timeout cap ·
+run fabricated agent · wire Compaction-null (critical) ·
+TUI byte-cursor · TUI fabricated session · TUI nil-cancel ·
+TUI turn-0 counter · view size bound · symlink refusal on targets (partial).
+
+OPEN (53, incl. deep refactors): sessions torn-batch/torn-tail/double-settle/
+open-race/UTF-8 (5) · wire ignorable + flat-payload + version (4) ·
+orchestration cap-race + error-collapse (3) · approval audit order (1) ·
+llm join_text drops prior tool calls (1, model-facing HIGH) ·
+gateway error drop + probe gaps + gateway/permissive pairing (4) ·
+scenarios harness validity (12) · boot sandbox-unresolved (1) ·
+skill silent omission (1) · subagent-control drift + interrupt (2) ·
+driver invalid-JSON arg (1) · TUI sync-submit + render wrap + perf (3) ·
+low unverified (19).
+
+Each open finding keeps its ATTACK concept below — the next wave starts
+from this file, not from scratch.
 
 - **[high]** `plugins/prax-builtin-tools/src/view.rs:69` — Schema-valid arguments with end < start cause `take(window_end - start + 1)` on usize: window_end (line 64) = min(end, start+99) = end < start, so the subtraction underflows — panic in debug builds, silent wrap in release builds (no [profile] override in Cargo.toml), where the wrapped huge take() defeats the VIEW_MAX_LINES=100 bound and dumps the rest of the file.
   - ATTACK: Call builtin/view with {"path":"<a 10000-line file>","start":5000,"end":1} (both integers, schema-conforming). Expected: a bounded window or an invalid-args failure. Actual: debug build panics at view.rs:69 (and the executor then silently drops the result — see the join() finding); release build wra
