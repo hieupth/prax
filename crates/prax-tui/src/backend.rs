@@ -45,6 +45,8 @@ pub trait ChatBackend: Send + 'static {
 )]
 pub struct LocalBackend {
     ctx: cordis_core::Context,
+    /// The conversation minted by `new_session` (None until then).
+    session: Option<prax_contract::session::SessionId>,
     driver: std::sync::Arc<prax_durable_react_agent_loop::ReactDriverService>,
     agents: std::sync::Arc<prax_agent_registry::registry::AgentRegistryService>,
     host: prax_core::host::Host,
@@ -80,6 +82,7 @@ impl LocalBackend {
             .try_service::<prax_agent_registry::registry::AgentRegistryService>()
             .map_err(|error| format!("agent registry unavailable: {error}"))?;
         Ok(Self {
+            session: None,
             ctx: stack.ctx,
             driver,
             agents,
@@ -93,7 +96,10 @@ impl LocalBackend {
     /// # Errors
     ///
     /// Agent creation refused.
-    pub fn new_session(&self) -> Result<SessionId, String> {
+    pub fn new_session(&mut self) -> Result<SessionId, String> {
+        if let Some(existing) = self.session.clone() {
+            return Ok(existing);
+        }
         let agent = self
             .agents
             .create(
@@ -101,7 +107,9 @@ impl LocalBackend {
                 prax_sessions::core::now_millis(),
             )
             .map_err(|error| format!("agent creation failed: {error:?}"))?;
-        Ok(agent.session)
+        let session_id = agent.session;
+        self.session = Some(session_id.clone());
+        Ok(session_id)
     }
 
     /// The live context (for tests resolving services).

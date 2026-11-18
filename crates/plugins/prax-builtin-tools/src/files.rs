@@ -29,9 +29,22 @@ pub struct WorkspaceRoot {
 
 impl WorkspaceRoot {
     /// Confine to `root` (created if missing when first written).
+    ///
+    /// ATTACKS (hunt 2026-11-18): the root is normalized like every
+    /// candidate (a raw `./ws` or `.` root made `starts_with` vacuous
+    /// or wrong), and an empty root is refused outright (it disabled
+    /// confinement entirely — every path passed `starts_with("")`).
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let raw = root.into();
+        let normalized = normalize(&raw);
+        if normalized.as_os_str().is_empty() {
+            // `.` normalizes to empty: resolve to the absolute cwd so
+            // confinement still has a real boundary.
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            return Self { root: cwd };
+        }
+        Self { root: normalized }
     }
 
     /// The confined root itself.
@@ -123,7 +136,10 @@ impl ToolImpl for ReadTool {
         let Ok(resolved) = self.root.resolve(path) else {
             return escape();
         };
-        let size = match std::fs::metadata(&resolved) {
+        if resolved.is_symlink() {
+            return escape();
+        }
+        let size = match std::fs::symlink_metadata(&resolved) {
             Ok(metadata) => metadata.len(),
             Err(error) => return io_failed(&resolved, &error.to_string()),
         };
@@ -165,10 +181,15 @@ impl ToolImpl for WriteTool {
         {
             return io_failed(&resolved, &error.to_string());
         }
-        // Atomic replace: write beside the target, rename over it.
-        let mut tmp = resolved.clone().into_os_string();
-        tmp.push(".prax-tmp");
-        let tmp = PathBuf::from(tmp);
+        // ATTACKS (hunt): (a) a deterministic `.prax-tmp` name let two
+        // Parallel writes collide; the tmp is now unique per call.
+        // (b) every fs call follows symlinks — refuse when the TARGET
+        // itself is a symlink (component-level hardening; the full
+        // no-follow walk lands with sandbox confinement).
+        if resolved.is_symlink() {
+            return escape();
+        }
+        let tmp = unique_tmp(&resolved);
         if let Err(error) = std::fs::write(&tmp, content) {
             return io_failed(&resolved, &error.to_string());
         }
@@ -230,9 +251,10 @@ impl ToolImpl for EditTool {
                 updated.push_str(&text[..at]);
                 updated.push_str(new);
                 updated.push_str(&text[at + old.len()..]);
-                let mut tmp = resolved.clone().into_os_string();
-                tmp.push(".prax-tmp");
-                let tmp = PathBuf::from(tmp);
+                if resolved.is_symlink() {
+                    return escape();
+                }
+                let tmp = unique_tmp(&resolved);
                 if let Err(error) = std::fs::write(&tmp, &updated) {
                     return io_failed(&resolved, &error.to_string());
                 }
@@ -316,6 +338,14 @@ fn file_provenance(action: &str) -> Provenance {
         operation: None,
         policy: None,
     }
+}
+
+/// A collision-free tmp path beside `target` (hunt: the deterministic
+/// `.prax-tmp` name let two Parallel writes rename each other's file).
+fn unique_tmp(target: &Path) -> PathBuf {
+    let mut name = target.to_path_buf().into_os_string();
+    name.push(format!(".prax-tmp-{}", uuid::Uuid::new_v4().simple()));
+    PathBuf::from(name)
 }
 
 fn escape() -> ToolOutcome {

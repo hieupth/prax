@@ -32,6 +32,9 @@ const APPROVAL_TTL_MS: u64 = 5 * 60 * 1000;
 /// Default per-command budget.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Hard ceiling for a model-supplied timeout (10 minutes).
+const MAX_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Maximum characters of output returned.
 pub(crate) const RUN_MAX_CHARS: usize = 4000;
 
@@ -111,10 +114,14 @@ impl RunTool {
         let Some(command) = arguments.get("command").and_then(|value| value.as_str()) else {
             return invalid("run requires a `command` string");
         };
+        // ATTACK (hunt): an unbounded model-supplied timeout made the
+        // elapsed() check unreachable (u64::MAX) — one call could hold
+        // the executor slot forever.
         let timeout = arguments
             .get("timeout_ms")
             .and_then(serde_json::Value::as_u64)
-            .map_or(DEFAULT_TIMEOUT, Duration::from_millis);
+            .map_or(DEFAULT_TIMEOUT, Duration::from_millis)
+            .min(MAX_TIMEOUT);
 
         // 1. Permission — the policy verdict decides the door.
         let name = Self::tool_name();
@@ -154,7 +161,7 @@ impl RunTool {
             &arguments_hash(command),
             PrincipalId("agent".to_owned()),
             PolicyRef("builtin/run".to_owned()),
-            (AgentId(uuid::Uuid::new_v4()), SessionId(session.0)),
+            (AgentId(session.0), SessionId(session.0)),
             now,
         ) {
             Ok(permit) => permit,
@@ -180,7 +187,13 @@ impl RunTool {
             Ok(outcome) => {
                 let status = settle_status(&outcome, timeout);
                 let settled = status.clone();
-                let _ = self.checkpoint.settle(&permit, settled, now);
+                // ATTACK (hunt): this settlement was dropped with
+                // `let _ =` — a ledger that refuses the settle left the
+                // operation dispatched-forever. Surface it as the
+                // honest unknown instead of silently succeeding.
+                if self.checkpoint.settle(&permit, settled, now).is_err() {
+                    return unknown(&permit, "the settlement could not be recorded");
+                }
                 present(&outcome, &permit, &status)
             }
             Err(error) => unknown(&permit, &error.to_string()),

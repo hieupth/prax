@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::registry::ToolRegistryService;
+use prax_contract::error::Error;
 use prax_contract::session::{SessionId, Timestamp};
 use prax_contract::tool::{Scheduling, ToolBatch, ToolCallId, ToolOutcome};
 
@@ -79,10 +80,17 @@ impl ToolExecutorService {
 
         let mut results: Vec<(ToolCallId, ToolOutcome)> = Vec::with_capacity(resolved.len());
 
+        // ATTACK (hunt, high): the mode came from `resolved.first()`
+        // only — a batch [parallel, exclusive] ran the exclusive call
+        // on a worker thread alongside the others, violating the
+        // barrier contract. Any Exclusive call in the batch forces the
+        // sequential barrier path.
         let mode = resolved
-            .first()
-            .and_then(|(_, tool, _)| tool.as_ref().ok())
-            .map_or(Scheduling::Parallel, |tool| tool.definition.scheduling);
+            .iter()
+            .filter_map(|(_, tool, _)| tool.as_ref().ok())
+            .map(|tool| tool.definition.scheduling)
+            .find(|s| *s == Scheduling::Exclusive)
+            .unwrap_or(Scheduling::Parallel);
 
         if mode == Scheduling::Exclusive {
             {
@@ -114,9 +122,34 @@ impl ToolExecutorService {
                         })
                         .collect();
                     for handle in handles {
-                        if let Ok(settled) = handle.join() {
-                            results.push(settled);
-                        }
+                        // ATTACK (hunt): a panicked tool impl silently
+                        // vanished from the settled list — the model saw
+                        // nothing. Substitute an honest Failed outcome.
+                        let settled = match handle.join() {
+                            Ok((call, outcome)) => vec![SettledCall { call, outcome }],
+                            Err(panic) => {
+                                // ATTACK (hunt): a panicked tool impl used to
+                                // VANISH — no result, nothing for the model.
+                                // Substitute an honest failed settlement.
+                                let message = panic
+                                    .downcast_ref::<&str>()
+                                    .map(|s| (*s).to_owned())
+                                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                                    .unwrap_or_else(|| "tool panicked".to_owned());
+                                vec![SettledCall {
+                                    call: ToolCallId("panicked".to_owned()),
+                                    outcome: ToolOutcome::Failed {
+                                        error: Error::Internal {
+                                            cause: Arc::new(std::io::Error::other(format!(
+                                                "tool impl panicked: {message}"
+                                            ))),
+                                        },
+                                        content: vec![],
+                                    },
+                                }]
+                            }
+                        };
+                        results.extend(settled.into_iter().map(|sc| (sc.call, sc.outcome)));
                     }
                 }
             }

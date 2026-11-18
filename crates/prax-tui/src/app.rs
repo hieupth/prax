@@ -54,6 +54,10 @@ pub struct App {
     pub status: Status,
     /// Exit requested.
     pub quit: bool,
+    /// The conversation's session id, minted by the backend on first
+    /// submit (hunt: a fabricated uuid opened NOTHING — the driver
+    /// failed every turn with "session does not exist").
+    pub session: Option<prax_contract::session::SessionId>,
 }
 
 /// Status line facts.
@@ -86,6 +90,7 @@ impl App {
                 last_turn: None,
             },
             quit: false,
+            session: None,
         }
     }
 
@@ -153,13 +158,23 @@ impl App {
                 self.slash_selected = 0;
             }
             (Mode::Input, K::Char(c)) => {
-                self.input.insert(self.cursor, c);
+                // ATTACK (hunt, high): `cursor` is a CHAR index but
+                // String::insert/remove take BYTE indices — Vietnamese
+                // input corrupted the line after the first multibyte
+                // char. Work in chars, join at the end.
+                let mut chars: Vec<char> = self.input.chars().collect();
+                chars.insert(self.cursor.min(chars.len()), c);
+                self.input = chars.into_iter().collect();
                 self.cursor += 1;
             }
             (Mode::Input, K::Backspace) => {
                 if self.cursor > 0 {
                     self.cursor -= 1;
-                    self.input.remove(self.cursor);
+                    let mut chars: Vec<char> = self.input.chars().collect();
+                    if self.cursor < chars.len() {
+                        chars.remove(self.cursor);
+                    }
+                    self.input = chars.into_iter().collect();
                 }
             }
             (Mode::Input, K::Enter) if !self.input.is_empty() => {
@@ -200,7 +215,10 @@ impl App {
         self.transcript.user(text.clone());
         self.mode = Mode::Working;
         self.spinner = crate::spinner::Spinner::new();
-        let session = prax_contract::session::SessionId(uuid::Uuid::new_v4());
+        let session = self
+            .session
+            .get_or_insert_with(|| prax_contract::session::SessionId(uuid::Uuid::new_v4()))
+            .to_owned();
         match backend.run_turn(&session, &text, &mut |block| {
             produced.push(block.clone());
             match block {
@@ -220,7 +238,8 @@ impl App {
         }) {
             Ok(outcome) => {
                 self.transcript.assistant(outcome.final_text.clone());
-                self.status.last_turn = Some((0, outcome.steps));
+                let next = self.status.last_turn.map_or(1, |(t, _)| t + 1);
+                self.status.last_turn = Some((next, outcome.steps));
                 self.mode = Mode::Input;
             }
             Err(error) => {

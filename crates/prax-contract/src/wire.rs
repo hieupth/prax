@@ -201,7 +201,15 @@ fn payload_of(data: &SessionEventData) -> Result<serde_json::Value, WireError> {
             serde_json::to_value(event).map_err(|error| not_serializable(&error))?
         }
         SessionEventData::Unknown { payload, .. } => payload.clone(),
-        _ => serde_json::Value::Null,
+        SessionEventData::Compaction {
+            compaction,
+            through_seq,
+            summary,
+        } => serde_json::json!({
+            "compaction": compaction.0,
+            "through_seq": through_seq.0,
+            "summary": summary,
+        }),
     })
 }
 

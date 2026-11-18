@@ -47,13 +47,14 @@ pub enum TerminalError {
 /// the model context).
 pub const OUTPUT_BOUND_BYTES: usize = 256 * 1024;
 
-/// The sentinel printed after the command so the engine can track the
-/// working directory across calls. Randomized per agent would be stronger
-/// (spoof-resistance); the engine at least requires it on its own final
-/// line, and callers never see it.
-const CWD_SENTINEL: &str = "__PRAX_CWD__";
-const ENV_SENTINEL: &str = "__PRAX_ENV__";
-const RC_SENTINEL: &str = "__PRAX_RC__";
+/// The sentinel token prefix: each [`AgentShell`](crate::terminal) gets
+/// its OWN random suffix (hunt fix — critical: a fixed constant let any
+/// command spoof the tracked state with a fake `echo`).
+/// Callers never see it — stripped from output before return.
+fn sentinel_token() -> String {
+    let hex = uuid::Uuid::new_v4().simple().to_string();
+    format!("__PRAX_{}_", &hex[..12])
+}
 
 /// The terminal service (`prax/terminal`): one persistent bash context
 /// per agent — working directory and exported variables survive across
@@ -71,6 +72,26 @@ pub struct TerminalService {
 struct AgentShell {
     cwd: String,
     env: BTreeMap<String, String>,
+    /// This context's own sentinels (spoof-resistance).
+    sentinels: Sentinels,
+}
+
+/// The three per-context sentinel strings.
+#[derive(Debug, Clone)]
+struct Sentinels {
+    cwd: String,
+    env: String,
+    rc: String,
+}
+
+impl Sentinels {
+    fn fresh() -> Self {
+        Self {
+            cwd: format!("{}CWD", sentinel_token()),
+            env: format!("{}ENV", sentinel_token()),
+            rc: format!("{}RC", sentinel_token()),
+        }
+    }
 }
 
 impl std::fmt::Debug for TerminalService {
@@ -148,6 +169,7 @@ impl TerminalService {
             .or_insert_with(|| AgentShell {
                 cwd: self.initial_cwd(),
                 env: BTreeMap::new(),
+                sentinels: Sentinels::fresh(),
             });
         shell.env.insert(key.to_owned(), value.to_owned());
     }
@@ -177,6 +199,7 @@ impl TerminalService {
                 .or_insert_with(|| AgentShell {
                     cwd: self.initial_cwd(),
                     env: BTreeMap::new(),
+                    sentinels: Sentinels::fresh(),
                 })
                 .clone()
         };
@@ -188,16 +211,41 @@ impl TerminalService {
         // own exit code — which becomes the script's exit code, so the
         // process status IS the command's status (the sentinel printfs
         // must not swallow it).
+        //
+        // ATTACKS fixed here (hunt): (a) env values were re-injected
+        // with Rust Debug quoting, which leaves `$()` and backticks
+        // LIVE inside double quotes — values are now single-quoted
+        // with proper escaping; (b) a command ending in `&` produced
+        // the bash syntax error `&;` — the command is followed by a
+        // newline so `&` terminates cleanly; (c) env_clear stripped
+        // bash's own default PATH — the parent's PATH is inherited
+        // unless the tracked env overrides it.
         let mut script = String::from("exec 2>&1; ");
-        for (key, value) in &shell.env {
-            let _ = write!(script, "export {key}={value:?}; ");
+        if !shell.env.contains_key("PATH")
+            && let Some(path) = std::env::var_os("PATH")
+        {
+            let quoted = single_quoted(&path.to_string_lossy());
+            let _ = write!(script, "export PATH={quoted}; ");
         }
+        for (key, value) in &shell.env {
+            let quoted = single_quoted(value);
+            let _ = write!(script, "export {key}={quoted}; ");
+        }
+        let sent = &shell.sentinels;
         script.push_str("__prax_rc=0; { ");
         script.push_str(command);
-        script.push_str("; }; __prax_rc=$?; ");
+        // A newline (not `;`) between the command and the rc capture:
+        // `&`-terminated commands stay syntactically valid (`&;` is a
+        // bash syntax error). The rc is captured INSIDE the braces —
+        // a `true` after the braces would reset `$?` to 0 and hide the
+        // command's own status.
+        script.push_str("\n__prax_rc=$?; }; ");
         let _ = write!(
             script,
-            "printf '\\n{CWD_SENTINEL}%s' \"$PWD\"; printf '\\n{ENV_SENTINEL}%s' \"$(printenv | base64 -w0)\"; printf '\\n{RC_SENTINEL}%s' \"$__prax_rc\"; exit \"$__prax_rc\""
+            "printf '\n{cwd_sent}%s' \"$PWD\"; printf '\n{env_sent}%s' \"$(printenv | base64 -w0)\"; printf '\n{rc_sent}%s' \"$__prax_rc\"; exit \"$__prax_rc\"",
+            cwd_sent = sent.cwd,
+            env_sent = sent.env,
+            rc_sent = sent.rc
         );
 
         let mut command = Command::new("bash");
@@ -237,10 +285,21 @@ impl TerminalService {
         // The sliding window already holds at most `output_bound` bytes.
         let mut output = String::from_utf8_lossy(&collected).into_owned();
         let truncated = overflowed;
-        let cwd = extract_marker(&output, CWD_SENTINEL).unwrap_or_else(|| shell.cwd.clone());
-        let captured_env =
-            extract_marker(&output, ENV_SENTINEL).and_then(|encoded| decode_env(&encoded));
-        strip_sentinels(&mut output);
+        // ATTACK (hunt, critical): on a TIMED-OUT command bash dies
+        // before printing its own sentinels, so whatever markers the
+        // captured output contains are ATTACKER-CONTROLLED (any command
+        // can echo a fake sentinel). Adoption is skipped entirely on
+        // timeout; the previous state stands.
+        let sent = &shell.sentinels;
+        let (cwd, captured_env) = if timed_out {
+            (shell.cwd.clone(), None)
+        } else {
+            (
+                extract_marker(&output, &sent.cwd).unwrap_or_else(|| shell.cwd.clone()),
+                extract_marker(&output, &sent.env).and_then(|encoded| decode_env(&encoded)),
+            )
+        };
+        strip_sentinels(&mut output, sent);
         if timed_out {
             output.push_str("\n[prax] killed by timeout");
         }
@@ -404,14 +463,20 @@ fn decode_env(encoded: &str) -> Option<BTreeMap<String, String>> {
 }
 
 /// Remove every sentinel line and everything after the first one.
-fn strip_sentinels(output: &mut String) {
-    let Some(cut) = [CWD_SENTINEL, ENV_SENTINEL, RC_SENTINEL]
+fn strip_sentinels(output: &mut String, sent: &Sentinels) {
+    let Some(cut) = [&sent.cwd, &sent.env, &sent.rc]
         .iter()
-        .filter_map(|marker| output.rfind(marker))
+        .filter_map(|marker| output.rfind(marker.as_str()))
         .min()
     else {
         return;
     };
     let line_start = output[..cut].rfind('\n').unwrap_or(cut);
     output.truncate(line_start);
+}
+
+/// Single-quote a value for safe bash embedding: every embedded `'`
+/// becomes `'"'"'` so `$()`, `${}` and backticks stay INERT.
+fn single_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
