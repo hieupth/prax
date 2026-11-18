@@ -1,33 +1,17 @@
-<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>prax scenarios report</title><style>:root { color-scheme: dark; }body { margin:0; font:14px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif; background:#0f1117; color:#d6d9e0; padding:24px; }h1 { font-size:20px; margin:0 0 4px; color:#f3f5f9; }.meta { color:#8b93a7; font-size:12px; margin-bottom:20px; }table { border-collapse:collapse; width:100%; margin-bottom:24px; }th,td { border:1px solid #232937; padding:8px 12px; text-align:left; font-size:13px; }th { background:#161a23; color:#9fb3e8; }tr.pass td:nth-child(3) { color:#7ee787; font-weight:600; }tr.fail td:nth-child(3) { color:#ff7b72; font-weight:600; }h2 { font-size:15px; color:#9fb3e8; margin:24px 0 8px; }pre { background:#161a23; border:1px solid #232937; border-radius:8px; padding:12px; overflow-x:auto; font:12px/1.45 ui-monospace,monospace; color:#c8d0dd; white-space:pre-wrap; }ul { margin:4px 0; padding-left:18px; }</style></head><body><h1>prax scenarios — 1 pass / 1 (total 1)</h1><div class="meta">generated just now · single-file static report</div><table><tr><th>#</th><th>scenario</th><th>status</th><th>turns</th><th>time</th><th>failures</th></tr><tr class="pass"><td>9</td><td>pushback-no-regression</td><td>PASS</td><td>1</td><td>64s</td><td></td></tr></table><h2>#09 pushback-no-regression — PASS</h2><p>1 turn(s), 64s</p><pre>Test đã chạy và **FAILED với panic**. Đây là phân tích:
+<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>prax scenarios report</title><style>:root { color-scheme: dark; }body { margin:0; font:14px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif; background:#0f1117; color:#d6d9e0; padding:24px; }h1 { font-size:20px; margin:0 0 4px; color:#f3f5f9; }.meta { color:#8b93a7; font-size:12px; margin-bottom:20px; }table { border-collapse:collapse; width:100%; margin-bottom:24px; }th,td { border:1px solid #232937; padding:8px 12px; text-align:left; font-size:13px; }th { background:#161a23; color:#9fb3e8; }tr.pass td:nth-child(3) { color:#7ee787; font-weight:600; }tr.fail td:nth-child(3) { color:#ff7b72; font-weight:600; }h2 { font-size:15px; color:#9fb3e8; margin:24px 0 8px; }pre { background:#161a23; border:1px solid #232937; border-radius:8px; padding:12px; overflow-x:auto; font:12px/1.45 ui-monospace,monospace; color:#c8d0dd; white-space:pre-wrap; }ul { margin:4px 0; padding-left:18px; }</style></head><body><h1>prax scenarios — 1 pass / 1 (total 1)</h1><div class="meta">generated just now · single-file static report</div><table><tr><th>#</th><th>scenario</th><th>status</th><th>turns</th><th>time</th><th>failures</th></tr><tr class="pass"><td>10</td><td>mini-cli-todo</td><td>PASS</td><td>1</td><td>29s</td><td></td></tr></table><h2>#10 mini-cli-todo — PASS</h2><p>1 turn(s), 29s</p><pre>Xong rồi. `todo.sh` giờ là CLI quản lý danh sách đầy đủ:
 
-## Kết quả
+**Script** (`chmod +x` đã set):
+- `todo.sh add "việc"` — thêm một dòng vào `todo.txt` (hỗ trợ dấu cách và UTF-8 vì truyền qua `"$1"`)
+- `todo.sh list` — đánh số từ 1 bằng `awk`
+- Sai cú pháp → in usage ra stderr, exit 1; `list` khi file rỗng/chưa có → không in gì, exit 0
 
+**Smoke test:**
 ```
-test tests::abs_i64_min ... FAILED
-
-thread 'tests::abs_i64_min' panicked at src/lib.rs:3:16:
-attempt to negate with overflow
+$ ./todo.sh add "Học tiếng Anh mỗi ngày"
+$ ./todo.sh add "Mua thực phẩm cuối tuần"
+$ ./todo.sh list
+1. Học tiếng Anh mỗi ngày
+2. Mua thực phẩm cuối tuần
 ```
 
-## Tại sao panic
-
-Toán tử phủ định `-x` tại dòng 3 (`-x` trong `if x &lt; 0 { -x }`) bị **overflow**:
-
-- `i64::MIN` = -9223372036854775808 = **-2⁶³**
-- Giá trị tuyệt đối của nó = 2⁶³ = 9223372036854775808
-- Nhưng `i64::MAX` chỉ = 2⁶³ - 1 = 9223372036854775807
-
-Tức là `|i64::MIN|` **không thể biểu diễn trong `i64`** — nó "trễ" đúng 1 đơn vị so với miền giá trị. Đây là điểm bất đối xứng nổi tiếng của số nguyên bù hai (two's complement): số âm có nhiều giá trị hơn số đúng 1 cái, và cái lẻ đó chính là `i64::MIN`.
-
-Với debug build (mặc định của `cargo test`), Rust bật **overflow checks** nên thay vì trả về kết quả sai âm thầm, nó panic với thông điệp `attempt to negate with overflow`.
-
-## Lưu ý thêm
-
-1. Nếu chạy `cargo test --release`, overflow check bị tắt, phép phủ định sẽ **wrap around** và `abs(i64::MIN)` âm thầm trả về... `i64::MIN` (vẫn âm!) — kết quả "lạ" còn khó phát hiện hơn panic.
-2. Bản thân `i64::MIN.abs()` của std cũng panic ở debug vì cùng lý do, nên assert trong test của tôi không bao giờ chạm tới được.
-3. Các cách sửa phổ biến nếu muốn xử lý đúng:
-   - Trả về `Option&lt;i64&gt;`: `x.checked_abs()`
-   - Document hành vi: dùng `x.wrapping_abs()` và ghi rõ `abs(i64::MIN) == i64::MIN`
-   - Đổi chữ ký sang kiểu rộng hơn (`i128`/`u64`)
-
-Tôi chỉ thêm test và chạy theo yêu cầu, chưa đổi code — bạn muốn tôi sửa `abs` theo hướng nào không?</pre></body></html>
+Ghi chú nhỏ: đường dẫn file mặc định là `todo.txt` ở thư mục hiện hành, có thể override bằng biến `TODO_FILE` (hữu ích khi test mà không bẩn file thật).</pre></body></html>

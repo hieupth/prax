@@ -7,7 +7,7 @@ use prax_contract::tool::{Scheduling, ToolDefinition, ToolImpl, ToolOutcome};
 
 use crate::files::WorkspaceRoot;
 use crate::find::walk;
-use crate::{builtin_definition, invalid, ok};
+use crate::{invalid, ok};
 
 /// Maximum matches returned per call.
 pub(crate) const SEARCH_MAX_MATCHES: usize = 30;
@@ -33,13 +33,7 @@ impl SearchTool {
 
 impl ToolImpl for SearchTool {
     fn definition(&self) -> ToolDefinition {
-        builtin_definition(
-            "search",
-            "Search file contents by regex (optional `glob` file filter); \
-             bounded, gitignore-aware",
-            &["pattern"],
-        )
-        .with_scheduling(Scheduling::Parallel)
+        crate::search_definition().with_scheduling(Scheduling::Parallel)
     }
 
     fn invoke(&self, arguments: serde_json::Value) -> ToolOutcome {

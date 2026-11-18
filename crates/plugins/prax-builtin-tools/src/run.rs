@@ -24,7 +24,7 @@ use prax_permission_policy::PermissionPolicyService;
 use prax_permission_policy::policy::Decision as PolicyDecision;
 use prax_sessions::checkpoint::{CheckpointPolicyService, EffectPermit};
 
-use crate::{builtin_definition, invalid};
+use crate::invalid;
 
 /// How long an approval request stays answerable.
 const APPROVAL_TTL_MS: u64 = 5 * 60 * 1000;
@@ -239,13 +239,7 @@ impl RunTool {
 
 impl ToolImpl for RunTool {
     fn definition(&self) -> ToolDefinition {
-        builtin_definition(
-            "run",
-            "Run one shell command in the session's persistent context; \
-             returns exit code + last output (bounded tail)",
-            &["command"],
-        )
-        .with_scheduling(Scheduling::Exclusive)
+        crate::run_definition().with_scheduling(Scheduling::Exclusive)
     }
 
     fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {

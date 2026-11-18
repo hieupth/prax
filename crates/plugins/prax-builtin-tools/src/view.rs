@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use prax_contract::tool::{Scheduling, ToolDefinition, ToolImpl, ToolOutcome};
 
 use crate::files::FileError;
-use crate::{builtin_definition, invalid, ok};
+use crate::{invalid, ok};
 
 /// Maximum lines returned per call.
 pub(crate) const VIEW_MAX_LINES: usize = 100;
@@ -31,12 +31,7 @@ impl ViewTool {
 
 impl ToolImpl for ViewTool {
     fn definition(&self) -> ToolDefinition {
-        builtin_definition(
-            "view",
-            "View a file with line numbers (bounded; use start/end for windows)",
-            &["path"],
-        )
-        .with_scheduling(Scheduling::Parallel)
+        crate::view_definition().with_scheduling(Scheduling::Parallel)
     }
 
     fn invoke(&self, arguments: serde_json::Value) -> ToolOutcome {

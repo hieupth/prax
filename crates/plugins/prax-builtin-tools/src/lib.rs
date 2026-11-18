@@ -165,30 +165,66 @@ impl Plugin for BuiltinToolsPlugin {
     }
 }
 
-/// The shared `builtin/<name>` definition: object schema, parallel by
-/// default (the run tool opts into `Exclusive` itself).
-pub(crate) fn builtin_definition(
+/// `builtin/view`: a windowed file view.
+pub(crate) fn view_definition() -> ToolDefinition {
+    named_tool(
+        "view",
+        "View a file with line numbers (bounded; use start/end for windows)",
+        &[("path", "string"), ("start", "integer"), ("end", "integer")],
+        &["path"],
+    )
+}
+
+/// `builtin/find`: find files by glob.
+pub(crate) fn find_definition() -> ToolDefinition {
+    named_tool(
+        "find",
+        "Find files by glob (e.g. `**/*.rs`); bounded, gitignore-aware",
+        &[("pattern", "string")],
+        &["pattern"],
+    )
+}
+
+/// `builtin/search`: search file contents by regex.
+pub(crate) fn search_definition() -> ToolDefinition {
+    named_tool(
+        "search",
+        "Search file contents by regex (optional `glob` file filter); \
+         bounded, gitignore-aware",
+        &[("pattern", "string"), ("glob", "string")],
+        &["pattern"],
+    )
+}
+
+/// `builtin/run`: the ONLY tool that executes shell commands.
+pub(crate) fn run_definition() -> ToolDefinition {
+    named_tool(
+        "run",
+        "Run one shell command (bash: git, cargo, npm, make, \
+         pipelines, scripts) in the session's persistent context; \
+         returns exit code + last output (bounded tail). This is the \
+         only tool that executes commands — build, test, commit, \
+         merge, and run anything here.",
+        &[("command", "string"), ("timeout_ms", "integer")],
+        &["command"],
+    )
+}
+
+/// Build one `builtin/<name>` definition with EXACTLY the parameters
+/// that tool reads — a tool must not advertise parameters it ignores
+/// (a shared kitchen-sink schema once made search/view/find advertise
+/// `command`, and models dutifully tried to run commands through
+/// them, concluded the environment was broken, and gave up).
+fn named_tool(
     name: &str,
     description: &str,
+    parameters: &[(&str, &str)],
     required: &[&str],
 ) -> ToolDefinition {
-    let mut properties = serde_json::Map::new();
-    properties.insert("path".to_owned(), serde_json::json!({ "type": "string" }));
-    properties.insert(
-        "pattern".to_owned(),
-        serde_json::json!({ "type": "string" }),
-    );
-    properties.insert("glob".to_owned(), serde_json::json!({ "type": "string" }));
-    properties.insert("start".to_owned(), serde_json::json!({ "type": "integer" }));
-    properties.insert("end".to_owned(), serde_json::json!({ "type": "integer" }));
-    properties.insert(
-        "command".to_owned(),
-        serde_json::json!({ "type": "string" }),
-    );
-    properties.insert(
-        "timeout_ms".to_owned(),
-        serde_json::json!({ "type": "integer", "minimum": 1 }),
-    );
+    let properties: serde_json::Map<String, serde_json::Value> = parameters
+        .iter()
+        .map(|(key, kind)| ((*key).to_owned(), serde_json::json!({ "type": kind })))
+        .collect();
     ToolDefinition::new(
         NamespacedName {
             namespace: "builtin".to_owned(),

@@ -65,7 +65,7 @@ impl LocalBackend {
         let config = prax::StackConfig {
             gateway: false,
             permissive: true,
-            selector: true,
+            selector: false,
             workspace,
             data_dir,
             port: 0,

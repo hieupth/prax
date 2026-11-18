@@ -381,3 +381,85 @@ fn run_cd_persists_across_calls_of_one_session() {
         "cwd persisted across calls (session-keyed context): {pwd}"
     );
 }
+
+// ---------- schema hygiene: a tool advertises ONLY what it reads ----------
+// Regression: a shared kitchen-sink schema once made search/view/find
+// advertise `command`; models tried to execute commands through them,
+// concluded the environment was broken, and gave up (scenarios 7/10).
+
+#[test]
+fn schemas_advertise_exactly_their_own_parameters() {
+    use prax_tools::registry::ToolImpl;
+    let root_path = std::env::temp_dir().join("prax-schema-hygiene");
+    let root = WorkspaceRoot::new(root_path.clone());
+
+    let run = RunTool::new(
+        Arc::new(StubExecutor {
+            calls: Mutex::new(Vec::new()),
+            answer: TerminalOutput {
+                output: String::new(),
+                exit_code: Some(0),
+                timed_out: false,
+                truncated: false,
+            },
+        }),
+        policy_service(Effect::Allow),
+        rig_approval(),
+        rig_checkpoint(),
+    );
+    let schema = serde_json::to_value(&run.definition().parameters).expect("serialize");
+    let props = &schema["properties"];
+    assert!(props.get("command").is_some(), "run has command");
+    assert!(
+        props.get("path").is_none(),
+        "run must NOT advertise path: {props}"
+    );
+    assert!(
+        props.get("pattern").is_none(),
+        "run must NOT advertise pattern"
+    );
+
+    let find = FindTool::new(WorkspaceRoot::new(root_path.clone()));
+    let schema = serde_json::to_value(&find.definition().parameters).expect("serialize");
+    let props = &schema["properties"];
+    assert!(props.get("pattern").is_some(), "find has pattern");
+    assert!(
+        props.get("command").is_none(),
+        "find must NOT advertise command: {props}"
+    );
+
+    let search = SearchTool::new(WorkspaceRoot::new(root_path.clone()));
+    let schema = serde_json::to_value(&search.definition().parameters).expect("serialize");
+    let props = &schema["properties"];
+    assert!(props.get("pattern").is_some(), "search has pattern");
+    assert!(
+        props.get("command").is_none(),
+        "search must NOT advertise command: {props}"
+    );
+
+    let view = ViewTool::new(root_path);
+    let schema = serde_json::to_value(&view.definition().parameters).expect("serialize");
+    let props = &schema["properties"];
+    assert!(props.get("path").is_some(), "view has path");
+    assert!(
+        props.get("command").is_none(),
+        "view must NOT advertise command: {props}"
+    );
+    let _ = root;
+}
+
+fn rig_approval() -> std::sync::Arc<prax_approval::approval::ApprovalService> {
+    let sink: std::sync::Arc<dyn prax_sessions::core::EventSink> =
+        std::sync::Arc::new(prax_sessions::core::InMemorySink::new());
+    let sessions = std::sync::Arc::new(prax_sessions::core::SessionCore::new(sink));
+    std::sync::Arc::new(prax_approval::approval::ApprovalService::new(sessions))
+}
+
+fn rig_checkpoint() -> std::sync::Arc<prax_sessions::checkpoint::CheckpointPolicyService> {
+    let sink: std::sync::Arc<dyn prax_sessions::core::EventSink> =
+        std::sync::Arc::new(prax_sessions::core::InMemorySink::new());
+    let sessions = std::sync::Arc::new(prax_sessions::core::SessionCore::new(sink));
+    std::sync::Arc::new(prax_sessions::checkpoint::CheckpointPolicyService::new(
+        sessions,
+    ))
+}

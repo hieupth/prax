@@ -46,7 +46,11 @@ pub async fn run_one(scenario: Scenario, base: &Path) -> Result<ScenarioResult, 
     let stack = prax::boot_stack(&prax::StackConfig {
         gateway: false,
         permissive: true,
-        selector: true,
+        // No step selector: the heuristic keyword-scorer can drop the
+        // execution tool when the user's vocabulary (git/commit/merge)
+        // does not appear in the tool's description — scenario 7/10
+        // starved exactly this way before this line existed.
+        selector: false,
         workspace: dir.clone(),
         data_dir: dir.join(".data"),
         port: 0,

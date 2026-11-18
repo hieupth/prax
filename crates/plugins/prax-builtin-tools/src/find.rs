@@ -6,7 +6,7 @@ use ignore::WalkBuilder;
 use prax_contract::tool::{Scheduling, ToolDefinition, ToolImpl, ToolOutcome};
 
 use crate::files::WorkspaceRoot;
-use crate::{builtin_definition, invalid, ok};
+use crate::{invalid, ok};
 
 /// Maximum paths returned per call.
 pub(crate) const FIND_MAX_RESULTS: usize = 50;
@@ -28,12 +28,7 @@ impl FindTool {
 
 impl ToolImpl for FindTool {
     fn definition(&self) -> ToolDefinition {
-        builtin_definition(
-            "find",
-            "Find files by glob (e.g. `**/*.rs`); bounded, gitignore-aware",
-            &["pattern"],
-        )
-        .with_scheduling(Scheduling::Parallel)
+        crate::find_definition().with_scheduling(Scheduling::Parallel)
     }
 
     fn invoke(&self, arguments: serde_json::Value) -> ToolOutcome {
