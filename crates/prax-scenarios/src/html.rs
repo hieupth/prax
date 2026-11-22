@@ -3,9 +3,11 @@
 
 use crate::ScenarioResult;
 
-/// Render the report. Everything inline by construction.
+/// Render the report. Everything inline by construction. `scope`
+/// states what the run covered ("all scenarios", "scenario 3 only")
+/// so a subset run can never read as a complete one.
 #[must_use]
-pub fn render(results: &[ScenarioResult], started_at: &str) -> String {
+pub fn render(results: &[ScenarioResult], started_at: &str, scope: &str) -> String {
     let mut rows = String::new();
     for r in results {
         let status = if r.pass { "PASS" } else { "FAIL" };
@@ -48,6 +50,7 @@ pub fn render(results: &[ScenarioResult], started_at: &str) -> String {
     }
 
     let passed = results.iter().filter(|r| r.pass).count();
+    let failed = results.len() - passed;
     format!(
         "<!doctype html>\
 <html lang=\"vi\"><head><meta charset=\"utf-8\">\
@@ -67,14 +70,16 @@ h2 {{ font-size:15px; color:#9fb3e8; margin:24px 0 8px; }}\
 pre {{ background:#161a23; border:1px solid #232937; border-radius:8px; padding:12px; overflow-x:auto; font:12px/1.45 ui-monospace,monospace; color:#c8d0dd; white-space:pre-wrap; }}\
 ul {{ margin:4px 0; padding-left:18px; }}\
 </style></head><body>\
-<h1>prax scenarios — {passed} pass / {total} (total {total})</h1>\
-<div class=\"meta\">generated {when} · single-file static report</div>\
+<h1>prax scenarios — {passed} pass / {failed} fail / {total} scenarios</h1>\
+<div class=\"meta\">generated {when} · {scope} · single-file static report</div>\
 <table><tr><th>#</th><th>scenario</th><th>status</th><th>turns</th><th>time</th><th>failures</th></tr>{rows}</table>\
 {details}\
 </body></html>",
         passed = passed,
+        failed = failed,
         total = results.len(),
         when = started_at,
+        scope = scope,
         rows = rows,
         details = details,
     )
@@ -84,4 +89,47 @@ fn html_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errored_scenarios_render_as_fail_and_count_in_the_totals() {
+        let pass = ScenarioResult {
+            number: 1,
+            name: String::from("a"),
+            pass: true,
+            turns: 1,
+            seconds: 1,
+            final_text: String::from("ok"),
+            failures: Vec::new(),
+        };
+        let errored = ScenarioResult::errored(
+            2,
+            String::from("b"),
+            1,
+            5,
+            String::from("turn 1 failed: boom"),
+        );
+        let html = render(&[pass, errored], "just now", "all scenarios");
+        assert!(
+            html.contains("1 pass / 1 fail / 2 scenarios"),
+            "totals must count errored rows: {html}"
+        );
+        assert_eq!(
+            html.matches("<td>FAIL</td>").count(),
+            1,
+            "the errored scenario must render as FAIL"
+        );
+        assert!(
+            html.contains("turn 1 failed: boom"),
+            "the error text must reach the report"
+        );
+        assert!(
+            html.contains("all scenarios"),
+            "the scope must appear in the report meta: {html}"
+        );
+    }
 }

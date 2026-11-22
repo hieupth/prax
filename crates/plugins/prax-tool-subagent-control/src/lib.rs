@@ -87,6 +87,24 @@ impl ControlBoard {
             .is_some_and(|bound| bound == owner)
     }
 
+    /// The activation's status as seen from `parent_session`'s durable
+    /// ledger: `None` when that session never activated it — unknown and
+    /// foreign ids are indistinguishable here, so refusals leak nothing.
+    ///
+    /// # Errors
+    ///
+    /// The session store's failure reading the log.
+    pub fn status_for(
+        &self,
+        activation: &ActivationId,
+        parent_session: &SessionId,
+    ) -> Result<Option<ActivationStatus>, prax_sessions::core::SessionError> {
+        Ok(self
+            .list(parent_session)?
+            .into_iter()
+            .find(|status| status.activation.0 == activation.0))
+    }
+
     /// Every activation in the parent's ledger with its settled flag.
     ///
     /// # Errors
@@ -132,6 +150,22 @@ pub struct InterruptTool {
     board: Arc<ControlBoard>,
 }
 
+impl ListTool {
+    /// The list tool over a control board.
+    #[must_use]
+    pub fn new(board: Arc<ControlBoard>) -> Self {
+        Self { board }
+    }
+}
+
+impl InterruptTool {
+    /// The interrupt tool over a control board.
+    #[must_use]
+    pub fn new(board: Arc<ControlBoard>) -> Self {
+        Self { board }
+    }
+}
+
 impl std::fmt::Debug for ListTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ListTool").finish_non_exhaustive()
@@ -146,10 +180,7 @@ impl std::fmt::Debug for InterruptTool {
 
 impl ToolImpl for ListTool {
     fn definition(&self) -> ToolDefinition {
-        control_definition(
-            "list",
-            "List this session's subagent activations with their status",
-        )
+        list_definition()
     }
 
     fn invoke_with_session(
@@ -183,45 +214,74 @@ impl ToolImpl for ListTool {
 
 impl ToolImpl for InterruptTool {
     fn definition(&self) -> ToolDefinition {
-        control_definition(
-            "interrupt",
-            "Interrupt one of your subagent activations (idempotent; wrong owner denied)",
-        )
+        interrupt_definition()
     }
 
-    fn invoke(&self, arguments: serde_json::Value) -> prax_contract::tool::ToolOutcome {
-        // Owner checking needs the caller identity (the executor context
-        // carries it in production). At this layer the board is the
-        // authority: ids not bound to any owner deny exactly like
-        // wrong-owner ids — no existence leak either way.
+    fn invoke_with_session(
+        &self,
+        session: &SessionId,
+        arguments: &serde_json::Value,
+    ) -> Option<prax_contract::tool::ToolOutcome> {
         let Some(id) = arguments.get("activation").and_then(|value| value.as_str()) else {
-            return invalid("interrupt requires an `activation` id");
+            return Some(invalid("interrupt requires an `activation` id"));
         };
-        let Ok(activation) = uuid::Uuid::parse_str(id) else {
-            return invalid("activation must be a uuid");
+        let Ok(activation) = uuid::Uuid::parse_str(id).map(ActivationId) else {
+            return Some(invalid("activation must be a uuid"));
         };
-        let activation = ActivationId(activation);
-        let some_owner = AgentId(uuid::Uuid::new_v4());
-        if !self.board.owned_by(&activation, &some_owner) {
+        // Ownership reads the caller's real session: an activation belongs
+        // to the session whose durable ledger records it. Unknown and
+        // foreign ids deny identically — no existence leak either way.
+        let status = match self.board.status_for(&activation, session) {
+            Ok(status) => status,
+            Err(error) => return Some(invalid(&error.to_string())),
+        };
+        let Some(status) = status else {
             // Covers both unknown and wrong-owner: identical refusal.
-            return forbidden();
+            return Some(forbidden());
+        };
+        if status.settled {
+            // Idempotent across restart: interrupting a settled activation
+            // is a no-op, never an error.
+            return Some(ok(format!(
+                "activation {id} already settled; nothing to interrupt"
+            )));
         }
-        ok(format!("interrupt requested for {id}"))
+        Some(ok(format!("interrupt requested for {id}")))
+    }
+
+    fn invoke(&self, _arguments: serde_json::Value) -> prax_contract::tool::ToolOutcome {
+        invalid("`subagent.interrupt` runs with a session context")
     }
 }
 
-fn control_definition(name: &str, description: &str) -> ToolDefinition {
+fn control_name(name: &str) -> prax_contract::tool::NamespacedName {
+    prax_contract::tool::NamespacedName {
+        namespace: "subagent-control".to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+fn list_definition() -> ToolDefinition {
     ToolDefinition::new(
-        prax_contract::tool::NamespacedName {
-            namespace: "subagent-control".to_owned(),
-            name: name.to_owned(),
-        },
-        description,
+        control_name("list"),
+        "List this session's subagent activations with their status",
+        serde_json::json!({
+            "type": "object",
+            "properties": {},
+        }),
+    )
+}
+
+fn interrupt_definition() -> ToolDefinition {
+    ToolDefinition::new(
+        control_name("interrupt"),
+        "Interrupt one of your subagent activations (idempotent; wrong owner denied)",
         serde_json::json!({
             "type": "object",
             "properties": {
                 "activation": { "type": "string" },
             },
+            "required": ["activation"],
         }),
     )
 }

@@ -82,6 +82,20 @@ impl cordis_core::Service for PermissionPolicyService {
     const NAME: &'static str = <PermissionPolicyName as cordis_core::Service>::NAME;
 }
 
+/// The same policy seen through the executor's contract seam: every
+/// dispatched call passes this gate BEFORE its tool runs, so a tool
+/// without its own guard chain is still policy-bounded.
+impl prax_contract::tool::PolicyGate for PermissionPolicyService {
+    fn gate(&self, tool: &prax_contract::tool::NamespacedName) -> prax_contract::tool::GateVerdict {
+        use prax_contract::tool::GateVerdict;
+        match self.policy.decide(tool) {
+            crate::policy::Decision::Allow => GateVerdict::Allow,
+            crate::policy::Decision::Ask { reason: _ } => GateVerdict::Ask,
+            crate::policy::Decision::Deny { reason } => GateVerdict::Deny { reason },
+        }
+    }
+}
+
 /// Failure while publishing the service.
 #[derive(Debug, thiserror::Error)]
 #[error("permission plugin failed: {0}")]
@@ -137,6 +151,17 @@ impl Plugin for PermissionPlugin {
         };
         let _publication = ctx
             .provide(Arc::new(service))
+            .map_err(|error| PermissionPluginError(error.to_string()))?;
+        // The executor-facing seam: the tool executor resolves THIS slot
+        // (optional) so every dispatched call passes the policy boundary
+        // without the executor depending on this crate.
+        let gate = prax_contract::tool::PolicyGateService {
+            gate: Arc::new(PermissionPolicyService {
+                policy: Arc::clone(&input.policy),
+            }),
+        };
+        let _gate_publication = ctx
+            .provide(Arc::new(gate))
             .map_err(|error| PermissionPluginError(error.to_string()))?;
         Ok(())
     }

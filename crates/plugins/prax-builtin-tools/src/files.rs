@@ -124,6 +124,11 @@ impl EditTool {
 /// Reads are bounded so one huge file cannot drown the model context.
 const READ_LIMIT_BYTES: u64 = 512 * 1024;
 
+/// One `write` call's content cap (1 MiB): a single fat argument must
+/// not balloon the workspace or the tmp partition; the model splits
+/// large artifacts across calls instead.
+const MAX_WRITE_BYTES: usize = 1024 * 1024;
+
 impl ToolImpl for ReadTool {
     fn definition(&self) -> ToolDefinition {
         file_definition("read", "Read one text file from the workspace", &["path"])
@@ -173,6 +178,18 @@ impl ToolImpl for WriteTool {
         ) else {
             return invalid("write requires `path` and `content` strings");
         };
+        // RED-TEAM: the content used to be unbounded — one call could
+        // balloon the workspace (or the tmp partition) with a single
+        // fat argument. Mirrors the read bound: refuse with the cap
+        // named, so the model can split the write.
+        if content.len() > MAX_WRITE_BYTES {
+            return invalid(&format!(
+                "write: `content` is {} bytes, over the {} byte cap — \
+                 split the write into chunks",
+                content.len(),
+                MAX_WRITE_BYTES
+            ));
+        }
         let Ok(resolved) = self.root.resolve(path) else {
             return escape();
         };

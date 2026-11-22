@@ -1,17 +1,21 @@
 //! `builtin/view` — a windowed file view with line numbers (ACI: bounded).
 
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
 use prax_contract::tool::{Scheduling, ToolDefinition, ToolImpl, ToolOutcome};
 
-use crate::files::FileError;
+use crate::files::{FileError, WorkspaceRoot};
 use crate::{invalid, ok};
 
 /// Maximum lines returned per call.
 pub(crate) const VIEW_MAX_LINES: usize = 100;
-/// Maximum file size view will touch (bytes) — the schema says
-/// "bounded"; it must actually be.
-pub(crate) const VIEW_LIMIT_BYTES: u64 = 512 * 1024;
+/// Total bytes one call may walk while locating the window and (when
+/// the scan fits) the file's exact line count. Bounds one call's I/O
+/// and memory no matter the file size — and, unlike a hard size
+/// refusal, files past the cap still window fine, they just report
+/// "at least" counts and hand the model the next `start` to continue.
+pub(crate) const VIEW_SCAN_BYTE_CAP: u64 = 8 * 1024 * 1024;
 
 /// The `builtin/view` tool. Ungated by design: a read has **no external
 /// effect** — it mutates nothing, spawns nothing, and returns only
@@ -21,14 +25,16 @@ pub(crate) const VIEW_LIMIT_BYTES: u64 = 512 * 1024;
 /// explicit.
 #[derive(Debug)]
 pub struct ViewTool {
-    root: PathBuf,
+    root: WorkspaceRoot,
 }
 
 impl ViewTool {
     /// Confine to `root`.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: WorkspaceRoot::new(root),
+        }
     }
 }
 
@@ -41,7 +47,7 @@ impl ToolImpl for ViewTool {
         let Some(path) = arguments.get("path").and_then(|v| v.as_str()) else {
             return invalid("view requires a `path` string");
         };
-        let resolved = match crate::files::WorkspaceRoot::new(self.root.clone()).resolve(path) {
+        let resolved = match self.root.resolve(path) {
             Ok(resolved) => resolved,
             Err(FileError::Escape) => {
                 return invalid(&format!("{path}: escapes the workspace root"));
@@ -53,20 +59,8 @@ impl ToolImpl for ViewTool {
         if resolved.is_symlink() {
             return invalid(&format!("{path}: escapes the workspace root"));
         }
-        let size = match std::fs::symlink_metadata(&resolved) {
-            Ok(metadata) => metadata.len(),
-            Err(error) => return invalid(&format!("{}: {error}", resolved.display())),
-        };
-        if size > VIEW_LIMIT_BYTES {
-            return invalid(&format!(
-                "file is {size} bytes; the view limit is {VIEW_LIMIT_BYTES} — use read with a window instead"
-            ));
-        }
-        let text = match std::fs::read_to_string(&resolved) {
-            Ok(text) => text,
-            Err(error) => return invalid(&format!("{}: {error}", resolved.display())),
-        };
-        let total = text.lines().count();
+        // The window arithmetic is decided BEFORE any scanning, exactly
+        // as before — only the read below changed shape.
         let start: usize = arguments
             .get("start")
             .and_then(serde_json::Value::as_u64)
@@ -85,21 +79,69 @@ impl ToolImpl for ViewTool {
         let window_end = end
             .min(start.saturating_add(VIEW_MAX_LINES).saturating_sub(1))
             .max(start);
-        let lines: Vec<String> = text
-            .lines()
-            .enumerate()
-            .skip(start - 1)
-            .take(window_end - start + 1)
-            .map(|(index, line)| format!("{:>4} | {line}", index + 1))
-            .collect();
-        if lines.is_empty() {
+
+        // Stream the file line by line: only the window is retained,
+        // and the whole scan is capped. A file over any fixed size
+        // limit is therefore viewable in windows instead of being a
+        // dead end that no shipped tool can open.
+        let file = match std::fs::File::open(&resolved) {
+            Ok(file) => file,
+            Err(error) => return invalid(&format!("{}: {error}", resolved.display())),
+        };
+        let mut reader = BufReader::new(file);
+        let mut retained: Vec<String> = Vec::new();
+        let mut seen_lines = 0usize;
+        let mut scanned = 0u64;
+        let mut hit_cap = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(n) => {
+                    scanned = scanned.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    if scanned > VIEW_SCAN_BYTE_CAP {
+                        hit_cap = true;
+                        break;
+                    }
+                    seen_lines += 1;
+                    if line.ends_with('\n') {
+                        line.pop();
+                    }
+                    if line.ends_with('\r') {
+                        line.pop();
+                    }
+                    if (start..=window_end).contains(&seen_lines) {
+                        retained.push(format!("{seen_lines:>4} | {line}"));
+                    }
+                }
+                Err(error) => return invalid(&format!("{}: {error}", resolved.display())),
+            }
+        }
+        if retained.is_empty() {
+            if hit_cap {
+                return invalid(&format!(
+                    "{path}: stopped after scanning {VIEW_SCAN_BYTE_CAP} bytes without \
+                     reaching line {start}; the file is too large to window that deep — \
+                     view an earlier window"
+                ));
+            }
             return invalid(&format!(
-                "{path}: no lines in [{start}..{end}] (file has {total})"
+                "{path}: no lines in [{start}..{end}] (file has {seen_lines})"
             ));
         }
-        let body = lines.join("\n");
-        let truncated_note = if window_end < total {
-            format!("\n(showing lines {start}–{window_end} of {total}; request a wider window)")
+        let body = retained.join("\n");
+        let shown_end = start.saturating_add(retained.len()).saturating_sub(1);
+        let truncated_note = if hit_cap {
+            format!(
+                "\n(showing lines {start}–{shown_end} of at least {seen_lines}; \
+                 more lines follow — continue with \"start\": {})",
+                shown_end.saturating_add(1)
+            )
+        } else if window_end < seen_lines {
+            format!(
+                "\n(showing lines {start}–{window_end} of {seen_lines}; request a wider window)"
+            )
         } else {
             String::new()
         };

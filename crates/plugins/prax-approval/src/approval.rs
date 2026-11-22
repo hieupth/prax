@@ -166,9 +166,14 @@ impl ApprovalService {
     /// A request past its expiry decides deny regardless of the asked
     /// decision.
     ///
+    /// The durable audit append happens **before** the record commits:
+    /// a refused append leaves the request undecided and answerable —
+    /// never silently decided with no audit trail.
+    ///
     /// # Errors
     ///
-    /// [`ApprovalError::Session`] when the audit append is refused.
+    /// [`ApprovalError::Session`] when the audit append is refused (the
+    /// decision is NOT recorded; the request stays answerable).
     ///
     /// # Panics
     ///
@@ -201,8 +206,8 @@ impl ApprovalService {
                 _ => ApprovalOutcome::Rejected,
             }
         };
-        record.outcome = Some(outcome);
-        drop(records);
+        // Audit first, commit second — one lock scope, so racing deciders
+        // can neither double-append nor observe a half-decided record.
         self.sessions.open(session)?.append(
             vec![SessionEventData::Approval(ApprovalEvent::Decided {
                 approval: ApprovalId(approval.0),
@@ -210,6 +215,7 @@ impl ApprovalService {
             })],
             now,
         )?;
+        record.outcome = Some(outcome);
         Ok(DecisionOutcome::Decided { outcome })
     }
 

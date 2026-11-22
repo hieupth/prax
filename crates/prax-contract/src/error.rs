@@ -168,6 +168,15 @@ pub enum Error {
         /// What conflicted, in client-safe wording.
         reason: SafeString,
     },
+    /// A dispatched external process ran and reported failure through
+    /// its own channel (a non-zero exit status). Distinct from
+    /// [`Error::InvalidInput`]: the arguments were legal — the WORK
+    /// failed, and the status code is the model's diagnostic.
+    #[error("execution failed with exit code {exit_code}")]
+    ExecutionFailed {
+        /// The status code the process reported.
+        exit_code: i32,
+    },
     /// A handle outlived its Cordis generation.
     #[error("stale generation, expected {expected:?}")]
     StaleGeneration {
@@ -247,6 +256,11 @@ enum WireRepr {
         /// Client-safe reason.
         reason: SafeString,
     },
+    /// `ExecutionFailed`.
+    ExecutionFailed {
+        /// Reported status code.
+        exit_code: i32,
+    },
     /// `StaleGeneration`.
     StaleGeneration {
         /// Handle generation.
@@ -294,6 +308,9 @@ impl From<&Error> for WireRepr {
             Error::Conflict { reason } => Self::Conflict {
                 reason: reason.clone(),
             },
+            Error::ExecutionFailed { exit_code } => Self::ExecutionFailed {
+                exit_code: *exit_code,
+            },
             Error::StaleGeneration { expected } => Self::StaleGeneration {
                 expected: *expected,
             },
@@ -329,6 +346,7 @@ impl From<WireRepr> for Error {
             WireRepr::Unauthorized => Self::Unauthorized,
             WireRepr::Forbidden { scope } => Self::Forbidden { scope },
             WireRepr::Conflict { reason } => Self::Conflict { reason },
+            WireRepr::ExecutionFailed { exit_code } => Self::ExecutionFailed { exit_code },
             WireRepr::StaleGeneration { expected } => Self::StaleGeneration { expected },
             WireRepr::SecurityDenied { policy } => Self::SecurityDenied { policy },
             WireRepr::UnknownEffect {
@@ -482,5 +500,14 @@ mod tests {
         );
         let back: Error = serde_json::from_str(&text).expect("deserializes");
         assert!(matches!(back, Error::Internal { .. }), "got {back:?}");
+    }
+
+    #[test]
+    fn execution_failed_round_trips_and_names_the_status() {
+        let error = Error::ExecutionFailed { exit_code: 42 };
+        assert_eq!(error.to_string(), "execution failed with exit code 42");
+        let text = serde_json::to_string(&error).expect("serializes");
+        let back: Error = serde_json::from_str(&text).expect("deserializes");
+        assert_eq!(back, error, "wire text was {text}");
     }
 }

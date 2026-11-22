@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use prax_contract::error::{Error, SafeString};
 use prax_contract::llm::{
     ContentBlock, FailureKind, FinishReason, LlmRequest, ModelRoute, ProviderRequestId,
     RequestMessage,
@@ -12,7 +13,7 @@ use prax_contract::session::{
     AgentId, AssistantSurface, DerivedSurface, SessionEventData, SessionId, StepId, SurfaceOp,
     TurnEndReason, TurnId,
 };
-use prax_contract::tool::{CancellationToken, NamespacedName, ToolBatch, ToolCallId};
+use prax_contract::tool::{CancellationToken, NamespacedName, ToolBatch, ToolCallId, ToolOutcome};
 use prax_sessions::core::{SessionCore, SessionError, SessionHandle, now_millis};
 use prax_system_prompt::prompt::{PromptRequest, SystemPromptService};
 use prax_tools::executor::{SettledCall, ToolExecutorService};
@@ -259,24 +260,55 @@ impl ReactDriver {
     ///
     /// # Errors
     ///
-    /// Same as [`run_turn`](Self::run_turn).
+    /// Same as [`run_turn`](Self::run_turn). Calling from inside a
+    /// CURRENT-THREAD runtime is refused with a clear error instead of
+    /// panicking in `block_in_place` (RED-TEAM: `block_in_place` only
+    /// works on the multi-threaded flavor — from a current-thread
+    /// runtime this panicked the caller's worker outright).
     pub fn run_turn_blocking(
         &self,
         agent: AgentId,
         session: &SessionId,
         user_text: &str,
     ) -> Result<TurnReport, DriverError> {
-        tokio::task::block_in_place(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| {
-                    DriverError::Session(SessionError::Persistence {
-                        detail: format!("bridge runtime: {error}"),
-                    })
-                })?;
-            runtime.block_on(self.run_turn(agent, session, user_text))
-        })
+        let ambient = tokio::runtime::Handle::try_current();
+        match ambient {
+            // No ambient runtime: a fresh single-threaded runtime is safe.
+            Err(_) => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| {
+                        DriverError::Session(SessionError::Persistence {
+                            detail: format!("bridge runtime: {error}"),
+                        })
+                    })?;
+                runtime.block_on(self.run_turn(agent, session, user_text))
+            }
+            // Multi-threaded runtime: `block_in_place` parks this worker
+            // while a fresh runtime drives the turn.
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| {
+                            DriverError::Session(SessionError::Persistence {
+                                detail: format!("bridge runtime: {error}"),
+                            })
+                        })?;
+                    runtime.block_on(self.run_turn(agent, session, user_text))
+                })
+            }
+            // Current-thread runtime: blocking here deadlocks the only
+            // worker; refuse instead of panicking it.
+            Ok(_) => Err(DriverError::Session(SessionError::Persistence {
+                detail: "run_turn_blocking was called from inside a \
+                         current-thread runtime, where it would deadlock — \
+                         call the async run_turn instead"
+                    .to_owned(),
+            })),
+        }
     }
 
     /// Resume an open turn after a crash: close any dangling brackets
@@ -685,6 +717,10 @@ impl ReactDriver {
     /// Settle one tool step. Tool execution (which may block for
     /// minutes on a human approval) runs on the blocking pool — never
     /// on a runtime worker, which would starve the whole process.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one coherent settlement flow: parse, ledger, execute, settle"
+    )]
     async fn settle_tool_step(
         &self,
         agent: AgentId,
@@ -727,8 +763,37 @@ impl ReactDriver {
                     }],
                     now_millis(),
                 )?;
-                let Some(parsed) = serde_json::from_str::<serde_json::Value>(arguments).ok() else {
-                    continue;
+                // RT-6 (red-team): malformed arguments were skipped
+                // AFTER the ToolCall event was ledgered — the call id
+                // became an orphan (tool_use with no tool_result, a
+                // provider protocol violation). Settle it as failed.
+                let parsed = match serde_json::from_str::<serde_json::Value>(arguments) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let failed = vec![SessionEventData::ToolResult {
+                            turn,
+                            step,
+                            call: ToolCallId(id.0.clone()),
+                            outcome: ToolOutcome::Failed {
+                                error: Error::InvalidInput {
+                                    detail: SafeString(format!(
+                                        "model tool arguments were not valid JSON: {error}"
+                                    )),
+                                },
+                                content: vec![ContentBlock::Text {
+                                    text: format!(
+                                        "tool `{name}` was called with invalid JSON arguments;                                          re-issue the call with well-formed JSON"
+                                    ),
+                                }],
+                            },
+                            surface: DerivedSurface {
+                                op: SurfaceOp::Append,
+                                source_event_seqs: vec![],
+                            },
+                        }];
+                        handle.append(failed, now_millis()).ok();
+                        continue;
+                    }
                 };
                 batch_calls.push(prax_contract::tool::ToolCall {
                     call_id: ToolCallId(id.0.clone()),

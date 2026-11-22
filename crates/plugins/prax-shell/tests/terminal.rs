@@ -135,3 +135,37 @@ fn nonzero_exit_and_stderr_are_reported() {
         outcome.output
     );
 }
+
+/// RED-TEAM: a deleted cwd used to brick the session — every later
+/// spawn died with ENOENT and nothing could recover it. The engine
+/// now restarts from the workspace baseline and says so in the output.
+#[test]
+fn a_deleted_cwd_recovers_to_the_baseline_instead_of_bricking() {
+    let base = std::env::temp_dir().join(format!("prax-shell-recover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("mkdir baseline");
+    let terminal = Arc::new(TerminalService::with_default_cwd(base.clone()));
+    let agent = agent();
+    let gone = base.join("gone");
+    std::fs::create_dir_all(&gone).expect("mkdir gone");
+    let outcome = terminal
+        .run(&agent, "cd gone", Duration::from_secs(5))
+        .expect("cd runs");
+    assert_eq!(outcome.cwd, gone.to_string_lossy(), "cwd moved in");
+    std::fs::remove_dir_all(&gone).expect("rm the cwd out from under the agent");
+    let outcome = terminal
+        .run(&agent, "pwd", Duration::from_secs(5))
+        .expect("the NEXT command must not die with ENOENT");
+    assert!(
+        outcome.output.contains("no longer exists"),
+        "the recovery is named in the output: {}",
+        outcome.output
+    );
+    assert_eq!(outcome.exit_code, Some(0), "the command itself succeeded");
+    assert_eq!(
+        outcome.cwd,
+        base.to_string_lossy(),
+        "state re-anchored at the baseline"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

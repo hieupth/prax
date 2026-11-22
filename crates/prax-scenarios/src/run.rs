@@ -26,9 +26,10 @@ pub struct Scenario {
     pub fixture: fn(&Path),
     /// The user messages, in order.
     pub turns: Vec<String>,
-    /// Asserts observable outcomes inside the workspace; returns
-    /// failure messages (empty = pass).
-    pub assert: fn(&Path) -> Vec<String>,
+    /// Asserts observable outcomes inside the workspace; receives the
+    /// final assistant text the turns produced (for answer-level
+    /// assertions). Returns failure messages (empty = pass).
+    pub assert: fn(&Path, &str) -> Vec<String>,
 }
 
 /// Run one scenario end to end against the live stack.
@@ -89,7 +90,7 @@ pub async fn run_one(scenario: Scenario, base: &Path) -> Result<ScenarioResult, 
     }
     stack.host.shutdown().await.map_err(|e| e.to_string())?;
 
-    let failures = (scenario.assert)(&dir);
+    let failures = (scenario.assert)(&dir, &final_text);
     Ok(ScenarioResult {
         number: scenario.number,
         name: scenario.name,

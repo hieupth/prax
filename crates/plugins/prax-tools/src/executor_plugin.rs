@@ -79,7 +79,22 @@ impl Plugin for ToolExecutorPlugin {
                 "the executor consumes the tool registry; spawn `tools` first: {error}"
             ))
         })?;
-        let service = Arc::new(ToolExecutorService::new(registry, input.max_parallel));
+        // The policy gate is contract-owned (`prax/policy-gate`,
+        // published by the permission plugin): with it, EVERY dispatched
+        // call passes the policy boundary; without it (bare test rigs
+        // mounting no policy) the executor dispatches ungated.
+        let service = match ctx
+            .try_service::<prax_contract::tool::PolicyGateService>()
+            .ok()
+            .map(|slot| Arc::clone(&slot.gate))
+        {
+            Some(gate) => Arc::new(ToolExecutorService::with_gate(
+                registry,
+                input.max_parallel,
+                gate,
+            )),
+            None => Arc::new(ToolExecutorService::new(registry, input.max_parallel)),
+        };
         let _publication = ctx
             .provide(service)
             .map_err(|error| ToolExecutorPluginError(error.to_string()))?;

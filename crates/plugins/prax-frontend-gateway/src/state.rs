@@ -9,7 +9,7 @@ use prax_approval::approval::{ApprovalService, Decision as ApprovalDecision};
 use prax_contract::approval::{ApprovalAsk, ApprovalDecider};
 use prax_contract::auth::{CommandId, PrincipalId};
 use prax_contract::session::{AgentId, SessionId};
-use prax_contract::session::{SessionEventData, Timestamp};
+use prax_contract::session::{DerivedSurface, SessionEventData, SurfaceOp, Timestamp};
 use prax_durable_react_agent_loop::driver::ReactDriver;
 use prax_sessions::core::{SessionCore, SessionError, now_millis};
 
@@ -273,10 +273,41 @@ impl GatewayState {
         }
         let driver = Arc::clone(&self.driver);
         let agent = AgentId(agent.0);
+        let agent_id = agent.0;
         let session = entry.session;
         let gateway = Arc::clone(self);
         tokio::spawn(async move {
-            let _ = driver.run_turn(agent, &session, &text).await;
+            // A swallowed failure here strands the user on a silent
+            // session: log it, and surface a durable note on the agent's
+            // log so frontends (and the next turn) see why the turn
+            // died. Cancellations are settle reasons, not errors, so
+            // they never produce a note.
+            if let Err(error) = driver.run_turn(agent, &session, &text).await {
+                warn_operator(&format!(
+                    "gateway: turn for agent {agent_id} failed: {error}"
+                ));
+                match gateway.sessions.open(&session) {
+                    Ok(handle) => {
+                        let note = SessionEventData::SystemMessage {
+                            message: format!("turn failed: {error}"),
+                            surface: DerivedSurface {
+                                op: SurfaceOp::Append,
+                                source_event_seqs: Vec::new(),
+                            },
+                        };
+                        if let Err(failure) = handle.append(vec![note], now_millis()) {
+                            warn_operator(&format!(
+                                "gateway: cannot ledger the failed-turn note: {failure}"
+                            ));
+                        }
+                    }
+                    Err(failure) => {
+                        warn_operator(&format!(
+                            "gateway: cannot open the session for the failed-turn note: {failure}"
+                        ));
+                    }
+                }
+            }
             // Maintenance: compact when the session crossed the token
             // threshold (best-effort — never fails anything user-facing).
             if let Some(compaction) = gateway.compaction.as_ref()
@@ -402,6 +433,17 @@ impl ApprovalDecider for HumanDecider {
 #[must_use]
 pub fn now() -> Timestamp {
     now_millis()
+}
+
+/// Operator-facing warning channel for a turn the gateway spawned:
+/// stderr is the one operator surface that works even when no frontend
+/// is subscribed.
+#[expect(
+    clippy::print_stderr,
+    reason = "a failed spawned turn must warn the operator, never vanish silently"
+)]
+fn warn_operator(message: &str) {
+    eprintln!("{message}");
 }
 
 impl GatewayState {

@@ -73,6 +73,14 @@ pub struct ModelClient;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ApprovalDeciderBridge;
 
+/// The executor's pre-dispatch gate (`prax/policy-gate`): the
+/// permission plugin publishes it; the tool executor consumes it so
+/// EVERY dispatched call passes the policy boundary — not only the
+/// tools that carry their own guard chain. Contract-owned so the
+/// executor never depends on the policy plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PolicyGateBridge;
+
 /// Owner-scoped persistent Linux subprocess/PTY state (§6). Published by
 /// `terminal-linux`; consumed by the shell tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -180,6 +188,10 @@ impl Service for ApprovalDeciderBridge {
     const NAME: &'static str = "prax/approval-decider";
 }
 
+impl Service for PolicyGateBridge {
+    const NAME: &'static str = "prax/policy-gate";
+}
+
 impl Service for Terminal {
     const NAME: &'static str = "prax/terminal";
 }
@@ -245,6 +257,7 @@ pub const KNOWN_SERVICES: &[&str] = &[
     Llm::NAME,
     ModelClient::NAME,
     ApprovalDeciderBridge::NAME,
+    PolicyGateBridge::NAME,
     Terminal::NAME,
     TerminalExecutorBridge::NAME,
     Filesystem::NAME,
@@ -266,7 +279,7 @@ mod tests {
 
     #[test]
     fn service_names_live_in_the_prax_namespace() {
-        assert_eq!(KNOWN_SERVICES.len(), 22, "catalogue drift vs docs §2");
+        assert_eq!(KNOWN_SERVICES.len(), 23, "catalogue drift vs docs §2");
         for name in KNOWN_SERVICES {
             assert!(
                 name.starts_with(PREFIX),

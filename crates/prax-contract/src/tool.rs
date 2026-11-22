@@ -36,6 +36,8 @@
 //    model call order in results, and settles each accepted call.
 // ---------------------------------------------------------------------------
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, PolicyRef, Receipt};
@@ -291,6 +293,60 @@ pub trait ToolImpl: Send + Sync {
         let _ = (session, arguments);
         None
     }
+
+    /// Whether this tool runs its own guard chain for an `ask` policy
+    /// verdict (permission → approval → revalidation). The executor
+    /// passes an `ask` through ONLY to self-gated tools; anything else
+    /// that the policy wants asked is refused closed — a tool without
+    /// an approval path must never run on an open `ask`.
+    fn self_gated(&self) -> bool {
+        false
+    }
+}
+
+/// The executor-level pre-dispatch verdict for one tool name — the
+/// coarse policy boundary enforced for EVERY dispatched call, not just
+/// the tools that carry their own guard chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateVerdict {
+    /// The policy allows this tool outright.
+    Allow,
+    /// The policy wants an approval before this tool runs; only
+    /// [`ToolImpl::self_gated`] tools may proceed (they ask through
+    /// their own chain).
+    Ask,
+    /// The policy refuses this tool, with the client-safe reason.
+    Deny {
+        /// Why the policy refuses, in client-safe wording.
+        reason: String,
+    },
+}
+
+/// Who answers the executor's pre-dispatch gate. Implemented by the
+/// permission plugin's policy; published as
+/// [`crate::service::PolicyGateBridge`](crate::service::PolicyGateBridge)
+/// so the executor never depends on the policy plugin.
+pub trait PolicyGate: Send + Sync {
+    /// The pre-dispatch verdict for one tool name.
+    fn gate(&self, tool: &NamespacedName) -> GateVerdict;
+}
+
+/// The publishable wrapper for a [`PolicyGate`] under the
+/// `prax/policy-gate` slot (a trait object cannot carry the cordis
+/// `Service::NAME`; this newtype does).
+pub struct PolicyGateService {
+    /// The gate implementation.
+    pub gate: Arc<dyn PolicyGate>,
+}
+
+impl std::fmt::Debug for PolicyGateService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyGateService").finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for PolicyGateService {
+    const NAME: &'static str = <crate::service::PolicyGateBridge as cordis_core::Service>::NAME;
 }
 
 /// A retire token: dropping it does nothing (tokens are cheap data), but

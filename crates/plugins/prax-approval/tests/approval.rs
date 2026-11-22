@@ -2,13 +2,14 @@
 //! expiry-is-deny, dispatch recheck.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use prax_approval::approval::{
-    ApprovalRequest, ApprovalService, Decision, DecisionOutcome, Recheck,
+    ApprovalError, ApprovalRequest, ApprovalService, Decision, DecisionOutcome, Recheck,
 };
 use prax_contract::auth::PrincipalId;
 use prax_contract::session::{ApprovalOutcome, SessionEventData, Timestamp};
-use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
+use prax_sessions::core::{EventSink, InMemorySink, SessionCore, SessionError, now_millis};
 
 /// Copy an approval id (they are Clone, not Copy).
 fn same(approval: &prax_contract::approval::ApprovalId) -> prax_contract::approval::ApprovalId {
@@ -140,5 +141,100 @@ fn recheck_binds_the_exact_payload() {
     assert_eq!(
         service.recheck(&stranger, "deadbeef", now_millis()),
         Recheck::Unknown
+    );
+}
+
+/// A sink that refuses the next append, to prove a refused audit write
+/// cannot leave a decision recorded without its audit trail.
+struct RefusingOnceSink {
+    inner: InMemorySink,
+    refuse: AtomicBool,
+}
+
+impl EventSink for RefusingOnceSink {
+    fn append_lines(
+        &self,
+        session: prax_contract::session::SessionId,
+        lines: &[String],
+    ) -> Result<(), SessionError> {
+        if self.refuse.swap(false, Ordering::SeqCst) {
+            return Err(SessionError::Persistence {
+                detail: "forced refusal".to_owned(),
+            });
+        }
+        self.inner.append_lines(session, lines)
+    }
+
+    fn load_lines(
+        &self,
+        session: prax_contract::session::SessionId,
+    ) -> Result<Vec<String>, SessionError> {
+        self.inner.load_lines(session)
+    }
+}
+
+/// The audit append commits BEFORE the record: a refused write must
+/// leave the request undecided and answerable — a later decide still
+/// succeeds, and `recheck` never saw a decision the log cannot prove.
+#[test]
+fn a_refused_audit_append_leaves_the_request_answerable() {
+    let sink = Arc::new(RefusingOnceSink {
+        inner: InMemorySink::new(),
+        refuse: AtomicBool::new(false),
+    });
+    let durable: Arc<RefusingOnceSink> = Arc::clone(&sink);
+    let sessions = Arc::new(SessionCore::new(durable));
+    let service = ApprovalService::new(Arc::clone(&sessions));
+    let session = sessions.create(None, now_millis()).expect("creates").id();
+    let pending = service
+        .request(&session, request("h1", 60_000), now_millis())
+        .expect("records");
+
+    // The next write — the decision — is refused by the store.
+    sink.refuse.store(true, Ordering::SeqCst);
+    let error = service
+        .decide(
+            &session,
+            &pending.approval,
+            Decision::AllowOnce,
+            now_millis(),
+        )
+        .expect_err("the refused append surfaces");
+    assert!(matches!(error, ApprovalError::Session(_)), "got {error:?}");
+
+    // Nothing was decided: the recheck is still pending and the ledger
+    // carries no Decided event for this approval.
+    assert_eq!(
+        service.recheck(&same(&pending.approval), "h1", now_millis()),
+        Recheck::Pending,
+        "an unledgered decision must not authorize dispatch"
+    );
+    let events = sessions.open(&session).expect("opens").events(None);
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.data,
+            SessionEventData::Approval(prax_contract::session::ApprovalEvent::Decided { .. })
+        )),
+        "no Decided event exists"
+    );
+
+    // The request is still answerable: the retry decides durably.
+    let retry = service
+        .decide(
+            &session,
+            &pending.approval,
+            Decision::AllowOnce,
+            now_millis(),
+        )
+        .expect("the retry decides");
+    assert!(matches!(
+        retry,
+        DecisionOutcome::Decided {
+            outcome: ApprovalOutcome::AllowedOnce
+        }
+    ));
+    assert_eq!(
+        service.recheck(&same(&pending.approval), "h1", now_millis()),
+        Recheck::Allow
     );
 }

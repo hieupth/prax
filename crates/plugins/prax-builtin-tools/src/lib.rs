@@ -170,7 +170,19 @@ pub(crate) fn view_definition() -> ToolDefinition {
     named_tool(
         "view",
         "View a file with line numbers (bounded; use start/end for windows)",
-        &[("path", "string"), ("start", "integer"), ("end", "integer")],
+        &[
+            ("path", "string", "Workspace-relative file path"),
+            (
+                "start",
+                "integer",
+                "First 1-based LINE number of the window (lines, not bytes)",
+            ),
+            (
+                "end",
+                "integer",
+                "Last 1-based LINE number of the window, inclusive (lines)",
+            ),
+        ],
         &["path"],
     )
 }
@@ -180,7 +192,11 @@ pub(crate) fn find_definition() -> ToolDefinition {
     named_tool(
         "find",
         "Find files by glob (e.g. `**/*.rs`); bounded, gitignore-aware",
-        &[("pattern", "string")],
+        &[(
+            "pattern",
+            "string",
+            "Glob pattern relative to the workspace root (e.g. `src/**/*.rs`)",
+        )],
         &["pattern"],
     )
 }
@@ -191,7 +207,18 @@ pub(crate) fn search_definition() -> ToolDefinition {
         "search",
         "Search file contents by regex (optional `glob` file filter); \
          bounded, gitignore-aware",
-        &[("pattern", "string"), ("glob", "string")],
+        &[
+            (
+                "pattern",
+                "string",
+                "Rust regex to match against file contents",
+            ),
+            (
+                "glob",
+                "string",
+                "Optional file glob filter (e.g. `*.rs`); omit to search all files",
+            ),
+        ],
         &["pattern"],
     )
 }
@@ -205,7 +232,15 @@ pub(crate) fn run_definition() -> ToolDefinition {
          returns exit code + last output (bounded tail). This is the \
          only tool that executes commands — build, test, commit, \
          merge, and run anything here.",
-        &[("command", "string"), ("timeout_ms", "integer")],
+        &[
+            ("command", "string", "The bash command line to run"),
+            (
+                "timeout_ms",
+                "integer",
+                "Optional kill-after budget in MILLISECONDS (max 600000; \
+                 default 120000)",
+            ),
+        ],
         &["command"],
     )
 }
@@ -214,16 +249,23 @@ pub(crate) fn run_definition() -> ToolDefinition {
 /// that tool reads — a tool must not advertise parameters it ignores
 /// (a shared kitchen-sink schema once made search/view/find advertise
 /// `command`, and models dutifully tried to run commands through
-/// them, concluded the environment was broken, and gave up).
+/// them, concluded the environment was broken, and gave up). Each
+/// parameter carries a description with its UNITS (lines, bytes,
+/// milliseconds) — a bare `{"type": "integer"}` made models guess.
 fn named_tool(
     name: &str,
     description: &str,
-    parameters: &[(&str, &str)],
+    parameters: &[(&str, &str, &str)],
     required: &[&str],
 ) -> ToolDefinition {
     let properties: serde_json::Map<String, serde_json::Value> = parameters
         .iter()
-        .map(|(key, kind)| ((*key).to_owned(), serde_json::json!({ "type": kind })))
+        .map(|(key, kind, description)| {
+            (
+                (*key).to_owned(),
+                serde_json::json!({ "type": kind, "description": description }),
+            )
+        })
         .collect();
     ToolDefinition::new(
         NamespacedName {

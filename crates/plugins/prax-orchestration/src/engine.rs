@@ -136,19 +136,27 @@ impl WorkflowEngine {
                     budget: Budget::default(),
                 };
                 let outcome = self.manager.start(&request, self.executor.as_ref());
-                let node_outcome = match outcome {
+                // RED-TEAM: a child failure used to collapse to a bare
+                // `Failed` — the error text died with the match, so the
+                // model/resume path never learned WHY the node died.
+                let (node_outcome, detail) = match outcome {
                     Ok(child)
                         if child.stop == prax_contract::orchestration::SubagentStop::Completed =>
                     {
-                        WorkflowNodeOutcome::Completed
+                        (WorkflowNodeOutcome::Completed, None)
                     }
-                    Ok(_) | Err(_) => WorkflowNodeOutcome::Failed,
+                    Ok(child) => (
+                        WorkflowNodeOutcome::Failed,
+                        Some(format!("child stopped: {:?}", child.stop)),
+                    ),
+                    Err(error) => (WorkflowNodeOutcome::Failed, Some(error.to_string())),
                 };
                 self.runs
                     .settle_node(
                         &handle,
                         &node.id,
                         node_outcome,
+                        detail,
                         prax_sessions::core::now_millis(),
                     )
                     .map_err(ledger)?;
@@ -233,19 +241,24 @@ impl WorkflowEngine {
                     budget: Budget::default(),
                 };
                 let outcome = self.manager.start(&request, self.executor.as_ref());
-                let node_outcome = match outcome {
+                let (node_outcome, detail) = match outcome {
                     Ok(child)
                         if child.stop == prax_contract::orchestration::SubagentStop::Completed =>
                     {
-                        WorkflowNodeOutcome::Completed
+                        (WorkflowNodeOutcome::Completed, None)
                     }
-                    Ok(_) | Err(_) => WorkflowNodeOutcome::Failed,
+                    Ok(child) => (
+                        WorkflowNodeOutcome::Failed,
+                        Some(format!("child stopped: {:?}", child.stop)),
+                    ),
+                    Err(error) => (WorkflowNodeOutcome::Failed, Some(error.to_string())),
                 };
                 self.runs
                     .settle_node(
                         handle,
                         &node.id,
                         node_outcome,
+                        detail,
                         prax_sessions::core::now_millis(),
                     )
                     .map_err(|error| EngineError::Run(error.to_string()))?;

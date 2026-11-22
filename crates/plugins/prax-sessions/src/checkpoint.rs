@@ -1,6 +1,7 @@
 //! The checkpoint engine: effect transactions, ordered and honest.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use crate::core::{SessionCore, SessionError};
 use prax_contract::auth::PrincipalId;
@@ -15,6 +16,13 @@ pub enum CheckpointError {
     /// The session store refused a step.
     #[error("session store: {0}")]
     Session(#[from] SessionError),
+    /// The operation already has its one terminal settlement — the first
+    /// status stands and no second one may be recorded.
+    #[error("operation {} is already settled; a settlement is terminal", operation.0)]
+    AlreadySettled {
+        /// The operation that may not settle twice.
+        operation: OperationId,
+    },
 }
 
 /// What a restart observed about one in-flight effect.
@@ -48,6 +56,12 @@ pub struct EffectPermit {
 /// The checkpoint policy service (`prax/checkpoint-policy`).
 pub struct CheckpointPolicyService {
     sessions: Arc<SessionCore>,
+    /// Operations settled through this service, so a concurrent second
+    /// `settle` of one operation is refused atomically with the check (the
+    /// replayed-log scan covers operations settled by an earlier process;
+    /// the JSONL write lease excludes a settlement by another live
+    /// process).
+    settled: Mutex<BTreeSet<uuid::Uuid>>,
 }
 
 impl std::fmt::Debug for CheckpointPolicyService {
@@ -66,7 +80,10 @@ impl CheckpointPolicyService {
     /// Build over the session core.
     #[must_use]
     pub fn new(sessions: Arc<SessionCore>) -> Self {
-        Self { sessions }
+        Self {
+            sessions,
+            settled: Mutex::new(BTreeSet::new()),
+        }
     }
 
     /// Record the intent durably (the append fsyncs with the JSONL
@@ -123,24 +140,43 @@ impl CheckpointPolicyService {
     }
 
     /// Settle the effect with its observed status — the one terminal
-    /// settlement for this operation.
+    /// settlement for this operation. A second settlement is refused: one
+    /// already recorded by this service (including a concurrent call) or
+    /// one replayed from the log after a restart means the first status
+    /// stands.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the checkpoint settled-set lock is poisoned.
     ///
     /// # Errors
     ///
-    /// [`CheckpointError::Session`] when the append is refused.
+    /// [`CheckpointError::AlreadySettled`] when the operation is settled
+    /// already; [`CheckpointError::Session`] when the append is refused.
     pub fn settle(
         &self,
         permit: &EffectPermit,
         status: EffectStatus,
         now: Timestamp,
     ) -> Result<(), CheckpointError> {
-        self.sessions.open(&permit.session)?.append(
+        let handle = self.sessions.open(&permit.session)?;
+        let mut settled = self
+            .settled
+            .lock()
+            .expect("checkpoint settled set poisoned");
+        if settled.contains(&permit.operation.0) || handle.is_settled(&permit.operation) {
+            return Err(CheckpointError::AlreadySettled {
+                operation: OperationId(permit.operation.0),
+            });
+        }
+        handle.append(
             vec![SessionEventData::Operation(OperationEvent::Settled {
                 operation: OperationId(permit.operation.0),
                 status,
             })],
             now,
         )?;
+        settled.insert(permit.operation.0);
         Ok(())
     }
 

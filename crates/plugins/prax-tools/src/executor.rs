@@ -3,9 +3,12 @@
 use std::sync::Arc;
 
 use crate::registry::ToolRegistryService;
-use prax_contract::error::Error;
+use prax_contract::error::{Error, PolicyRef};
+use prax_contract::llm::ContentBlock;
 use prax_contract::session::{SessionId, Timestamp};
-use prax_contract::tool::{Scheduling, ToolBatch, ToolCallId, ToolOutcome};
+use prax_contract::tool::{
+    GateVerdict, PolicyGate, Scheduling, ToolBatch, ToolCallId, ToolImpl, ToolOutcome,
+};
 
 /// One settled call, in model order.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +26,12 @@ pub struct SettledCall {
 pub struct ToolExecutorService {
     registry: Arc<ToolRegistryService>,
     max_parallel: usize,
+    /// The pre-dispatch policy boundary (RED-TEAM HIGH: the policy used
+    /// to be enforced only inside `builtin/run`'s own guard chain — any
+    /// other registered tool dispatched untouched, so a policy Deny for
+    /// e.g. an mcp tool was pure decoration). `None` only in bare test
+    /// rigs that mount no policy at all.
+    gate: Option<Arc<dyn PolicyGate>>,
 }
 
 impl std::fmt::Debug for ToolExecutorService {
@@ -44,6 +53,22 @@ impl ToolExecutorService {
         Self {
             registry,
             max_parallel: max_parallel.max(1),
+            gate: None,
+        }
+    }
+
+    /// Like [`new`](Self::new) with the executor-level policy gate set:
+    /// every resolved call is checked against it BEFORE its tool runs.
+    #[must_use]
+    pub fn with_gate(
+        registry: Arc<ToolRegistryService>,
+        max_parallel: usize,
+        gate: Arc<dyn PolicyGate>,
+    ) -> Self {
+        Self {
+            registry,
+            max_parallel: max_parallel.max(1),
+            gate: Some(gate),
         }
     }
 
@@ -67,7 +92,7 @@ impl ToolExecutorService {
             Result<crate::registry::ResolvedTool, prax_contract::error::Error>,
             serde_json::Value,
         );
-        let resolved: Vec<Resolved> = batch
+        let mut resolved: Vec<Resolved> = batch
             .calls
             .iter()
             .map(|call| {
@@ -79,6 +104,42 @@ impl ToolExecutorService {
             .collect();
 
         let mut results: Vec<(ToolCallId, ToolOutcome)> = Vec::with_capacity(resolved.len());
+
+        // Executor-level policy gate (RED-TEAM HIGH): the policy used to
+        // bind only `builtin/run`'s private guard chain, so any other
+        // registered tool dispatched untouched — a Deny verdict was pure
+        // decoration for it. EVERY resolved call passes this boundary
+        // now, before any dispatch. `Ask` verdicts pass through only to
+        // tools that run their own approval chain (`self_gated`);
+        // anything else asked-or-denied is refused closed here.
+        if let Some(gate) = &self.gate {
+            resolved.retain(|(call, tool, _)| {
+                let Ok(tool) = tool.as_ref() else {
+                    // Registry miss: settles as its own honest failure below.
+                    return true;
+                };
+                match gate.gate(&tool.definition.name) {
+                    GateVerdict::Allow => true,
+                    GateVerdict::Ask => {
+                        if tool.implementation.self_gated() {
+                            // The tool's own chain asks through the
+                            // approval seam and revalidates at dispatch.
+                            true
+                        } else {
+                            let reason = "the policy requires approval for \
+                                          this tool, and it provides no \
+                                          approval path";
+                            results.push((call.clone(), policy_refused(reason)));
+                            false
+                        }
+                    }
+                    GateVerdict::Deny { reason } => {
+                        results.push((call.clone(), policy_refused(&reason)));
+                        false
+                    }
+                }
+            });
+        }
 
         // ATTACK (hunt, high): the mode came from `resolved.first()`
         // only — a batch [parallel, exclusive] ran the exclusive call
@@ -116,17 +177,26 @@ impl ToolExecutorService {
                         .into_iter()
                         .map(|(call, tool, arguments)| {
                             let session = session.clone();
-                            std::thread::spawn(move || {
-                                (call, Self::run_one(tool, arguments, &session, now))
-                            })
+                            // RT-3 (red-team): the call id used to move
+                            // INTO the thread, so a panic lost it — the
+                            // substituted result never matched the
+                            // model-order filter and STILL vanished.
+                            // The id stays outside; only the inputs
+                            // move.
+                            (
+                                call,
+                                std::thread::spawn(move || {
+                                    Self::run_one(tool, arguments, &session, now)
+                                }),
+                            )
                         })
                         .collect();
-                    for handle in handles {
+                    for (call, handle) in handles {
                         // ATTACK (hunt): a panicked tool impl silently
                         // vanished from the settled list — the model saw
                         // nothing. Substitute an honest Failed outcome.
                         let settled = match handle.join() {
-                            Ok((call, outcome)) => vec![SettledCall { call, outcome }],
+                            Ok(outcome) => vec![SettledCall { call, outcome }],
                             Err(panic) => {
                                 // ATTACK (hunt): a panicked tool impl used to
                                 // VANISH — no result, nothing for the model.
@@ -137,7 +207,7 @@ impl ToolExecutorService {
                                     .or_else(|| panic.downcast_ref::<String>().cloned())
                                     .unwrap_or_else(|| "tool panicked".to_owned());
                                 vec![SettledCall {
-                                    call: ToolCallId("panicked".to_owned()),
+                                    call,
                                     outcome: ToolOutcome::Failed {
                                         error: Error::Internal {
                                             cause: Arc::new(std::io::Error::other(format!(
@@ -184,10 +254,14 @@ impl ToolExecutorService {
     ) -> ToolOutcome {
         let tool = match tool {
             Ok(tool) => tool,
+            // RT-7 (red-team): an empty content made an unknown/failed
+            // resolution a silent dead end for the model — say what
+            // happened and what tools exist.
             Err(error) => {
+                let message = format!("tool unavailable: {error}");
                 return ToolOutcome::Failed {
                     error,
-                    content: Vec::new(),
+                    content: vec![prax_contract::llm::ContentBlock::Text { text: message }],
                 };
             }
         };
@@ -197,5 +271,18 @@ impl ToolExecutorService {
             return outcome;
         }
         tool.implementation.invoke(arguments)
+    }
+}
+
+/// The executor-level policy refusal: the call never reached its tool,
+/// and the reason is the policy's own client-safe wording.
+fn policy_refused(reason: &str) -> ToolOutcome {
+    ToolOutcome::Failed {
+        error: Error::SecurityDenied {
+            policy: PolicyRef(reason.to_owned()),
+        },
+        content: vec![ContentBlock::Text {
+            text: reason.to_owned(),
+        }],
     }
 }

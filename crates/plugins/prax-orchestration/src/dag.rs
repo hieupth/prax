@@ -26,6 +26,10 @@ pub struct WorkflowSpec {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SpecError {
+    /// The JSON does not deserialize into a spec (wrong shape, missing
+    /// or mistyped fields); the serde detail is preserved verbatim.
+    #[error("invalid workflow spec: {0}")]
+    Parse(String),
     /// No nodes at all.
     #[error("a workflow needs at least one node")]
     Empty,
@@ -50,11 +54,13 @@ impl WorkflowSpec {
     ///
     /// # Errors
     ///
-    /// Any [`SpecError`]; also serde failures surface as [`SpecError`]
-    /// variants via the caller's JSON contract.
+    /// Any [`SpecError`]; a JSON value that does not deserialize into a
+    /// spec is [`SpecError::Parse`] carrying serde's own detail — the
+    /// model sees WHY its authoring was refused, never a bare
+    /// "empty workflow".
     pub fn from_value(value: &serde_json::Value) -> Result<Self, SpecError> {
-        let spec: WorkflowSpec =
-            serde_json::from_value(value.clone()).map_err(|_| SpecError::Empty)?;
+        let spec: WorkflowSpec = serde_json::from_value(value.clone())
+            .map_err(|error| SpecError::Parse(error.to_string()))?;
         spec.validate()?;
         Ok(spec)
     }
@@ -203,6 +209,56 @@ mod tests {
         assert!(matches!(
             WorkflowSpec::from_value(&unknown),
             Err(SpecError::UnknownDependency { .. })
+        ));
+    }
+
+    /// A malformed spec is a PARSE error carrying serde's own detail —
+    /// the model must see why its authoring was refused, never the
+    /// misleading "empty workflow" message.
+    #[test]
+    fn malformed_specs_carry_the_serde_detail_not_empty() {
+        let wrong_shape = spec_json(serde_json::json!("not-an-array"));
+        let error = WorkflowSpec::from_value(&wrong_shape).expect_err("refused");
+        let SpecError::Parse(detail) = &error else {
+            panic!("a malformed spec is a parse error, got {error:?}");
+        };
+        assert!(
+            detail.contains("invalid type"),
+            "serde's own detail survives: {detail}"
+        );
+        assert_ne!(
+            error.to_string(),
+            SpecError::Empty.to_string(),
+            "a parse failure must never masquerade as an empty workflow"
+        );
+
+        let missing_field = spec_json(serde_json::json!([
+            { "id": "a", "depends_on": [] },
+        ]));
+        let SpecError::Parse(detail) =
+            WorkflowSpec::from_value(&missing_field).expect_err("refused")
+        else {
+            panic!("a node without `task` is a parse error");
+        };
+        assert!(
+            detail.contains("task"),
+            "the missing field is named: {detail}"
+        );
+
+        let not_an_object = serde_json::json!([1, 2, 3]);
+        assert!(matches!(
+            WorkflowSpec::from_value(&not_an_object),
+            Err(SpecError::Parse(_))
+        ));
+    }
+
+    /// A spec that PARSES but has no nodes is still the honest `Empty`.
+    #[test]
+    fn a_valid_shape_with_no_nodes_is_empty() {
+        let empty = spec_json(serde_json::json!([]));
+        assert!(matches!(
+            WorkflowSpec::from_value(&empty),
+            Err(SpecError::Empty)
         ));
     }
 

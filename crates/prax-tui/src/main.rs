@@ -41,34 +41,36 @@ fn main() {
 /// The scripted backend used by --test-script: replies with one canned
 /// tool call + final text per turn, no API, no boot.
 struct FakeBackend {
-    turn: usize,
+    turn: std::sync::atomic::AtomicUsize,
 }
 
 impl ChatBackend for FakeBackend {
+    fn new_session(&self) -> Result<prax_contract::session::SessionId, String> {
+        Ok(prax_contract::session::SessionId(uuid::Uuid::nil()))
+    }
+
     fn run_turn(
-        &mut self,
+        &self,
         _session: &prax_contract::session::SessionId,
         text: &str,
         sink: &mut dyn FnMut(prax_tui::blocks::Block),
     ) -> Result<prax_tui::backend::TurnOutcome, String> {
-        self.turn += 1;
+        let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         sink(prax_tui::blocks::Block::ToolCall {
             name: "builtin/run".to_owned(),
             summary: "pwd".to_owned(),
             body: "exit: 0\n/workspace".to_owned(),
             expanded: false,
         });
-        let final_text = format!(
-            "Lệnh đã chạy ({}). Bạn vừa nói: **{}** — câu trả lời mẫu.",
-            self.turn, text
-        );
+        let final_text =
+            format!("Lệnh đã chạy ({turn}). Bạn vừa nói: **{text}** — câu trả lời mẫu.");
         Ok(prax_tui::backend::TurnOutcome {
             final_text,
             steps: 2,
         })
     }
 
-    fn cancel(&mut self) {}
+    fn cancel(&self) {}
 
     fn label(&self) -> String {
         "fake".to_owned()
@@ -97,9 +99,16 @@ fn interactive(dir: String) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let mut backend = rt.block_on(prax_tui::backend::LocalBackend::boot(workspace, data_dir))?;
+    let backend = rt.block_on(prax_tui::backend::LocalBackend::boot(workspace, data_dir))?;
     let model = std::env::var("PRAX_LLM_MODEL").unwrap_or_else(|_| "glm".to_owned());
     let mut app = App::new(dir, model);
+    // The turn worker owns turn execution off the UI thread; the event
+    // loop drains its Block updates on ticks, so frames keep drawing
+    // while a turn runs.
+    let backend: std::sync::Arc<dyn ChatBackend> = std::sync::Arc::new(backend);
+    let worker = prax_tui::app::TurnWorker::spawn(backend);
+    let (link, mut join) = worker.split();
+    app.attach_turns(link);
     let mut events = CrosstermEvents::new();
 
     crossterm::terminal::enable_raw_mode().map_err(|e| e.to_string())?;
@@ -114,9 +123,18 @@ fn interactive(dir: String) -> Result<(), String> {
             break;
         }
         let event = events.next_event();
-        app.on_event(event, &mut backend);
+        app.on_event(event);
     }
     ratatui::restore();
+    // Best-effort cancel, then release the request sender (the worker
+    // exits its loop) and wait for the turn to settle.
+    if app.mode == prax_tui::Mode::Working
+        && let Some(link) = &app.turns
+    {
+        link.cancel();
+    }
+    drop(app);
+    join.join();
     Ok(())
 }
 
@@ -160,18 +178,33 @@ fn scripted(dir: String, path: &str) -> Result<(), String> {
     }
     let mut script = ScriptedEvents::new(events);
     let mut app = App::new(dir, "fake".to_owned());
-    let mut backend = FakeBackend { turn: 0 };
+    let backend: std::sync::Arc<dyn ChatBackend> = std::sync::Arc::new(FakeBackend {
+        turn: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let worker = prax_tui::app::TurnWorker::spawn(std::sync::Arc::clone(&backend));
+    let (link, _join) = worker.split();
+    app.attach_turns(link);
 
     let screen = ratatui::backend::TestBackend::new(80, 24);
     let mut terminal = ratatui::Terminal::new(screen).map_err(|e| e.to_string())?;
     let mut frames = 0;
     while !script.is_done() {
         let event = script.next_event();
-        app.on_event(event, &mut backend);
+        app.on_event(event);
         terminal
             .draw(|f| prax_tui::render::draw(f, &mut app))
             .map_err(|e| e.to_string())?;
         frames += 1;
+    }
+    // Let the last submitted turn settle before the summary.
+    let mut ticks = 0;
+    while app.mode == prax_tui::Mode::Working && ticks < 10_000 {
+        app.on_event(TermEvent::Tick);
+        terminal
+            .draw(|f| prax_tui::render::draw(f, &mut app))
+            .map_err(|e| e.to_string())?;
+        frames += 1;
+        ticks += 1;
     }
     println!(
         "scripted run: {frames} frames, mode = {:?}, quit = {}",

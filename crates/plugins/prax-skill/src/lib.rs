@@ -102,7 +102,9 @@ impl SkillCatalog {
         inner.errors = errors;
     }
 
-    /// Load one skill's full payload (instructions + resources).
+    /// Load one skill's full payload (instructions + resources). A
+    /// resource listed in the catalogue but unreadable is reported in
+    /// [`LoadedSkill::unavailable`] — never silently dropped.
     ///
     /// # Panics
     ///
@@ -112,10 +114,16 @@ impl SkillCatalog {
         let inner = self.inner.read().expect("skill catalog lock poisoned");
         let skill = inner.skills.get(name)?;
         let mut resources = BTreeMap::new();
+        let mut unavailable = BTreeMap::new();
         let dir = self.root.join(".prax").join("skills").join(name);
         for resource in &skill.resources {
-            if let Ok(text) = std::fs::read_to_string(dir.join(resource)) {
-                resources.insert(resource.clone(), text);
+            match std::fs::read_to_string(dir.join(resource)) {
+                Ok(text) => {
+                    resources.insert(resource.clone(), text);
+                }
+                Err(error) => {
+                    unavailable.insert(resource.clone(), format!("unreadable: {error}"));
+                }
             }
         }
         Some(LoadedSkill {
@@ -123,6 +131,7 @@ impl SkillCatalog {
             description: skill.description.clone(),
             instructions: skill.instructions.clone(),
             resources,
+            unavailable,
         })
     }
 
@@ -163,9 +172,33 @@ pub struct LoadedSkill {
     pub instructions: String,
     /// Resource files by relative name.
     pub resources: std::collections::BTreeMap<String, String>,
+    /// Catalogued resources that could not be read, by relative name with
+    /// the reason — reported to the model, never silently dropped.
+    pub unavailable: std::collections::BTreeMap<String, String>,
 }
 
 use std::collections::BTreeMap;
+
+/// The model-visible body for a loaded skill: instructions, then every
+/// resource — readable ones in full, unreadable ones as a visible
+/// unavailable marker. A missing resource must not look like success.
+fn render_skill(skill: &LoadedSkill) -> String {
+    use std::fmt::Write as _;
+    let mut body = format!(
+        "# skill: {} — {}\n\n{}",
+        skill.name, skill.description, skill.instructions
+    );
+    for (file, text) in &skill.resources {
+        let _ = write!(body, "\n\n--- resource: {file} ---\n{text}");
+    }
+    for (file, reason) in &skill.unavailable {
+        let _ = write!(
+            body,
+            "\n\n--- resource: {file} — UNAVAILABLE ({reason}); the catalogue lists this file but it could not be read ---"
+        );
+    }
+    body
+}
 
 /// The `skill` tool implementation.
 struct SkillTool {
@@ -196,28 +229,21 @@ impl ToolImpl for SkillTool {
             return invalid("the `skill` tool requires a `name` string");
         };
         match self.catalog.load(name) {
-            Some(skill) => {
-                use std::fmt::Write as _;
-                let mut body = format!(
-                    "# skill: {} — {}\n\n{}",
-                    skill.name, skill.description, skill.instructions
-                );
-                for (file, text) in &skill.resources {
-                    let _ = write!(body, "\n\n--- resource: {file} ---\n{text}");
-                }
-                ToolOutcome::Succeeded {
-                    value: serde_json::json!({
-                        "name": skill.name,
-                        "resources": skill.resources.keys().collect::<Vec<_>>(),
-                    }),
-                    content: vec![ContentBlock::Text { text: body }],
-                    provenance: Provenance {
-                        provider: "skill".to_owned(),
-                        operation: None,
-                        policy: None,
-                    },
-                }
-            }
+            Some(skill) => ToolOutcome::Succeeded {
+                value: serde_json::json!({
+                    "name": skill.name,
+                    "resources": skill.resources.keys().collect::<Vec<_>>(),
+                    "unavailable": skill.unavailable.keys().collect::<Vec<_>>(),
+                }),
+                content: vec![ContentBlock::Text {
+                    text: render_skill(&skill),
+                }],
+                provenance: Provenance {
+                    provider: "skill".to_owned(),
+                    operation: None,
+                    policy: None,
+                },
+            },
             None => invalid(&format!(
                 "no skill named `{name}`; call with a name from the available-skills list"
             )),
@@ -290,5 +316,33 @@ impl Plugin for SkillPlugin {
             }))
             .map_err(|error| SkillPluginError(error.to_string()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unavailable_resource_is_marked_not_silently_dropped() {
+        let skill = LoadedSkill {
+            name: "deploy".to_owned(),
+            description: "Ship it".to_owned(),
+            instructions: "1. tests".to_owned(),
+            resources: BTreeMap::from([("runbook.md".to_owned(), "the runbook".to_owned())]),
+            unavailable: BTreeMap::from([(
+                "secret.env".to_owned(),
+                "unreadable: No such file or directory (os error 2)".to_owned(),
+            )]),
+        };
+        let body = render_skill(&skill);
+        assert!(
+            body.contains("--- resource: runbook.md ---\nthe runbook"),
+            "readable resources load in full: {body}"
+        );
+        assert!(
+            body.contains("secret.env — UNAVAILABLE (unreadable:"),
+            "the catalogued-but-unreadable resource is visible to the model: {body}"
+        );
     }
 }

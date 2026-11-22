@@ -13,7 +13,7 @@ use std::time::Duration;
 use prax_approval::approval::{ApprovalRequest, ApprovalService};
 use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision};
 use prax_contract::auth::PrincipalId;
-use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt, SafeString};
+use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId, Timestamp};
 use prax_contract::terminal::{TerminalExecutor, TerminalOutput};
@@ -114,14 +114,34 @@ impl RunTool {
         let Some(command) = arguments.get("command").and_then(|value| value.as_str()) else {
             return invalid("run requires a `command` string");
         };
+        if command.trim().is_empty() {
+            return invalid("run requires a non-empty `command` string");
+        }
         // ATTACK (hunt): an unbounded model-supplied timeout made the
         // elapsed() check unreachable (u64::MAX) — one call could hold
-        // the executor slot forever.
-        let timeout = arguments
-            .get("timeout_ms")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(DEFAULT_TIMEOUT, Duration::from_millis)
-            .min(MAX_TIMEOUT);
+        // the executor slot forever. A malformed or over-ceiling value
+        // is invalid-argument feedback, never a silent fallback that
+        // looks like the caller's request was honored.
+        let timeout = match arguments.get("timeout_ms") {
+            None | Some(serde_json::Value::Null) => DEFAULT_TIMEOUT,
+            Some(value) => {
+                let Some(millis) = value.as_u64() else {
+                    return invalid(&format!(
+                        "run: `timeout_ms` must be a non-negative integer of \
+                         milliseconds, got {value}"
+                    ));
+                };
+                let requested = Duration::from_millis(millis);
+                if requested > MAX_TIMEOUT {
+                    return invalid(&format!(
+                        "run: `timeout_ms` {millis} exceeds the {} ms ceiling — \
+                         split the work or drop the field for the default",
+                        MAX_TIMEOUT.as_millis()
+                    ));
+                }
+                requested
+            }
+        };
 
         // 1. Permission — the policy verdict decides the door.
         let name = Self::tool_name();
@@ -165,14 +185,22 @@ impl RunTool {
             now,
         ) {
             Ok(permit) => permit,
+            // The ledger refused to open the transaction: nothing ran.
+            // `UnknownEffect` would mean "dispatch may have happened"
+            // and forbid retry for no reason — a pre-dispatch refusal
+            // is an honest failed settlement instead.
             Err(error) => {
-                return ToolOutcome::UnknownEffect {
-                    operation: prax_contract::session::OperationId(uuid::Uuid::new_v4()),
-                    last_observed: None,
-                    // The ledger refused to open the transaction: nothing
-                    // ran, and the caller sees the honest diagnostic.
-                }
-                .with_diagnostic(error.to_string());
+                return ToolOutcome::Failed {
+                    error: Error::Internal {
+                        cause: Arc::new(std::io::Error::other(error.to_string())),
+                    },
+                    content: vec![ContentBlock::Text {
+                        text: format!(
+                            "the effect ledger refused to open this run's \
+                             transaction ({error}); nothing was executed"
+                        ),
+                    }],
+                };
             }
         };
         if self.checkpoint.mark_dispatched(&permit, now).is_err() {
@@ -257,8 +285,13 @@ impl ToolImpl for RunTool {
 
     fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
         // The executor always carries the session; the approval trail
-        // and the shell context both key on it.
-        refused("run goes through the executor with a session context")
+        // and the shell context both key on it. A session-less call is
+        // an invalid way to reach this tool — say exactly that instead
+        // of dressing it up as a policy denial.
+        invalid(
+            "run needs a session context (the executor's session-aware \
+             path); it cannot run session-less",
+        )
     }
 
     fn invoke_with_session(
@@ -267,6 +300,13 @@ impl ToolImpl for RunTool {
         arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
         Some(self.invoke_for(session, arguments))
+    }
+
+    /// `run` carries its own guard chain (policy → `ask` ⇒ approval →
+    /// revalidation), so the executor's gate hands an `Ask` verdict to
+    /// IT instead of refusing the call closed.
+    fn self_gated(&self) -> bool {
+        true
     }
 }
 
@@ -285,9 +325,7 @@ fn settle_status(outcome: &TerminalOutput, timeout: Duration) -> EffectStatus {
             },
         },
         Some(code) => EffectStatus::Failed {
-            error: Error::InvalidInput {
-                detail: SafeString(format!("exit code {code}")),
-            },
+            error: Error::ExecutionFailed { exit_code: code },
         },
         None => EffectStatus::Failed {
             error: Error::Internal {
@@ -328,9 +366,19 @@ fn present(outcome: &TerminalOutput, permit: &EffectPermit, status: &EffectStatu
             content: vec![ContentBlock::Text { text: body }],
             provenance: run_provenance(permit),
         },
+        // RED-TEAM: the failure used to collapse into a vacuous
+        // InvalidInput ("command did not succeed") — a non-zero exit is
+        // NOT a malformed argument; the settlement's own error (Timeout,
+        // ExecutionFailed with the code, Internal) is the honest one.
+        EffectStatus::Failed { error } => ToolOutcome::Failed {
+            error: error.clone(),
+            content: vec![ContentBlock::Text { text: body }],
+        },
+        // `settle_status` never produces anything else today; a future
+        // status kind settles as an internal failure rather than lying.
         _ => ToolOutcome::Failed {
-            error: Error::InvalidInput {
-                detail: SafeString("command did not succeed".to_owned()),
+            error: Error::Internal {
+                cause: Arc::new(std::io::Error::other("unmapped settlement status")),
             },
             content: vec![ContentBlock::Text { text: body }],
         },
@@ -366,12 +414,20 @@ fn unknown(permit: &EffectPermit, reason: &str) -> ToolOutcome {
     }
 }
 
-/// Hash of the exact payload the approval binds to.
+/// Hash of the exact payload the approval binds to. FNV-1a (64-bit, a
+/// fixed published algorithm): the digest is persisted in the durable
+/// ledger and approval events, and std's `DefaultHasher` explicitly
+/// does NOT stabilize its algorithm across releases or runs — which
+/// would make cross-run audit correlation meaningless.
 fn arguments_hash(command: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::hash::DefaultHasher::new();
-    command.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for byte in command.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:016x}")
 }
 
 /// Wall-clock now in epoch millis.
@@ -381,28 +437,4 @@ fn unix_millis() -> u64 {
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
-}
-
-/// Small extension so the ledger-refusal path can carry its diagnostic
-/// without widening the contract type.
-trait WithDiagnostics {
-    fn with_diagnostic(self, reason: String) -> ToolOutcome;
-}
-
-impl WithDiagnostics for ToolOutcome {
-    fn with_diagnostic(self, reason: String) -> ToolOutcome {
-        match self {
-            ToolOutcome::UnknownEffect {
-                operation,
-                last_observed,
-            } => ToolOutcome::UnknownEffect {
-                operation,
-                last_observed: last_observed.or(Some(Receipt {
-                    kind: "diagnostic".to_owned(),
-                    evidence: serde_json::Value::String(reason),
-                })),
-            },
-            other => other,
-        }
-    }
 }

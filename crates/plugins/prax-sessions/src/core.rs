@@ -21,7 +21,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use prax_contract::session::{
-    SESSION_FORMAT_VERSION, SessionEvent, SessionEventData, SessionHeader, Timestamp,
+    OperationEvent, OperationId, SESSION_FORMAT_VERSION, SessionEvent, SessionEventData,
+    SessionHeader, Timestamp,
 };
 use prax_contract::session::{SessionId, SessionSeq};
 use tokio::sync::broadcast;
@@ -343,6 +344,25 @@ impl SessionHandle {
     pub fn projection(&self) -> crate::projection::Projection {
         crate::projection::fold(&self.state.lock().expect("session lock poisoned").events)
     }
+
+    /// Whether the log already holds a `Settled` record for `operation`.
+    /// The checkpoint policy refuses a second settlement on this.
+    pub(crate) fn is_settled(&self, operation: &OperationId) -> bool {
+        self.state
+            .lock()
+            .expect("session lock poisoned")
+            .events
+            .iter()
+            .any(|event| {
+                matches!(
+                    &event.data,
+                    SessionEventData::Operation(OperationEvent::Settled {
+                        operation: settled,
+                        ..
+                    }) if settled.0 == operation.0
+                )
+            })
+    }
 }
 
 /// Pops the session id from the reentrancy stack when dropped, even on
@@ -445,6 +465,11 @@ impl SessionCore {
 
     /// Open a session by id: a live one, or restored from the sink.
     ///
+    /// Two concurrent opens of one id yield the same live handle: a
+    /// replay never overwrites a registry entry that appeared while it was
+    /// loading (two handles would race on one log with two independent
+    /// append locks).
+    ///
     /// # Panics
     ///
     /// Panics if the session-core lock is poisoned.
@@ -453,13 +478,14 @@ impl SessionCore {
     ///
     /// [`SessionError::UnknownSession`] when nothing is stored under the
     /// id; [`SessionError::Persistence`] when the stored log cannot be
-    /// replayed.
+    /// replayed — including a log whose seqs are not contiguous from zero.
     pub fn open(&self, id: &SessionId) -> Result<SessionHandle, SessionError> {
+        let key = id.0.to_string();
         if let Some(handle) = self
             .sessions
             .lock()
             .expect("session core lock poisoned")
-            .get(&id.0.to_string())
+            .get(&key)
         {
             return Ok(handle.clone());
         }
@@ -485,7 +511,8 @@ impl SessionCore {
         let Some(header) = header else {
             return Err(SessionError::UnknownSession);
         };
-        let handle = SessionHandle {
+        replay_is_contiguous(&events)?;
+        let fresh = SessionHandle {
             append_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(LogState { header, events })),
             sink: Arc::clone(&self.sink),
@@ -493,12 +520,39 @@ impl SessionCore {
             transient: broadcast::channel(256).0,
             id: SessionId(id_value),
         };
-        self.sessions
-            .lock()
-            .expect("session core lock poisoned")
-            .insert(id_value.to_string(), handle.clone());
-        Ok(handle)
+        let mut sessions = self.sessions.lock().expect("session core lock poisoned");
+        // A concurrent `open` of the same id may have finished its replay
+        // and inserted while we were loading. Its handle is already live —
+        // hand it out instead of overwriting the registry entry.
+        if let Some(existing) = sessions.get(&key) {
+            return Ok(existing.clone());
+        }
+        sessions.insert(key, fresh.clone());
+        Ok(fresh)
     }
+}
+
+/// Replayed events must carry contiguous seqs from zero: an accepted
+/// event's seq is the log length before it, so a gap or duplicate means
+/// the log is corrupt or hand-edited — and the next append would collide
+/// with a seq that is already live.
+///
+/// # Errors
+///
+/// [`SessionError::Persistence`] naming the first out-of-place event.
+fn replay_is_contiguous(events: &[SessionEvent]) -> Result<(), SessionError> {
+    for (index, event) in events.iter().enumerate() {
+        let expected = u64::try_from(index).expect("index fits u64");
+        if event.seq.0 != expected {
+            return Err(SessionError::Persistence {
+                detail: format!(
+                    "corrupt log: event {index} carries seq {}, expected {expected} (contiguous from zero)",
+                    event.seq.0
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The durable-storage service value: what the persistence plugin

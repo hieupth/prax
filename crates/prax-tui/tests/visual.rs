@@ -1,7 +1,7 @@
 //! TUI test harness — L1 (widgets), L2 (goldens), L3 (scripted E2E).
 //! All headless through ratatui's `TestBackend`; no API, no terminal.
 
-use prax_tui::app::{App, Mode};
+use prax_tui::app::{App, Mode, TurnWorker};
 use prax_tui::backend::{ChatBackend, TurnOutcome};
 use prax_tui::blocks::{Block, Transcript};
 use prax_tui::events::{EventSource, KeyEvent, ScriptedEvents, TermEvent};
@@ -36,34 +36,123 @@ fn row_text(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
     row(buffer, y).into_iter().map(|(c, _)| c).collect()
 }
 
-/// The scripted backend: every turn emits one tool call then final text.
+/// The scripted backend: every turn emits one tool call then final
+/// text. It mints its own session (a real backend's job — the UI must
+/// use it, not fabricate one) and counts cancels so tests can watch
+/// the cancel path.
 struct ScriptedBackend {
-    turns: usize,
+    turns: std::sync::atomic::AtomicUsize,
+    cancels: std::sync::atomic::AtomicUsize,
+    /// The session `new_session` hands out.
+    minted: prax_contract::session::SessionId,
+    /// The sessions `run_turn` actually received.
+    seen_sessions: std::sync::Mutex<Vec<prax_contract::session::SessionId>>,
+    /// Artificial turn duration so tests can observe the app mid-turn.
+    delay: std::time::Duration,
+}
+
+impl ScriptedBackend {
+    fn new(delay: std::time::Duration) -> Self {
+        Self {
+            turns: std::sync::atomic::AtomicUsize::new(0),
+            cancels: std::sync::atomic::AtomicUsize::new(0),
+            minted: prax_contract::session::SessionId(uuid::Uuid::from_u128(0xA11CE)),
+            seen_sessions: std::sync::Mutex::new(Vec::new()),
+            delay,
+        }
+    }
+
+    fn turns(&self) -> usize {
+        self.turns.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn cancels(&self) -> usize {
+        self.cancels.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl ChatBackend for ScriptedBackend {
+    fn new_session(&self) -> Result<prax_contract::session::SessionId, String> {
+        Ok(self.minted.clone())
+    }
     fn run_turn(
-        &mut self,
-        _session: &prax_contract::session::SessionId,
+        &self,
+        session: &prax_contract::session::SessionId,
         text: &str,
         sink: &mut dyn FnMut(Block),
     ) -> Result<TurnOutcome, String> {
-        self.turns += 1;
+        self.seen_sessions
+            .lock()
+            .expect("seen-sessions lock")
+            .push(session.clone());
+        self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         sink(Block::ToolCall {
             name: "builtin/run".to_owned(),
             summary: "pwd".to_owned(),
             body: "exit: 0\n/workspace".to_owned(),
             expanded: false,
         });
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
         Ok(TurnOutcome {
             final_text: format!("Đã chạy xong: {text}"),
             steps: 2,
         })
     }
-    fn cancel(&mut self) {}
+    fn cancel(&self) {
+        self.cancels
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     fn label(&self) -> String {
         "scripted".to_owned()
     }
+}
+
+/// The worker's shared view of a backend: the concrete Arc coerced to
+/// the trait object at the return site.
+fn worker_view(
+    backend: std::sync::Arc<impl ChatBackend + 'static>,
+) -> std::sync::Arc<dyn ChatBackend> {
+    backend
+}
+
+/// An app wired to a real turn worker over `backend`. Drop the app
+/// (which drops the request sender) before `join.join()`.
+fn harness(
+    backend: ScriptedBackend,
+) -> (
+    App,
+    std::sync::Arc<ScriptedBackend>,
+    prax_tui::app::TurnJoin,
+) {
+    let backend = std::sync::Arc::new(backend);
+    let worker = TurnWorker::spawn(worker_view(std::sync::Arc::clone(&backend)));
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    let (link, join) = worker.split();
+    app.attach_turns(link);
+    (app, backend, join)
+}
+
+/// Pump ticks until the app leaves `Working` (time-bounded).
+fn settle(app: &mut App) -> Vec<Block> {
+    let mut produced = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.mode == Mode::Working && std::time::Instant::now() < deadline {
+        produced.extend(app.on_event(TermEvent::Tick));
+        if app.mode == Mode::Working {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    produced.extend(app.on_event(TermEvent::Tick));
+    produced
+}
+
+fn submit_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        app.on_event(TermEvent::Key(KeyEvent::Char(c)));
+    }
+    app.on_event(TermEvent::Key(KeyEvent::Enter));
 }
 
 // ---------- L1: unit widgets ----------
@@ -227,22 +316,22 @@ fn scripted_full_conversation_flow() {
         TermEvent::Key(KeyEvent::Ctrl('c')),
     ];
     let mut source = ScriptedEvents::new(events);
-    let mut app = App::new("prax".to_owned(), "glm".to_owned());
-    let mut backend = ScriptedBackend { turns: 0 };
-    let mut term = terminal((80, 24));
+    let (mut app, backend, mut join) = harness(ScriptedBackend::new(std::time::Duration::ZERO));
     let mut saw_tool_block = false;
     while !source.is_done() {
         let event = source.next_event();
-        let produced = app.on_event(event, &mut backend);
+        let mut produced = app.on_event(event);
+        produced.extend(settle(&mut app));
         if produced.iter().any(|b| matches!(b, Block::ToolCall { .. })) {
             saw_tool_block = true;
         }
-        term.draw(|f| prax_tui::render::draw(f, &mut app))
-            .expect("render");
     }
     assert!(saw_tool_block, "backend produced a tool block");
-    assert_eq!(backend.turns, 1, "exactly one turn ran");
+    assert_eq!(backend.turns(), 1, "exactly one turn ran");
     assert!(app.quit, "ctrl-c quits");
+    assert_eq!(app.mode, Mode::Input, "settled back to input");
+    drop(app);
+    join.join();
 }
 
 #[test]
@@ -256,19 +345,25 @@ fn scripted_esc_clears_input_and_enter_sends() {
         TermEvent::Key(KeyEvent::Enter), // sends "x"
     ];
     let mut source = ScriptedEvents::new(events);
-    let mut app = App::new("prax".to_owned(), "glm".to_owned());
-    let mut backend = ScriptedBackend { turns: 0 };
+    let (mut app, backend, mut join) = harness(ScriptedBackend::new(std::time::Duration::ZERO));
     while !source.is_done() {
         let event = source.next_event();
-        app.on_event(event, &mut backend);
+        app.on_event(event);
+        settle(&mut app);
     }
-    assert_eq!(backend.turns, 1, "esc cleared; only the second enter sent");
+    assert_eq!(
+        backend.turns(),
+        1,
+        "esc cleared; only the second enter sent"
+    );
     assert!(
         app.transcript
             .blocks
             .iter()
             .any(|b| matches!(b, Block::User(t) if t == "x"))
     );
+    drop(app);
+    join.join();
 }
 
 #[test]
@@ -285,6 +380,172 @@ fn scroll_adjusts_and_resets_on_new_block() {
     transcript.scroll_up();
     transcript.note("new block resets");
     assert_eq!(transcript.scroll, 0, "new block pins to bottom");
+}
+
+// ---------- turn worker: submit must not block the frame loop ----------
+
+/// The turn runs on the worker: submit returns with the app still
+/// `Working` (frames keep drawing), the tool block streams in while
+/// the turn runs, and only the completion message returns to Input.
+#[test]
+fn submit_returns_immediately_and_streams_during_working() {
+    let (mut app, backend, mut join) =
+        harness(ScriptedBackend::new(std::time::Duration::from_millis(200)));
+    submit_text(&mut app, "chào");
+
+    // The key handler returned while the turn is still running.
+    assert_eq!(app.mode, Mode::Working, "submit does not block");
+    // A frame draws during the turn (this render would previously be
+    // unreachable — submit blocked until settlement).
+    let buffer = render(&mut app, (80, 24));
+    let input_row = row_text(&buffer, 21);
+    let glyphs = ['✳', '✦', '✶', '✻', '✽'];
+    assert!(
+        glyphs.iter().any(|g| input_row.contains(*g)),
+        "spinner visible mid-turn: {input_row}"
+    );
+
+    // Ticks drain the streamed blocks and then the completion.
+    let produced = settle(&mut app);
+    assert!(
+        produced.iter().any(|b| matches!(b, Block::ToolCall { .. })),
+        "tool block streamed through updates"
+    );
+    assert!(
+        app.transcript
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Assistant(t) if t == "Đã chạy xong: chào")),
+        "final text landed in the transcript"
+    );
+    assert_eq!(app.mode, Mode::Input, "Done returns to Input");
+    assert_eq!(app.status.last_turn, Some((1, 2)), "turn counter settled");
+    assert_eq!(backend.turns(), 1, "exactly one turn");
+    drop(app);
+    join.join();
+}
+
+/// Esc during a running turn reaches the backend's cancel — the old
+/// Esc handler had a dead `Working` check and cancelled nothing.
+#[test]
+fn esc_during_working_cancels_the_running_turn() {
+    let (mut app, backend, mut join) =
+        harness(ScriptedBackend::new(std::time::Duration::from_millis(150)));
+    submit_text(&mut app, "huỷ tôi");
+    assert_eq!(app.mode, Mode::Working, "turn running");
+
+    app.on_event(TermEvent::Key(KeyEvent::Esc));
+    assert!(
+        backend.cancels() >= 1,
+        "esc in Working reached the backend cancel"
+    );
+
+    settle(&mut app);
+    assert_eq!(app.mode, Mode::Input, "the turn still settles to Input");
+    drop(app);
+    join.join();
+}
+
+/// The session a turn carries is the backend's own minted id — never
+/// a uuid the app fabricated (which opened no session at all).
+#[test]
+fn turn_uses_the_backend_minted_session() {
+    let (mut app, backend, mut join) = harness(ScriptedBackend::new(std::time::Duration::ZERO));
+    submit_text(&mut app, "một");
+    settle(&mut app);
+    submit_text(&mut app, "hai");
+    settle(&mut app);
+
+    let seen = backend.seen_sessions.lock().expect("seen-sessions lock");
+    assert_eq!(seen.len(), 2, "both turns ran");
+    assert!(
+        seen.iter().all(|session| *session == backend.minted),
+        "every turn ran under the minted session: {seen:?}"
+    );
+    assert_eq!(app.session, Some(backend.minted.clone()), "app caches it");
+    assert_eq!(app.status.last_turn, Some((2, 2)), "turn counter advanced");
+    drop(app);
+    join.join();
+}
+
+/// A backend turn that panics must not strand the UI in Working.
+/// A backend turn that panics must not strand the UI in Working.
+/// (The panic lives in a diverging helper: workspace style keeps
+/// `panic!` out of `Result`-returning fns.)
+fn explode() -> ! {
+    panic!("model exploded");
+}
+
+#[test]
+fn panicking_turn_settles_as_an_error_note() {
+    struct PanickingBackend;
+    impl ChatBackend for PanickingBackend {
+        fn new_session(&self) -> Result<prax_contract::session::SessionId, String> {
+            Ok(prax_contract::session::SessionId(uuid::Uuid::nil()))
+        }
+        fn run_turn(
+            &self,
+            _session: &prax_contract::session::SessionId,
+            _text: &str,
+            _sink: &mut dyn FnMut(Block),
+        ) -> Result<TurnOutcome, String> {
+            explode();
+        }
+        fn cancel(&self) {}
+        fn label(&self) -> String {
+            "panic".to_owned()
+        }
+    }
+
+    let backend = std::sync::Arc::new(PanickingBackend);
+    let worker = TurnWorker::spawn(worker_view(std::sync::Arc::clone(&backend)));
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    let (link, mut join) = worker.split();
+    app.attach_turns(link);
+    submit_text(&mut app, "nổ");
+    settle(&mut app);
+    assert_eq!(app.mode, Mode::Input, "the panic settled the turn");
+    assert!(
+        app.transcript
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Note(t) if t.contains("panicked"))),
+        "the panic became a visible note"
+    );
+    drop(app);
+    join.join();
+}
+
+// ---------- wrapping: visual-row selection ----------
+
+/// A wrapped early block must not push the newest content off-screen:
+/// the bottom-pinned window counts wrapped rows, not logical lines.
+#[test]
+fn wrapped_tail_stays_pinned_above_the_fold() {
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    // ~8 wrapped rows at width 40 plus a one-line assistant tail.
+    app.transcript.note("x".repeat(300));
+    app.transcript.assistant("KẾT QUẢ CUỐI");
+    let buffer = render(&mut app, (40, 12));
+    let all: String = (0..12).map(|y| row_text(&buffer, y)).collect();
+    assert!(
+        all.contains("KẾT QUẢ CUỐI"),
+        "the newest line is visible: {all}"
+    );
+}
+
+/// Content that fits is untouched by the wrapping path (no double
+/// wrapping, no trimming of leading spaces).
+#[test]
+fn wrapped_rows_keep_leading_indentation() {
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    app.transcript.note("    code  indent");
+    let buffer = render(&mut app, (80, 24));
+    let text: String = (0..24).map(|y| row_text(&buffer, y)).collect();
+    assert!(
+        text.contains("    code  indent"),
+        "internal spacing preserved: {text}"
+    );
 }
 
 // ---------- property: nothing overflows at narrow widths ----------

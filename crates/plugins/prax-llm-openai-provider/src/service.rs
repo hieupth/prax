@@ -290,24 +290,62 @@ fn wire_message(message: &RequestMessage) -> serde_json::Value {
             "role": "user",
             "content": join_text(content),
         }),
-        RequestMessage::Assistant { content } => serde_json::json!({
-            "role": "assistant",
-            "content": join_text(content),
-        }),
+        RequestMessage::Assistant { content } => assistant_wire_message(content),
         RequestMessage::ToolResult {
             call,
             content,
             is_error,
-        } => serde_json::json!({
-            "role": "tool",
-            "tool_call_id": call.0,
-            "content": join_text(content),
-            "prax_is_error": is_error,
-        }),
+        } => {
+            let mut text = join_text(content);
+            // The OpenAI protocol has no error flag on a tool result: the
+            // standard content field is the only contractual channel, so a
+            // failed settlement is NAMED there. (A prax-private wire field
+            // used to sit beside it; strict OpenAI-compatible gateways
+            // reject unknown fields outright.)
+            if *is_error {
+                text = format!("error: {text}");
+            }
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": call.0,
+                "content": text,
+            })
+        }
         // Future contract roles are dropped from the wire request rather
         // than guessed at (null entries are filtered above).
         _ => serde_json::Value::Null,
     }
+}
+
+/// Assistant history on the wire: text plus every tool call the model
+/// made. A following `role:"tool"` message answers an id declared HERE —
+/// emitting the calls is what turns a multi-step tool turn into a legal
+/// OpenAI-compatible request instead of a stream of orphan tool results
+/// (strict backends reject an undeclared `tool_call_id` outright).
+fn assistant_wire_message(content: &[prax_contract::llm::ContentBlock]) -> serde_json::Value {
+    let tool_calls: Vec<serde_json::Value> = content
+        .iter()
+        .filter_map(|block| match block {
+            prax_contract::llm::ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } => Some(serde_json::json!({
+                "id": id.0,
+                "type": "function",
+                "function": { "name": name, "arguments": arguments },
+            })),
+            _ => None,
+        })
+        .collect();
+    let mut message = serde_json::json!({
+        "role": "assistant",
+        "content": join_text(content),
+    });
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = serde_json::Value::Array(tool_calls);
+    }
+    message
 }
 
 fn join_text(blocks: &[prax_contract::llm::ContentBlock]) -> String {
@@ -332,4 +370,119 @@ fn wire_tool(schema: &ToolSchema) -> serde_json::Value {
             "parameters": schema.parameters,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prax_contract::llm::{ContentBlock, ModelRoute};
+    use prax_contract::tool::{Generation, ToolCallId};
+
+    fn request_with(messages: Vec<RequestMessage>) -> LlmRequest {
+        LlmRequest {
+            model_route: ModelRoute {
+                provider: "mock".to_owned(),
+                model: "mock-model".to_owned(),
+            },
+            messages,
+            tool_schemas: vec![],
+            generation: Generation(0),
+            timeout: std::time::Duration::from_secs(30),
+            request_id: ProviderRequestId("test".to_owned()),
+        }
+    }
+
+    #[test]
+    fn assistant_declares_its_tool_calls_before_the_tool_results() {
+        let request = request_with(vec![
+            RequestMessage::User {
+                content: vec![ContentBlock::Text {
+                    text: "write it".to_owned(),
+                }],
+            },
+            RequestMessage::Assistant {
+                content: vec![ContentBlock::ToolCall {
+                    id: ToolCallId("call-1".to_owned()),
+                    name: "builtin/write".to_owned(),
+                    arguments: "{\"path\":\"a.txt\"}".to_owned(),
+                }],
+            },
+            RequestMessage::ToolResult {
+                call: ToolCallId("call-1".to_owned()),
+                content: vec![ContentBlock::Text {
+                    text: "wrote a.txt".to_owned(),
+                }],
+                is_error: false,
+            },
+        ]);
+        let body = request_body(&request, "mock-model");
+        let messages = body["messages"].as_array().expect("messages");
+        let assistant = &messages[1];
+        assert_eq!(assistant["role"], "assistant");
+        let calls = assistant["tool_calls"]
+            .as_array()
+            .expect("assistant tool_calls must be declared on the wire");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["id"], "call-1");
+        assert_eq!(calls[0]["type"], "function");
+        assert_eq!(calls[0]["function"]["name"], "builtin/write");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"path\":\"a.txt\"}");
+        let result = &messages[2];
+        assert_eq!(result["role"], "tool");
+        assert_eq!(
+            result["tool_call_id"], "call-1",
+            "the result answers the declared id"
+        );
+    }
+
+    #[test]
+    fn assistant_text_only_history_stays_free_of_tool_call_fields() {
+        let message = RequestMessage::Assistant {
+            content: vec![
+                ContentBlock::Reasoning {
+                    text: "thinking".to_owned(),
+                },
+                ContentBlock::Text {
+                    text: "the answer".to_owned(),
+                },
+            ],
+        };
+        let assistant = wire_message(&message);
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(assistant["content"], "the answer");
+        assert!(assistant.get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn tool_result_wire_ships_only_standard_fields_and_names_errors_in_content() {
+        let request = request_with(vec![RequestMessage::ToolResult {
+            call: ToolCallId("call-9".to_owned()),
+            content: vec![ContentBlock::Text {
+                text: "exit: 128".to_owned(),
+            }],
+            is_error: true,
+        }]);
+        let tool = &request_body(&request, "mock-model")["messages"][0];
+        assert_eq!(tool["role"], "tool");
+        assert_eq!(tool["tool_call_id"], "call-9");
+        assert_eq!(
+            tool["content"], "error: exit: 128",
+            "the failure is named in the standard content field"
+        );
+        assert!(
+            tool.get("prax_is_error").is_none(),
+            "prax-private wire fields must not ship (strict gateways reject them)"
+        );
+
+        let ok = request_with(vec![RequestMessage::ToolResult {
+            call: ToolCallId("call-9".to_owned()),
+            content: vec![ContentBlock::Text {
+                text: "done".to_owned(),
+            }],
+            is_error: false,
+        }]);
+        let tool = &request_body(&ok, "mock-model")["messages"][0];
+        assert_eq!(tool["content"], "done", "success carries no error marker");
+        assert!(tool.get("prax_is_error").is_none());
+    }
 }

@@ -264,6 +264,13 @@ pub enum WorkflowEvent {
         node: WorkflowNodeId,
         /// How the node settled.
         outcome: WorkflowNodeOutcome,
+        /// Why a non-completed settlement happened (the child's error
+        /// text or stop reason), and which DAG node id it was — the
+        /// model/resume path reads this instead of guessing. `None`
+        /// (or absent, on logs written before the field existed) for
+        /// plain completions.
+        #[serde(default)]
+        detail: Option<String>,
     },
     /// The run settled.
     Settled {

@@ -23,3 +23,22 @@ pub struct ScenarioResult {
     /// Assertion failures (empty when pass).
     pub failures: Vec<String>,
 }
+
+impl ScenarioResult {
+    /// A scenario that errored before assertions could run (boot
+    /// failure, turn timeout, driver error, budget exhaustion):
+    /// recorded as a failed row so errors can never vanish from the
+    /// totals or green-light the exit code.
+    #[must_use]
+    pub fn errored(number: u8, name: String, turns: usize, seconds: u64, error: String) -> Self {
+        Self {
+            number,
+            name,
+            pass: false,
+            turns,
+            seconds,
+            final_text: String::new(),
+            failures: vec![error],
+        }
+    }
+}

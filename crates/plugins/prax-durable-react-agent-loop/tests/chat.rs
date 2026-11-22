@@ -310,3 +310,24 @@ async fn resume_closes_a_crashed_turn_and_finishes_it() {
     let step_ends = tags.iter().filter(|tag| tag.as_str() == "step/end").count();
     assert!(step_ends >= 2, "the dangling step was closed: {tags:?}");
 }
+
+/// RED-TEAM: `block_in_place` panics on a current-thread runtime — the
+/// blocking bridge called from inside one killed the caller's worker
+/// outright. It is now refused with a clear error instead of panicking.
+#[test]
+fn run_turn_blocking_inside_a_current_thread_runtime_is_refused_not_fatal() {
+    let model: Arc<dyn ModelClient> = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![]),
+    });
+    let (driver, _sessions, session) = rig(model);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("current-thread runtime builds");
+    let agent = AgentId(session.0);
+    let result = runtime.block_on(async { driver.run_turn_blocking(agent, &session, "hi") });
+    let error = result.expect_err("a current-thread runtime must refuse the blocking bridge");
+    assert!(
+        error.to_string().contains("current-thread runtime"),
+        "names the real problem: {error}"
+    );
+}

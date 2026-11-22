@@ -28,6 +28,7 @@ use prax_agent_registry::registry::AgentRegistryService;
 use prax_approval::ApprovalPlugin;
 use prax_approval::approval::ApprovalService;
 use prax_compaction::compact::{CompactionPolicy, CompactionService};
+use prax_contract::approval::ApprovalDeciderService;
 use prax_contract::llm::ModelClientService;
 use prax_contract::orchestration::ChildTurnRunner;
 use prax_contract::session::Summarizer;
@@ -41,7 +42,9 @@ use prax_frontend_gateway::http::router;
 use prax_frontend_gateway::{GatewayPlugin, GatewayService};
 use prax_llm_openai_provider::LlmPlugin;
 use prax_llm_openai_provider::routes::{RouteConfig, Routes};
+use prax_llm_openai_provider::service::LlmService;
 use prax_mcp_manager::McpManagerPlugin;
+use prax_mcp_manager::McpManagerService;
 use prax_orchestration::engine::{EngineConfig, WorkflowEngine};
 use prax_orchestration::in_process::InProcessExecutor;
 use prax_orchestration::manager::{Budget, SubagentManagerService};
@@ -50,10 +53,13 @@ use prax_orchestration::subagents::ChildExecutor;
 use prax_orchestration::task_tool::TaskTool;
 use prax_orchestration::workflow_tool::WorkflowTool;
 use prax_permission_policy::PermissionPlugin;
+use prax_permission_policy::PermissionPolicyService;
 use prax_permission_policy::policy::{Effect, Policy, Rule};
+use prax_sandbox_linux::SandboxService;
 use prax_sessions::checkpoint::CheckpointPolicyService;
-use prax_sessions::core::SessionCore;
+use prax_sessions::core::{SessionCore, SessionPersistenceService};
 use prax_sessions::{CheckpointPolicyPlugin, PersistencePlugin, SessionPlugin};
+use prax_shell::terminal::TerminalService;
 use prax_shell::terminal_plugin::TerminalPlugin;
 use prax_skill::SkillPlugin;
 use prax_system_prompt::SystemPromptPlugin;
@@ -75,7 +81,10 @@ pub struct StackConfig {
     /// decider, so pair it with the permissive policy.
     pub gateway: bool,
     /// `builtin/run` asks a human (serve posture, decider = gateway);
-    /// permissive allows it (headless turns, tests).
+    /// permissive allows it (headless turns, tests). Pairing this with
+    /// `gateway: true` is refused at boot — a reachable listener that
+    /// auto-approves `builtin/run` is the posture the gateway exists
+    /// to gate.
     pub permissive: bool,
     /// Mount the heuristic step selector on the agent loop.
     pub selector: bool,
@@ -119,6 +128,19 @@ pub struct BootedStack {
 /// Panics if the builtin or skill plugin's prepare step fails — both
 /// are infallible by construction (unit-config prepare).
 pub async fn boot_stack(config: &StackConfig) -> Result<BootedStack, String> {
+    // Refused posture: a reachable listener that auto-approves
+    // `builtin/run` is exactly what the gateway's ask-decider exists to
+    // prevent. Serve mode pairs the gateway with the ask policy;
+    // headless boots pair permissive with no listener at all.
+    if config.gateway && config.permissive {
+        return Err(
+            "refused boot: gateway + permissive would listen on the network \
+             while auto-approving every `builtin/run` — serve mode must pair \
+             the gateway with `permissive: false` (the human decides); \
+             headless boots must pair `permissive: true` with `gateway: false`"
+                .to_owned(),
+        );
+    }
     let ctx = Context::new();
     let registry = build_registry(config, &ctx);
     let profile = profile(config.gateway);
@@ -127,76 +149,121 @@ pub async fn boot_stack(config: &StackConfig) -> Result<BootedStack, String> {
         &profile,
         &registry,
         prax_contract::service::KNOWN_SERVICES,
-        vec![
-            ReadinessProbe::published::<SessionCore>("prax/session-store"),
-            ReadinessProbe::published::<SystemPromptService>("prax/system-prompt"),
-            ReadinessProbe::published::<ToolRegistryService>("prax/tool-registry"),
-            ReadinessProbe::published::<ToolExecutorService>("prax/tool-executor"),
-            ReadinessProbe::published::<ApprovalService>("prax/approval"),
-            ReadinessProbe::published::<CheckpointPolicyService>("prax/checkpoint-policy"),
-            ReadinessProbe::published::<AgentRegistryService>("prax/agent-registry"),
-            ReadinessProbe::published::<TerminalExecutorService>("prax/terminal-executor"),
-            ReadinessProbe::published::<ModelClientService>("prax/model-client"),
-            ReadinessProbe::published::<ReactDriverService>("prax/agent-driver-factory"),
-        ],
+        readiness(config.gateway),
     )
     .await
     .map_err(|error| format!("boot failed: {error:?}"))?;
 
-    // Post-boot mounting, in order: the builtin tools (after the
-    // gateway, when present, so the decider bridge resolves), then
-    // skill, then the orchestration tools built over the live driver.
-    let sessions = ctx
-        .try_service::<SessionCore>()
-        .map_err(|error| format!("session store unavailable: {error}"))?;
-    let driver = ctx
-        .try_service::<ReactDriverService>()
-        .map_err(|error| format!("driver unavailable: {error}"))?;
-    let tool_registry = ctx
-        .try_service::<ToolRegistryService>()
-        .map_err(|error| format!("tool registry unavailable: {error}"))?;
+    // Everything past `Host::boot` stays inside the fail-closed boot
+    // transaction: any failure here tears the host down in reverse
+    // spawn order before the error escapes — a half-booted stack never
+    // leaks live fibers (dropping a `Host` does not tear it down).
+    let wired = async {
+        // Post-boot mounting, in order: the builtin tools (after the
+        // gateway, when present, so the decider bridge resolves), then
+        // skill, then the orchestration tools built over the live driver.
+        let sessions = ctx
+            .try_service::<SessionCore>()
+            .map_err(|error| format!("session store unavailable: {error}"))?;
+        let driver = ctx
+            .try_service::<ReactDriverService>()
+            .map_err(|error| format!("driver unavailable: {error}"))?;
+        let tool_registry = ctx
+            .try_service::<ToolRegistryService>()
+            .map_err(|error| format!("tool registry unavailable: {error}"))?;
 
-    let builtin = prax_builtin_tools::BuiltinToolsPlugin::new(config.workspace.clone());
-    let builtin_input = builtin
-        .prepare(())
-        .expect("builtin tools prepare is infallible");
-    builtin
-        .apply(ctx.clone(), &builtin_input)
-        .await
-        .map_err(|error| format!("builtin tools failed: {error:?}"))?;
-
-    let skill = SkillPlugin::new(config.workspace.clone());
-    let skill_input = skill.prepare(()).expect("skill prepare is infallible");
-    skill
-        .apply(ctx.clone(), &skill_input)
-        .await
-        .map_err(|error| format!("skill failed: {error:?}"))?;
-
-    mount_orchestration(&tool_registry, &sessions, &driver.runner)?;
-
-    let mut booted = BootedStack {
-        ctx: ctx.clone(),
-        host,
-        addr: None,
-        app: None,
-        listener: None,
-    };
-    if config.gateway {
-        let gateway = ctx
-            .try_service::<GatewayService>()
-            .map_err(|error| format!("gateway unavailable: {error}"))?;
-        let app = router(Arc::clone(&gateway.state)).inner;
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port))
+        let builtin = prax_builtin_tools::BuiltinToolsPlugin::new(config.workspace.clone());
+        let builtin_input = builtin
+            .prepare(())
+            .expect("builtin tools prepare is infallible");
+        builtin
+            .apply(ctx.clone(), &builtin_input)
             .await
-            .map_err(|error| format!("cannot bind 127.0.0.1:{}: {error}", config.port))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|error| format!("bound address unreadable: {error}"))?;
-        booted.addr = Some(addr);
-        booted.app = Some(app);
-        booted.listener = Some(listener);
+            .map_err(|error| format!("builtin tools failed: {error:?}"))?;
+
+        let skill = SkillPlugin::new(config.workspace.clone());
+        let skill_input = skill.prepare(()).expect("skill prepare is infallible");
+        skill
+            .apply(ctx.clone(), &skill_input)
+            .await
+            .map_err(|error| format!("skill failed: {error:?}"))?;
+
+        mount_orchestration(&tool_registry, &sessions, &driver.runner)?;
+
+        let mut bound: (
+            Option<std::net::SocketAddr>,
+            Option<axum::Router>,
+            Option<tokio::net::TcpListener>,
+        ) = (None, None, None);
+        if config.gateway {
+            let gateway = ctx
+                .try_service::<GatewayService>()
+                .map_err(|error| format!("gateway unavailable: {error}"))?;
+            let app = router(Arc::clone(&gateway.state)).inner;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port))
+                .await
+                .map_err(|error| format!("cannot bind 127.0.0.1:{}: {error}", config.port))?;
+            let addr = listener
+                .local_addr()
+                .map_err(|error| format!("bound address unreadable: {error}"))?;
+            bound = (Some(addr), Some(app), Some(listener));
+        }
+        Ok::<_, String>(bound)
     }
-    Ok(booted)
+    .await;
+    let (addr, app, listener) = match wired {
+        Ok(bound) => bound,
+        Err(error) => {
+            if let Err(teardown) = host.shutdown().await {
+                return Err(format!("{error}; boot rollback also failed: {teardown:?}"));
+            }
+            return Err(error);
+        }
+    };
+    Ok(BootedStack {
+        ctx,
+        host,
+        addr,
+        app,
+        listener,
+    })
+}
+
+/// Readiness probes covering every service the profile selects: a
+/// missing or misnamed selection fails the boot here — loudly, at
+/// startup — instead of surfacing later as a tool-mount failure.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "one private flag selecting the gateway probes"
+)]
+fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
+    let mut probes = vec![
+        ReadinessProbe::published::<SessionPersistenceService>("prax/session-persistence"),
+        ReadinessProbe::published::<SessionCore>("prax/session-store"),
+        ReadinessProbe::published::<SystemPromptService>("prax/system-prompt"),
+        ReadinessProbe::published::<ToolRegistryService>("prax/tool-registry"),
+        ReadinessProbe::published::<ToolExecutorService>("prax/tool-executor"),
+        ReadinessProbe::published::<ApprovalService>("prax/approval"),
+        ReadinessProbe::published::<CheckpointPolicyService>("prax/checkpoint-policy"),
+        ReadinessProbe::published::<PermissionPolicyService>("prax/permission-policy"),
+        ReadinessProbe::published::<AgentRegistryService>("prax/agent-registry"),
+        ReadinessProbe::published::<TerminalService>("prax/terminal"),
+        ReadinessProbe::published::<TerminalExecutorService>("prax/terminal-executor"),
+        ReadinessProbe::published::<LlmService>("prax/llm"),
+        ReadinessProbe::published::<ModelClientService>("prax/model-client"),
+        ReadinessProbe::published::<ReactDriverService>("prax/agent-driver-factory"),
+        ReadinessProbe::published::<SandboxService>("prax/sandbox"),
+        ReadinessProbe::published::<McpManagerService>("prax/mcp-manager"),
+    ];
+    if gateway {
+        probes.push(ReadinessProbe::published::<GatewayService>(
+            "prax/frontend-gateway",
+        ));
+        probes.push(ReadinessProbe::published::<ApprovalDeciderService>(
+            "prax/approval-decider",
+        ));
+    }
+    probes
 }
 
 /// The `task` and `workflow` delegation tools, built over the live
@@ -413,11 +480,28 @@ fn glm_default() -> RouteConfig {
     }
 }
 
-/// Load `prax.toml` from the cwd (None when absent or unparseable —
-/// every consumer falls back to defaults).
+/// Load `prax.toml` from the cwd (None when absent). A file that fails
+/// to parse is NOT absent: the operator's config is ignored only after
+/// a loud stderr warning naming the parse error, because a silent
+/// default boot looks exactly like their config in force.
+#[expect(
+    clippy::print_stderr,
+    reason = "config problems are operator-facing and belong on stderr"
+)]
 fn load_toml() -> Option<toml::Table> {
-    let text = std::fs::read_to_string("prax.toml").ok()?;
-    toml::from_str(&text).ok()
+    let Ok(text) = std::fs::read_to_string("prax.toml") else {
+        return None; // absent: the normal no-config case, silent.
+    };
+    match toml::from_str(&text) {
+        Ok(table) => Some(table),
+        Err(error) => {
+            eprintln!(
+                "prax: warning: prax.toml is present but not valid TOML ({error}); \
+                 ignoring it and booting the built-in defaults — fix or remove the file"
+            );
+            None
+        }
+    }
 }
 
 /// The whole file-backed config: `[llm]`, `[server]`, `[workspace]`,
@@ -438,6 +522,10 @@ pub struct FileConfig {
 }
 
 /// Read `prax.toml` + env overrides into a [`FileConfig`].
+#[expect(
+    clippy::print_stderr,
+    reason = "config problems are operator-facing and belong on stderr"
+)]
 #[must_use]
 pub fn load_config() -> FileConfig {
     let table = load_toml().unwrap_or_default();
@@ -477,10 +565,20 @@ pub fn load_config() -> FileConfig {
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| PathBuf::from("/tmp/prax-data"));
-    let selector = section("selector")
+    let selector = match section("selector")
         .and_then(|s| s.get("engine"))
         .and_then(|v| v.as_str())
-        .is_some_and(|engine| engine == "heuristic");
+    {
+        None => false,
+        Some("heuristic") => true,
+        Some(engine) => {
+            eprintln!(
+                "prax: warning: prax.toml [selector] engine = \"{engine}\" is not a \
+                 known engine (known: \"heuristic\"); step selection is disabled"
+            );
+            false
+        }
+    };
     FileConfig {
         port,
         token,
@@ -557,29 +655,35 @@ impl Summarizer for LlmSummarizer {
                 uuid::Uuid::new_v4()
             )),
         };
-        // Summarizer is a sync trait; the model call rides a throwaway
-        // runtime under block_in_place (the hook runs on the gateway's
-        // multi-thread runtime). An unresolvable model seam degrades
-        // exactly like an unreachable model: the deterministic note.
-        let summary = tokio::task::block_in_place(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()?;
-            let service = self.ctx.try_service::<ModelClientService>().ok()?;
-            runtime.block_on(async {
-                let Ok(attempt) = service.model.complete(&request).await else {
-                    return None;
-                };
-                let mut summary = String::new();
-                for block in &attempt.content {
-                    if let ContentBlock::Text { text } = block {
-                        summary.push_str(text);
-                    }
-                }
-                Some(summary)
-            })
-        });
+        // Summarizer is a sync trait; the model call rides block_in_place,
+        // which exists ONLY on a multi-thread runtime (the gateway's). A
+        // current-thread runtime or no runtime at all cannot block, so the
+        // precondition is checked instead of panicking: degrade exactly
+        // like an unreachable model — the deterministic note.
+        let summary = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()?;
+                    let service = self.ctx.try_service::<ModelClientService>().ok()?;
+                    runtime.block_on(async {
+                        let Ok(attempt) = service.model.complete(&request).await else {
+                            return None;
+                        };
+                        let mut summary = String::new();
+                        for block in &attempt.content {
+                            if let ContentBlock::Text { text } = block {
+                                summary.push_str(text);
+                            }
+                        }
+                        Some(summary)
+                    })
+                })
+            }
+            _ => None,
+        };
         match summary {
             Some(text) if !text.trim().is_empty() => text,
             _ => "(compaction summary unavailable: the model could not be reached)".to_owned(),
@@ -595,4 +699,48 @@ impl Summarizer for LlmSummarizer {
 /// The underlying io error.
 pub fn ensure_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_probes_cover_every_required_service() {
+        // Regression: the probe list omitted services the profile
+        // selects (prax/permission-policy among them), so a missing or
+        // misnamed selection booted green and only surfaced later as a
+        // tool-mount failure. Every required service must be probed,
+        // and every probe must map to a required service.
+        for (gateway, label) in [(false, "headless"), (true, "serve")] {
+            let probes = readiness(gateway);
+            let required = profile(gateway).required;
+            for service in &required {
+                assert!(
+                    probes.iter().any(|probe| probe.service == *service),
+                    "{label}: no readiness probe for required service {service}"
+                );
+            }
+            assert_eq!(
+                probes.len(),
+                required.len(),
+                "{label}: every probe maps to a required service"
+            );
+        }
+    }
+
+    #[test]
+    fn summarizer_without_a_runtime_degrades_instead_of_panicking() {
+        // This thread runs on no tokio runtime: the old path called
+        // block_in_place unconditionally, which panics here.
+        let summarizer = LlmSummarizer {
+            ctx: Context::new(),
+            route: route_config().model_route(),
+        };
+        let summary = Summarizer::summarize(&summarizer, &[]);
+        assert!(
+            summary.contains("compaction summary unavailable"),
+            "degrades to the deterministic note: {summary}"
+        );
+    }
 }

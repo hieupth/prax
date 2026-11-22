@@ -27,6 +27,214 @@ pub const SLASH_COMMANDS: [(&str, &str); 3] = [
     ("theme", "đổi bảng màu (dark/warm)"),
 ];
 
+/// One queued turn: the user's text plus whatever session the app has
+/// cached (None → the worker mints one through the backend).
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    /// The cached session id, when a previous turn minted one.
+    pub session: Option<prax_contract::session::SessionId>,
+    /// The user's message.
+    pub text: String,
+}
+
+/// What the turn worker streams back to the UI.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum TurnUpdate {
+    /// An interim transcript block produced mid-turn.
+    Block(crate::blocks::Block),
+    /// The backend minted the conversation's session id (first turn).
+    Session(prax_contract::session::SessionId),
+    /// The turn settled: the UI leaves `Working` on this message.
+    Done(Result<crate::backend::TurnOutcome, String>),
+}
+
+/// The UI side of the turn worker: submit requests, drain updates,
+/// cancel the running turn. `cancel` works while a turn runs because
+/// the shared backend takes `&self`.
+pub struct TurnLink {
+    requests: std::sync::mpsc::Sender<TurnRequest>,
+    updates: std::sync::mpsc::Receiver<TurnUpdate>,
+    backend: std::sync::Arc<dyn ChatBackend>,
+}
+
+impl TurnLink {
+    /// Queue one turn; `Err` when the worker thread is gone.
+    ///
+    /// # Errors
+    ///
+    /// The worker no longer receives requests (it panicked or was
+    /// torn down), human-readable.
+    pub fn submit(
+        &self,
+        session: Option<prax_contract::session::SessionId>,
+        text: String,
+    ) -> Result<(), String> {
+        self.requests
+            .send(TurnRequest { session, text })
+            .map_err(|error| format!("turn worker gone: {error}"))
+    }
+
+    /// The next streamed update, if one has arrived.
+    #[must_use]
+    pub fn try_update(&self) -> Option<TurnUpdate> {
+        self.updates.try_recv().ok()
+    }
+
+    /// Best-effort cancel of the running turn (safe mid-turn).
+    pub fn cancel(&self) {
+        self.backend.cancel();
+    }
+}
+
+impl std::fmt::Debug for TurnLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnLink").finish_non_exhaustive()
+    }
+}
+
+/// The worker side, kept by the event loop's owner: cancel, then join
+/// on shutdown so an in-flight turn can settle before teardown.
+pub struct TurnWorker {
+    requests: Option<std::sync::mpsc::Sender<TurnRequest>>,
+    updates: Option<std::sync::mpsc::Receiver<TurnUpdate>>,
+    backend: std::sync::Arc<dyn ChatBackend>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for TurnWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnWorker").finish_non_exhaustive()
+    }
+}
+
+impl TurnWorker {
+    /// Spawn the worker thread that owns turn execution.
+    ///
+    /// `ChatBackend::run_turn` is blocking, so it runs here — off the
+    /// UI thread — streaming `Block` updates over an mpsc channel the
+    /// event loop drains on `Tick`; `Working` flips back to `Input`
+    /// when the `Done` message arrives.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the worker thread cannot be spawned (thread
+    /// resources exhausted).
+    #[must_use]
+    pub fn spawn(backend: std::sync::Arc<dyn ChatBackend>) -> Self {
+        let (requests, requests_rx) = std::sync::mpsc::channel::<TurnRequest>();
+        let (updates, updates_rx) = std::sync::mpsc::channel::<TurnUpdate>();
+        let cancel = std::sync::Arc::clone(&backend);
+        let handle = std::thread::Builder::new()
+            .name("prax-tui-turns".to_owned())
+            .spawn(move || worker_loop(&backend, &requests_rx, &updates))
+            .expect("spawn the turn worker thread");
+        Self {
+            requests: Some(requests),
+            updates: Some(updates_rx),
+            backend: cancel,
+            handle: Some(handle),
+        }
+    }
+
+    /// Split into the UI link (for `App::attach_turns`) and the join
+    /// handle (kept by the loop's owner).
+    #[must_use]
+    pub fn split(mut self) -> (TurnLink, TurnJoin) {
+        let link = TurnLink {
+            requests: self
+                .requests
+                .take()
+                .unwrap_or_else(|| unreachable!("TurnWorker::split consumes a fresh worker")),
+            updates: self
+                .updates
+                .take()
+                .unwrap_or_else(|| unreachable!("TurnWorker::split consumes a fresh worker")),
+            backend: std::sync::Arc::clone(&self.backend),
+        };
+        (
+            link,
+            TurnJoin {
+                handle: self.handle.take(),
+            },
+        )
+    }
+
+    /// Best-effort cancel of the running turn (the shutdown path
+    /// cancels through here before joining).
+    pub fn cancel(&self) {
+        self.backend.cancel();
+    }
+
+    /// Drop the request sender and wait for the worker to finish (an
+    /// in-flight turn settles first).
+    pub fn join(&mut self) {
+        self.requests = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// The join handle for the worker thread.
+#[derive(Debug)]
+pub struct TurnJoin {
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TurnJoin {
+    /// Wait for the worker thread to exit (cancel first, or this
+    /// waits out the running turn).
+    pub fn join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// The worker's request loop: one blocking turn at a time, every
+/// panic settled as a `Done(Err)` so the UI never sticks in `Working`.
+fn worker_loop(
+    backend: &std::sync::Arc<dyn ChatBackend>,
+    requests: &std::sync::mpsc::Receiver<TurnRequest>,
+    updates: &std::sync::mpsc::Sender<TurnUpdate>,
+) {
+    while let Ok(request) = requests.recv() {
+        let session = match request.session {
+            Some(session) => session,
+            None => match backend.new_session() {
+                Ok(session) => {
+                    let _ = updates.send(TurnUpdate::Session(session.clone()));
+                    session
+                }
+                Err(error) => {
+                    let _ = updates.send(TurnUpdate::Done(Err(error)));
+                    continue;
+                }
+            },
+        };
+        let updates_for_sink = updates.clone();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            backend.run_turn(&session, &request.text, &mut |block| {
+                let _ = updates_for_sink.send(TurnUpdate::Block(block));
+            })
+        }))
+        .unwrap_or_else(|payload| Err(panic_message(&payload)));
+        let _ = updates.send(TurnUpdate::Done(outcome));
+    }
+}
+
+/// A panic payload as a human-readable string.
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return format!("turn worker panicked: {text}");
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return format!("turn worker panicked: {text}");
+    }
+    "turn worker panicked".to_owned()
+}
+
 /// The whole application state. Renderers read it; the event loop
 /// mutates it.
 #[expect(
@@ -55,9 +263,15 @@ pub struct App {
     /// Exit requested.
     pub quit: bool,
     /// The conversation's session id, minted by the backend on first
-    /// submit (hunt: a fabricated uuid opened NOTHING — the driver
-    /// failed every turn with "session does not exist").
+    /// submit and relayed back through `TurnUpdate::Session` (hunt: a
+    /// fabricated uuid opened NOTHING — the driver failed every turn
+    /// with "session does not exist").
     pub session: Option<prax_contract::session::SessionId>,
+    /// The link to the turn worker, when one is attached. Turns run
+    /// off the UI thread; events drain their updates.
+    pub turns: Option<TurnLink>,
+    /// Per-block rendered-line cache, maintained by the renderer.
+    pub render_cache: crate::render::RenderCache,
 }
 
 /// Status line facts.
@@ -91,17 +305,22 @@ impl App {
             },
             quit: false,
             session: None,
+            turns: None,
+            render_cache: crate::render::RenderCache::new(),
         }
     }
 
-    /// Handle one event against `backend`; returns blocks the backend
-    /// produced (for the scripted-E2E assertions) — the transcript
-    /// already consumed them.
-    pub fn on_event(
-        &mut self,
-        event: TermEvent,
-        backend: &mut dyn ChatBackend,
-    ) -> Vec<crate::blocks::Block> {
+    /// Wire the app to a turn worker.
+    pub fn attach_turns(&mut self, link: TurnLink) {
+        self.turns = Some(link);
+    }
+
+    /// Handle one event; returns blocks the backend produced (for the
+    /// scripted-E2E assertions) — the transcript already consumed
+    /// them. Worker updates drain on every event, so `Tick` frames
+    /// keep drawing (spinner advances, blocks stream in) while a turn
+    /// runs off-thread.
+    pub fn on_event(&mut self, event: TermEvent) -> Vec<crate::blocks::Block> {
         let mut produced = Vec::new();
         match event {
             TermEvent::Tick => {
@@ -112,26 +331,71 @@ impl App {
             TermEvent::ScrollUp => self.transcript.scroll_up(),
             TermEvent::ScrollDown => self.transcript.scroll_down(),
             TermEvent::Resized(..) => {}
-            TermEvent::Key(key) => self.on_key(key, backend, &mut produced),
+            TermEvent::Key(key) => self.on_key(key),
         }
+        self.drain_turns(&mut produced);
         produced
     }
 
-    fn on_key(
-        &mut self,
-        key: crate::events::KeyEvent,
-        backend: &mut dyn ChatBackend,
-        produced: &mut Vec<crate::blocks::Block>,
-    ) {
+    /// Apply everything the worker has streamed so far.
+    fn drain_turns(&mut self, produced: &mut Vec<crate::blocks::Block>) {
+        let Some(link) = &self.turns else {
+            return;
+        };
+        while let Some(update) = link.try_update() {
+            match update {
+                TurnUpdate::Session(session) => self.session = Some(session),
+                TurnUpdate::Block(block) => {
+                    match &block {
+                        crate::blocks::Block::User(text) => self.transcript.user(text.clone()),
+                        crate::blocks::Block::Assistant(text) => {
+                            self.transcript.assistant(text.clone());
+                        }
+                        crate::blocks::Block::Thinking(text) => {
+                            self.transcript.thinking(text.clone());
+                        }
+                        crate::blocks::Block::Note(text) => self.transcript.note(text.clone()),
+                        crate::blocks::Block::ToolCall {
+                            name,
+                            summary,
+                            body,
+                            ..
+                        } => {
+                            self.transcript
+                                .tool(name.clone(), summary.clone(), body.clone());
+                        }
+                    }
+                    produced.push(block);
+                }
+                TurnUpdate::Done(Ok(settled)) => {
+                    self.transcript.assistant(settled.final_text);
+                    let next = self.status.last_turn.map_or(1, |(t, _)| t + 1);
+                    self.status.last_turn = Some((next, settled.steps));
+                    self.mode = Mode::Input;
+                }
+                TurnUpdate::Done(Err(error)) => {
+                    self.transcript.note(format!("turn lỗi: {error}"));
+                    self.mode = Mode::Input;
+                }
+            }
+        }
+    }
+
+    fn on_key(&mut self, key: crate::events::KeyEvent) {
         use crate::events::KeyEvent as K;
         match (&self.mode, key) {
             (_, K::Ctrl('c')) => self.quit = true,
             (_, K::Ctrl('o')) => self.transcript.toggle_last_tool(),
             (Mode::Help, K::Char('?') | K::Esc) => self.mode = Mode::Input,
-            (Mode::Input, K::Esc) => {
-                if self.mode == Mode::Working {
-                    backend.cancel();
+            // Esc while a turn runs cancels it (best effort); the turn
+            // still settles through its own drive loop and the `Done`
+            // message returns the app to Input.
+            (Mode::Working, K::Esc) => {
+                if let Some(link) = &self.turns {
+                    link.cancel();
                 }
+            }
+            (Mode::Input, K::Esc) => {
                 self.input.clear();
                 self.cursor = 0;
             }
@@ -145,7 +409,7 @@ impl App {
                 let (name, _) = SLASH_COMMANDS[self.slash_selected];
                 self.input = format!("/{name}");
                 self.mode = Mode::Input;
-                self.submit(backend, produced);
+                self.submit();
             }
             (Mode::SlashMenu, K::Esc) => {
                 self.mode = Mode::Input;
@@ -178,13 +442,13 @@ impl App {
                 }
             }
             (Mode::Input, K::Enter) if !self.input.is_empty() => {
-                self.submit(backend, produced);
+                self.submit();
             }
             _ => {}
         }
     }
 
-    fn submit(&mut self, backend: &mut dyn ChatBackend, produced: &mut Vec<crate::blocks::Block>) {
+    fn submit(&mut self) {
         let text = std::mem::take(&mut self.input);
         self.cursor = 0;
         if text == "/help" {
@@ -212,40 +476,21 @@ impl App {
             self.mode = Mode::Input;
             return;
         }
+        // A real turn: hand it to the worker and show the spinner —
+        // this key handler returns immediately, so frames keep
+        // drawing. The session id comes from the backend: the worker
+        // mints one when the app has none cached.
         self.transcript.user(text.clone());
         self.mode = Mode::Working;
         self.spinner = crate::spinner::Spinner::new();
-        let session = self
-            .session
-            .get_or_insert_with(|| prax_contract::session::SessionId(uuid::Uuid::new_v4()))
-            .to_owned();
-        match backend.run_turn(&session, &text, &mut |block| {
-            produced.push(block.clone());
-            match block {
-                crate::blocks::Block::User(t) => self.transcript.user(t),
-                crate::blocks::Block::Assistant(t) => self.transcript.assistant(t),
-                crate::blocks::Block::Thinking(t) => self.transcript.thinking(t),
-                crate::blocks::Block::Note(t) => self.transcript.note(t),
-                crate::blocks::Block::ToolCall {
-                    name,
-                    summary,
-                    body,
-                    ..
-                } => {
-                    self.transcript.tool(name, summary, body);
-                }
-            }
-        }) {
-            Ok(outcome) => {
-                self.transcript.assistant(outcome.final_text.clone());
-                let next = self.status.last_turn.map_or(1, |(t, _)| t + 1);
-                self.status.last_turn = Some((next, outcome.steps));
-                self.mode = Mode::Input;
-            }
-            Err(error) => {
-                self.transcript.note(format!("turn lỗi: {error}"));
-                self.mode = Mode::Input;
-            }
+        let Some(link) = &self.turns else {
+            self.transcript.note("no turn worker attached".to_owned());
+            self.mode = Mode::Input;
+            return;
+        };
+        if let Err(error) = link.submit(self.session.clone(), text) {
+            self.transcript.note(format!("turn lỗi: {error}"));
+            self.mode = Mode::Input;
         }
     }
 }

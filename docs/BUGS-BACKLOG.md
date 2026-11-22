@@ -2,9 +2,9 @@
 
 Confirmed: 73. Lows unverified: 19.
 
-## Fix status after wave 1 (commit bf58fb6..current)
+## Fix status after waves 1–2 (hunt + red-team fix waves, current commit)
 
-FIXED (20 findings across 7 classes): view end<start underflow ×2 ·
+FIXED wave 1 (20 findings across 7 classes): view end<start underflow ×2 ·
 executor first-only scheduling ×2 · executor panic-join drop ×2 ·
 files tmp collision · files empty-root · files raw-root ×2 ·
 shell sentinel adoption-on-timeout (critical) · shell env injection ·
@@ -13,15 +13,26 @@ run fabricated agent · wire Compaction-null (critical) ·
 TUI byte-cursor · TUI fabricated session · TUI nil-cancel ·
 TUI turn-0 counter · view size bound · symlink refusal on targets (partial).
 
-OPEN (53, incl. deep refactors): sessions torn-batch/torn-tail/double-settle/
-open-race/UTF-8 (5) · wire ignorable + flat-payload + version (4) ·
-orchestration cap-race + error-collapse (3) · approval audit order (1) ·
-llm join_text drops prior tool calls (1, model-facing HIGH) ·
-gateway error drop + probe gaps + gateway/permissive pairing (4) ·
-scenarios harness validity (12) · boot sandbox-unresolved (1) ·
-skill silent omission (1) · subagent-control drift + interrupt (2) ·
+FIXED wave 2 (53 red-team findings; overlaps below closed too):
+sessions torn-batch/torn-tail/double-settle/open-race/seq-gap (5) ·
+orchestration cap-race + error-collapse (2 of 3) · approval audit order (1) ·
+llm assistant tool_calls orphaned on the wire (1, model-facing CRITICAL) ·
+gateway error drop + probe gaps + gateway/permissive pairing (3 of 4) ·
+scenarios harness validity (14) · skill silent omission (1) ·
+subagent-control interrupt ownership + schema drift (2) ·
 driver invalid-JSON arg (1) · TUI sync-submit + render wrap + perf (3) ·
-low unverified (19).
+executor-level policy gate · Error::ExecutionFailed · write 1 MiB cap ·
+schema param units · deleted-cwd recovery (+ tracked-env PWD poison) ·
+NodeSettled detail (node id + reason) · run_turn_blocking runtime guard.
+
+OPEN (hunt-only residue + design-level): wire ignorable + flat-payload +
+version (4, prax-contract wire) · orchestration error-carry residue →
+RESOLVED via NodeSettled detail; resume re-derivation redesign still open (1) ·
+boot sandbox-unresolved (1) · low unverified (19) · architecture proposals
+(DIP seam hoist, TUI streaming seam, resume redesign, boot OCP/catalogue/
+composition split, orchestration-as-plugin, Summarizer async, real interrupt
+cancellation, RT-4 cancel-interrupt, RT-5 symlink walk) — see
+docs/RED-TEAM-REPORT.md "FIX STATUS" for the full list with designs.
 
 Each open finding keeps its ATTACK concept below — the next wave starts
 from this file, not from scratch.

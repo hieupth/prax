@@ -7,8 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use prax_approval::approval::ApprovalService;
-use prax_builtin_tools::{Always, FindTool, RunTool, SearchTool, ViewTool, WorkspaceRoot};
+use prax_builtin_tools::{
+    Always, FindTool, RunTool, SearchTool, ViewTool, WorkspaceRoot, WriteTool,
+};
 use prax_contract::approval::Decision as ApprovalDecision;
+use prax_contract::approval::{ApprovalAsk, ApprovalDecider};
+use prax_contract::error::Error;
 use prax_contract::session::SessionId;
 use prax_contract::terminal::{TerminalExecutor, TerminalFailure, TerminalOutput};
 use prax_contract::tool::{ToolImpl, ToolOutcome};
@@ -324,6 +328,250 @@ fn run_nonzero_exit_fails_but_shows_output_tail() {
     );
 }
 
+// ---------- run: argument validation is honest, never silent ----------
+
+#[test]
+fn run_rejects_an_empty_command_with_invalid_argument_feedback() {
+    let rig = rig();
+    let executor = stub(0, "");
+    let tool = run_with(&rig, Effect::Allow, Arc::clone(&executor));
+    for command in ["", "   \t "] {
+        let outcome = tool
+            .invoke_with_session(session_of(&rig), &serde_json::json!({ "command": command }))
+            .expect("run handles sessions");
+        assert!(
+            matches!(
+                &outcome,
+                ToolOutcome::Failed {
+                    error: Error::InvalidInput { .. },
+                    ..
+                }
+            ),
+            "an empty command is invalid input, not a run: {outcome:?}"
+        );
+        assert!(failed_text(&outcome).contains("command"), "{command:?}");
+    }
+    assert!(
+        executor
+            .calls
+            .lock()
+            .expect("stub lock poisoned")
+            .is_empty(),
+        "nothing ran for an empty command"
+    );
+}
+
+#[test]
+fn run_rejects_malformed_and_over_ceiling_timeouts_with_feedback() {
+    // Regression: -1 / "banana" used to SILENTLY fall back to the
+    // 120 s default and the ceiling was silently clamped — the model
+    // never learned its request was not honored.
+    let rig = rig();
+    let executor = stub(0, "");
+    let tool = run_with(&rig, Effect::Allow, Arc::clone(&executor));
+    for timeout_ms in [
+        serde_json::json!(-1),
+        serde_json::json!("banana"),
+        serde_json::json!(1.5),
+        serde_json::json!(600_001),
+    ] {
+        let outcome = tool
+            .invoke_with_session(
+                session_of(&rig),
+                &serde_json::json!({ "command": "echo hi", "timeout_ms": timeout_ms }),
+            )
+            .expect("run handles sessions");
+        assert!(
+            matches!(
+                &outcome,
+                ToolOutcome::Failed {
+                    error: Error::InvalidInput { .. },
+                    ..
+                }
+            ),
+            "timeout_ms {timeout_ms} must return invalid-argument feedback, got {outcome:?}"
+        );
+    }
+    // The exact ceiling is legal, and only legal calls reach the shell.
+    let ok = tool
+        .invoke_with_session(
+            session_of(&rig),
+            &serde_json::json!({ "command": "echo hi", "timeout_ms": 600_000 }),
+        )
+        .expect("run handles sessions");
+    assert!(matches!(ok, ToolOutcome::Succeeded { .. }));
+    assert_eq!(
+        executor.calls.lock().expect("stub lock poisoned").len(),
+        1,
+        "only the legal call dispatched"
+    );
+}
+
+// ---------- run: the approval digest must be a stable published algorithm ----------
+
+/// A decider that records the operation hash it was asked about.
+struct Capture(Arc<Mutex<Option<String>>>);
+
+impl ApprovalDecider for Capture {
+    fn decide(&self, ask: &ApprovalAsk) -> ApprovalDecision {
+        self.0
+            .lock()
+            .expect("capture lock poisoned")
+            .replace(ask.operation_hash.clone());
+        ApprovalDecision::Reject
+    }
+}
+
+/// FNV-1a (64-bit), computed independently of the implementation.
+fn fnv1a64_hex(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[test]
+fn run_operation_hash_is_a_stable_published_digest() {
+    // Regression: the hash binds durable approval events and ledger
+    // intents, but std's DefaultHasher is randomized PER PROCESS — a
+    // new digest every restart makes cross-run audit correlation
+    // meaningless. The decider must observe exactly the published
+    // FNV-1a digest of the command.
+    let rig = rig();
+    let executor = stub(0, "");
+    let tool = run_with(&rig, Effect::Ask, Arc::clone(&executor));
+    let observed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    tool.attach_decider(Arc::new(Capture(Arc::clone(&observed))));
+    let _ = tool.invoke_with_session(
+        session_of(&rig),
+        &serde_json::json!({ "command": "cargo build" }),
+    );
+    let seen = observed
+        .lock()
+        .expect("capture lock poisoned")
+        .clone()
+        .expect("the decider saw the ask");
+    assert_eq!(
+        seen,
+        fnv1a64_hex("cargo build"),
+        "the digest is FNV-1a of the exact command"
+    );
+}
+
+// ---------- run: settlement vocabulary matches what actually happened ----------
+
+#[test]
+fn run_ledger_refusal_settles_failed_not_unknown() {
+    // Regression: a refusal to open the ledger transaction happens
+    // BEFORE anything dispatched, yet settled as UnknownEffect —
+    // "dispatch may have happened, never retry". Nothing ran; the
+    // honest settlement is Failed with the story attached.
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let sessions = Arc::new(SessionCore::new(sink));
+    let ghost = SessionId(uuid::Uuid::new_v4()); // never created in the store
+    let tool = RunTool::new(
+        stub(0, ""),
+        policy_service(Effect::Allow),
+        Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+        Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions))),
+    );
+    let outcome = tool
+        .invoke_with_session(&ghost, &serde_json::json!({ "command": "echo hi" }))
+        .expect("run handles sessions");
+    match outcome {
+        ToolOutcome::Failed {
+            error: Error::Internal { .. },
+            content,
+        } => {
+            let Some(prax_contract::llm::ContentBlock::Text { text }) = content.first() else {
+                panic!("expected a diagnostic text block, got {content:?}");
+            };
+            assert!(text.contains("ledger"), "names the refusing ledger: {text}");
+            assert!(
+                text.contains("nothing was executed"),
+                "states that nothing ran: {text}"
+            );
+        }
+        other => panic!("expected Failed(Internal), got {other:?}"),
+    }
+}
+
+#[test]
+fn run_sessionless_invoke_is_invalid_not_a_policy_denial() {
+    // Regression: the plain invoke() settled as SecurityDenied — a
+    // FAKE policy verdict. A session-less call is an invalid way to
+    // reach this tool; the error must say exactly what is missing.
+    let tool = run_with(&rig(), Effect::Deny, stub(0, ""));
+    let outcome = tool.invoke(serde_json::json!({ "command": "echo hi" }));
+    assert!(
+        matches!(
+            &outcome,
+            ToolOutcome::Failed {
+                error: Error::InvalidInput { .. },
+                ..
+            }
+        ),
+        "session-less invoke is invalid input, not SecurityDenied: {outcome:?}"
+    );
+    assert!(
+        failed_text(&outcome).contains("session"),
+        "says what is actually missing: {outcome:?}"
+    );
+}
+
+// ---------- view: windows through files past the old hard size limit ----------
+
+#[test]
+fn view_windows_through_files_over_the_old_size_dead_end() {
+    // Regression: ~640 KiB used to be refused outright ("use read with
+    // a window instead") while read refused >512 KiB too and had no
+    // window — a dead end no shipped tool could open. view now windows
+    // through it, and states exactly what it showed.
+    let root = fixture("viewbig");
+    let line = "0123456789abcdef0123456789abcde\n"; // 32 bytes
+    std::fs::write(root.join("big.log"), line.repeat(20_000)).expect("big log");
+    let tool = ViewTool::new(root);
+
+    let head = succeeded_text(tool.invoke(serde_json::json!({ "path": "big.log" })));
+    assert!(head.contains("   1 | "), "numbered from the top: {head}");
+    assert!(
+        head.contains("of 20000"),
+        "exact count once the scan fits the cap: {head}"
+    );
+
+    let deep =
+        succeeded_text(tool.invoke(serde_json::json!({ "path": "big.log", "start": 19_900 })));
+    assert!(deep.contains("19900 |"), "a deep window lands: {deep}");
+    assert!(deep.contains("of 20000"), "exact total: {deep}");
+}
+
+#[test]
+fn view_is_honest_when_a_window_reaches_past_the_scan_cap() {
+    // 200 lines x 100_000 bytes ≈ 20 MB: the first window alone trips
+    // the scan cap partway, so the tool reports the range it ACTUALLY
+    // showed plus the next `start`; a window past the cap is refused
+    // with the honest reason instead of a fake success or a lie.
+    let root = fixture("viewcap");
+    let line = format!("{}\n", "x".repeat(99_999));
+    std::fs::write(root.join("wide.log"), line.repeat(200)).expect("wide log");
+    let tool = ViewTool::new(root);
+
+    let head = succeeded_text(tool.invoke(serde_json::json!({ "path": "wide.log" })));
+    assert!(
+        head.contains("of at least") && head.contains("more lines follow"),
+        "partial window, honest count and continuation: {head}"
+    );
+
+    let outcome = tool.invoke(serde_json::json!({ "path": "wide.log", "start": 200 }));
+    let text = failed_text(&outcome);
+    assert!(
+        text.contains("stopped after scanning") && text.contains("8388608"),
+        "names the cap and the honest reason: {text}"
+    );
+}
+
 // ---------- run: persistence against the REAL engine ----------
 
 /// Adapter: the concrete engine wearing the contract seam, exactly like
@@ -462,4 +710,54 @@ fn rig_checkpoint() -> std::sync::Arc<prax_sessions::checkpoint::CheckpointPolic
     std::sync::Arc::new(prax_sessions::checkpoint::CheckpointPolicyService::new(
         sessions,
     ))
+}
+
+// ---------- red-team residuals: settlement truth, write bound ----------
+
+/// RED-TEAM: a non-zero exit used to settle as a vacuous InvalidInput
+/// ("command did not succeed") — a malformed-ARGUMENT verdict for work
+/// whose arguments were legal, which told the model its call shape was
+/// wrong instead of that the work failed. The settlement now carries
+/// the honest ExecutionFailed error with the status code, and the
+/// visible body still leads with `exit:`.
+#[test]
+fn run_non_zero_exit_is_execution_failed_not_invalid_input() {
+    let rig = rig();
+    let executor = stub(7, "boom\n");
+    let tool = run_with(&rig, Effect::Allow, Arc::clone(&executor));
+    let outcome = tool
+        .invoke_with_session(
+            session_of(&rig),
+            &serde_json::json!({ "command": "exit 7" }),
+        )
+        .expect("run handles sessions");
+    match outcome {
+        ToolOutcome::Failed { error, content } => {
+            let message = error.to_string();
+            assert_eq!(
+                message, "execution failed with exit code 7",
+                "the settlement names the real failure: {message}"
+            );
+            let text = match content.first() {
+                Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
+                other => panic!("no text block, got {other:?}"),
+            };
+            assert!(text.starts_with("exit: 7"), "exit code first: {text}");
+        }
+        other => panic!("expected a failed settlement, got {other:?}"),
+    }
+}
+
+/// RED-TEAM: `write` content used to be unbounded — one call could
+/// balloon the workspace (or the tmp partition) with a single fat
+/// argument. Over the cap is invalid-argument feedback naming the
+/// bound, and nothing is written.
+#[test]
+fn write_refuses_content_over_the_one_mib_cap() {
+    let root = fixture("write-cap");
+    let tool = WriteTool::new(WorkspaceRoot::new(root.clone()));
+    let fat = "x".repeat(1024 * 1024 + 1);
+    let text = failed_text(&tool.invoke(serde_json::json!({ "path": "fat.txt", "content": fat })));
+    assert!(text.contains("over the 1048576 byte cap"), "{text}");
+    assert!(!root.join("fat.txt").exists(), "nothing was written");
 }

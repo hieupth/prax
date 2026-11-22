@@ -135,16 +135,18 @@ impl SubagentManagerService {
         }
     }
 
-    /// Open an activation: validate budget + depth, ledger the intent
-    /// (subagent/activated in the PARENT's log — durable before the
-    /// child starts), then hand the job to the executor and settle its
-    /// single terminal (subagent/settled).
+    /// Open an activation: validate budget + depth, reserve the parent's
+    /// concurrency slot (check and reservation are ONE atomic decision),
+    /// ledger the intent (subagent/activated in the PARENT's log —
+    /// durable before the child starts), then hand the job to the
+    /// executor and settle its single terminal (subagent/settled).
     ///
     /// # Errors
     ///
     /// [`SubagentError::ConcurrencyCap`] / [`SubagentError::DepthCeiling`]
     /// refuse before anything is ledgered; [`SubagentError::Session`] if
-    /// an append is refused.
+    /// an append is refused (the reservation is rolled back, so a
+    /// refused write never consumes the parent's budget).
     ///
     /// # Panics
     ///
@@ -159,8 +161,20 @@ impl SubagentManagerService {
                 depth: request.depth,
             });
         }
+
+        // Durable intent in the PARENT's log before the child exists.
+        let job = ActivationJob {
+            activation: ActivationId(uuid::Uuid::new_v4()),
+            child: AgentId(uuid::Uuid::new_v4()),
+            child_session: SessionId(uuid::Uuid::new_v4()),
+            request: request.clone(),
+        };
+
+        // Check the cap and take the slot in ONE lock scope: racing
+        // starts must not both pass a count that predates either
+        // reservation.
         {
-            let inner = self.inner.lock().expect("subagent lock poisoned");
+            let mut inner = self.inner.lock().expect("subagent lock poisoned");
             let live_for_parent = inner
                 .values()
                 .filter(|live| !live.settled && live.parent == request.parent)
@@ -171,25 +185,6 @@ impl SubagentManagerService {
                     allowed: request.budget.max_concurrent,
                 });
             }
-        }
-
-        // Durable intent in the PARENT's log before the child exists.
-        let job = ActivationJob {
-            activation: ActivationId(uuid::Uuid::new_v4()),
-            child: AgentId(uuid::Uuid::new_v4()),
-            child_session: SessionId(uuid::Uuid::new_v4()),
-            request: request.clone(),
-        };
-        self.sessions.open(&request.parent_session)?.append(
-            vec![SessionEventData::Subagent(SubagentEvent::Activated {
-                activation: ActivationId(job.activation.0),
-                parent: AgentId(request.parent.0),
-                child: (AgentId(job.child.0), SessionId(job.child_session.0)),
-            })],
-            now_millis(),
-        )?;
-        {
-            let mut inner = self.inner.lock().expect("subagent lock poisoned");
             inner.insert(
                 job.activation.0.to_string(),
                 LiveActivation {
@@ -198,6 +193,23 @@ impl SubagentManagerService {
                     settled: false,
                 },
             );
+        }
+
+        // The slot is reserved; if the durable write is refused, give it
+        // back — an unledgered activation must not haunt the budget.
+        if let Err(error) = self.sessions.open(&request.parent_session)?.append(
+            vec![SessionEventData::Subagent(SubagentEvent::Activated {
+                activation: ActivationId(job.activation.0),
+                parent: AgentId(request.parent.0),
+                child: (AgentId(job.child.0), SessionId(job.child_session.0)),
+            })],
+            now_millis(),
+        ) {
+            self.inner
+                .lock()
+                .expect("subagent lock poisoned")
+                .remove(&job.activation.0.to_string());
+            return Err(SubagentError::Session(error));
         }
 
         // Execute to exactly one terminal.

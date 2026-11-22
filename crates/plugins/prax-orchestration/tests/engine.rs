@@ -137,3 +137,58 @@ fn resume_refuses_a_different_spec_digest() {
     assert!(result.is_err(), "digest conflict must refuse");
     let _ = sessions;
 }
+
+/// RED-TEAM: a child failure used to collapse to a bare `Failed` — the
+/// ledger event said nothing about WHICH dag node died or WHY, so the
+/// model and the resume path could only guess. The settlement now
+/// names the node id and carries the child's stop reason.
+#[test]
+fn a_failed_node_settlement_carries_the_node_id_and_reason() {
+    let executor: Arc<dyn ChildExecutor> = Arc::new(FailsNode {
+        fail_on: "poison".to_owned(),
+    });
+    let (engine, sessions, session) = engine_with(executor);
+    let spec = dag(serde_json::json!([
+        { "id": "a", "task": "analyze" },
+        { "id": "poison", "task": "poison the well", "depends_on": ["a"] },
+    ]));
+    let stop = engine
+        .execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec)
+        .expect("executes to a terminal");
+    assert_eq!(stop, WorkflowStop::Failed);
+
+    let events = sessions.open(&session).expect("opens").events(None);
+    let failed_settlements: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.data,
+                prax_contract::session::SessionEventData::Workflow(
+                    prax_contract::session::WorkflowEvent::NodeSettled {
+                        outcome: prax_contract::session::WorkflowNodeOutcome::Failed,
+                        detail: Some(detail),
+                        ..
+                    }
+                ) if detail.contains("poison") && detail.contains("child stopped")
+            )
+        })
+        .collect();
+    assert_eq!(
+        failed_settlements.len(),
+        1,
+        "exactly one failed settlement, naming node + reason: {events:?}"
+    );
+    let clean_completions = events.iter().all(|event| {
+        !matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::Workflow(
+                prax_contract::session::WorkflowEvent::NodeSettled {
+                    outcome: prax_contract::session::WorkflowNodeOutcome::Completed,
+                    detail: Some(_),
+                    ..
+                }
+            )
+        )
+    });
+    assert!(clean_completions, "completions carry no story");
+}

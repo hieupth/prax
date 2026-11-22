@@ -18,15 +18,32 @@ use prax_llm_openai_provider::service::LlmService;
 /// A one-shot HTTP server: answers every connection with the same status
 /// line, headers, and body, and counts requests.
 async fn spawn_server(status: &str, headers: &str, body: &str) -> (SocketAddr, Arc<AtomicUsize>) {
+    let (addr, count, _bodies) = spawn_server_capturing(status, headers, body).await;
+    (addr, count)
+}
+
+/// The same one-shot server, also recording every request body it drained
+/// — for assertions on the exact wire bytes the provider sent.
+async fn spawn_server_capturing(
+    status: &str,
+    headers: &str,
+    body: &str,
+) -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("binds");
     let addr = listener.local_addr().expect("addr");
     let count = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
     let status = status.to_owned();
     let headers = headers.to_owned();
     let body = body.to_owned();
     let counter = Arc::clone(&count);
+    let captured = Arc::clone(&bodies);
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
@@ -36,6 +53,7 @@ async fn spawn_server(status: &str, headers: &str, body: &str) -> (SocketAddr, A
             let status = status.clone();
             let headers = headers.clone();
             let body = body.clone();
+            let captured = Arc::clone(&captured);
             tokio::spawn(async move {
                 // Drain the request (headers + body) so the client is not
                 // racing a closed socket, then answer and close.
@@ -65,13 +83,19 @@ async fn spawn_server(status: &str, headers: &str, body: &str) -> (SocketAddr, A
                         }
                     }
                 }
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    captured
+                        .lock()
+                        .expect("bodies")
+                        .push(String::from_utf8_lossy(&request[end + 4..read]).into_owned());
+                }
                 let response = format!("{status}\r\n{headers}\r\n\r\n{body}");
                 let _ = socket.write_all(response.as_bytes()).await;
                 let _ = socket.shutdown().await;
             });
         }
     });
-    (addr, count)
+    (addr, count, bodies)
 }
 
 fn service_for(addr: SocketAddr, env: &str) -> LlmService {
@@ -292,6 +316,81 @@ async fn live_glm_roundtrip() {
         }
     }
     assert!(!text.is_empty(), "GLM answered something: {text:?}");
+}
+
+#[tokio::test]
+async fn multi_step_tool_history_is_a_legal_openai_request() {
+    // The critical wire contract: an assistant turn that made tool calls
+    // must declare those calls (id/type/function) on the wire BEFORE the
+    // role:"tool" results that answer them, and tool messages must carry
+    // only standard OpenAI fields. Dropping the calls made every result an
+    // orphan (undeclared tool_call_id) — strict backends reject the whole
+    // request mid-task.
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (addr, _requests, bodies) =
+        spawn_server_capturing("HTTP/1.1 200 OK", "content-type: text/event-stream", body).await;
+    let service = service_for(addr, "PRAX_TEST_LLM_KEY_6");
+    let mut request = request();
+    request.messages = vec![
+        RequestMessage::User {
+            content: vec![ContentBlock::Text {
+                text: "write it".to_owned(),
+            }],
+        },
+        RequestMessage::Assistant {
+            content: vec![ContentBlock::ToolCall {
+                id: prax_contract::tool::ToolCallId("call-1".to_owned()),
+                name: "builtin/write".to_owned(),
+                arguments: "{\"path\":\"a.txt\"}".to_owned(),
+            }],
+        },
+        RequestMessage::ToolResult {
+            call: prax_contract::tool::ToolCallId("call-1".to_owned()),
+            content: vec![ContentBlock::Text {
+                text: "wrote a.txt".to_owned(),
+            }],
+            is_error: false,
+        },
+    ];
+    let mut stream = service.stream(request).await.expect("starts");
+    while stream.next_chunk().await.expect("chunks").is_some() {}
+
+    let captured = bodies.lock().expect("bodies");
+    let wire: serde_json::Value = serde_json::from_str(
+        captured
+            .first()
+            .map(String::as_str)
+            .expect("the POST body was captured"),
+    )
+    .expect("the body is JSON");
+    let messages = wire["messages"].as_array().expect("messages");
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .expect("assistant message on the wire");
+    let calls = assistant["tool_calls"]
+        .as_array()
+        .expect("the assistant must declare its tool_calls on the wire");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["id"], "call-1");
+    assert_eq!(calls[0]["type"], "function");
+    assert_eq!(calls[0]["function"]["name"], "builtin/write");
+    assert_eq!(calls[0]["function"]["arguments"], "{\"path\":\"a.txt\"}");
+    let tool = messages
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("tool result on the wire");
+    assert_eq!(
+        tool["tool_call_id"], "call-1",
+        "the result answers the declared call id"
+    );
+    assert!(
+        tool.get("prax_is_error").is_none(),
+        "no prax-private fields on the wire"
+    );
 }
 
 #[tokio::test]

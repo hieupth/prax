@@ -198,14 +198,16 @@ impl Attempt {
         self.finished.is_some()
     }
 
-    /// Assemble the complete attempt. Tool-call arguments must parse as
-    /// JSON — the model's call is not executable otherwise, and that is
-    /// the caller's error to handle, not something to guess around.
+    /// Assemble the complete attempt. Tool-call arguments travel RAW: the
+    /// contract keeps the model's own argument text (contract §3) and the
+    /// agent loop settles an unparseable call as a failed tool result with
+    /// the model's call id — making malformed arguments fatal HERE killed
+    /// the whole turn before that designed settlement could run.
     ///
     /// # Errors
     ///
-    /// [`LlmFailure`] when a tool call's arguments are not valid JSON, or
-    /// a tool call never received an id.
+    /// [`LlmFailure`] when a tool call never received an id: nothing can
+    /// answer it consistently, so the attempt carries no executable call.
     pub fn assemble(&self) -> Result<AssembledAttempt, LlmFailure> {
         let mut content: ContentBlocks = Vec::new();
         let mut text = String::new();
@@ -223,22 +225,6 @@ impl Attempt {
                     self.transport_failure("tool call fragment stream never carried a call id")
                 );
             };
-            if serde_json::from_str::<serde_json::Value>(&accumulator.arguments).is_err() {
-                return Err(LlmFailure {
-                    message: prax_contract::error::SafeString(format!(
-                        "tool `{}` produced invalid JSON arguments: {}",
-                        accumulator.name.as_deref().unwrap_or("?"),
-                        accumulator.arguments
-                    )),
-                    code: prax_contract::error::ProviderFailureCode(
-                        "invalid_tool_arguments".to_owned(),
-                    ),
-                    kind: FailureKind::InvalidRequest,
-                    status: None,
-                    provider_request_id: Some(self.request_id.clone()),
-                    retry_after: None,
-                });
-            }
             content.push(ContentBlock::ToolCall {
                 id: call_id.clone(),
                 name: accumulator.name.clone().unwrap_or_default(),
@@ -310,4 +296,73 @@ fn parse_usage(value: &serde_json::Value) -> Option<TokenUsage> {
             .and_then(|details| details.get("reasoning_tokens"))
             .and_then(serde_json::Value::as_u64),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{Flavor, RouteConfig};
+
+    fn attempt() -> Attempt {
+        Attempt::new(
+            RouteConfig {
+                name: "mock".to_owned(),
+                base_url: "http://127.0.0.1:1".to_owned(),
+                api_key_env: "TEST".to_owned(),
+                model: "m".to_owned(),
+                flavor: Flavor::OpenAi,
+            },
+            ProviderRequestId("test".to_owned()),
+        )
+    }
+
+    #[test]
+    fn malformed_tool_call_arguments_travel_raw_for_settlement() {
+        // Real models occasionally emit truncated JSON. The attempt must
+        // assemble with the raw arguments so the agent loop can settle the
+        // call as a failed tool result; a fatal error here killed the whole
+        // turn instead (DriverError::ModelFatal on one bad call).
+        let mut attempt = attempt();
+        attempt
+            .feed(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"builtin/run","arguments":"{\"broken"}}]}}]}"#,
+            )
+            .expect("feeds");
+        attempt.finish();
+        let assembled = attempt.assemble().expect("raw arguments are not fatal");
+        match &assembled.content[0] {
+            ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                assert_eq!(id.0, "call_1");
+                assert_eq!(name, "builtin/run");
+                assert_eq!(arguments, "{\"broken", "the raw text is preserved");
+            }
+            other => panic!("expected a tool call block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_call_without_an_id_stays_a_protocol_failure() {
+        // No id means no tool result can ever match the call; surfacing it
+        // would reintroduce the orphan-tool-call wire violation.
+        let mut attempt = attempt();
+        attempt
+            .feed(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"builtin/run","arguments":"{}"}}]}}]}"#,
+            )
+            .expect("feeds");
+        attempt.finish();
+        let failure = attempt
+            .assemble()
+            .expect_err("a call with no id cannot be answered");
+        assert!(
+            failure
+                .message
+                .to_string()
+                .contains("never carried a call id")
+        );
+    }
 }

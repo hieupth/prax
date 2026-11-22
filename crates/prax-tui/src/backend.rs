@@ -15,7 +15,20 @@ pub struct TurnOutcome {
 /// Where turns run. The in-process backend boots the full stack like
 /// the CLI (no gateway; the TUI itself is the door); the scripted
 /// backend drives tests.
-pub trait ChatBackend: Send + 'static {
+///
+/// Every method takes `&self` so one backend instance can be shared
+/// between the turn worker (`run_turn`) and the UI thread (`cancel`
+/// must reach a live turn — see `cancel`).
+pub trait ChatBackend: Send + Sync + 'static {
+    /// Mint (or return) the conversation's session id. The id is the
+    /// backend's own — a fabricated one opens nothing (hunt: the
+    /// driver failed every turn with "session does not exist").
+    ///
+    /// # Errors
+    ///
+    /// Agent creation refused, human-readable.
+    fn new_session(&self) -> Result<SessionId, String>;
+
     /// Run one user message to settlement, streaming interim facts into
     /// the transcript through `sink`.
     ///
@@ -24,17 +37,27 @@ pub trait ChatBackend: Send + 'static {
     /// Whatever the backend cannot fulfill — model failure, boot
     /// problems — as a human-readable string.
     fn run_turn(
-        &mut self,
+        &self,
         session: &SessionId,
         text: &str,
         sink: &mut dyn FnMut(crate::blocks::Block),
     ) -> Result<TurnOutcome, String>;
 
     /// Ask this backend to cancel the running turn (best effort).
-    fn cancel(&mut self);
+    /// Callable from any thread while `run_turn` is in flight; the
+    /// target is the agent this backend created — not a derived or
+    /// zero id (hunt: cancelling `AgentId(nil)` cancelled nothing).
+    fn cancel(&self);
 
     /// A short label for the status line (the model name).
     fn label(&self) -> String;
+}
+
+/// The agent/session pair minted by `new_session`.
+#[derive(Debug, Clone)]
+struct Conversation {
+    agent: prax_contract::session::AgentId,
+    session: SessionId,
 }
 
 /// The in-process backend: boots the stack (headless posture — no
@@ -46,7 +69,9 @@ pub trait ChatBackend: Send + 'static {
 pub struct LocalBackend {
     ctx: cordis_core::Context,
     /// The conversation minted by `new_session` (None until then).
-    session: Option<prax_contract::session::SessionId>,
+    /// Mutex: `cancel` reads it from the UI thread while the worker
+    /// thread may be minting — shared `&self`, interior mutability.
+    conversation: std::sync::Mutex<Option<Conversation>>,
     driver: std::sync::Arc<prax_durable_react_agent_loop::ReactDriverService>,
     agents: std::sync::Arc<prax_agent_registry::registry::AgentRegistryService>,
     host: prax_core::host::Host,
@@ -82,7 +107,7 @@ impl LocalBackend {
             .try_service::<prax_agent_registry::registry::AgentRegistryService>()
             .map_err(|error| format!("agent registry unavailable: {error}"))?;
         Ok(Self {
-            session: None,
+            conversation: std::sync::Mutex::new(None),
             ctx: stack.ctx,
             driver,
             agents,
@@ -91,31 +116,18 @@ impl LocalBackend {
         })
     }
 
-    /// Create the conversation's agent and return its session id.
-    ///
-    /// # Errors
-    ///
-    /// Agent creation refused.
-    pub fn new_session(&mut self) -> Result<SessionId, String> {
-        if let Some(existing) = self.session.clone() {
-            return Ok(existing);
-        }
-        let agent = self
-            .agents
-            .create(
-                prax_contract::auth::PrincipalId("operator".to_owned()),
-                prax_sessions::core::now_millis(),
-            )
-            .map_err(|error| format!("agent creation failed: {error:?}"))?;
-        let session_id = agent.session;
-        self.session = Some(session_id.clone());
-        Ok(session_id)
-    }
-
     /// The live context (for tests resolving services).
     #[must_use]
     pub fn context(&self) -> &cordis_core::Context {
         &self.ctx
+    }
+
+    /// The minted conversation, if any.
+    fn conversation(&self) -> Result<Option<Conversation>, String> {
+        self.conversation
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| "conversation lock poisoned".to_owned())
     }
 }
 
@@ -135,16 +147,45 @@ impl Drop for LocalBackend {
 }
 
 impl ChatBackend for LocalBackend {
+    fn new_session(&self) -> Result<SessionId, String> {
+        if let Some(existing) = self.conversation()? {
+            return Ok(existing.session);
+        }
+        let agent = self
+            .agents
+            .create(
+                prax_contract::auth::PrincipalId("operator".to_owned()),
+                prax_sessions::core::now_millis(),
+            )
+            .map_err(|error| format!("agent creation failed: {error:?}"))?;
+        let minted = Conversation {
+            agent: agent.id.clone(),
+            session: agent.session,
+        };
+        *self
+            .conversation
+            .lock()
+            .map_err(|_| "conversation lock poisoned".to_owned())? = Some(minted.clone());
+        Ok(minted.session)
+    }
+
     fn run_turn(
-        &mut self,
+        &self,
         session: &SessionId,
         text: &str,
         sink: &mut dyn FnMut(crate::blocks::Block),
     ) -> Result<TurnOutcome, String> {
+        // The turn runs under the agent this backend created — the
+        // registry's agent id is its own uuid, NOT the session id, and
+        // cancellation is keyed on it.
+        let Some(conversation) = self.conversation()? else {
+            return Err("no conversation: the backend has no minted session".to_owned());
+        };
         // The durable loop's driver is async; ride a throwaway runtime
-        // under block_in_place — the TUI event loop is a worker thread.
+        // under block_in_place — the turn worker is a plain thread, and
+        // blocking outside any runtime is a passthrough there.
         let driver = std::sync::Arc::clone(&self.driver.driver);
-        let agent = prax_contract::session::AgentId(session.0);
+        let agent = conversation.agent;
         tokio::task::block_in_place(|| {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -167,16 +208,11 @@ impl ChatBackend for LocalBackend {
         })
     }
 
-    fn cancel(&mut self) {
-        // cancel_turn keys on the agent id; the driver keeps the map.
-        let _ = self
-            .driver
-            .driver
-            .cancel_turn(&prax_contract::session::AgentId(
-                // The TUI drives exactly one conversation; cancellation
-                // targets its session-keyed agent.
-                uuid::Uuid::nil(),
-            ));
+    fn cancel(&self) {
+        // cancel_turn keys on the agent id this backend created.
+        if let Ok(Some(conversation)) = self.conversation.lock().map(|guard| guard.clone()) {
+            let _ = self.driver.driver.cancel_turn(&conversation.agent);
+        }
     }
 
     fn label(&self) -> String {

@@ -1029,3 +1029,82 @@ async fn cors_allows_loopback_origins_only() {
         "simple GET carries the loopback allow"
     );
 }
+
+/// A model whose step fails fatally — the turn dies with nowhere to go.
+struct FatalModel;
+
+impl ModelClient for FatalModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Err(LlmFailure {
+                message: prax_contract::error::SafeString("mock provider down".to_owned()),
+                code: prax_contract::error::ProviderFailureCode("mock_fatal".to_owned()),
+                kind: prax_contract::llm::FailureKind::Unauthorized,
+                status: Some(401),
+                provider_request_id: None,
+                retry_after: None,
+            })
+        })
+    }
+}
+
+/// A turn whose driver fails is never silent: the spawned task logs the
+/// error AND surfaces a durable system note on the agent's session, so
+/// a frontend polling events sees why the turn died.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_turn_leaves_a_durable_note() {
+    let (base, state) = spawn_gateway(Arc::new(FatalModel), PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+    let (_, agent) = post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    let agent_id = agent["agent_id"].as_str().expect("id").to_owned();
+    let agent_uuid = uuid::Uuid::parse_str(&agent_id).expect("agent uuid");
+    let agent = prax_contract::session::AgentId(agent_uuid);
+    let session = state.agent_session(&agent).expect("agent session");
+
+    // Submit directly through the state seam: the HTTP round-trip is
+    // covered elsewhere; what matters here is the spawned task's error
+    // path.
+    let command = prax_contract::auth::CommandId(uuid::Uuid::new_v4().to_string());
+    let admitted = state
+        .submit_message(&agent, command, "trigger a failure".to_owned())
+        .expect("admits");
+    assert!(admitted, "first admission spawns the turn");
+
+    // The note is written by the spawned task AFTER the turn dies; poll
+    // the ledger (busy can flip false a moment before the note commits).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut note_seen = None;
+    while tokio::time::Instant::now() < deadline {
+        let events = state.sessions.open(&session).expect("opens").events(None);
+        note_seen = events.iter().find_map(|event| match &event.data {
+            prax_contract::session::SessionEventData::SystemMessage { message, .. } => {
+                Some(message.clone())
+            }
+            _ => None,
+        });
+        if note_seen.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let note = note_seen.expect("the failed turn must surface a durable system note");
+    assert!(
+        note.contains("mock provider down"),
+        "the note carries the failure: {note}"
+    );
+
+    // The turn itself settled honestly before the note.
+    let events = state.sessions.open(&session).expect("opens").events(None);
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::TurnEnd { .. }
+        )),
+        "the failed turn still closed its bracket"
+    );
+}

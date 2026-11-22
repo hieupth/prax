@@ -47,15 +47,6 @@ pub enum TerminalError {
 /// the model context).
 pub const OUTPUT_BOUND_BYTES: usize = 256 * 1024;
 
-/// The sentinel token prefix: each [`AgentShell`](crate::terminal) gets
-/// its OWN random suffix (hunt fix — critical: a fixed constant let any
-/// command spoof the tracked state with a fake `echo`).
-/// Callers never see it — stripped from output before return.
-fn sentinel_token() -> String {
-    let hex = uuid::Uuid::new_v4().simple().to_string();
-    format!("__PRAX_{}_", &hex[..12])
-}
-
 /// The terminal service (`prax/terminal`): one persistent bash context
 /// per agent — working directory and exported variables survive across
 /// commands; each command runs in its own process group so a timeout can
@@ -72,26 +63,12 @@ pub struct TerminalService {
 struct AgentShell {
     cwd: String,
     env: BTreeMap<String, String>,
-    /// This context's own sentinels (spoof-resistance).
-    sentinels: Sentinels,
-}
-
-/// The three per-context sentinel strings.
-#[derive(Debug, Clone)]
-struct Sentinels {
-    cwd: String,
-    env: String,
-    rc: String,
-}
-
-impl Sentinels {
-    fn fresh() -> Self {
-        Self {
-            cwd: format!("{}CWD", sentinel_token()),
-            env: format!("{}ENV", sentinel_token()),
-            rc: format!("{}RC", sentinel_token()),
-        }
-    }
+    /// Red-team RT-1 (critical): sentinels on STDOUT interleaved with
+    /// backgrounded children's output and poisoned the adopted cwd
+    /// (one `echo x &` bricked the shell forever). State now travels
+    /// through a private FILE the script redirects into — stdout is
+    /// 100% the model's, nothing to interleave.
+    state_file: PathBuf,
 }
 
 impl std::fmt::Debug for TerminalService {
@@ -169,7 +146,7 @@ impl TerminalService {
             .or_insert_with(|| AgentShell {
                 cwd: self.initial_cwd(),
                 env: BTreeMap::new(),
-                sentinels: Sentinels::fresh(),
+                state_file: state_file_for(agent),
             });
         shell.env.insert(key.to_owned(), value.to_owned());
     }
@@ -199,7 +176,7 @@ impl TerminalService {
                 .or_insert_with(|| AgentShell {
                     cwd: self.initial_cwd(),
                     env: BTreeMap::new(),
-                    sentinels: Sentinels::fresh(),
+                    state_file: state_file_for(agent),
                 })
                 .clone()
         };
@@ -228,52 +205,83 @@ impl TerminalService {
             let _ = write!(script, "export PATH={quoted}; ");
         }
         for (key, value) in &shell.env {
+            // PWD/OLDPWD are the SHELL's own variables: `printenv`
+            // captures them into tracked state, but re-exporting a
+            // captured PWD poisons the next command (`pwd` prints the
+            // stale value, and after a deleted cwd the stale value is a
+            // lie about where the process actually runs). The shell
+            // derives both from its real cwd; never override them.
+            if key == "PWD" || key == "OLDPWD" {
+                continue;
+            }
             let quoted = single_quoted(value);
             let _ = write!(script, "export {key}={quoted}; ");
         }
-        let sent = &shell.sentinels;
+        // State travels through a private file (RT-1 fix): stdout is
+        // 100% the command's/model's — a backgrounded child can no
+        // longer interleave anything onto tracked state.
+        let state = shell.state_file.to_string_lossy().into_owned();
+        let state_q = single_quoted(&state);
         script.push_str("__prax_rc=0; { ");
         script.push_str(command);
-        // A newline (not `;`) between the command and the rc capture:
-        // `&`-terminated commands stay syntactically valid (`&;` is a
-        // bash syntax error). The rc is captured INSIDE the braces —
-        // a `true` after the braces would reset `$?` to 0 and hide the
-        // command's own status.
+        // A newline (not `;`) before the rc capture: `&`-terminated
+        // commands stay syntactically valid.
         script.push_str("\n__prax_rc=$?; }; ");
         let _ = write!(
             script,
-            "printf '\n{cwd_sent}%s' \"$PWD\"; printf '\n{env_sent}%s' \"$(printenv | base64 -w0)\"; printf '\n{rc_sent}%s' \"$__prax_rc\"; exit \"$__prax_rc\"",
-            cwd_sent = sent.cwd,
-            env_sent = sent.env,
-            rc_sent = sent.rc
+            "printf '%s' \"$PWD\" > {state_q}; printf '\n%s' \"$(printenv | base64 -w0)\" >> {state_q}; printf '\n%s' \"$__prax_rc\" >> {state_q}; exit \"$__prax_rc\""
         );
 
-        let mut command = Command::new("bash");
-        command
-            .arg("-c")
-            .arg(&script)
-            .current_dir(&shell.cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .stdin(Stdio::null())
-            .env_clear()
-            .envs(&shell.env);
-        // Give the child its own process group *before exec* — a post-
-        // spawn setpgid races the child's exec and loses (EACCES), which
-        // would leave timeouts killing nobody.
-        //
-        // SAFETY: the pre_exec closure performs exactly one async-signal-
-        // safe libc call (setpgid) between fork and exec; nothing here
-        // allocates or touches thread state.
-        unsafe {
-            command.pre_exec(|| {
-                nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0))
-                    .map_err(std::io::Error::from)
-            });
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|error| TerminalError::Spawn(error.to_string()))?;
+        let spawn_in = |cwd: &str| -> Result<std::process::Child, std::io::Error> {
+            let mut command = Command::new("bash");
+            command
+                .arg("-c")
+                .arg(&script)
+                .current_dir(cwd)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .stdin(Stdio::null())
+                // RT-2 (red-team, critical ×5 reports): env_clear
+                // stripped the operator env (HOME, CC, cargo linker
+                // vars...) and every in-agent build died with "linker
+                // cc not found". Inherit the operator env; tracked
+                // exports overlay it.
+                .envs(&shell.env);
+            // Give the child its own process group *before exec* — a
+            // post-spawn setpgid races the child's exec and loses
+            // (EACCES), which would leave timeouts killing nobody.
+            //
+            // SAFETY: the pre_exec closure performs exactly one async-
+            // signal-safe libc call (setpgid) between fork and exec;
+            // nothing here allocates or touches thread state.
+            unsafe {
+                command.pre_exec(|| {
+                    nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0))
+                        .map_err(std::io::Error::from)
+                });
+            }
+            command.spawn()
+        };
+        let (mut child, recovered_to) = match spawn_in(&shell.cwd) {
+            Ok(child) => (child, None),
+            // RED-TEAM: a deleted cwd (`rm -rf` of the working
+            // directory, a tmp cleanup) used to brick the session —
+            // every later spawn died with ENOENT and nothing could
+            // recover it. When the stored directory is gone, restart
+            // from the baseline and SAY so in the output.
+            Err(_) if !std::path::Path::new(&shell.cwd).exists() => {
+                let baseline = self.initial_cwd();
+                let child =
+                    spawn_in(&baseline).map_err(|error| TerminalError::Spawn(error.to_string()))?;
+                let note = format!(
+                    "[prax] the previous working directory `{}` no longer \
+                     exists; recovered to `{baseline}`\n",
+                    shell.cwd
+                );
+                (child, Some(note))
+            }
+            Err(error) => return Err(TerminalError::Spawn(error.to_string())),
+        };
         let waited = wait_with_drain(&mut child, timeout, self.output_bound)?;
         let (exit_code, collected, timed_out, overflowed) = (
             waited.exit_code,
@@ -284,22 +292,30 @@ impl TerminalService {
 
         // The sliding window already holds at most `output_bound` bytes.
         let mut output = String::from_utf8_lossy(&collected).into_owned();
+        if let Some(note) = recovered_to {
+            output.insert_str(0, &note);
+        }
         let truncated = overflowed;
         // ATTACK (hunt, critical): on a TIMED-OUT command bash dies
         // before printing its own sentinels, so whatever markers the
         // captured output contains are ATTACKER-CONTROLLED (any command
         // can echo a fake sentinel). Adoption is skipped entirely on
         // timeout; the previous state stands.
-        let sent = &shell.sentinels;
+        // ATTACK (hunt, critical): state adoption is skipped entirely
+        // on timeout — a killed command's file content is untrusted.
         let (cwd, captured_env) = if timed_out {
             (shell.cwd.clone(), None)
         } else {
-            (
-                extract_marker(&output, &sent.cwd).unwrap_or_else(|| shell.cwd.clone()),
-                extract_marker(&output, &sent.env).and_then(|encoded| decode_env(&encoded)),
-            )
+            let raw = std::fs::read_to_string(&shell.state_file).unwrap_or_default();
+            let mut lines = raw.lines();
+            let cwd = lines
+                .next()
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| shell.cwd.clone(), str::to_owned);
+            let env = lines.next().and_then(decode_env);
+            (cwd, env)
         };
-        strip_sentinels(&mut output, sent);
+        let _ = std::fs::remove_file(&shell.state_file);
         if timed_out {
             output.push_str("\n[prax] killed by timeout");
         }
@@ -428,19 +444,6 @@ fn drain_available(
     }
 }
 
-/// The single-line value after `marker`, up to the next newline.
-fn extract_marker(output: &str, marker: &str) -> Option<String> {
-    let position = output.rfind(marker)?;
-    let rest = &output[position + marker.len()..];
-    let end = rest.find('\n').unwrap_or(rest.len());
-    let value = rest[..end].trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_owned())
-    }
-}
-
 /// Decode the captured environment (base64 of `KEY=VALUE` lines), with
 /// sane bounds so a chatty command cannot balloon agent state.
 fn decode_env(encoded: &str) -> Option<BTreeMap<String, String>> {
@@ -462,17 +465,13 @@ fn decode_env(encoded: &str) -> Option<BTreeMap<String, String>> {
     Some(env)
 }
 
-/// Remove every sentinel line and everything after the first one.
-fn strip_sentinels(output: &mut String, sent: &Sentinels) {
-    let Some(cut) = [&sent.cwd, &sent.env, &sent.rc]
-        .iter()
-        .filter_map(|marker| output.rfind(marker.as_str()))
-        .min()
-    else {
-        return;
-    };
-    let line_start = output[..cut].rfind('\n').unwrap_or(cut);
-    output.truncate(line_start);
+/// The private per-agent state file (RT-1 fix): tracked cwd/env/rc
+/// travel through here instead of stdout, so a backgrounded child's
+/// output can never interleave onto tracked state.
+fn state_file_for(agent: &prax_contract::session::AgentId) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join("prax-shell-state");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("{}-{}.state", agent.0.simple(), std::process::id()))
 }
 
 /// Single-quote a value for safe bash embedding: every embedded `'`

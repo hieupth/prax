@@ -123,3 +123,37 @@ fn skill_tool_loads_full_instructions_and_resources() {
     );
     assert!(catalog.load("ghost").is_none());
 }
+
+#[test]
+fn an_unreadable_resource_is_reported_not_silently_dropped() {
+    let root = workspace("unavailable");
+    write_skill(
+        &root,
+        "deploy",
+        "name: deploy\ndescription: Ship it\n",
+        "1. tests",
+    );
+    std::fs::write(root.join(".prax/skills/deploy/runbook.md"), "the runbook").expect("writes");
+
+    let catalog = SkillCatalog::new(root.clone());
+    // The catalogue scanned the resource; the file vanishes before load
+    // (deleted, unreadable, or raced). The load must say so.
+    std::fs::remove_file(root.join(".prax/skills/deploy/runbook.md")).expect("removes");
+
+    let loaded = catalog
+        .load("deploy")
+        .expect("the skill itself still loads");
+    assert!(
+        !loaded.resources.contains_key("runbook.md"),
+        "the gone file is not in the readable set: {:?}",
+        loaded.resources
+    );
+    let reason = loaded
+        .unavailable
+        .get("runbook.md")
+        .expect("a catalogued-but-unreadable resource is reported, never silently dropped");
+    assert!(
+        reason.starts_with("unreadable"),
+        "the reason tells the model why: {reason}"
+    );
+}

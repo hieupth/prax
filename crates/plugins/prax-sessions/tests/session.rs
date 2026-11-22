@@ -245,3 +245,201 @@ fn unknown_event_from_older_writer_survives() {
         SessionEventData::Unknown { ref tag, ignorable: true, .. } if tag == "plugin/new-feature"
     ));
 }
+
+/// A sink whose log lines are directly writable, so a test can splice
+/// arbitrary (even contract-violating) lines into the log.
+#[derive(Default)]
+struct RawSink {
+    lines: std::sync::Mutex<Vec<String>>,
+}
+
+impl RawSink {
+    fn splice_last(&self, line: String) {
+        *self
+            .lines
+            .lock()
+            .expect("raw sink lock poisoned")
+            .last_mut()
+            .expect("a last line exists") = line;
+    }
+
+    fn seqs(&self) -> Vec<u64> {
+        self.lines
+            .lock()
+            .expect("raw sink lock poisoned")
+            .iter()
+            .filter_map(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()?
+                    .get("seq")?
+                    .as_u64()
+            })
+            .collect()
+    }
+}
+
+impl EventSink for RawSink {
+    fn append_lines(
+        &self,
+        _session: prax_contract::session::SessionId,
+        lines: &[String],
+    ) -> Result<(), SessionError> {
+        self.lines
+            .lock()
+            .expect("raw sink lock poisoned")
+            .extend_from_slice(lines);
+        Ok(())
+    }
+
+    fn load_lines(
+        &self,
+        _session: prax_contract::session::SessionId,
+    ) -> Result<Vec<String>, SessionError> {
+        Ok(self.lines.lock().expect("raw sink lock poisoned").clone())
+    }
+}
+
+/// A replayed log whose seqs are not contiguous from zero is corrupt:
+/// open refuses it instead of building a handle whose next append would
+/// reuse a live seq.
+#[test]
+fn replay_refuses_a_log_with_a_seq_gap() {
+    let sink = Arc::new(RawSink::default());
+    let concrete: Arc<RawSink> = Arc::clone(&sink);
+    let sink_dyn: Arc<dyn EventSink> = concrete;
+    let core = SessionCore::new(Arc::clone(&sink_dyn));
+    let session = core.create(None, now_millis()).expect("creates");
+    session
+        .append(vec![user_message("kept")], Timestamp(1))
+        .expect("commits");
+
+    // A well-formed event line whose seq skips the next position.
+    let gapped = wire::to_line(&prax_contract::session::SessionEvent {
+        seq: SessionSeq(2),
+        time: Timestamp(2),
+        data: user_message("skipped a seq"),
+    })
+    .expect("serializes");
+    sink.lines
+        .lock()
+        .expect("raw sink lock poisoned")
+        .push(gapped);
+
+    let error = SessionCore::new(Arc::clone(&sink_dyn))
+        .open(&session.id())
+        .expect_err("a seq gap refuses the replay");
+    assert!(
+        matches!(error, SessionError::Persistence { ref detail } if detail.contains("seq")),
+        "got {error:?}"
+    );
+
+    // Control: the same line with the contiguous seq replays fine.
+    sink.splice_last(
+        wire::to_line(&prax_contract::session::SessionEvent {
+            seq: SessionSeq(1),
+            time: Timestamp(2),
+            data: user_message("skipped a seq"),
+        })
+        .expect("serializes"),
+    );
+    let handle = SessionCore::new(Arc::clone(&sink_dyn))
+        .open(&session.id())
+        .expect("a contiguous log replays");
+    assert_eq!(handle.seq(), SessionSeq(2), "both events replay");
+    assert_eq!(
+        sink.seqs(),
+        vec![0, 1],
+        "the committed log is exactly the two contiguous events"
+    );
+}
+
+/// Two concurrent opens of one id must yield the same live handle: a
+/// replay that finishes second must hand out the already-registered
+/// handle, not overwrite it — two handles would race on one log with two
+/// independent append locks and assign the same seqs twice.
+#[test]
+fn concurrent_opens_share_one_handle() {
+    /// Holds both replays inside `load_lines` on a shared barrier, so
+    /// they genuinely overlap and both reach the registry insert.
+    struct GateSink {
+        inner: Arc<InMemorySink>,
+        barrier: Arc<std::sync::Barrier>,
+    }
+    impl EventSink for GateSink {
+        fn append_lines(
+            &self,
+            session: prax_contract::session::SessionId,
+            lines: &[String],
+        ) -> Result<(), SessionError> {
+            self.inner.append_lines(session, lines)
+        }
+        fn load_lines(
+            &self,
+            session: prax_contract::session::SessionId,
+        ) -> Result<Vec<String>, SessionError> {
+            self.barrier.wait();
+            self.inner.load_lines(session)
+        }
+    }
+
+    let inner = Arc::new(InMemorySink::new());
+    let concrete: Arc<InMemorySink> = Arc::clone(&inner);
+    let inner_dyn: Arc<dyn EventSink> = concrete;
+    let seed = SessionCore::new(Arc::clone(&inner_dyn));
+    let session = seed.create(None, now_millis()).expect("creates");
+
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let gate = Arc::new(GateSink {
+        inner: Arc::clone(&inner),
+        barrier: Arc::clone(&barrier),
+    });
+    let core = Arc::new(SessionCore::new(gate));
+
+    let opens: Vec<_> = (0..2)
+        .map(|_| {
+            let core = Arc::clone(&core);
+            let id = session.id();
+            std::thread::spawn(move || core.open(&id))
+        })
+        .collect();
+    barrier.wait();
+    let handles: Vec<_> = opens
+        .into_iter()
+        .map(|thread| thread.join().expect("open joins").expect("replays"))
+        .collect();
+    let (first, second) = (&handles[0], &handles[1]);
+
+    first
+        .append(vec![user_message("from first")], Timestamp(10))
+        .expect("first handle appends");
+    second
+        .append(vec![user_message("from second")], Timestamp(11))
+        .expect("second handle appends on the same log");
+
+    assert_eq!(
+        first.seq(),
+        SessionSeq(2),
+        "the first handle sees both appends"
+    );
+    assert_eq!(
+        second.events(None).len(),
+        2,
+        "the second handle is the same live log, not a stale replay"
+    );
+    let lines = inner.load_lines(session.id()).expect("reads the log");
+    assert_eq!(lines.len(), 3, "header + exactly two events landed");
+    let seqs: Vec<u64> = lines
+        .iter()
+        .filter_map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()?
+                .get("seq")?
+                .as_u64()
+        })
+        .collect();
+    assert_eq!(
+        seqs,
+        vec![0, 1],
+        "one append lock gives contiguous seqs; two handles would assign seq 0 twice: {seqs:?}"
+    );
+}

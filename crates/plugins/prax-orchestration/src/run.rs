@@ -105,7 +105,10 @@ impl WorkflowService {
         })
     }
 
-    /// Settle one node: ledger `workflow/node-settled`.
+    /// Settle one node: ledger `workflow/node-settled`. The DAG node id
+    /// travels in `detail` (RED-TEAM: it used to be dropped — the event
+    /// carried only a freshly minted uuid no reader could map back),
+    /// together with the child's error text for a non-completed node.
     ///
     /// # Errors
     ///
@@ -113,15 +116,23 @@ impl WorkflowService {
     pub fn settle_node(
         &self,
         handle: &RunHandle,
-        _node: &str,
+        node: &str,
         outcome: prax_contract::session::WorkflowNodeOutcome,
+        detail: Option<String>,
         now: Timestamp,
     ) -> Result<(), RunError> {
+        let detail = match (outcome, detail) {
+            // A plain completion needs no story.
+            (prax_contract::session::WorkflowNodeOutcome::Completed, _) => None,
+            (_, Some(reason)) => Some(format!("node `{node}`: {reason}")),
+            (_, None) => Some(format!("node `{node}` settled {outcome:?}")),
+        };
         self.sessions.open(&handle.session)?.append(
             vec![SessionEventData::Workflow(WorkflowEvent::NodeSettled {
                 run: WorkflowRunId(handle.run.0),
                 node: WorkflowNodeId(uuid::Uuid::new_v4()),
                 outcome,
+                detail,
             })],
             now,
         )?;

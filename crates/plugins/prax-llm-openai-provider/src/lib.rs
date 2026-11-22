@@ -8,8 +8,8 @@
 //! [`LlmChunk`](prax_contract::llm::LlmChunk)s, requires the
 //! `[DONE]` terminal frame (a transport close before it is a typed
 //! `TransportClosed` failure — never "complete it by asking again"), and
-//! assembles finished attempts including full tool calls whose arguments
-//! are JSON-validated.
+//! assembles finished attempts including full tool calls with their raw
+//! arguments (validation belongs to the executor boundary, contract §3).
 //!
 //! Failures are typed (`FailureKind`): `RateLimited` carries the server's
 //! `Retry-After` hint so the agent loop's run-keeper can wait and retry
