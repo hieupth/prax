@@ -3,38 +3,9 @@
 
 use prax_contract::tool::NamespacedName;
 
-/// What the policy says about one call.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Decision {
-    /// Dispatch without asking anyone.
-    Allow,
-    /// A human must approve this exact call first; the reason is shown to
-    /// the approver.
-    Ask {
-        /// Why approval is required.
-        reason: String,
-    },
-    /// Never dispatch this.
-    Deny {
-        /// Why the call is denied.
-        reason: String,
-    },
-}
-
-impl Decision {
-    /// How restrictive the decision is (higher = tighter). Used for child
-    /// ceilings: a child's effective decision is the *more* restrictive of
-    /// the two.
-    #[must_use]
-    pub fn restrictiveness(&self) -> u8 {
-        match self {
-            Self::Allow => 0,
-            Self::Ask { .. } => 1,
-            Self::Deny { .. } => 2,
-        }
-    }
-}
+/// The decision vocabulary is contract-owned (the verdict-policy seam
+/// carries it); re-exported so existing paths keep working.
+pub use prax_contract::tool::{Decision, SealedDecision};
 
 /// What a matching rule does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,17 +183,6 @@ impl Policy {
             rule_count: self.rules.len(),
         }
     }
-}
-
-/// A decision plus the fingerprint of the policy that produced it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SealedDecision {
-    /// The decision itself.
-    pub decision: Decision,
-    /// Revision of the policy at decision time.
-    pub policy_revision: u64,
-    /// Rule count of the policy at decision time.
-    pub rule_count: usize,
 }
 
 #[cfg(test)]

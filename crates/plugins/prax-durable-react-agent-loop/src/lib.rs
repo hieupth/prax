@@ -27,6 +27,11 @@
 //!    `BackoffPolicy`
 //! 2. this module — the Cordis wiring
 //!
+//! The plugin publishes the CONTRACT `TurnDriverSlot`
+//! (`prax/agent-driver-factory`): frontends drive it as a `TurnDriver`,
+//! the composition root hands its `ChildTurnRunner` half to
+//! orchestration — neither consumer names this crate.
+//!
 //! # How to check this crate
 //!
 //! ```text
@@ -40,8 +45,9 @@ use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
 use prax_contract::prompt::SystemPromptSlot;
+use prax_contract::session::SessionStoreSlot;
 use prax_contract::tool::{ToolExecutorSlot, ToolRegistrySlot};
-use prax_sessions::core::SessionCore;
+use prax_contract::turn::TurnDriverSlot;
 
 use crate::driver::{BackoffPolicy, ReactDriver};
 
@@ -49,26 +55,6 @@ use crate::driver::{BackoffPolicy, ReactDriver};
 #[derive(Debug, thiserror::Error)]
 #[error("agent-loop plugin failed: {0}")]
 pub struct AgentLoopPluginError(pub String);
-
-/// The published driver handle (`prax/agent-driver`).
-pub struct ReactDriverService {
-    /// The driver itself.
-    pub driver: Arc<ReactDriver>,
-    /// The same driver as the CONTRACT child-turn seam — orchestration
-    /// consumes THIS, never the concrete driver (audit V-09).
-    pub runner: Arc<dyn prax_contract::orchestration::ChildTurnRunner>,
-}
-
-impl std::fmt::Debug for ReactDriverService {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReactDriverService").finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for ReactDriverService {
-    const NAME: &'static str =
-        <prax_contract::service::AgentDriverFactory as cordis_core::Service>::NAME;
-}
 
 /// Cordis plugin publishing the driver over the live services. Resolve
 /// after `session`, `tools`, `tool-executor`, `system-prompt`.
@@ -147,7 +133,7 @@ impl Plugin for ReactLoopPlugin {
             AgentLoopPluginError(format!("agent-loop needs {what}; spawn its plugin first"))
         };
         let sessions = ctx
-            .try_service::<SessionCore>()
+            .try_service::<SessionStoreSlot>()
             .map_err(|_| missing("a session store"))?;
         // Registry, executor, and prompt arrive through the CONTRACT
         // slots (`prax/tool-registry`, `prax/tool-executor`,
@@ -174,7 +160,7 @@ impl Plugin for ReactLoopPlugin {
         // by name inside each request).
         let route = model.route.clone();
         let driver = ReactDriver::new(
-            sessions,
+            Arc::clone(&sessions.store),
             Arc::clone(&registry.registry),
             Arc::clone(&executor.executor),
             Arc::clone(&prompt.prompt),
@@ -187,11 +173,16 @@ impl Plugin for ReactLoopPlugin {
             None => driver,
         };
         let driver = Arc::new(driver);
-        // The unsized coercion happens in this typed clone.
-        let runner: Arc<dyn prax_contract::orchestration::ChildTurnRunner> =
-            std::sync::Arc::<ReactDriver>::clone(&driver);
+        // The one driver under both contract seams; the unsized
+        // coercions happen where these typed clones meet the slot's
+        // fields.
+        let turn_driver = Arc::clone(&driver);
+        let child_runner = Arc::clone(&driver);
         let _publication = ctx
-            .provide(Arc::new(ReactDriverService { driver, runner }))
+            .provide(Arc::new(TurnDriverSlot {
+                driver: turn_driver,
+                runner: child_runner,
+            }))
             .map_err(|error| AgentLoopPluginError(error.to_string()))?;
         Ok(())
     }

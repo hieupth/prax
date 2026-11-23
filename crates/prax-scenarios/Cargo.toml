@@ -11,9 +11,6 @@ tokio = { workspace = true }
 cordis-core = { workspace = true }
 prax = { workspace = true }
 prax-contract = { workspace = true }
-prax-sessions = { workspace = true }
-prax-agent-registry = { workspace = true }
-prax-durable-react-agent-loop = { workspace = true }
 
 [lints]
 workspace = true

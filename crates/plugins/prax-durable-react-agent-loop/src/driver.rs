@@ -22,58 +22,17 @@ pub use turn_loop::{BackoffPolicy, MAX_STEPS_PER_TURN};
 /// plugins), re-exported so the driver's public API keeps its names.
 pub use prax_contract::llm::{AssembledAttempt, ModelClient};
 pub use prax_contract::tool::StepSelector;
+pub use prax_contract::turn::TurnError as DriverError;
+pub use prax_contract::turn::{TurnEvent, TurnReport};
 
 use std::sync::Arc;
 
 use prax_contract::llm::ModelRoute;
 use prax_contract::prompt::SystemPrompt;
-use prax_contract::session::{AgentId, SessionId, TurnId};
+use prax_contract::session::{AgentId, SessionId};
+use prax_contract::session::{SessionError, SessionStore};
 use prax_contract::tool::{CancellationToken, ToolExecutor, ToolRegistry};
-use prax_sessions::core::{SessionCore, SessionError};
-
-/// What one finished turn looks like to the caller.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TurnReport {
-    /// The turn that just completed.
-    pub turn: TurnId,
-    /// How many steps it took.
-    pub steps: usize,
-    /// The final assistant text ("" when the turn ended without one).
-    pub final_text: String,
-    /// True when the step budget ended the turn (not a natural stop) —
-    /// delegation maps this to a step-limit stop, not "completed".
-    pub hit_step_limit: bool,
-}
-
-/// What a running turn tells a live observer through
-/// `ReactDriver::run_turn_with_sink`, in landing order. A
-/// coarse stream by design: whole tool calls and whole assistant
-/// messages, never token deltas — the session's transient feed already
-/// carries those for frontends that want them.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum TurnEvent {
-    /// A model-issued tool call has been LEDGERED and is about to
-    /// execute — the moment a UI should show the tool block (mid-turn,
-    /// not after settlement).
-    ToolCall {
-        /// The tool name as the model issued it (e.g. `builtin/run`).
-        name: String,
-        /// A bounded one-line summary of the call's arguments (compact
-        /// JSON when they parse, trimmed raw text otherwise).
-        summary: String,
-    },
-    /// An assistant message carrying text has been committed to the
-    /// log (the terminal answer, or text spoken alongside tool calls).
-    AssistantText {
-        /// The message's text (its text blocks joined).
-        text: String,
-    },
-    /// The turn settled — the last event of a successful turn. A turn
-    /// that dies on a model failure ends on the error instead; no
-    /// `Settled` is emitted.
-    Settled,
-}
+use prax_contract::turn::TurnDriver;
 
 /// The optional live-event sink threaded through the internal drive
 /// path: `None` is the plain `run_turn` path, where every emission is
@@ -89,44 +48,22 @@ pub(super) fn emit_turn_event(sink: &mut TurnSink<'_>, event: TurnEvent) {
     }
 }
 
-/// Driver failure.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum DriverError {
-    /// The session store refused an append.
-    #[error("session store: {0}")]
-    Session(#[from] SessionError),
-    /// The model stayed failing past the backoff budget.
-    #[error("model kept failing after {attempts} attempts: {last}")]
-    ModelExhausted {
-        /// Attempts made.
-        attempts: u32,
-        /// The last failure.
-        last: prax_contract::llm::LlmFailure,
-    },
-    /// The model failed in a way retrying cannot fix.
-    #[error("model failed: {0}")]
-    ModelFatal(prax_contract::llm::LlmFailure),
-    /// A turn is already open in this session — the previous run crashed
-    /// or was killed mid-turn, and its `turn/start` never closed. Starting
-    /// another turn would nest open brackets and bury the crash. Refused
-    /// before anything is admitted: the caller resumes the open turn with
-    /// [`ReactDriver::resume`], which repairs and finishes it.
-    #[error(
-        "turn {turn:?} is still open in this session; resume it (ReactDriver::resume) instead of starting a new turn"
-    )]
-    TurnOpen {
-        /// The turn that is still open.
-        turn: TurnId,
-    },
+/// Fold a session-store refusal into the contract's turn error. The
+/// contract cannot name the session plugin's error type, so the store's
+/// own wording travels as the diagnostic.
+pub(super) fn session_failure(error: &SessionError) -> DriverError {
+    DriverError::Session {
+        detail: error.to_string(),
+    }
 }
 
-/// The durable `ReAct` driver (`prax/agent-driver` service payload).
+/// The durable `ReAct` driver (`prax/agent-driver-factory` service
+/// payload, published as the contract [`TurnDriver`]).
 /// Its tool and prompt dependencies arrive as the CONTRACT seams
 /// ([`ToolRegistry`], [`ToolExecutor`], [`SystemPrompt`]) — the loop
 /// names no plugin crate; the assembling plugin resolves the slots.
 pub struct ReactDriver {
-    sessions: Arc<SessionCore>,
+    sessions: Arc<dyn SessionStore>,
     registry: Arc<dyn ToolRegistry>,
     executor: Arc<dyn ToolExecutor>,
     prompt: Arc<dyn SystemPrompt>,
@@ -165,12 +102,12 @@ impl std::fmt::Debug for ReactDriver {
 }
 
 impl ReactDriver {
-    /// Assemble the driver over its services: the session store
-    /// (concrete — the handle machinery is still session-plugin-owned)
-    /// plus the contract seams for registry, executor, prompt, model.
+    /// Assemble the driver over its services: the session store plus
+    /// registry, executor, prompt, and model, every one through its
+    /// contract seam.
     #[must_use]
     pub fn new(
-        sessions: Arc<SessionCore>,
+        sessions: Arc<dyn SessionStore>,
         registry: Arc<dyn ToolRegistry>,
         executor: Arc<dyn ToolExecutor>,
         prompt: Arc<dyn SystemPrompt>,
@@ -218,5 +155,49 @@ impl prax_contract::orchestration::ChildTurnRunner for ReactDriver {
                 hit_step_limit: report.hit_step_limit,
             })
             .map_err(|error| error.to_string())
+    }
+}
+
+/// The driver as the FRONTEND seam: the gateway, the TUI, and the CLI
+/// drive turns through this CONTRACT trait, never through the concrete
+/// driver — every method forwards to the inherent one above.
+impl TurnDriver for ReactDriver {
+    fn run_turn<'a>(
+        &'a self,
+        agent: AgentId,
+        session: &'a SessionId,
+        user_text: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<TurnReport, DriverError>> + Send + 'a>,
+    > {
+        Box::pin(ReactDriver::run_turn(self, agent, session, user_text))
+    }
+
+    fn run_turn_with_sink<'a>(
+        &'a self,
+        agent: AgentId,
+        session: &'a SessionId,
+        user_text: &'a str,
+        sink: &'a mut (dyn FnMut(TurnEvent) + Send),
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<TurnReport, DriverError>> + Send + 'a>,
+    > {
+        Box::pin(ReactDriver::run_turn_with_sink(
+            self, agent, session, user_text, sink,
+        ))
+    }
+
+    fn resume<'a>(
+        &'a self,
+        agent: AgentId,
+        session: &'a SessionId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<TurnReport>, DriverError>> + Send + 'a>,
+    > {
+        Box::pin(ReactDriver::resume(self, agent, session))
+    }
+
+    fn cancel_turn(&self, agent: &AgentId) -> bool {
+        ReactDriver::cancel_turn(self, agent)
     }
 }

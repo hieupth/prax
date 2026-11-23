@@ -5,7 +5,7 @@
 
 use prax_contract::llm::{ContentBlock, RequestMessage};
 use prax_contract::session::{DerivedSurface, SessionEventData, StepId, SurfaceOp, TurnId};
-use prax_sessions::core::{SessionError, SessionHandle, now_millis};
+use prax_contract::session::{SessionError, SessionHandle, now_millis};
 
 use super::ReactDriver;
 

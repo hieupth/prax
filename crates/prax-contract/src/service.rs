@@ -93,15 +93,10 @@ pub struct ApprovalDeciderBridge;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PolicyGateBridge;
 
-/// Owner-scoped persistent Linux subprocess/PTY state (§6). Published by
-/// `terminal-linux`; consumed by the shell tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Terminal;
-
 /// The contract terminal seam (`prax/terminal-executor`): run one
 /// command in an agent's shell context. The `terminal` plugin publishes
-/// it over its concrete engine; plugins that run commands (the ACI
-/// tools) consume it — never the shell crate itself (audit V-12).
+/// it over its concrete engine; the built-in command tool consumes it —
+/// never the shell crate itself (audit V-12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalExecutorBridge;
 
@@ -164,6 +159,42 @@ pub struct SubagentManager;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorkflowEngine;
 
+/// The verdict-policy seam (`prax/verdict-policy`): decide, seal, and
+/// recheck the decision a self-gated tool runs its own guard chain on.
+/// The permission plugin publishes it beside its concrete service; the
+/// built-in command tool consumes it. Contract-owned so the tool never
+/// depends on the policy plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VerdictPolicyBridge;
+
+/// The approval-ledger seam (`prax/approval-ledger`): durable approval
+/// records — request, decide at most once, dispatch-time recheck. The
+/// approval plugin publishes it beside its concrete service; the asking
+/// tool consumes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ApprovalLedgerBridge;
+
+/// The effect-ledger seam (`prax/effect-ledger`): the intent → dispatch →
+/// settlement transaction every external effect settles through. The
+/// checkpoint-policy plugin publishes it beside its concrete service;
+/// the effectful built-in tools consume it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EffectLedgerBridge;
+
+/// The sandbox-preflight seam (`prax/sandbox-preflight`): the preflight
+/// answer for one command, or its refusal. The sandbox plugin publishes
+/// it beside its concrete service; the command tool consumes it
+/// optionally and states its absence when nothing is mounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SandboxPreflightBridge;
+
+/// The compactor seam (`prax/compactor`): decide whether a session
+/// crossed the threshold, and compact it now. The `compaction` plugin
+/// publishes it; the gateway consumes it optionally (post-turn
+/// maintenance, never fatal), so no posture requires it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Compactor;
+
 impl Service for AgentRegistry {
     const NAME: &'static str = "prax/agent-registry";
 }
@@ -202,10 +233,6 @@ impl Service for ApprovalDeciderBridge {
 
 impl Service for PolicyGateBridge {
     const NAME: &'static str = "prax/policy-gate";
-}
-
-impl Service for Terminal {
-    const NAME: &'static str = "prax/terminal";
 }
 
 impl Service for TerminalExecutorBridge {
@@ -256,6 +283,26 @@ impl Service for WorkflowEngine {
     const NAME: &'static str = "prax/workflow-engine";
 }
 
+impl Service for VerdictPolicyBridge {
+    const NAME: &'static str = "prax/verdict-policy";
+}
+
+impl Service for ApprovalLedgerBridge {
+    const NAME: &'static str = "prax/approval-ledger";
+}
+
+impl Service for EffectLedgerBridge {
+    const NAME: &'static str = "prax/effect-ledger";
+}
+
+impl Service for SandboxPreflightBridge {
+    const NAME: &'static str = "prax/sandbox-preflight";
+}
+
+impl Service for Compactor {
+    const NAME: &'static str = "prax/compactor";
+}
+
 // ---------------------------------------------------------------------------
 // The catalogue — one table, every derived list (contract §2)
 //
@@ -293,8 +340,6 @@ pub enum ServiceName {
     ApprovalDeciderBridge,
     /// The [`PolicyGateBridge`] marker.
     PolicyGateBridge,
-    /// The [`Terminal`] marker.
-    Terminal,
     /// The [`TerminalExecutorBridge`] marker.
     TerminalExecutorBridge,
     /// The [`Filesystem`] marker.
@@ -319,6 +364,16 @@ pub enum ServiceName {
     SubagentManager,
     /// The [`WorkflowEngine`] marker.
     WorkflowEngine,
+    /// The [`VerdictPolicyBridge`] marker.
+    VerdictPolicyBridge,
+    /// The [`ApprovalLedgerBridge`] marker.
+    ApprovalLedgerBridge,
+    /// The [`EffectLedgerBridge`] marker.
+    EffectLedgerBridge,
+    /// The [`SandboxPreflightBridge`] marker.
+    SandboxPreflightBridge,
+    /// The [`Compactor`] marker.
+    Compactor,
 }
 
 impl ServiceName {
@@ -337,7 +392,6 @@ impl ServiceName {
             Self::ModelClient => ModelClient::NAME,
             Self::ApprovalDeciderBridge => ApprovalDeciderBridge::NAME,
             Self::PolicyGateBridge => PolicyGateBridge::NAME,
-            Self::Terminal => Terminal::NAME,
             Self::TerminalExecutorBridge => TerminalExecutorBridge::NAME,
             Self::Filesystem => Filesystem::NAME,
             Self::Sandbox => Sandbox::NAME,
@@ -350,6 +404,11 @@ impl ServiceName {
             Self::McpResources => McpResources::NAME,
             Self::SubagentManager => SubagentManager::NAME,
             Self::WorkflowEngine => WorkflowEngine::NAME,
+            Self::VerdictPolicyBridge => VerdictPolicyBridge::NAME,
+            Self::ApprovalLedgerBridge => ApprovalLedgerBridge::NAME,
+            Self::EffectLedgerBridge => EffectLedgerBridge::NAME,
+            Self::SandboxPreflightBridge => SandboxPreflightBridge::NAME,
+            Self::Compactor => Compactor::NAME,
         }
     }
 }
@@ -401,7 +460,7 @@ const CATALOGUE_LEN: usize = CATALOGUE.len();
 /// boot-side list in the composition root project from this table.
 /// Extension plugins may declare their own names; the catalogue is the
 /// required core set the Host's profile validation accepts.
-pub const CATALOGUE: [CatalogueEntry; 23] = [
+pub const CATALOGUE: [CatalogueEntry; 27] = [
     CatalogueEntry::new(ServiceName::AgentRegistry, BootStage::Always),
     CatalogueEntry::new(ServiceName::AgentDriverFactory, BootStage::Always),
     CatalogueEntry::new(ServiceName::SessionStore, BootStage::Always),
@@ -412,7 +471,6 @@ pub const CATALOGUE: [CatalogueEntry; 23] = [
     CatalogueEntry::new(ServiceName::ModelClient, BootStage::Always),
     CatalogueEntry::new(ServiceName::ApprovalDeciderBridge, BootStage::ServeOnly),
     CatalogueEntry::new(ServiceName::PolicyGateBridge, BootStage::PostBoot),
-    CatalogueEntry::new(ServiceName::Terminal, BootStage::Always),
     CatalogueEntry::new(ServiceName::TerminalExecutorBridge, BootStage::Always),
     CatalogueEntry::new(ServiceName::Filesystem, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::Sandbox, BootStage::Always),
@@ -425,6 +483,11 @@ pub const CATALOGUE: [CatalogueEntry; 23] = [
     CatalogueEntry::new(ServiceName::McpResources, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::SubagentManager, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::WorkflowEngine, BootStage::PostBoot),
+    CatalogueEntry::new(ServiceName::VerdictPolicyBridge, BootStage::PostBoot),
+    CatalogueEntry::new(ServiceName::ApprovalLedgerBridge, BootStage::PostBoot),
+    CatalogueEntry::new(ServiceName::EffectLedgerBridge, BootStage::PostBoot),
+    CatalogueEntry::new(ServiceName::SandboxPreflightBridge, BootStage::PostBoot),
+    CatalogueEntry::new(ServiceName::Compactor, BootStage::PostBoot),
 ];
 
 /// All catalogue names, in catalogue order.
@@ -543,7 +606,7 @@ mod tests {
 
     #[test]
     fn service_names_live_in_the_prax_namespace() {
-        assert_eq!(KNOWN_SERVICES.len(), 23, "catalogue drift vs docs §2");
+        assert_eq!(KNOWN_SERVICES.len(), 27, "catalogue drift vs docs §2");
         for name in KNOWN_SERVICES {
             assert!(
                 name.starts_with(PREFIX),
@@ -577,7 +640,6 @@ mod tests {
             ServiceName::ModelClient,
             ServiceName::ApprovalDeciderBridge,
             ServiceName::PolicyGateBridge,
-            ServiceName::Terminal,
             ServiceName::TerminalExecutorBridge,
             ServiceName::Filesystem,
             ServiceName::Sandbox,
@@ -590,6 +652,11 @@ mod tests {
             ServiceName::McpResources,
             ServiceName::SubagentManager,
             ServiceName::WorkflowEngine,
+            ServiceName::VerdictPolicyBridge,
+            ServiceName::ApprovalLedgerBridge,
+            ServiceName::EffectLedgerBridge,
+            ServiceName::SandboxPreflightBridge,
+            ServiceName::Compactor,
         ] {
             let rows: Vec<_> = CATALOGUE
                 .iter()
@@ -633,13 +700,21 @@ mod tests {
             "serve adds exactly the gateway pair"
         );
 
-        // Post-boot services never gate a boot.
+        // Post-boot services never gate a boot: the built-in tools'
+        // seams ride beside the concrete services their plugins already
+        // publish, so the boot requires only those; the compactor is
+        // optional for its one consumer (the gateway) in every posture.
         for name in [
             PolicyGateBridge::NAME,
             Filesystem::NAME,
             McpResources::NAME,
             SubagentManager::NAME,
             WorkflowEngine::NAME,
+            VerdictPolicyBridge::NAME,
+            ApprovalLedgerBridge::NAME,
+            EffectLedgerBridge::NAME,
+            SandboxPreflightBridge::NAME,
+            Compactor::NAME,
         ] {
             assert!(!headless.contains(&name), "{name} is not boot-required");
             assert!(!serve.contains(&name), "{name} is not boot-required");

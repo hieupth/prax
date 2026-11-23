@@ -11,9 +11,6 @@ tokio = { workspace = true }
 cordis-core = { workspace = true }
 prax = { workspace = true }
 prax-contract = { workspace = true }
-prax-sessions = { workspace = true }
-prax-agent-registry = { workspace = true }
-prax-durable-react-agent-loop = { workspace = true }
 prax-core = { workspace = true }
 ratatui = "0.29"
 crossterm = "0.28"
@@ -21,9 +18,15 @@ unicode-width = "0.2"
 uuid = { workspace = true }
 
 [dev-dependencies]
+# The concrete store is a test fixture only — production resolves the
+# contract `SessionStoreSlot`.
+prax-sessions = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
-# Concrete fixtures for the LocalBackend streaming test rig —
-# production resolves the contract seams.
+# Concrete fixtures for the LocalBackend test rigs — production resolves
+# the contract seams (the driver through the `TurnDriver` slot, the
+# registry through the `AgentRegistry` slot).
+prax-agent-registry = { workspace = true }
+prax-durable-react-agent-loop = { workspace = true }
 prax-system-prompt = { workspace = true }
 prax-tools = { workspace = true }
 

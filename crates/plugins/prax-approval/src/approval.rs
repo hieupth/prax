@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use prax_contract::approval::ApprovalId;
-use prax_contract::auth::PrincipalId;
 use prax_contract::error::{SafeString, Scope};
 use prax_contract::session::SessionId;
-use prax_contract::session::{ApprovalEvent, ApprovalOutcome, SessionEventData, Timestamp};
-use prax_sessions::core::{SessionCore, SessionError};
+use prax_contract::session::{
+    ApprovalEvent, ApprovalOutcome, SessionError, SessionEventData, SessionStore, Timestamp,
+};
 
 /// Failure of an approval operation.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -21,65 +21,13 @@ pub enum ApprovalError {
     Session(#[from] SessionError),
 }
 
-/// The decision vocabulary is contract-owned (the approval-decider
-/// seam shares it); re-exported so existing paths keep working.
-pub use prax_contract::approval::Decision;
-
-/// What a `decide` call produced.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DecisionOutcome {
-    /// This call made the terminal decision.
-    Decided {
-        /// The outcome now durably recorded.
-        outcome: ApprovalOutcome,
-    },
-    /// A decision already existed; this call changed nothing.
-    AlreadyDecided {
-        /// The terminal outcome that was already in force.
-        outcome: ApprovalOutcome,
-    },
-}
-
-/// A pending (or terminal) request as the executor sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingApproval {
-    /// The approval identity.
-    pub approval: ApprovalId,
-    /// The exact operation hash this request is bound to.
-    pub operation_hash: String,
-    /// When the request expires; expiry is deny.
-    pub expires_at: Timestamp,
-}
-
-/// The request an approver evaluates.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalRequest {
-    /// Who is asking for the effect.
-    pub principal: PrincipalId,
-    /// Hash of the exact operation payload.
-    pub operation_hash: String,
-    /// Human-readable summary of what will happen.
-    pub summary: String,
-    /// How long the request stays answerable, in milliseconds.
-    pub expires_after_ms: u64,
-}
-
-/// The dispatch-time recheck verdict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Recheck {
-    /// A terminal allow for this exact payload, unexpired: dispatch.
-    Allow,
-    /// Terminal deny (rejection, expiry, or cancellation).
-    Deny,
-    /// No decision yet.
-    Pending,
-    /// Unknown approval id.
-    Unknown,
-    /// The decision was for a different payload.
-    HashMismatch,
-}
+/// The vocabulary is contract-owned (the approval-decider seam shares
+/// the decision; the approval-ledger seam carries the request, the
+/// pending handle, the decision outcome, and the recheck verdict);
+/// re-exported so existing paths keep working.
+pub use prax_contract::approval::{
+    ApprovalRequest, Decision, DecisionOutcome, PendingApproval, Recheck,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Record {
@@ -105,7 +53,7 @@ struct Records {
 
 /// The approval service (`prax/approval`).
 pub struct ApprovalService {
-    sessions: Arc<SessionCore>,
+    sessions: Arc<dyn SessionStore>,
     records: Mutex<Records>,
 }
 
@@ -125,7 +73,7 @@ impl ApprovalService {
     /// so a service over an existing store starts where the last one
     /// stopped.
     #[must_use]
-    pub fn new(sessions: Arc<SessionCore>) -> Self {
+    pub fn new(sessions: Arc<dyn SessionStore>) -> Self {
         Self {
             sessions,
             records: Mutex::new(Records::default()),
@@ -334,6 +282,45 @@ impl ApprovalService {
             Some(_) => Recheck::Deny,
             None => Recheck::Pending,
         }
+    }
+}
+
+/// The same engine through the CONTRACT seam: the asking tool opens,
+/// decides, and rechecks approvals through `ApprovalLedger` and never
+/// names this crate. Every method forwards to its inherent sibling
+/// (inherent methods win name resolution, so the forwarding cannot
+/// recurse); the engine's own error taxonomy stays here — the seam
+/// carries the refusal's words.
+impl prax_contract::approval::ApprovalLedger for ApprovalService {
+    fn request(
+        &self,
+        session: &SessionId,
+        request: ApprovalRequest,
+        now: Timestamp,
+    ) -> Result<PendingApproval, String> {
+        self.request(session, request, now)
+            .map_err(|error| error.to_string())
+    }
+
+    fn decide(
+        &self,
+        session: &SessionId,
+        approval: &ApprovalId,
+        decision: Decision,
+        now: Timestamp,
+    ) -> Result<DecisionOutcome, String> {
+        self.decide(session, approval, decision, now)
+            .map_err(|error| error.to_string())
+    }
+
+    fn recheck(
+        &self,
+        session: &SessionId,
+        approval: &ApprovalId,
+        operation_hash: &str,
+        now: Timestamp,
+    ) -> Recheck {
+        self.recheck(session, approval, operation_hash, now)
     }
 }
 

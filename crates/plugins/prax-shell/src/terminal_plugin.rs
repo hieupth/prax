@@ -11,13 +11,14 @@
 //! What this M1 engine deliberately is **not**: a full PTY. There is no
 //! interactive stdin, no terminal emulation — commands are batch bash
 //! invocations with context carried between them. A real PTY layer can
-//! land behind the same service without changing callers.
+//! land behind the same seam without changing callers.
 //!
-//! Alongside the concrete service, the plugin publishes the CONTRACT
-//! terminal seam (`prax/terminal-executor`): plugins that run commands
-//! (the ACI tools) resolve that slot, never this crate — plugins never
-//! depend on plugins (audit V-12). The shell's own tool keeps its
-//! concrete engine; that dependency is its own plugin, which is allowed.
+//! The plugin publishes its engine behind the CONTRACT terminal seam
+//! (`prax/terminal-executor`) and nothing else: plugins that run
+//! commands resolve that slot, never this crate — plugins never depend
+//! on plugins (audit V-12). The engine's concrete type is not a service
+//! (it used to be published as `prax/terminal`, which nothing resolved),
+//! so an engine that publishes only the seam is a complete provider.
 //!
 //! # Reading order
 //!
@@ -55,7 +56,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
-use prax_contract::service::Terminal as TerminalName;
 
 use crate::terminal::TerminalService;
 
@@ -64,7 +64,7 @@ use crate::terminal::TerminalService;
 #[error("terminal plugin failed: {0}")]
 pub struct TerminalPluginError(pub String);
 
-/// Cordis plugin publishing the terminal service.
+/// Cordis plugin publishing the terminal engine behind the seam.
 #[derive(Debug, Clone, Default)]
 pub struct TerminalPlugin {
     /// Where fresh agent contexts start; `None` means `$HOME`.
@@ -96,8 +96,8 @@ impl TerminalPlugin {
 }
 
 /// The concrete engine wearing the contract seam (audit V-12): a thin
-/// adapter that publishes [`TerminalService`] under the
-/// `prax/terminal-executor` slot, translating the engine's outcome and
+/// adapter that puts [`TerminalService`] behind the
+/// `prax/terminal-executor` seam, translating the engine's outcome and
 /// error kinds into the contract vocabulary. Kept here, at publication,
 /// so consumers never learn the concrete type exists.
 pub struct ConcreteTerminalExecutor {
@@ -179,12 +179,9 @@ impl Plugin for TerminalPlugin {
         reason = "Cordis `Plugin::apply` is async; publication is synchronous"
     )]
     async fn apply(&self, ctx: Context, input: &TerminalInput) -> Result<(), Self::ApplyError> {
-        let _publication = ctx
-            .provide(Arc::clone(&input.service))
-            .map_err(|error| TerminalPluginError(error.to_string()))?;
-        // The contract slot alongside the concrete service: command
-        // plugins resolve THIS (audit V-12), so a future engine behind
-        // the same seam swaps in without touching them.
+        // The contract seam, and nothing else: command plugins resolve
+        // THIS (audit V-12), so another engine behind the same seam
+        // swaps in without touching them.
         let executor = prax_contract::terminal::TerminalExecutorService {
             executor: Arc::new(ConcreteTerminalExecutor {
                 engine: Arc::clone(&input.service),
@@ -193,7 +190,6 @@ impl Plugin for TerminalPlugin {
         let _contract_slot = ctx
             .provide(Arc::new(executor))
             .map_err(|error| TerminalPluginError(error.to_string()))?;
-        let _ = <TerminalName as cordis_core::Service>::NAME;
         Ok(())
     }
 }

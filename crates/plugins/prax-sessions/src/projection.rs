@@ -16,13 +16,10 @@
 use prax_contract::llm::{ContentBlock, ContentBlocks, RequestMessage};
 use prax_contract::session::{SessionEvent, SessionEventData};
 
-/// What the model sees of one session: ordered messages plus the last
-/// committed assistant text for quick display.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Projection {
-    /// Model-visible messages in commit order.
-    pub messages: Vec<RequestMessage>,
-}
+// The projection type moved to the contract with the store seam (the
+// seam's `projection()` returns it); re-exported so the fold's callers
+// keep their import path.
+pub use prax_contract::session::Projection;
 
 /// Fold committed events into the projection.
 #[must_use]

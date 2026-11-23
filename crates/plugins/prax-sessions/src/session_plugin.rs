@@ -97,9 +97,9 @@ impl std::fmt::Debug for StorageMode {
     }
 }
 
-/// Cordis plugin publishing the [`SessionCore`] as the `prax/session-store`
-/// service. Spawn a persistence plugin **before** this one when using
-/// [`StorageMode::Durable`].
+/// Cordis plugin publishing the [`SessionCore`] under the
+/// `prax/session-store` slot. Spawn a persistence plugin **before** this one
+/// when using [`StorageMode::Durable`].
 #[derive(Debug, Clone, Default)]
 pub struct SessionPlugin {
     mode: StorageMode,
@@ -176,9 +176,14 @@ impl Plugin for SessionPlugin {
             StorageMode::Injected(sink) => Arc::clone(sink),
             StorageMode::Volatile => Arc::clone(&input.sink),
         };
-        let service = SessionCore::new(sink);
+        // Published ONLY as the contract slot (`prax/session-store`): a
+        // second publication of the concrete type under the same name
+        // would be a duplicate, and every consumer resolves the slot.
+        let slot = prax_contract::session::SessionStoreSlot {
+            store: Arc::new(SessionCore::new(sink)),
+        };
         let _publication = ctx
-            .provide(Arc::new(service))
+            .provide(Arc::new(slot))
             .map_err(|error| SessionPluginError(error.to_string()))?;
         Ok(())
     }

@@ -19,7 +19,8 @@
 //!    and whether this exact ask arrived before
 //! 2. [`session`] — the durable ledger: agent → session log → gap-free event
 //!    cursor, turns/steps/attempts inside it, the external-effect ledger,
-//!    and the compaction seam
+//!    and the compaction seam; the session-store, agent-registry, and
+//!    compactor seams frontends rendezvous by
 //! 3. [`llm`] — one model request, the chunks that stream back, and the
 //!    provider-side correlation id
 //! 4. [`tool`] — the tool registry and executor boundary: a batch of
@@ -31,11 +32,17 @@
 //!    stop
 //! 7. [`terminal`] — the terminal-executor seam plugins rendezvous by
 //! 8. [`prompt`] — the system-prompt seam the agent loop rendezvouses by
+//! 9. [`turn`] — the driver seam the frontends drive turns through:
+//!    run, resume, cancel, and what a turn reports
+//! 10. [`ledger`] — the effect-ledger seam: the intent → dispatch →
+//!     settlement transaction every external effect settles through
+//! 11. [`sandbox`] — the sandbox-preflight seam every command answers
+//!     before it dispatches
 //!
 //! Technical modules beside the domains: [`error`] (the one stable error
 //! taxonomy and how effects settle — [`EffectStatus`](error::EffectStatus)
 //! is the heart: never started, settled, or *unknown*, never silently
-//! "probably fine"), [`service`] (the 23 typed Cordis service names), and
+//! "probably fine"), [`service`] (the 27 typed Cordis service names), and
 //! [`wire`] (the one-JSON-object-per-line log format).
 //!
 //! # Quick tour
@@ -80,11 +87,14 @@
 pub mod approval;
 pub mod auth;
 pub mod error;
+pub mod ledger;
 pub mod llm;
 pub mod orchestration;
 pub mod prompt;
+pub mod sandbox;
 pub mod service;
 pub mod session;
 pub mod terminal;
 pub mod tool;
+pub mod turn;
 pub mod wire;

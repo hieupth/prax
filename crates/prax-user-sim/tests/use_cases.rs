@@ -8,11 +8,12 @@ use prax_user_sim::rig;
 use prax_contract::approval::Decision as ApprovalDecision;
 use prax_contract::llm::FinishReason;
 use prax_contract::tool::ToolOutcome;
+use prax_contract::turn::TurnDriverSlot;
 use prax_tools::registry::ToolImpl;
 use prax_user_sim::rig::{text_attempt, tool_attempt};
 use std::sync::Arc;
 
-use prax_contract::session::SessionId;
+use prax_contract::session::{SessionId, SessionStore, SessionStoreSlot};
 
 /// The executor's per-call context for a direct tool call in these
 /// tests: the given session under a throwaway agent and token.
@@ -995,6 +996,7 @@ async fn uc14_boot_builder_override_serves_a_scripted_turn_and_ledgers_it() {
         workspace: dir.join("workspace"),
         data_dir: dir.join("data"),
         port: 0,
+        token: None,
     })
     .model_client(model)
     .build()
@@ -1003,13 +1005,14 @@ async fn uc14_boot_builder_override_serves_a_scripted_turn_and_ledgers_it() {
 
     let agents = stack
         .ctx
-        .try_service::<prax_agent_registry::registry::AgentRegistryService>()
+        .try_service::<prax_contract::session::AgentRegistrySlot>()
         .expect("the agent registry resolves after boot");
     let driver = stack
         .ctx
-        .try_service::<prax_durable_react_agent_loop::ReactDriverService>()
+        .try_service::<TurnDriverSlot>()
         .expect("the driver resolves after boot");
     let agent = agents
+        .registry
         .create(
             prax_contract::auth::PrincipalId("operator".to_owned()),
             prax_sessions::core::now_millis(),
@@ -1031,9 +1034,13 @@ async fn uc14_boot_builder_override_serves_a_scripted_turn_and_ledgers_it() {
     let sessions_dir = dir.join("data").join("sessions");
     let sessions = stack
         .ctx
-        .try_service::<prax_sessions::core::SessionCore>()
+        .try_service::<SessionStoreSlot>()
         .expect("the session store resolves after boot");
-    assert_turn_ledgered(&sessions, &agent.session, "Đáp án theo kịch bản.");
+    assert_turn_ledgered(
+        sessions.store.as_ref(),
+        &agent.session,
+        "Đáp án theo kịch bản.",
+    );
     let log = sessions_dir.join(format!("{}.jsonl", agent.session.0));
     assert!(
         log.exists(),
@@ -1057,7 +1064,7 @@ async fn uc14_boot_builder_override_serves_a_scripted_turn_and_ledgers_it() {
 /// assistant reply carries exactly the scripted text, and the turn ends
 /// Completed.
 fn assert_turn_ledgered(
-    core: &prax_sessions::core::SessionCore,
+    core: &dyn SessionStore,
     session: &prax_contract::session::SessionId,
     scripted_reply: &str,
 ) {

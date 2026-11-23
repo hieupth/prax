@@ -18,9 +18,9 @@
 use std::time::Duration;
 
 use prax::contract::auth::PrincipalId;
+use prax::contract::session::AgentRegistrySlot;
+use prax::contract::turn::TurnDriverSlot;
 use prax::{StackConfig, boot_stack, load_config};
-use prax_agent_registry::registry::AgentRegistryService;
-use prax_durable_react_agent_loop::ReactDriverService;
 
 /// How long one `--turn` may take before we give up on it.
 const TURN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -48,10 +48,7 @@ fn main() {
 #[tokio::main(flavor = "multi_thread")]
 async fn prax_run(turn: Option<String>) -> Result<(), String> {
     let file = load_config();
-    if let Some(token) = &file.token {
-        // SAFETY: single-threaded startup, before any runtime spawns.
-        unsafe { std::env::set_var("PRAX_GATEWAY_TOKEN", token) };
-    }
+    let token_configured = file.token.is_some();
     let stack_config = StackConfig {
         gateway: turn.is_none(),
         permissive: turn.is_some(),
@@ -59,6 +56,7 @@ async fn prax_run(turn: Option<String>) -> Result<(), String> {
         workspace: file.workspace.clone(),
         data_dir: file.data_dir.clone(),
         port: file.port,
+        token: file.token,
     };
     let stack = boot_stack(&stack_config).await?;
 
@@ -82,7 +80,7 @@ async fn prax_run(turn: Option<String>) -> Result<(), String> {
     println!(
         "boot ok: {} plugins; gateway on http://{addr} (token auth: {})",
         stack.host.roster().len(),
-        if file.token.is_some() { "on" } else { "off" }
+        if token_configured { "on" } else { "off" }
     );
     println!("Ctrl-C to stop");
     axum::serve(listener, app)
@@ -100,13 +98,14 @@ async fn prax_run(turn: Option<String>) -> Result<(), String> {
 /// One agent, one session, one user message, driven to settlement.
 async fn run_turn(ctx: &cordis_core::Context, text: &str) -> Result<(), String> {
     let agents = ctx
-        .try_service::<AgentRegistryService>()
+        .try_service::<AgentRegistrySlot>()
         .map_err(|error| format!("agent registry unavailable: {error}"))?;
     let driver = ctx
-        .try_service::<ReactDriverService>()
+        .try_service::<TurnDriverSlot>()
         .map_err(|error| format!("driver unavailable: {error}"))?;
     let now = prax_sessions::core::now_millis();
     let agent = agents
+        .registry
         .create(PrincipalId("operator".to_owned()), now)
         .map_err(|error| format!("agent creation failed: {error:?}"))?;
     println!("agent {} — turn starts", agent.id.0);

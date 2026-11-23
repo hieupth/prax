@@ -26,9 +26,12 @@
 //! - `builtin/find` / `builtin/search` — glob and content search over
 //!   the workspace (gitignore-aware, bounded, `X of Y` counts)
 //!
-//! Every seam is contract-owned; this crate never names the engine
-//! behind the terminal seam, so a sandbox or PTY engine can replace it
-//! without touching a line here.
+//! Every seam is contract-owned: the terminal engine, the verdict
+//! policy, the approval ledger, the effect ledger, and the sandbox
+//! preflight are each resolved through their contract slot, so this
+//! crate never names the plugin behind any of them — a sandbox or PTY
+//! engine, a second policy, or another ledger replaces its
+//! implementation without touching a line here.
 //!
 //! # How to check this crate
 //!
@@ -41,17 +44,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
-use prax_approval::approval::ApprovalService;
+use prax_contract::approval::ApprovalLedgerSlot;
 use prax_contract::error::Error;
+use prax_contract::ledger::EffectLedgerSlot;
 use prax_contract::llm::ContentBlock;
+use prax_contract::sandbox::SandboxPreflightSlot;
 use prax_contract::terminal::TerminalExecutorService;
 use prax_contract::tool::{
-    NamespacedName, ToolDefinition, ToolImpl, ToolOutcome, ToolRegistrySlot,
+    NamespacedName, ToolDefinition, ToolImpl, ToolOutcome, ToolRegistrySlot, VerdictPolicySlot,
 };
-use prax_permission_policy::PermissionPolicyService;
-use prax_sandbox_linux::SandboxService;
-use prax_sessions::checkpoint::CheckpointPolicyService;
 
+mod effect;
 mod files;
 mod find;
 mod run;
@@ -138,15 +141,18 @@ impl Plugin for BuiltinToolsPlugin {
         let executor = ctx
             .try_service::<TerminalExecutorService>()
             .map_err(|_| missing("the terminal-executor seam (spawn `terminal` first)"))?;
+        // Every guard and ledger below is a CONTRACT slot too: whatever
+        // implementation the host mounted under each name receives the
+        // calls — this crate never names the plugin behind a seam.
         let policy = ctx
-            .try_service::<PermissionPolicyService>()
-            .map_err(|_| missing("a permission policy"))?;
+            .try_service::<VerdictPolicySlot>()
+            .map_err(|_| missing("a verdict policy (`prax/verdict-policy`)"))?;
         let approval = ctx
-            .try_service::<ApprovalService>()
-            .map_err(|_| missing("an approval service"))?;
-        let checkpoint = ctx
-            .try_service::<CheckpointPolicyService>()
-            .map_err(|_| missing("a checkpoint policy"))?;
+            .try_service::<ApprovalLedgerSlot>()
+            .map_err(|_| missing("an approval ledger (`prax/approval-ledger`)"))?;
+        let ledger = ctx
+            .try_service::<EffectLedgerSlot>()
+            .map_err(|_| missing("an effect ledger (`prax/effect-ledger`)"))?;
         // Optional on purpose: without a gateway there is nobody to ask,
         // and `ask` verdicts deny by default — the safe direction.
         let decider = ctx
@@ -156,17 +162,22 @@ impl Plugin for BuiltinToolsPlugin {
         // Optional the same way: a posture without the sandbox slot
         // mounted cannot preflight — `run` states that absence in its
         // output instead of silently enforcing nothing.
-        let sandbox = ctx.try_service::<SandboxService>().ok();
+        let sandbox = ctx.try_service::<SandboxPreflightSlot>().ok();
 
         let root = WorkspaceRoot::new(input.workspace_root.clone());
-        files::register_all(registry.as_ref(), root.clone(), Arc::clone(&checkpoint))
+        files::register_seams(registry.as_ref(), root.clone(), Arc::clone(&ledger.ledger))
             .map_err(|error| BuiltinToolsPluginError(error.to_string()))?;
-        let run = RunTool::new(Arc::clone(&executor.executor), policy, approval, checkpoint);
+        let run = RunTool::from_seams(
+            Arc::clone(&executor.executor),
+            Arc::clone(&policy.policy),
+            Arc::clone(&approval.ledger),
+            Arc::clone(&ledger.ledger),
+        );
         if let Some(decider) = decider {
             run.attach_decider(decider);
         }
         if let Some(sandbox) = sandbox {
-            run.attach_sandbox(sandbox);
+            run.attach_sandbox(Arc::clone(&sandbox.preflight));
         }
         let tools: Vec<Arc<dyn ToolImpl>> = vec![
             Arc::new(ViewTool::new(input.workspace_root.clone())),

@@ -17,8 +17,9 @@
 //!
 //! A successful HTTP response acknowledges **admission**, never
 //! completion — the durable events are the truth. Authentication is a
-//! static bearer token (`PRAX_GATEWAY_TOKEN`); the server binds
-//! loopback by default.
+//! static bearer token the composition root hands the plugin as data
+//! (`None` leaves the routes open); the server binds loopback by
+//! default.
 //!
 //! # Reading order
 //!
@@ -39,9 +40,8 @@ pub mod state;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
-use prax_agent_registry::registry::AgentRegistryService;
-use prax_approval::approval::ApprovalService;
-use prax_sessions::core::SessionCore;
+use prax_contract::approval::ApprovalLedgerSlot;
+use prax_contract::session::{AgentRegistrySlot, CompactorSlot, SessionStoreSlot};
 
 use crate::http::GatewayRouter;
 use crate::state::GatewayState;
@@ -69,36 +69,40 @@ impl cordis_core::Service for GatewayService {
 }
 
 /// Cordis plugin bridging the live stack into an HTTP gateway. Resolve
-/// after `session`, `agent-registry`, `approval`, and the agent loop.
-/// This is the ONE boot path for the gateway: the host passes the
-/// compaction service it built (the host owns the model route); the
-/// plugin assembles and publishes the complete gateway state.
-#[derive(Clone, Default)]
+/// after `session`, `agent-registry`, `approval`, and the agent loop;
+/// `compaction` before it, when the posture has one. This is the ONE
+/// boot path for the gateway: every dependency arrives through its
+/// CONTRACT slot, and the plugin assembles and publishes the complete
+/// gateway state. The bearer token is data the composition root hands
+/// in; this crate reads nothing from the environment.
+#[derive(Clone)]
 pub struct GatewayPlugin {
-    /// Post-turn context compaction attached to the published state
-    /// when present.
-    compaction: Option<Arc<prax_compaction::compact::CompactionService>>,
+    /// The static bearer token requests must present; `None` disables auth.
+    token: Option<String>,
+}
+
+impl std::fmt::Debug for GatewayPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The token is a secret: its presence is diagnosable, its
+        // value never printed.
+        f.debug_struct("GatewayPlugin")
+            .field("token", &self.token.is_some())
+            .finish()
+    }
+}
+
+impl GatewayPlugin {
+    /// Publish the gateway behind `token` — `None` leaves every route
+    /// open (tests, loopback).
+    #[must_use]
+    pub fn new(token: Option<String>) -> Self {
+        Self { token }
+    }
 }
 
 /// Prepared input: nothing to seal (services resolve live).
 #[derive(Debug, Default)]
 pub struct GatewayInput;
-
-impl std::fmt::Debug for GatewayPlugin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GatewayPlugin")
-            .field("has_compaction", &self.compaction.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-impl GatewayPlugin {
-    /// Build with the host-provided compaction service.
-    #[must_use]
-    pub fn new(compaction: Option<Arc<prax_compaction::compact::CompactionService>>) -> Self {
-        Self { compaction }
-    }
-}
 
 impl Plugin for GatewayPlugin {
     type Config = ();
@@ -119,26 +123,34 @@ impl Plugin for GatewayPlugin {
             GatewayPluginError(format!("gateway needs {what}; spawn its plugin first"))
         };
         let sessions = ctx
-            .try_service::<SessionCore>()
+            .try_service::<SessionStoreSlot>()
             .map_err(|_| missing("a session store"))?;
         let agents = ctx
-            .try_service::<AgentRegistryService>()
+            .try_service::<AgentRegistrySlot>()
             .map_err(|_| missing("an agent registry"))?;
-        let approvals = ctx
-            .try_service::<ApprovalService>()
+        // Fail closed without an approval ledger behind the asks this
+        // gateway routes to humans — the slot the approval plugin
+        // publishes beside its concrete service.
+        ctx.try_service::<ApprovalLedgerSlot>()
             .map_err(|_| missing("an approval service"))?;
-        let driver_service = ctx
-            .try_service::<prax_durable_react_agent_loop::ReactDriverService>()
+        // The driver arrives through the CONTRACT slot
+        // (`prax/agent-driver-factory`): the gateway drives turns as a
+        // `TurnDriver` and never names the agent-loop plugin.
+        let driver_slot = ctx
+            .try_service::<prax_contract::turn::TurnDriverSlot>()
             .map_err(|_| missing("the agent loop driver"))?;
 
         let mut state = GatewayState::new(
-            sessions,
-            agents,
-            approvals,
-            Arc::clone(&driver_service.driver),
+            Arc::clone(&sessions.store),
+            Arc::clone(&agents.registry),
+            Arc::clone(&driver_slot.driver),
+            self.token.clone(),
         );
-        if let Some(compaction) = &self.compaction {
-            state = state.with_compaction(Arc::clone(compaction));
+        // Post-turn compaction is optional maintenance: attach the
+        // compactor when the posture published one (`prax/compactor`),
+        // never name the compaction plugin.
+        if let Ok(compaction) = ctx.try_service::<CompactorSlot>() {
+            state = state.with_compaction(Arc::clone(&compaction.compactor));
         }
         let state = Arc::new(state);
         // Route `ask` verdicts from the booted bash tool to humans.

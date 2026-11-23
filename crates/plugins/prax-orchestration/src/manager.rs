@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 use prax_contract::orchestration::{
     ActivationId, InterruptRefused, SubagentInterrupt, SubagentStop,
 };
-use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent, Timestamp};
+use prax_contract::session::{
+    AgentId, SessionEventData, SessionId, SessionStore, SubagentEvent, Timestamp,
+};
+use prax_contract::session::{SessionError, now_millis};
 use prax_contract::tool::CancellationToken;
-use prax_sessions::core::{SessionCore, SessionError, now_millis};
 
 /// What a child may spend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +134,7 @@ pub fn max_depth() -> u32 {
 
 /// The `prax/subagent-manager` service.
 pub struct SubagentManagerService {
-    sessions: Arc<SessionCore>,
+    sessions: Arc<dyn SessionStore>,
     inner: Mutex<BTreeMap<String, LiveActivation>>,
 }
 
@@ -165,7 +167,7 @@ impl std::fmt::Debug for SubagentManagerService {
 impl SubagentManagerService {
     /// Build over the session store (the parent's ledger).
     #[must_use]
-    pub fn new(sessions: Arc<SessionCore>) -> Self {
+    pub fn new(sessions: Arc<dyn SessionStore>) -> Self {
         Self {
             sessions,
             inner: Mutex::new(BTreeMap::new()),

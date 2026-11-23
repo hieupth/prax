@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use prax_contract::orchestration::{ActivationId, ChildTurnReport, ChildTurnRunner, SubagentStop};
 use prax_contract::session::{
-    AgentId, SessionEventData, SessionId, SubagentEvent, TurnEndReason, TurnId,
+    AgentId, SessionEventData, SessionId, SessionStore, SubagentEvent, TurnEndReason, TurnId,
 };
 use prax_contract::tool::CancellationToken;
 use prax_orchestration::in_process::InProcessExecutor;
@@ -36,12 +36,12 @@ impl ChildTurnRunner for TurnCounter {
 }
 
 fn rig() -> (
-    Arc<SessionCore>,
+    Arc<dyn SessionStore>,
     SessionId,
     Arc<AtomicUsize>,
     InProcessExecutor,
 ) {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let parent = sessions.create(None, now_millis()).expect("session").id();
     let turns = Arc::new(AtomicUsize::new(0));
     let executor = InProcessExecutor::new(
@@ -100,7 +100,7 @@ fn fresh_token_runs_the_child_turn() {
 /// A runner that leaves the durable trace a real child turn does:
 /// `TurnStart` + `TurnEnd` committed on the session it was handed.
 struct TurnWritingRunner {
-    sessions: Arc<SessionCore>,
+    sessions: Arc<dyn SessionStore>,
 }
 
 impl ChildTurnRunner for TurnWritingRunner {
@@ -143,11 +143,15 @@ impl ChildTurnRunner for TurnWritingRunner {
 fn ledgered_child_session_is_the_real_child_session() {
     let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let parent_session = sessions.create(None, now_millis()).expect("session").id();
-    let manager = SubagentManagerService::new(Arc::clone(&sessions));
+    // The services take the seam; the concrete core stays in hand for
+    // the header read below.
+    let store = Arc::clone(&sessions);
+    let store: Arc<dyn SessionStore> = store;
+    let manager = SubagentManagerService::new(Arc::clone(&store));
     let executor: Arc<dyn ChildExecutor> = Arc::new(InProcessExecutor::new(
-        Arc::clone(&sessions),
+        Arc::clone(&store),
         Arc::new(TurnWritingRunner {
-            sessions: Arc::clone(&sessions),
+            sessions: Arc::clone(&store),
         }),
     ));
 

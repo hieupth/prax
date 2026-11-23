@@ -9,13 +9,15 @@ publish.workspace = true
 [dependencies]
 cordis-core = { workspace = true }
 prax-contract = { workspace = true }
-prax-sessions = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# The concrete store is a test fixture only — production resolves the
+# contract `SessionStoreSlot`.
+prax-sessions = { workspace = true }
 prax-llm-openai-provider = { workspace = true }
 prax-approval = { workspace = true }
 prax-permission-policy = { workspace = true }

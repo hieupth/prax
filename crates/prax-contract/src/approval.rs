@@ -2,6 +2,11 @@
 //! tool that asks (bash) and whoever can answer (a gateway, a test, an
 //! operator preset). Contract-owned so neither side depends on the
 //! other (audit V-06).
+//!
+//! The same discipline carries the ledger behind an ask: the asking
+//! tool opens, decides, and rechecks approval records through
+//! [`ApprovalLedger`] here, never through the approval plugin's concrete
+//! service, so a second ledger drops in without touching the tool.
 
 // ---------------------------------------------------------------------------
 // GROUP — APPROVAL: the human-decision seam
@@ -28,7 +33,8 @@
 
 use std::sync::Arc;
 
-use crate::session::SessionId;
+use crate::auth::PrincipalId;
+use crate::session::{ApprovalOutcome, SessionId, Timestamp};
 use uuid::Uuid;
 
 /// What a human (or an authorized client acting for one) may decide.
@@ -39,6 +45,113 @@ pub enum Decision {
     AllowOnce,
     /// Reject it.
     Reject,
+}
+
+/// The request an approver evaluates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// Who is asking for the effect.
+    pub principal: PrincipalId,
+    /// Hash of the exact operation payload.
+    pub operation_hash: String,
+    /// Human-readable summary of what will happen.
+    pub summary: String,
+    /// How long the request stays answerable, in milliseconds.
+    pub expires_after_ms: u64,
+}
+
+/// A pending (or terminal) request as the executor sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    /// The approval identity.
+    pub approval: ApprovalId,
+    /// The exact operation hash this request is bound to.
+    pub operation_hash: String,
+    /// When the request expires; expiry is deny.
+    pub expires_at: Timestamp,
+}
+
+/// What a `decide` call produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecisionOutcome {
+    /// This call made the terminal decision.
+    Decided {
+        /// The outcome now durably recorded.
+        outcome: ApprovalOutcome,
+    },
+    /// A decision already existed; this call changed nothing.
+    AlreadyDecided {
+        /// The terminal outcome that was already in force.
+        outcome: ApprovalOutcome,
+    },
+}
+
+/// The dispatch-time recheck verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Recheck {
+    /// A terminal allow for this exact payload, unexpired: dispatch.
+    Allow,
+    /// Terminal deny (rejection, expiry, or cancellation).
+    Deny,
+    /// No decision yet.
+    Pending,
+    /// Unknown approval id.
+    Unknown,
+    /// The decision was for a different payload.
+    HashMismatch,
+}
+
+/// The approval-ledger seam: the durable records behind an `ask`
+/// verdict — open a request, decide it at most once, and recheck that
+/// decision against the exact payload right before dispatch. The
+/// decision that authorizes a command is the one in the ledger, never
+/// a decider's in-memory answer.
+pub trait ApprovalLedger: Send + Sync {
+    /// Record a request durably and return its pending handle. The
+    /// audit append happens before the record becomes visible to
+    /// deciders.
+    ///
+    /// # Errors
+    ///
+    /// The ledger's refusal, in its own words; no request exists, so
+    /// nobody can be asked and the effect is refused.
+    fn request(
+        &self,
+        session: &SessionId,
+        request: ApprovalRequest,
+        now: Timestamp,
+    ) -> Result<PendingApproval, String>;
+
+    /// Decide, at most once: racing callers get one
+    /// [`DecisionOutcome::Decided`] and one
+    /// [`DecisionOutcome::AlreadyDecided`]. A request past its expiry
+    /// decides deny regardless of the asked decision.
+    ///
+    /// # Errors
+    ///
+    /// The ledger's refusal, in its own words; the decision is NOT
+    /// recorded and the request stays answerable — so nothing the
+    /// decider said authorizes a dispatch yet.
+    fn decide(
+        &self,
+        session: &SessionId,
+        approval: &ApprovalId,
+        decision: Decision,
+        now: Timestamp,
+    ) -> Result<DecisionOutcome, String>;
+
+    /// Recheck right before dispatch: the approval must be terminal-allow
+    /// for *this exact* payload and unexpired. Any verdict other than
+    /// [`Recheck::Allow`] refuses the dispatch.
+    fn recheck(
+        &self,
+        session: &SessionId,
+        approval: &ApprovalId,
+        operation_hash: &str,
+        now: Timestamp,
+    ) -> Recheck;
 }
 
 /// One pending ask, carrying what the asking tool honestly knows: where
@@ -88,6 +201,26 @@ impl cordis_core::Service for ApprovalDeciderService {
         <crate::service::ApprovalDeciderBridge as cordis_core::Service>::NAME;
 }
 
+/// The publishable wrapper for an [`ApprovalLedger`] under the
+/// `prax/approval-ledger` slot (a trait object cannot carry the cordis
+/// `Service::NAME`; this newtype does). The approval plugin publishes it
+/// beside its concrete service; the asking tool resolves it and sees
+/// only the trait.
+pub struct ApprovalLedgerSlot {
+    /// The approval-ledger implementation.
+    pub ledger: Arc<dyn ApprovalLedger>,
+}
+
+impl std::fmt::Debug for ApprovalLedgerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalLedgerSlot").finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for ApprovalLedgerSlot {
+    const NAME: &'static str = <crate::service::ApprovalLedgerBridge as cordis_core::Service>::NAME;
+}
+
 /// Identity of one policy decision request. Bound to an operation hash,
 /// principal, scope, and expiry; decided at most once (contract §6).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -95,3 +228,101 @@ pub struct ApprovalId(
     /// Unique approval identity.
     pub Uuid,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake ledger: proves ANY type satisfying [`ApprovalLedger`]
+    /// wraps into the publication slot and takes a request through
+    /// decide and recheck — the asking tool never names the approval
+    /// plugin's concrete service.
+    struct FakeLedger {
+        verdict: Recheck,
+    }
+
+    impl ApprovalLedger for FakeLedger {
+        fn request(
+            &self,
+            _session: &SessionId,
+            request: ApprovalRequest,
+            now: Timestamp,
+        ) -> Result<PendingApproval, String> {
+            Ok(PendingApproval {
+                approval: ApprovalId(uuid::Uuid::new_v4()),
+                operation_hash: request.operation_hash,
+                expires_at: Timestamp(now.0 + request.expires_after_ms),
+            })
+        }
+
+        fn decide(
+            &self,
+            _session: &SessionId,
+            _approval: &ApprovalId,
+            _decision: Decision,
+            _now: Timestamp,
+        ) -> Result<DecisionOutcome, String> {
+            Ok(DecisionOutcome::Decided {
+                outcome: ApprovalOutcome::AllowedOnce,
+            })
+        }
+
+        fn recheck(
+            &self,
+            _session: &SessionId,
+            _approval: &ApprovalId,
+            _operation_hash: &str,
+            _now: Timestamp,
+        ) -> Recheck {
+            self.verdict
+        }
+    }
+
+    #[test]
+    fn a_fake_impl_satisfies_the_seam_and_wraps_into_the_slot() {
+        let slot = ApprovalLedgerSlot {
+            ledger: Arc::new(FakeLedger {
+                verdict: Recheck::HashMismatch,
+            }),
+        };
+        let session = SessionId(uuid::Uuid::new_v4());
+        let pending = slot
+            .ledger
+            .request(
+                &session,
+                ApprovalRequest {
+                    principal: PrincipalId("agent".to_owned()),
+                    operation_hash: "deadbeef".to_owned(),
+                    summary: "rm -rf ./build".to_owned(),
+                    expires_after_ms: 60_000,
+                },
+                Timestamp(1_000),
+            )
+            .expect("the fake opens a request through the seam");
+        assert_eq!(pending.expires_at, Timestamp(61_000));
+        assert!(matches!(
+            slot.ledger
+                .decide(
+                    &session,
+                    &pending.approval,
+                    Decision::AllowOnce,
+                    Timestamp(1_001)
+                )
+                .expect("the fake decides through the seam"),
+            DecisionOutcome::Decided {
+                outcome: ApprovalOutcome::AllowedOnce
+            }
+        ));
+        assert_eq!(
+            slot.ledger
+                .recheck(&session, &pending.approval, "deadbeef", Timestamp(1_002)),
+            Recheck::HashMismatch,
+            "the fake's verdict reaches the caller through the slot"
+        );
+        assert_eq!(
+            <ApprovalLedgerSlot as cordis_core::Service>::NAME,
+            <crate::service::ApprovalLedgerBridge as cordis_core::Service>::NAME,
+            "the slot publishes under the catalogue's rendezvous name"
+        );
+    }
+}

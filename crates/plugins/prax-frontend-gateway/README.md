@@ -12,8 +12,9 @@ frontend (the TUI first).
 - **Approvals round-trip** — a bash `ask` surfaces as a pending approval
   (SSE + bridge); a human answers once via `POST /respond`; double
   answers are idempotent no-ops; timeout is deny
-- Auth: static bearer token from `PRAX_GATEWAY_TOKEN` (unset disables
-  auth — tests and loopback); binds loopback by default
+- Auth: a static bearer token the composition root hands in as data
+  (`None` disables auth — tests and loopback; the `prax` CLI reads it
+  from `PRAX_GATEWAY_TOKEN` / `prax.toml`); binds loopback by default
 
 A successful HTTP response acknowledges **admission**, never completion
 — the durable events are the truth.

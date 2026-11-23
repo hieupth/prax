@@ -1088,6 +1088,7 @@ dependencies = [
  "prax-tool-selector-cactus",
  "prax-tool-subagent-control",
  "prax-tools",
+ "reqwest",
  "serde",
  "tokio",
  "toml",
@@ -1126,7 +1127,6 @@ dependencies = [
  "prax-approval",
  "prax-contract",
  "prax-permission-policy",
- "prax-sandbox-linux",
  "prax-sessions",
  "prax-shell",
  "prax-tools",
@@ -1135,6 +1135,7 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 
@@ -1159,6 +1160,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "tokio-util",
  "uuid",
 ]
@@ -1295,10 +1297,7 @@ version = "0.1.0"
 dependencies = [
  "cordis-core",
  "prax",
- "prax-agent-registry",
  "prax-contract",
- "prax-durable-react-agent-loop",
- "prax-sessions",
  "tokio",
 ]
 
@@ -1415,7 +1414,6 @@ version = "0.1.0"
 dependencies = [
  "cordis-core",
  "prax",
- "prax-agent-registry",
  "prax-approval",
  "prax-builtin-tools",
  "prax-contract",

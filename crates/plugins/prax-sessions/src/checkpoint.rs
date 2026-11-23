@@ -3,11 +3,11 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use crate::core::{SessionCore, SessionError};
+use crate::core::SessionError;
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::session::{AgentId, OperationId, SessionId};
-use prax_contract::session::{OperationEvent, SessionEventData, Timestamp};
+use prax_contract::session::{OperationEvent, SessionEventData, SessionStore, Timestamp};
 
 /// Failure of a checkpoint step.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -43,19 +43,13 @@ impl Evidence {
     }
 }
 
-/// A permit to dispatch one effect: the intent is durable, the barrier
-/// passed; `mark_dispatched` and `settle` accept exactly this operation.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EffectPermit {
-    /// The operation this permit covers.
-    pub operation: OperationId,
-    /// The session whose log carries the transaction.
-    pub session: SessionId,
-}
+/// The permit is contract-owned (the effect-ledger seam hands it out
+/// and takes it back); re-exported so existing paths keep working.
+pub use prax_contract::ledger::EffectPermit;
 
 /// The checkpoint policy service (`prax/checkpoint-policy`).
 pub struct CheckpointPolicyService {
-    sessions: Arc<SessionCore>,
+    sessions: Arc<dyn SessionStore>,
     /// Operations settled through this service, so a concurrent second
     /// `settle` of one operation is refused atomically with the check (the
     /// replayed-log scan covers operations settled by an earlier process;
@@ -79,7 +73,7 @@ impl cordis_core::Service for CheckpointPolicyService {
 impl CheckpointPolicyService {
     /// Build over the session core.
     #[must_use]
-    pub fn new(sessions: Arc<SessionCore>) -> Self {
+    pub fn new(sessions: Arc<dyn SessionStore>) -> Self {
         Self {
             sessions,
             settled: Mutex::new(BTreeSet::new()),
@@ -213,5 +207,44 @@ impl CheckpointPolicyService {
     #[must_use]
     pub fn failed_status(error: Error) -> EffectStatus {
         EffectStatus::Failed { error }
+    }
+}
+
+/// The same engine through the CONTRACT seam: effectful tools settle
+/// their transactions through `EffectLedger` and never name this crate.
+/// Every method forwards to its inherent sibling (inherent methods win
+/// name resolution, so the forwarding cannot recurse); the ledger's own
+/// error taxonomy stays here — the seam carries the refusal's words.
+impl prax_contract::ledger::EffectLedger for CheckpointPolicyService {
+    fn begin_effect(
+        &self,
+        session: &SessionId,
+        input_hash: &str,
+        actor: PrincipalId,
+        policy: PolicyRef,
+        parent: (AgentId, SessionId),
+        now: Timestamp,
+    ) -> std::result::Result<EffectPermit, String> {
+        self.begin_effect(session, input_hash, actor, policy, parent, now)
+            .map_err(|error| error.to_string())
+    }
+
+    fn mark_dispatched(
+        &self,
+        permit: &EffectPermit,
+        now: Timestamp,
+    ) -> std::result::Result<(), String> {
+        self.mark_dispatched(permit, now)
+            .map_err(|error| error.to_string())
+    }
+
+    fn settle(
+        &self,
+        permit: &EffectPermit,
+        status: EffectStatus,
+        now: Timestamp,
+    ) -> std::result::Result<(), String> {
+        self.settle(permit, status, now)
+            .map_err(|error| error.to_string())
     }
 }

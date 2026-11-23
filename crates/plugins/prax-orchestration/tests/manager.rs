@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use prax_contract::orchestration::{ActivationId, InterruptRefused, SubagentStop};
 use prax_contract::session::{AgentId, SessionId};
-use prax_contract::session::{SessionEventData, SubagentEvent};
+use prax_contract::session::{SessionEventData, SessionStore, SubagentEvent};
 use prax_orchestration::manager::{
     ActivationRequest, Budget, ChildOutcome, InterruptReport, SubagentError,
     SubagentManagerService, max_depth,
@@ -39,8 +39,8 @@ impl ChildExecutor for NeverRuns {
     }
 }
 
-fn rig() -> (Arc<SessionCore>, SubagentManagerService, SessionId) {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+fn rig() -> (Arc<dyn SessionStore>, SubagentManagerService, SessionId) {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let manager = SubagentManagerService::new(Arc::clone(&sessions));
     (sessions, manager, session)
@@ -211,7 +211,8 @@ fn concurrent_starts_never_exceed_the_concurrency_cap() {
     const ROUNDS: usize = 10;
 
     for round in 0..ROUNDS {
-        let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+        let sessions: Arc<dyn SessionStore> =
+            Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
         let session = sessions.create(None, now_millis()).expect("session").id();
         let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
         let budget = Budget {
@@ -331,7 +332,7 @@ fn settle_append_failure_leaves_the_flag_unset() {
         refuse: AtomicBool::new(false),
     });
     let durable: Arc<RefusingOnceSink> = Arc::clone(&sink);
-    let sessions = Arc::new(SessionCore::new(durable));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(durable));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let manager = SubagentManagerService::new(Arc::clone(&sessions));
     let parent = AgentId(uuid::Uuid::new_v4());
@@ -384,7 +385,7 @@ fn refused_ledger_append_leaves_no_phantom_reservation() {
         refuse: AtomicBool::new(false),
     });
     let durable: Arc<RefusingOnceSink> = Arc::clone(&sink);
-    let sessions = Arc::new(SessionCore::new(durable));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(durable));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let manager = SubagentManagerService::new(Arc::clone(&sessions));
     let parent = AgentId(uuid::Uuid::new_v4());
@@ -473,7 +474,7 @@ fn wait_for_entered(entered: &AtomicUsize) {
 
 /// The activation id the manager ledgered before the child ran — the
 /// same durable record a real owner learns the id from.
-fn live_activation_of(sessions: &SessionCore, session: &SessionId) -> ActivationId {
+fn live_activation_of(sessions: &Arc<dyn SessionStore>, session: &SessionId) -> ActivationId {
     sessions
         .open(session)
         .expect("opens")
@@ -732,7 +733,7 @@ fn gated_child_executor_observes_the_cancellation_token() {
 
 /// The child agent the manager created for the `index`-th activation in
 /// the parent's log (index 0 = the first delegation).
-fn child_agent_of(sessions: &SessionCore, session: &SessionId, index: usize) -> AgentId {
+fn child_agent_of(sessions: &Arc<dyn SessionStore>, session: &SessionId, index: usize) -> AgentId {
     sessions
         .open(session)
         .expect("opens")

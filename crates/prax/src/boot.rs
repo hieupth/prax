@@ -12,21 +12,23 @@ use std::sync::Arc;
 
 use cordis_core::{Context, Plugin, Service};
 use prax_agent_registry::AgentRegistryPlugin;
-use prax_agent_registry::registry::AgentRegistryService;
 use prax_approval::ApprovalPlugin;
 use prax_approval::approval::ApprovalService;
-use prax_compaction::compact::{CompactionPolicy, CompactionService};
+use prax_compaction::CompactionPlugin;
+use prax_compaction::compact::CompactionPolicy;
 use prax_contract::approval::ApprovalDeciderService;
 use prax_contract::llm::{ModelClient, ModelClientService, ModelRoute};
 use prax_contract::prompt::SystemPromptSlot;
 use prax_contract::service::{ServiceName, required_for_posture};
+use prax_contract::session::{AgentRegistrySlot, SessionStoreSlot};
 use prax_contract::terminal::TerminalExecutorService;
 use prax_contract::tool::{ToolExecutorSlot, ToolRegistrySlot};
+use prax_contract::turn::TurnDriverSlot;
 use prax_core::host::{Host, ReadinessProbe};
 use prax_core::profile::{ProviderSelection, TrustedProfile};
 use prax_core::resolver::PluginRegistry;
+use prax_durable_react_agent_loop::ReactLoopPlugin;
 use prax_durable_react_agent_loop::driver::BackoffPolicy;
-use prax_durable_react_agent_loop::{ReactDriverService, ReactLoopPlugin};
 use prax_frontend_gateway::http::router;
 use prax_frontend_gateway::{GatewayPlugin, GatewayService};
 use prax_llm_openai_provider::routes::Routes;
@@ -38,9 +40,8 @@ use prax_permission_policy::PermissionPlugin;
 use prax_permission_policy::PermissionPolicyService;
 use prax_sandbox_linux::SandboxService;
 use prax_sessions::checkpoint::CheckpointPolicyService;
-use prax_sessions::core::{SessionCore, SessionPersistenceService};
+use prax_sessions::core::SessionPersistenceService;
 use prax_sessions::{CheckpointPolicyPlugin, PersistencePlugin, SessionPlugin};
-use prax_shell::terminal::TerminalService;
 use prax_shell::terminal_plugin::TerminalPlugin;
 use prax_skill::SkillPlugin;
 use prax_system_prompt::SystemPromptPlugin;
@@ -54,7 +55,7 @@ use crate::summarizer::LlmSummarizer;
 
 /// What to boot. The CLI serves the full stack; `--turn`, the TUI, and
 /// the scenario harness boot headless variants through the same call.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StackConfig {
     /// Boot the frontend gateway (HTTP + SSE on `port`) — the serve
     /// posture. When off, nothing listens and `ask` verdicts have no
@@ -75,6 +76,26 @@ pub struct StackConfig {
     pub data_dir: PathBuf,
     /// The gateway port (serve mode only).
     pub port: u16,
+    /// The gateway's static bearer token (serve mode only); `None`
+    /// leaves the listener open. Handed to the gateway as data —
+    /// nothing is written back into the process environment.
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for StackConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The token is a secret: its presence is diagnosable, its
+        // value never printed.
+        f.debug_struct("StackConfig")
+            .field("gateway", &self.gateway)
+            .field("permissive", &self.permissive)
+            .field("selector", &self.selector)
+            .field("workspace", &self.workspace)
+            .field("data_dir", &self.data_dir)
+            .field("port", &self.port)
+            .field("token", &self.token.is_some())
+            .finish()
+    }
 }
 
 /// A fully booted stack. `shutdown()` the host when done; when
@@ -288,7 +309,7 @@ async fn assemble(
         // skill, then the orchestration plugin built over the live
         // driver.
         let driver = ctx
-            .try_service::<ReactDriverService>()
+            .try_service::<TurnDriverSlot>()
             .map_err(|error| format!("driver unavailable: {error}"))?;
 
         let builtin = prax_builtin_tools::BuiltinToolsPlugin::new(config.workspace.clone());
@@ -398,19 +419,21 @@ fn selection(kind: ServiceName, plugin: &'static str) -> ProviderSelection {
 fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
     let mut probes = vec![
         probe::<SessionPersistenceService>(ServiceName::SessionPersistence),
-        probe::<SessionCore>(ServiceName::SessionStore),
+        probe::<SessionStoreSlot>(ServiceName::SessionStore),
         probe::<SystemPromptSlot>(ServiceName::SystemPrompt),
         probe::<ToolRegistrySlot>(ServiceName::ToolRegistry),
         probe::<ToolExecutorSlot>(ServiceName::ToolExecutor),
         probe::<ApprovalService>(ServiceName::Approval),
         probe::<CheckpointPolicyService>(ServiceName::CheckpointPolicy),
         probe::<PermissionPolicyService>(ServiceName::PermissionPolicy),
-        probe::<AgentRegistryService>(ServiceName::AgentRegistry),
-        probe::<TerminalService>(ServiceName::Terminal),
+        probe::<AgentRegistrySlot>(ServiceName::AgentRegistry),
+        // The terminal SEAM, never the shell engine's private type: any
+        // engine that publishes `prax/terminal-executor` is a valid
+        // provider, so an alternative boots through `plugin_override`.
         probe::<TerminalExecutorService>(ServiceName::TerminalExecutorBridge),
         probe::<LlmService>(ServiceName::Llm),
         probe::<ModelClientService>(ServiceName::ModelClient),
-        probe::<ReactDriverService>(ServiceName::AgentDriverFactory),
+        probe::<TurnDriverSlot>(ServiceName::AgentDriverFactory),
         probe::<SandboxService>(ServiceName::Sandbox),
         probe::<McpManagerService>(ServiceName::McpManager),
     ];
@@ -488,13 +511,19 @@ fn build_registry(
     registry.register_plugin("mcp-manager", McpManagerPlugin);
     if config.gateway {
         // The compaction summarizer rides the same model route the
-        // agent loop uses; the gateway owns compaction (contract §4).
+        // agent loop uses (the host owns the model route, so it supplies
+        // the summarizer to the plugin by constructor). The plugin
+        // publishes the compactor under `prax/compactor`; the gateway
+        // resolves that slot, so it spawns AFTER this entry.
         let summarizer = LlmSummarizer {
             ctx: ctx.clone(),
             route: route_config.model_route(),
         };
-        let compaction = CompactionService::new(Arc::new(summarizer), CompactionPolicy::default());
-        registry.register_plugin("gateway", GatewayPlugin::new(Some(Arc::new(compaction))));
+        registry.register_plugin(
+            "compaction",
+            CompactionPlugin::new(Arc::new(summarizer), CompactionPolicy::default()),
+        );
+        registry.register_plugin("gateway", GatewayPlugin::new(config.token.clone()));
     }
     // Single-plugin swaps apply AFTER the defaults, validated
     // fail-closed before anything spawns: an override naming a key the
@@ -573,8 +602,9 @@ impl Plugin for ModelOverrideLlmPlugin {
 
 /// Provider selections in spawn order, keyed by catalogue kind; the
 /// `required` set is the catalogue's posture projection, not a hand
-/// list. The gateway spawns LAST — its apply resolves the driver — and
-/// publishes both its slots.
+/// list. The gateway spawns LAST — its apply resolves the driver and the
+/// optional compactor — and publishes both its slots; the compaction
+/// plugin spawns right before it, for the gateway to resolve.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "one private flag selecting the gateway tail of the profile"
@@ -595,7 +625,6 @@ fn profile(gateway: bool) -> TrustedProfile {
         selection(ServiceName::Approval, "approval"),
         selection(ServiceName::CheckpointPolicy, "checkpoint-policy"),
         selection(ServiceName::AgentRegistry, "agent-registry"),
-        selection(ServiceName::Terminal, "terminal"),
         selection(ServiceName::TerminalExecutorBridge, "terminal"),
         selection(ServiceName::Llm, "llm"),
         selection(ServiceName::ModelClient, "llm"),
@@ -608,6 +637,7 @@ fn profile(gateway: bool) -> TrustedProfile {
     // before this point), so `!gateway` selects the boot requirement.
     let required = required_for_posture(!gateway).to_vec();
     if gateway {
+        selections.push(selection(ServiceName::Compactor, "compaction"));
         selections.push(selection(ServiceName::FrontendGateway, "gateway"));
         selections.push(selection(ServiceName::ApprovalDeciderBridge, "gateway"));
     }

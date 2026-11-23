@@ -7,7 +7,7 @@ use std::sync::Arc;
 use prax_builtin_tools::{EditTool, ReadTool, ViewTool, WorkspaceRoot, WriteTool, register_all};
 use prax_contract::error::{EffectStatus, Error};
 use prax_contract::llm::ContentBlock;
-use prax_contract::session::{OperationEvent, SessionEventData, SessionId};
+use prax_contract::session::{OperationEvent, SessionEventData, SessionId, SessionStore};
 use prax_contract::tool::{ToolContext, ToolOutcome};
 use prax_sessions::checkpoint::CheckpointPolicyService;
 use prax_sessions::core::{EventSink, InMemorySink, SessionCore};
@@ -90,14 +90,14 @@ fn refused_outside_root(outcome: &ToolOutcome, what: &str) {
 // ---------- the checkpoint rig (ledger assertions) ----------
 
 struct Rig {
-    sessions: Arc<SessionCore>,
+    sessions: Arc<dyn SessionStore>,
     checkpoint: Arc<CheckpointPolicyService>,
     session: SessionId,
 }
 
 fn rig() -> Rig {
     let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
-    let sessions = Arc::new(SessionCore::new(sink));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
     let session = sessions
         .create(None, prax_sessions::core::now_millis())
         .expect("session")
@@ -678,7 +678,7 @@ fn write_dispatch_marker_failure_settles_failed_not_unknown() {
     // Appends: 1 = session header, 2 = intent, 3 = DISPATCHED (fails),
     // 4 = the failed settlement (a transient backend, so it lands).
     let sink = Arc::new(FailingSink::failing_call(3));
-    let sessions = Arc::new(SessionCore::new(sink));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
     let session = sessions
         .create(None, prax_sessions::core::now_millis())
         .expect("session")

@@ -57,11 +57,6 @@ impl RenderCache {
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// Drop everything cached (the transcript was replaced).
-    pub fn clear(&mut self) {
-        self.blocks.clear();
-    }
 }
 
 /// The transcript: blocks rendered bottom-pinned, scrollable.
@@ -767,6 +762,39 @@ mod tests {
         app.render_cache.built = 0;
         term.draw(|f| draw(f, &mut app)).expect("draw");
         assert_eq!(app.render_cache.built, 1, "stale entries were trimmed");
+    }
+
+    /// `/clear` followed by new content renders ONLY the new content.
+    /// The key handler replaces the transcript without touching the
+    /// cache; `draw_transcript` is the one place that keeps the cache
+    /// in step (truncation past the transcript, per-block hash), so the
+    /// invariant is pinned where it holds — on the rendered buffer,
+    /// through the real `/clear` submission.
+    #[test]
+    fn clear_then_new_content_renders_only_the_new_content() {
+        use crate::events::{KeyEvent as K, TermEvent};
+
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.transcript.note("cũ một");
+        app.transcript.note("cũ hai");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        // The slash menu lands on this same `submit()` with `/clear`
+        // in the input line.
+        app.input = "/clear".to_owned();
+        app.on_event(TermEvent::Key(K::Enter));
+        app.transcript.note("mới");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let screen: Vec<String> = (0..24).map(|y| buffer_row(&term, y)).collect();
+        assert!(
+            screen.iter().any(|row| row.contains("mới")),
+            "the new content renders: {screen:?}"
+        );
+        assert!(
+            !screen.iter().any(|row| row.contains("cũ")),
+            "nothing from before /clear renders: {screen:?}"
+        );
     }
 
     /// One row of the terminal buffer as plain text.

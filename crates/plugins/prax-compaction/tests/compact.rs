@@ -69,8 +69,9 @@ fn service(threshold: u64, min_events: usize) -> CompactionService {
     )
 }
 
-fn session_with(events: Vec<SessionEventData>) -> prax_sessions::core::SessionHandle {
-    let core = SessionCore::new(Arc::new(InMemorySink::new()));
+fn session_with(events: Vec<SessionEventData>) -> prax_contract::session::SessionHandle {
+    let core: Arc<dyn prax_contract::session::SessionStore> =
+        Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let handle = core.create(None, now_millis()).expect("session");
     if !events.is_empty() {
         handle.append(events, now_millis()).expect("appends");

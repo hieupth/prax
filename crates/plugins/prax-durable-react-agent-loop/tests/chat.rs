@@ -10,6 +10,7 @@ use prax_contract::llm::{
     ContentBlock, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelRoute,
 };
 use prax_contract::prompt::SystemPrompt;
+use prax_contract::session::SessionStore;
 use prax_contract::session::{AgentId, SessionEventData, SessionId};
 use prax_contract::tool::{ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{
@@ -88,8 +89,8 @@ fn rate_limited(retry_after_ms: u64) -> LlmFailure {
 
 /// The full rig, minus the model: real policy/approval/ledger/terminal/
 /// registry/executor/session wiring, with bash allowed.
-fn rig(model: Arc<dyn ModelClient>) -> (ReactDriver, Arc<SessionCore>, SessionId) {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+fn rig(model: Arc<dyn ModelClient>) -> (ReactDriver, Arc<dyn SessionStore>, SessionId) {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
 
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());

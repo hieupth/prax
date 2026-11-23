@@ -31,14 +31,14 @@
 use crate::manager::{ActivationJob, ChildOutcome};
 use crate::subagents::ChildExecutor;
 use prax_contract::orchestration::SubagentStop;
-use prax_contract::session::AgentId;
-use prax_sessions::core::{SessionCore, now_millis};
+use prax_contract::session::SessionStore;
+use prax_contract::session::{AgentId, now_millis};
 
 /// The in-process child executor over the shared driver — consumed as
 /// the CONTRACT `ChildTurnRunner` seam, never the agent-loop plugin's
 /// concrete type (audit V-09).
 pub struct InProcessExecutor {
-    sessions: std::sync::Arc<SessionCore>,
+    sessions: std::sync::Arc<dyn SessionStore>,
     runner: std::sync::Arc<dyn prax_contract::orchestration::ChildTurnRunner>,
 }
 
@@ -52,7 +52,7 @@ impl InProcessExecutor {
     /// Build over the shared session store and the child-turn seam.
     #[must_use]
     pub fn new(
-        sessions: std::sync::Arc<SessionCore>,
+        sessions: std::sync::Arc<dyn SessionStore>,
         runner: std::sync::Arc<dyn prax_contract::orchestration::ChildTurnRunner>,
     ) -> Self {
         Self { sessions, runner }

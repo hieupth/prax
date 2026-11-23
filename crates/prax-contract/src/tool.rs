@@ -366,6 +366,88 @@ impl cordis_core::Service for PolicyGateService {
     const NAME: &'static str = <crate::service::PolicyGateBridge as cordis_core::Service>::NAME;
 }
 
+/// What the policy says about one call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Decision {
+    /// Dispatch without asking anyone.
+    Allow,
+    /// A human must approve this exact call first; the reason is shown to
+    /// the approver.
+    Ask {
+        /// Why approval is required.
+        reason: String,
+    },
+    /// Never dispatch this.
+    Deny {
+        /// Why the call is denied.
+        reason: String,
+    },
+}
+
+impl Decision {
+    /// How restrictive the decision is (higher = tighter). Used for child
+    /// ceilings: a child's effective decision is the *more* restrictive of
+    /// the two.
+    #[must_use]
+    pub fn restrictiveness(&self) -> u8 {
+        match self {
+            Self::Allow => 0,
+            Self::Ask { .. } => 1,
+            Self::Deny { .. } => 2,
+        }
+    }
+}
+
+/// A decision plus the fingerprint of the policy that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedDecision {
+    /// The decision itself.
+    pub decision: Decision,
+    /// Revision of the policy at decision time.
+    pub policy_revision: u64,
+    /// Rule count of the policy at decision time.
+    pub rule_count: usize,
+}
+
+/// The verdict-policy seam: the policy BEHIND the gate, for tools that
+/// carry their own guard chain (permission → `ask` ⇒ approval →
+/// revalidation). [`PolicyGate`] answers the executor's coarse
+/// pre-dispatch question; this seam adds what a self-gated tool needs —
+/// decide, seal the decision for revalidation, and recheck the seal
+/// right before dispatch so a policy swap between the two is caught.
+pub trait VerdictPolicy: Send + Sync {
+    /// The policy's decision for one tool call.
+    fn decide(&self, tool: &NamespacedName) -> Decision;
+
+    /// Seal a decision for later revalidation.
+    fn seal(&self, decision: Decision) -> SealedDecision;
+
+    /// Whether a decision made earlier against *this* policy is still
+    /// valid — the policy is the same one that produced it.
+    fn still_current(&self, sealed: &SealedDecision) -> bool;
+}
+
+/// The publishable wrapper for a [`VerdictPolicy`] under the
+/// `prax/verdict-policy` slot (a trait object cannot carry the cordis
+/// `Service::NAME`; this newtype does). The permission plugin publishes
+/// it beside its concrete service; self-gated tools resolve it and see
+/// only the trait.
+pub struct VerdictPolicySlot {
+    /// The verdict policy implementation.
+    pub policy: Arc<dyn VerdictPolicy>,
+}
+
+impl std::fmt::Debug for VerdictPolicySlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerdictPolicySlot").finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for VerdictPolicySlot {
+    const NAME: &'static str = <crate::service::VerdictPolicyBridge as cordis_core::Service>::NAME;
+}
+
 /// The child ceiling over the coarse gate vocabulary (contract §6): a
 /// delegated agent's effective decision is the MORE RESTRICTIVE of the
 /// parent's and the child's own — a child never gets more than its
@@ -638,5 +720,61 @@ mod seam_tests {
         fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
             ToolOutcome::NotStarted
         }
+    }
+
+    /// A fake policy: proves ANY type satisfying [`VerdictPolicy`] wraps
+    /// into the publication slot and answers decide → seal → recheck
+    /// through the seam — a self-gated tool never names the permission
+    /// plugin's concrete service. Its seal is only current while
+    /// `current` says so.
+    struct FlippingPolicy {
+        current: std::sync::atomic::AtomicBool,
+    }
+
+    impl VerdictPolicy for FlippingPolicy {
+        fn decide(&self, tool: &NamespacedName) -> Decision {
+            Decision::Ask {
+                reason: format!("`{tool}` requires approval"),
+            }
+        }
+
+        fn seal(&self, decision: Decision) -> SealedDecision {
+            SealedDecision {
+                decision,
+                policy_revision: 7,
+                rule_count: 1,
+            }
+        }
+
+        fn still_current(&self, _sealed: &SealedDecision) -> bool {
+            self.current.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn a_fake_verdict_policy_satisfies_the_seam_and_wraps_into_the_slot() {
+        let slot = VerdictPolicySlot {
+            policy: Arc::new(FlippingPolicy {
+                current: std::sync::atomic::AtomicBool::new(true),
+            }),
+        };
+        let tool = NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: "run".to_owned(),
+        };
+        let sealed = slot.policy.seal(slot.policy.decide(&tool));
+        assert!(
+            matches!(sealed.decision, Decision::Ask { .. }),
+            "the fake's decision reaches the caller through the slot"
+        );
+        assert!(
+            slot.policy.still_current(&sealed),
+            "current while unflipped"
+        );
+        assert_eq!(
+            <VerdictPolicySlot as cordis_core::Service>::NAME,
+            <crate::service::VerdictPolicyBridge as cordis_core::Service>::NAME,
+            "the slot publishes under the catalogue's rendezvous name"
+        );
     }
 }

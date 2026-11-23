@@ -5,16 +5,16 @@ use std::sync::Arc;
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::PolicyRef;
 use prax_contract::session::{AgentId, SessionId};
-use prax_contract::session::{OperationEvent, SessionEventData, Timestamp};
+use prax_contract::session::{OperationEvent, SessionEventData, SessionStore, Timestamp};
 use prax_sessions::checkpoint::{CheckpointError, CheckpointPolicyService, EffectPermit, Evidence};
 use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
 
 fn setup() -> (
-    Arc<SessionCore>,
+    Arc<dyn SessionStore>,
     CheckpointPolicyService,
     prax_contract::session::SessionId,
 ) {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let policy = CheckpointPolicyService::new(Arc::clone(&sessions));
     let session = sessions.create(None, now_millis()).expect("creates");
     (sessions, policy, session.id())
@@ -38,7 +38,7 @@ fn permit_for(
 }
 
 fn operation_event_at(
-    sessions: &Arc<SessionCore>,
+    sessions: &Arc<dyn SessionStore>,
     session: &prax_contract::session::SessionId,
     index: usize,
 ) -> SessionEventData {
@@ -69,7 +69,7 @@ fn failed_status() -> prax_contract::error::EffectStatus {
 }
 
 fn settled_events(
-    sessions: &Arc<SessionCore>,
+    sessions: &Arc<dyn SessionStore>,
     session: &prax_contract::session::SessionId,
 ) -> Vec<SessionEventData> {
     sessions

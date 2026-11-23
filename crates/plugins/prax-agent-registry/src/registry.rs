@@ -3,59 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use prax_contract::auth::{CommandId, PrincipalId};
-use prax_contract::session::{AgentId, SessionId};
-use prax_sessions::core::{SessionCore, SessionError, SessionHandle};
+use prax_contract::auth::PrincipalId;
+use prax_contract::session::{AgentId, SessionHandle, SessionStore};
 
-/// Failure of a registry operation.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[non_exhaustive]
-pub enum RegistryError {
-    /// No agent exists under this id.
-    #[error("unknown agent")]
-    UnknownAgent,
-    /// The session store refused a session operation.
-    #[error("session store: {0}")]
-    Session(#[from] SessionError),
-}
+/// The registry vocabulary is contract-owned (the agent-registry seam
+/// carries the entry, the command, the admission verdict, and the
+/// failure taxonomy); re-exported so existing paths keep working.
+pub use prax_contract::session::{Admission, AdmittedCommand, AgentEntry, RegistryError};
 
-/// One live agent: its identity, its session, and its inbox state.
-#[derive(Debug, Clone)]
-pub struct AgentEntry {
-    /// The agent identity.
-    pub id: AgentId,
-    /// Who owns this agent.
-    pub principal: PrincipalId,
-    /// The agent's canonical session.
-    pub session: SessionId,
-}
-
-/// An admitted command, deduplicated by `(principal, agent, command_id)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdmittedCommand {
-    /// Who submitted it.
-    pub principal: PrincipalId,
-    /// Which agent it targets.
-    pub agent: AgentId,
-    /// The caller's idempotency key.
-    pub command: CommandId,
-}
-
-/// What a submission returned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Admission {
-    /// First time this command id was seen: it is queued.
-    Admitted,
-    /// Seen before (a reconnect replay, a client retry): nothing queued,
-    /// nothing failed — the original admission still stands.
-    Duplicate,
-}
-
-/// The agent registry service (`prax/agent-registry`): creates agents,
-/// hands out their sessions, and admits commands exactly once.
+/// The concrete registry behind the `prax/agent-registry` slot: creates
+/// agents, hands out their sessions, and admits commands exactly once.
 pub struct AgentRegistryService {
-    session_core: std::sync::Arc<SessionCore>,
+    session_core: std::sync::Arc<dyn SessionStore>,
     agents: std::sync::Mutex<Inner>,
 }
 
@@ -72,15 +31,10 @@ impl std::fmt::Debug for AgentRegistryService {
     }
 }
 
-impl cordis_core::Service for AgentRegistryService {
-    const NAME: &'static str =
-        <prax_contract::service::AgentRegistry as cordis_core::Service>::NAME;
-}
-
 impl AgentRegistryService {
     /// Build over the session core (sessions are created through it).
     #[must_use]
-    pub fn new(session_core: std::sync::Arc<SessionCore>) -> Self {
+    pub fn new(session_core: std::sync::Arc<dyn SessionStore>) -> Self {
         Self {
             session_core,
             agents: std::sync::Mutex::new(Inner {
@@ -204,5 +158,32 @@ impl AgentRegistryService {
             .expect("registry lock poisoned")
             .inbox
             .len()
+    }
+}
+
+/// The same engine through the CONTRACT seam: the gateway creates
+/// agents, reads their sessions, and admits commands through
+/// `AgentRegistry` and never names this crate. Every method forwards to
+/// its inherent sibling (inherent methods win name resolution, so the
+/// forwarding cannot recurse).
+impl prax_contract::session::AgentRegistry for AgentRegistryService {
+    fn create(
+        &self,
+        principal: PrincipalId,
+        now: prax_contract::session::Timestamp,
+    ) -> Result<AgentEntry, RegistryError> {
+        self.create(principal, now)
+    }
+
+    fn get(&self, agent: &AgentId) -> Result<AgentEntry, RegistryError> {
+        self.get(agent)
+    }
+
+    fn session(&self, agent: &AgentId) -> Result<SessionHandle, RegistryError> {
+        self.session(agent)
+    }
+
+    fn submit(&self, command: AdmittedCommand) -> Result<Admission, RegistryError> {
+        self.submit(command)
     }
 }

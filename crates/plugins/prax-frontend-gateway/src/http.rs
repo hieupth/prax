@@ -20,7 +20,7 @@ use prax_contract::session::{AgentId, SessionId};
 use prax_contract::wire;
 
 use crate::state::{ApprovalAnswer, ApprovalNotice, GatewayError, GatewayState};
-use prax_sessions::core::SessionError;
+use prax_contract::session::SessionError;
 
 /// The assembled axum router (a newtype so callers never depend on axum
 /// types beyond serving).

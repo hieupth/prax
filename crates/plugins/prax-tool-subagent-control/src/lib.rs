@@ -35,10 +35,10 @@ use std::sync::Arc;
 use cordis_core::{Context, Plugin};
 use prax_contract::orchestration::{ActivationId, InterruptReport, SubagentInterrupt};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent};
+use prax_contract::session::{SessionError, SessionStore, SessionStoreSlot};
 use prax_contract::tool::ToolContext;
 use prax_contract::tool::{ToolDefinition, ToolImpl};
 use prax_contract::tool::{ToolOutcome, ToolRegistrySlot};
-use prax_sessions::core::SessionCore;
 
 /// One activation's visible status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +55,7 @@ pub struct ActivationStatus {
 /// ledger. Ownership is NOT kept here — the manager is the single
 /// source of truth for it; the board only answers ledger questions.
 pub struct ControlBoard {
-    sessions: Arc<SessionCore>,
+    sessions: Arc<dyn SessionStore>,
 }
 
 impl std::fmt::Debug for ControlBoard {
@@ -67,7 +67,7 @@ impl std::fmt::Debug for ControlBoard {
 impl ControlBoard {
     /// Build over the session store; statuses read the durable ledger.
     #[must_use]
-    pub fn new(sessions: Arc<SessionCore>) -> Self {
+    pub fn new(sessions: Arc<dyn SessionStore>) -> Self {
         Self { sessions }
     }
 
@@ -82,7 +82,7 @@ impl ControlBoard {
         &self,
         activation: &ActivationId,
         parent_session: &SessionId,
-    ) -> Result<Option<ActivationStatus>, prax_sessions::core::SessionError> {
+    ) -> Result<Option<ActivationStatus>, SessionError> {
         Ok(self
             .list(parent_session)?
             .into_iter()
@@ -94,10 +94,7 @@ impl ControlBoard {
     /// # Errors
     ///
     /// The session store's failure reading the log.
-    pub fn list(
-        &self,
-        parent_session: &SessionId,
-    ) -> Result<Vec<ActivationStatus>, prax_sessions::core::SessionError> {
+    pub fn list(&self, parent_session: &SessionId) -> Result<Vec<ActivationStatus>, SessionError> {
         let events = self.sessions.open(parent_session)?.events(None);
         let mut out: Vec<ActivationStatus> = Vec::new();
         for event in &events {
@@ -376,13 +373,13 @@ impl Plugin for ControlToolsPlugin {
             .try_service::<prax_contract::orchestration::SubagentManagerSlot>()
             .map_err(|_| missing("the subagent manager (prax/subagent-manager)"))?;
         let sessions = ctx
-            .try_service::<SessionCore>()
+            .try_service::<SessionStoreSlot>()
             .map_err(|_| missing("a session store"))?;
         // The registry seam is the CONTRACT trait: whatever
         // implementation the host mounted under `prax/tool-registry`
         // receives the tools.
         let registry = Arc::clone(&registry.registry);
-        let board = Arc::new(ControlBoard::new(sessions));
+        let board = Arc::new(ControlBoard::new(Arc::clone(&sessions.store)));
         registry
             .register(Arc::new(ListTool::new(Arc::clone(&board))))
             .map_err(|error| ControlToolsError(error.to_string()))?;

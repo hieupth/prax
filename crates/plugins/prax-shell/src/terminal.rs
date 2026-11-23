@@ -50,7 +50,7 @@ pub enum TerminalError {
 /// the model context).
 pub const OUTPUT_BOUND_BYTES: usize = 256 * 1024;
 
-/// The terminal service (`prax/terminal`): one persistent bash context
+/// The terminal engine (published behind `prax/terminal-executor`): one persistent bash context
 /// per agent — working directory and exported variables survive across
 /// commands; each command runs in its own process group so a timeout or
 /// a cancellation reaps the whole tree.
@@ -88,10 +88,6 @@ impl std::fmt::Debug for TerminalService {
             .field("output_bound", &self.output_bound)
             .finish_non_exhaustive()
     }
-}
-
-impl cordis_core::Service for TerminalService {
-    const NAME: &'static str = <prax_contract::service::Terminal as cordis_core::Service>::NAME;
 }
 
 impl Default for TerminalService {

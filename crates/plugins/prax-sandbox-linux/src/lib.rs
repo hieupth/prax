@@ -44,54 +44,9 @@
 //! cargo clippy -p prax-sandbox-linux --all-targets -- -D warnings
 //! ```
 
-use prax_contract::error::{Error, PolicyRef};
-
-/// What execution mode a caller wants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SandboxMode {
-    /// No confinement: the operator explicitly accepted the risk for
-    /// trusted local development. Every report in this mode says so.
-    Unconfined,
-    /// Filesystem writes restricted to the workspace. **Not enforceable
-    /// in M1** — requesting it fails closed.
-    WorkspaceWrite,
-    /// Read-only filesystem access. **Not enforceable in M1**.
-    ReadOnly,
-}
-
-/// The preflight answer: what is actually enforced, with evidence.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct EnforcementReport {
-    /// Whether OS-level confinement is genuinely in force. `false` means
-    /// unconfined-by-operator — visible, auditable, never silent.
-    pub enforced: bool,
-    /// Human-readable statement of what was (not) enforced.
-    pub details: String,
-    /// Machine-checkable evidence (empty until real confinement lands).
-    pub evidence: serde_json::Value,
-}
-
-/// Failure of the sandbox service.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum SandboxError {
-    /// The requested mode cannot be enforced here; refusing instead of
-    /// downgrading.
-    #[error("refused: {mode:?} cannot be enforced in this build; no silent downgrade")]
-    NotEnforceable {
-        /// The mode that was asked for.
-        mode: SandboxMode,
-    },
-}
-
-impl From<SandboxError> for Error {
-    fn from(error: SandboxError) -> Self {
-        Self::SecurityDenied {
-            policy: PolicyRef(error.to_string()),
-        }
-    }
-}
+/// The preflight vocabulary is contract-owned (the sandbox-preflight seam
+/// carries it); re-exported so existing paths keep working.
+pub use prax_contract::sandbox::{EnforcementReport, SandboxError, SandboxMode};
 
 /// The sandbox service (`prax/sandbox`). Constructed by the plugin from
 /// the trusted profile's explicit unconfined opt-in.
@@ -157,9 +112,10 @@ impl SandboxService {
                     }),
                 })
             }
-            SandboxMode::WorkspaceWrite | SandboxMode::ReadOnly => {
-                Err(SandboxError::NotEnforceable { mode: *mode })
-            }
+            // `WorkspaceWrite`, `ReadOnly`, and any mode a newer
+            // contract adds: nothing else is enforceable in this build,
+            // and every such ask fails closed.
+            _ => Err(SandboxError::NotEnforceable { mode: *mode }),
         }
     }
 
@@ -183,6 +139,17 @@ impl SandboxService {
         report.details = format!("command preflight: {}", report.details);
         report.evidence["command"] = serde_json::Value::String(command.to_owned());
         Ok(report)
+    }
+}
+
+/// The same engine through the CONTRACT seam: the command tool
+/// preflights through `SandboxPreflight` and never names this crate —
+/// a different engine publishes the same slot without touching the tool.
+/// Forwards to the inherent sibling (inherent methods win name
+/// resolution, so the forwarding cannot recurse).
+impl prax_contract::sandbox::SandboxPreflight for SandboxService {
+    fn preflight_command(&self, command: &str) -> Result<EnforcementReport, SandboxError> {
+        self.preflight_command(command)
     }
 }
 
@@ -236,6 +203,18 @@ impl cordis_core::Plugin for SandboxPlugin {
         let _publication = ctx
             .provide(std::sync::Arc::clone(&input.service))
             .map_err(|error| SandboxPluginError(error.to_string()))?;
+        // The CONTRACT seam goes beside the concrete service
+        // (`prax/sandbox-preflight`): the command tool resolves
+        // `SandboxPreflightSlot` and sees only the trait — never this
+        // crate's concrete engine. Move-and-coerce: `Arc::clone` would
+        // infer T before the unsizing coercion and fail to typecheck.
+        let preflight = std::sync::Arc::clone(&input.service);
+        let preflight: std::sync::Arc<dyn prax_contract::sandbox::SandboxPreflight> = preflight;
+        let _preflight_publication = ctx
+            .provide(std::sync::Arc::new(
+                prax_contract::sandbox::SandboxPreflightSlot { preflight },
+            ))
+            .map_err(|error| SandboxPluginError(error.to_string()))?;
         Ok(())
     }
 }
@@ -243,6 +222,7 @@ impl cordis_core::Plugin for SandboxPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prax_contract::error::Error;
 
     #[test]
     fn unconfined_report_never_overclaims() {

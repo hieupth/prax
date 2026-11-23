@@ -1,27 +1,17 @@
 //! The compaction engine: thresholds, markers, safe boundaries.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use prax_contract::session::CompactionId;
+use prax_contract::session::SessionHandle;
 use prax_contract::session::Summarizer;
-use prax_contract::session::{SessionEventData, Timestamp};
-use prax_sessions::core::{SessionError, SessionHandle, now_millis};
+use prax_contract::session::{SessionEventData, Timestamp, now_millis};
 
-/// Compaction failure.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[non_exhaustive]
-pub enum CompactionError {
-    /// The session store refused.
-    #[error("session store: {0}")]
-    Session(#[from] SessionError),
-    /// Compaction landed at an unsafe boundary (a tool call is awaiting
-    /// settlement — never compact mid-step).
-    #[error("cannot compact: a tool call is awaiting settlement")]
-    UnsafeBoundary,
-    /// Nothing to compact (fewer events than the minimum).
-    #[error("nothing to compact: the log is too short")]
-    TooShort,
-}
+/// The failure taxonomy is contract-owned (the compactor seam carries
+/// the refusal); re-exported so existing paths keep working.
+pub use prax_contract::session::CompactionError;
 
 /// When compaction triggers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +99,23 @@ impl CompactionService {
             now_millis(),
         )?;
         Ok(compaction)
+    }
+}
+
+/// The same engine through the CONTRACT seam: the gateway's post-turn
+/// maintenance checks and compacts through `Compactor` and never names
+/// this crate. Both methods forward to their inherent siblings (inherent
+/// methods win name resolution, so the forwarding cannot recurse).
+impl prax_contract::session::Compactor for CompactionService {
+    fn should_compact(&self, session: &SessionHandle) -> bool {
+        self.should_compact(session)
+    }
+
+    fn compact<'a>(
+        &'a self,
+        session: &'a SessionHandle,
+    ) -> Pin<Box<dyn Future<Output = Result<CompactionId, CompactionError>> + Send + 'a>> {
+        Box::pin(async move { CompactionService::compact(self, session).await })
     }
 }
 

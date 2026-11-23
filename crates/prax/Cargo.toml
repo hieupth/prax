@@ -34,5 +34,8 @@ prax-durable-react-agent-loop = { workspace = true }
 prax-agent-registry = { workspace = true }
 serde = { workspace = true }
 
+[dev-dependencies]
+reqwest = { workspace = true }
+
 [lints]
 workspace = true

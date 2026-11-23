@@ -11,6 +11,7 @@ use prax_approval::approval::ApprovalService;
 use prax_builtin_tools::RunTool;
 use prax_contract::llm::{ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelRoute};
 use prax_contract::prompt::SystemPrompt;
+use prax_contract::session::SessionStore;
 use prax_contract::tool::{ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
 use prax_frontend_gateway::http::router;
@@ -109,7 +110,16 @@ async fn spawn_gateway(
     model: Arc<dyn ModelClient>,
     policy_mode: PolicyMode,
 ) -> (String, Arc<GatewayState>) {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    spawn_gateway_with_token(model, policy_mode, None).await
+}
+
+/// [`spawn_gateway`] behind a static bearer token (`None` = auth off).
+async fn spawn_gateway_with_token(
+    model: Arc<dyn ModelClient>,
+    policy_mode: PolicyMode,
+    token: Option<String>,
+) -> (String, Arc<GatewayState>) {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let agents = Arc::new(AgentRegistryService::new(Arc::clone(&sessions)));
     let approvals = Arc::new(ApprovalService::new(Arc::clone(&sessions)));
 
@@ -151,7 +161,7 @@ async fn spawn_gateway(
         BackoffPolicy::default(),
     ));
 
-    let state = Arc::new(GatewayState::new(sessions, agents, approvals, driver));
+    let state = Arc::new(GatewayState::new(sessions, agents, driver, token));
     // The bridge attaches to THIS bash instance — parallel tests each
     // get their own decider (the process-global would be overwritten by
     // the next test's spawn).
@@ -1160,15 +1170,14 @@ impl prax_contract::session::Summarizer for NoSummarizer {
 /// Returns the state, one admitted agent, and that agent's session.
 fn state_rig(
     model: Arc<dyn ModelClient>,
-    compaction: Option<Arc<prax_compaction::compact::CompactionService>>,
+    compaction: Option<Arc<dyn prax_contract::session::Compactor>>,
 ) -> (
     Arc<GatewayState>,
     prax_contract::session::AgentId,
     prax_contract::session::SessionId,
 ) {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let agents = Arc::new(AgentRegistryService::new(Arc::clone(&sessions)));
-    let approvals = Arc::new(ApprovalService::new(Arc::clone(&sessions)));
 
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let executor: Arc<dyn ToolExecutor> =
@@ -1187,7 +1196,7 @@ fn state_rig(
         BackoffPolicy::default(),
     ));
 
-    let state = GatewayState::new(sessions, agents, approvals, driver);
+    let state = GatewayState::new(sessions, agents, driver, None);
     let state = match compaction {
         Some(service) => state.with_compaction(service),
         None => state,
@@ -1202,7 +1211,7 @@ fn state_rig(
 /// brackets were repaired on resume (step and turn closed) but the
 /// ledgered tool call never settled — the artifact the compaction
 /// boundary check refuses.
-fn append_abandoned_tool_step(handle: &prax_sessions::core::SessionHandle) {
+fn append_abandoned_tool_step(handle: &prax_contract::session::SessionHandle) {
     use prax_contract::session::{
         AssistantSurface, DerivedSurface, SessionEventData, SurfaceOp, TurnId,
     };
@@ -1403,14 +1412,17 @@ async fn next_message_after_crash_resumes_the_open_turn_instead_of_nesting() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_failure_is_named_in_the_session() {
     // The boundary check fails deterministically: the history above
-    // holds an unsettled tool call inside a CLOSED turn.
-    let compaction = Arc::new(prax_compaction::compact::CompactionService::new(
-        Arc::new(NoSummarizer),
-        prax_compaction::compact::CompactionPolicy {
-            threshold_tokens: 0,
-            min_events: 1,
-        },
-    ));
+    // holds an unsettled tool call inside a CLOSED turn. Typed on
+    // purpose: the concrete engine meets the seam's trait object at the
+    // binding, not inside `Arc::new`'s own inference.
+    let compaction: Arc<dyn prax_contract::session::Compactor> =
+        Arc::new(prax_compaction::compact::CompactionService::new(
+            Arc::new(NoSummarizer),
+            prax_compaction::compact::CompactionPolicy {
+                threshold_tokens: 0,
+                min_events: 1,
+            },
+        ));
     let model = Arc::new(ScriptedTextModel {
         responses: Mutex::new(vec!["fine"]),
     });
@@ -1448,4 +1460,60 @@ async fn compaction_failure_is_named_in_the_session() {
         note.contains("awaiting settlement"),
         "the note carries the actual compaction failure: {note}"
     );
+}
+
+/// The bearer gate through the public surface (`GatewayState::new` +
+/// `router` over real HTTP). The token is DATA handed in at
+/// construction — this crate reads nothing from the environment — and
+/// the gate had no test on it: with no token configured every route is
+/// open, as before; with one configured, a request without the header
+/// or with a wrong bearer is 401 and the right bearer passes.
+#[tokio::test]
+async fn bearer_token_gates_every_route() {
+    let client = reqwest::Client::new();
+    let route = "/v1/approvals/pending";
+
+    let (open, _state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let status = client
+        .get(format!("{open}{route}"))
+        .send()
+        .await
+        .expect("gets")
+        .status()
+        .as_u16();
+    assert_eq!(status, 200, "no token configured: the route is open");
+
+    let (gated, _state) = spawn_gateway_with_token(
+        Arc::new(EchoModel),
+        PolicyMode::AllowBash,
+        Some("s3cret".to_owned()),
+    )
+    .await;
+    let url = format!("{gated}{route}");
+    let missing = client
+        .get(&url)
+        .send()
+        .await
+        .expect("gets")
+        .status()
+        .as_u16();
+    let wrong = client
+        .get(&url)
+        .bearer_auth("wrong")
+        .send()
+        .await
+        .expect("gets")
+        .status()
+        .as_u16();
+    let right = client
+        .get(&url)
+        .bearer_auth("s3cret")
+        .send()
+        .await
+        .expect("gets")
+        .status()
+        .as_u16();
+    assert_eq!(missing, 401, "a request without a bearer is refused");
+    assert_eq!(wrong, 401, "a wrong bearer is refused");
+    assert_eq!(right, 200, "the right bearer passes");
 }

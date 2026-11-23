@@ -36,10 +36,13 @@
 //! use prax_contract::auth::{PrincipalId};
 //! use prax_contract::session::{SessionId};
 //! use prax_contract::session::Timestamp;
-//! use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
+//! use prax_contract::session::SessionStore;
+//! use prax_contract::session::now_millis;
+//! use prax_sessions::core::{InMemorySink, SessionCore};
 //! use std::sync::Arc;
 //!
-//! let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+//! let sessions: Arc<dyn SessionStore> =
+//!     Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
 //! let service = ApprovalService::new(Arc::clone(&sessions));
 //! let session = sessions.create(None, now_millis()).expect("session");
 //!
@@ -80,7 +83,7 @@ use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
 use prax_contract::service::Approval as ApprovalName;
-use prax_sessions::core::SessionCore;
+use prax_contract::session::SessionStoreSlot;
 
 use crate::approval::ApprovalService;
 
@@ -113,13 +116,26 @@ impl Plugin for ApprovalPlugin {
         reason = "Cordis `Plugin::apply` is async; service resolution is synchronous"
     )]
     async fn apply(&self, ctx: Context, _input: &ApprovalInput) -> Result<(), Self::ApplyError> {
-        let session_core = ctx.try_service::<SessionCore>().map_err(|error| {
+        let sessions = ctx.try_service::<SessionStoreSlot>().map_err(|error| {
             ApprovalPluginError(format!(
                 "approvals audit into a session log; spawn the session plugin first: {error}"
             ))
         })?;
+        let service = Arc::new(ApprovalService::new(Arc::clone(&sessions.store)));
         let _publication = ctx
-            .provide(Arc::new(ApprovalService::new(session_core)))
+            .provide(Arc::clone(&service))
+            .map_err(|error| ApprovalPluginError(error.to_string()))?;
+        // The CONTRACT seam goes beside the concrete service
+        // (`prax/approval-ledger`): the asking tool resolves
+        // `ApprovalLedgerSlot` and sees only the trait — never this
+        // crate's concrete engine. Move-and-coerce: `Arc::clone` would
+        // infer T before the unsizing coercion and fail to typecheck.
+        let ledger = Arc::clone(&service);
+        let ledger: Arc<dyn prax_contract::approval::ApprovalLedger> = ledger;
+        let _ledger_publication = ctx
+            .provide(Arc::new(prax_contract::approval::ApprovalLedgerSlot {
+                ledger,
+            }))
             .map_err(|error| ApprovalPluginError(error.to_string()))?;
         let _ = <ApprovalName as cordis_core::Service>::NAME;
         Ok(())

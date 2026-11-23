@@ -12,8 +12,8 @@
 //! - an unknown event variant exists only at the deserialization boundary and
 //!   refuses reconstruction unless it is marked ignorable.
 //!
-//! The session plugin owns append validation and commit; this module is data
-//! and vocabulary only.
+//! The session plugin owns append validation and commit; this module is
+//! the data, the vocabulary, and the store seam consumers call through.
 
 // ---------------------------------------------------------------------------
 // GROUP — SESSION & CONVERSATION TIMELINE
@@ -53,6 +53,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +61,11 @@ use crate::approval::ApprovalId;
 use crate::auth::PrincipalId;
 use crate::orchestration::{ActivationId, WorkflowNodeId, WorkflowRunId};
 use uuid::Uuid;
+
+// Re-exported so an implementor of [`SessionLog`] names the receiver
+// type of the subscribe pair at the contract's tokio version, without a
+// direct tokio dependency.
+pub use tokio::sync::broadcast;
 
 /// Milliseconds since the Unix epoch, as committed with an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -711,4 +717,977 @@ pub trait Summarizer: Send + Sync {
         &'a self,
         events: &'a [crate::session::SessionEvent],
     ) -> Pin<Box<dyn Future<Output = String> + Send + 'a>>;
+}
+
+// ---------------------------------------------------------------------------
+// The session-store seam
+//
+// The store and the live log as every consumer calls them. The session
+// plugin implements both over its event-sink-backed core and publishes
+// the implementation under `prax/session-store` through
+// [`SessionStoreSlot`]; the loop, the approval and checkpoint engines,
+// the gateway, and the orchestration tools resolve that slot and see
+// only the traits — a second store drops in without touching a consumer,
+// and no consumer depends on the session plugin.
+// ---------------------------------------------------------------------------
+
+/// Failure of a session operation.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionError {
+    /// The batch payload cannot be represented on the wire, so it may not
+    /// enter the log.
+    #[error("event is not wire-serializable: {detail}")]
+    NotSerializable {
+        /// Why serialization failed.
+        detail: String,
+    },
+    /// A log line does not match the wire format.
+    #[error("bad wire data: {detail}")]
+    BadWire {
+        /// What was wrong with the line.
+        detail: String,
+    },
+    /// An append was attempted from inside the publish path of the same
+    /// session on the same thread.
+    #[error("session append cannot reenter while another append is being published")]
+    ReentrantAppend,
+    /// The persistence backend refused or failed.
+    #[error("persistence failed: {detail}")]
+    Persistence {
+        /// Backend diagnostic.
+        detail: String,
+    },
+    /// No session exists under this id.
+    #[error("unknown session")]
+    UnknownSession,
+}
+
+/// The contract-layer wire error folds into the session error: callers
+/// of the store see one error type, while the codec stays plugin-free.
+impl From<WireError> for SessionError {
+    fn from(error: WireError) -> Self {
+        match error {
+            WireError::NotSerializable { detail } => Self::NotSerializable { detail },
+            WireError::BadWire { detail } => Self::BadWire { detail },
+            WireError::UnknownMandatoryVariant(tag) => Self::BadWire {
+                detail: format!("unknown mandatory tag {tag}"),
+            },
+        }
+    }
+}
+
+/// What the model sees of one session: the model-visible messages in
+/// commit order. The durable log is truth; this is a view.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Projection {
+    /// Model-visible messages in commit order.
+    pub messages: Vec<crate::llm::RequestMessage>,
+}
+
+/// Wall-clock now, in epoch milliseconds.
+#[must_use]
+pub fn now_millis() -> Timestamp {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_u64, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    Timestamp(millis)
+}
+
+/// The live log of one open session, as consumers call it: append,
+/// replay, project, and subscribe. Implemented by the session plugin over
+/// its in-memory log plus persistence sink; every method a consumer
+/// calls today and nothing else.
+pub trait SessionLog: Send + Sync {
+    /// The session identity.
+    fn id(&self) -> SessionId;
+
+    /// Commit a batch of events atomically: assign contiguous seqs,
+    /// persist, then publish. A failure leaves the log as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::NotSerializable`] refuses the whole batch before
+    /// any commit; [`SessionError::Persistence`] rolls back the in-memory
+    /// log; [`SessionError::ReentrantAppend`] refuses same-thread reentry
+    /// from an observer.
+    fn append(
+        &self,
+        batch: Vec<SessionEventData>,
+        now: Timestamp,
+    ) -> Result<Vec<SessionEvent>, SessionError>;
+
+    /// Committed events with `seq >= from` (all events when `None`).
+    fn events(&self, from: Option<SessionSeq>) -> Vec<SessionEvent>;
+
+    /// The model-visible projection of the committed log; compaction
+    /// markers replace the summarized prefix with the summary here.
+    fn projection(&self) -> Projection;
+
+    /// Subscribe to live commits from now on. The channel holds a bounded
+    /// backlog: a subscriber that falls further behind receives
+    /// [`RecvError::Lagged`](tokio::sync::broadcast::error::RecvError::Lagged)
+    /// — treat the live feed as best-effort and re-read
+    /// [`events`](Self::events) (the durable truth) after any gap.
+    fn subscribe(&self) -> broadcast::Receiver<SessionEvent>;
+
+    /// Subscribe to the transient token-delta feed (lossy, live only —
+    /// a late subscriber sees nothing until the next fragment).
+    fn subscribe_transient(&self) -> broadcast::Receiver<AssistantDelta>;
+
+    /// Publish one transient delta: never ledgered, never replayed.
+    fn publish_transient(&self, delta: AssistantDelta);
+
+    /// Whether the log already holds a `Settled` record for `operation`;
+    /// the checkpoint policy refuses a second settlement on this.
+    fn is_settled(&self, operation: &OperationId) -> bool;
+}
+
+/// The session store: the one place sessions are created and opened.
+/// Implemented by the session plugin; consumers resolve it through
+/// [`SessionStoreSlot`] and never name the concrete store.
+pub trait SessionStore: Send + Sync {
+    /// Create a fresh session (optionally under a parent, for subagent
+    /// lineage) and commit its header; the store mints the id.
+    ///
+    /// # Errors
+    ///
+    /// The first persistence failure; nothing is registered then.
+    fn create(
+        &self,
+        parent: Option<SessionId>,
+        now: Timestamp,
+    ) -> Result<SessionHandle, SessionError>;
+
+    /// Create the session with the caller's `id` (optionally under a
+    /// parent) and commit its header — the path for an identity minted
+    /// upstream. A duplicate id is refused before anything durable
+    /// happens.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Persistence`] when a session with this id already
+    /// exists — live or durable in the sink; otherwise the first
+    /// persistence failure, with nothing registered then.
+    fn create_with_id(
+        &self,
+        id: SessionId,
+        parent: Option<SessionId>,
+        now: Timestamp,
+    ) -> Result<SessionHandle, SessionError>;
+
+    /// Open a session by id: a live one, or restored from persistence.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::UnknownSession`] when nothing is stored under the
+    /// id; [`SessionError::Persistence`] when the stored log cannot be
+    /// replayed.
+    fn open(&self, id: &SessionId) -> Result<SessionHandle, SessionError>;
+}
+
+/// A live session handle: the consumer's view of one session log.
+/// Cloning gives another handle to the same log; the methods are the
+/// consumer-facing surface of [`SessionLog`], so a consumer never needs
+/// the trait in scope.
+#[derive(Clone)]
+pub struct SessionHandle {
+    log: Arc<dyn SessionLog>,
+}
+
+impl std::fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionHandle")
+            .field("id", &self.log.id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionHandle {
+    /// A handle over one live log.
+    #[must_use]
+    pub fn new(log: Arc<dyn SessionLog>) -> Self {
+        Self { log }
+    }
+
+    /// The session identity.
+    #[must_use]
+    pub fn id(&self) -> SessionId {
+        self.log.id()
+    }
+
+    /// Commit a batch atomically (see [`SessionLog::append`]).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the log refuses: an unserializable payload, a persistence
+    /// failure, or a reentrant append.
+    pub fn append(
+        &self,
+        batch: Vec<SessionEventData>,
+        now: Timestamp,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        self.log.append(batch, now)
+    }
+
+    /// Committed events with `seq >= from` (all events when `None`).
+    #[must_use]
+    pub fn events(&self, from: Option<SessionSeq>) -> Vec<SessionEvent> {
+        self.log.events(from)
+    }
+
+    /// The model-visible projection of the committed log.
+    #[must_use]
+    pub fn projection(&self) -> Projection {
+        self.log.projection()
+    }
+
+    /// Subscribe to live commits (see [`SessionLog::subscribe`]).
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
+        self.log.subscribe()
+    }
+
+    /// Subscribe to the transient token-delta feed.
+    #[must_use]
+    pub fn subscribe_transient(&self) -> broadcast::Receiver<AssistantDelta> {
+        self.log.subscribe_transient()
+    }
+
+    /// Publish one transient delta: never ledgered, never replayed.
+    pub fn publish_transient(&self, delta: AssistantDelta) {
+        self.log.publish_transient(delta);
+    }
+
+    /// Whether the log already holds a `Settled` record for `operation`.
+    pub fn is_settled(&self, operation: &OperationId) -> bool {
+        self.log.is_settled(operation)
+    }
+}
+
+/// The publishable wrapper for a [`SessionStore`] under the
+/// `prax/session-store` slot (a trait object cannot carry the cordis
+/// `Service::NAME`; this newtype does). The session plugin publishes it;
+/// consumers resolve it and see only the trait.
+pub struct SessionStoreSlot {
+    /// The store implementation.
+    pub store: Arc<dyn SessionStore>,
+}
+
+impl std::fmt::Debug for SessionStoreSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionStoreSlot").finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for SessionStoreSlot {
+    const NAME: &'static str = <crate::service::SessionStore as cordis_core::Service>::NAME;
+}
+
+// ---------------------------------------------------------------------------
+// The agent-registry seam
+//
+// Agents and idempotent admission as every frontend calls them: mint an
+// agent with its session, look it up, open its log, and admit a command
+// at most once. The registry plugin implements the trait over its
+// concrete registry and publishes it under `prax/agent-registry` through
+// [`AgentRegistrySlot`]; the gateway resolves that slot and names no
+// registry crate — a second registry drops in without touching it. The
+// admission vocabulary it builds on (`PrincipalId`, `CommandId`) lives
+// in [`crate::auth`].
+// ---------------------------------------------------------------------------
+
+/// Failure of a registry operation.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RegistryError {
+    /// No agent exists under this id.
+    #[error("unknown agent")]
+    UnknownAgent,
+    /// The session store refused a session operation.
+    #[error("session store: {0}")]
+    Session(#[from] SessionError),
+}
+
+/// One live agent: its identity, its owner, and its session.
+#[derive(Debug, Clone)]
+pub struct AgentEntry {
+    /// The agent identity.
+    pub id: AgentId,
+    /// Who owns this agent.
+    pub principal: PrincipalId,
+    /// The agent's canonical session.
+    pub session: SessionId,
+}
+
+/// An admitted command, deduplicated by `(principal, agent, command_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedCommand {
+    /// Who submitted it.
+    pub principal: PrincipalId,
+    /// Which agent it targets.
+    pub agent: AgentId,
+    /// The caller's idempotency key.
+    pub command: crate::auth::CommandId,
+}
+
+/// What a submission returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Admission {
+    /// First time this command id was seen: it is queued.
+    Admitted,
+    /// Seen before (a reconnect replay, a client retry): nothing queued,
+    /// nothing failed — the original admission still stands.
+    Duplicate,
+}
+
+/// The agent-registry seam: frontends create agents, read their
+/// sessions, and admit commands exactly once through this interface.
+/// Implemented by the registry plugin; consumers resolve it through
+/// [`AgentRegistrySlot`] and never name the concrete registry.
+pub trait AgentRegistry: Send + Sync {
+    /// Create an agent with its own fresh session.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Session`] when the session store refuses.
+    fn create(&self, principal: PrincipalId, now: Timestamp) -> Result<AgentEntry, RegistryError>;
+
+    /// Look one agent up.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownAgent`] when the id is not registered.
+    fn get(&self, agent: &AgentId) -> Result<AgentEntry, RegistryError>;
+
+    /// The agent's live session handle (the sole way to write its log).
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownAgent`] for an unknown agent, or the
+    /// session store's error when the session must be restored.
+    fn session(&self, agent: &AgentId) -> Result<SessionHandle, RegistryError>;
+
+    /// Admit a command, at most once per
+    /// `(principal, agent, command_id)`. A replay returns
+    /// [`Admission::Duplicate`] and queues nothing — a reconnecting
+    /// client never double-runs its command.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownAgent`] for an unknown agent.
+    fn submit(&self, command: AdmittedCommand) -> Result<Admission, RegistryError>;
+}
+
+/// The publishable wrapper for an [`AgentRegistry`] under the
+/// `prax/agent-registry` slot (a trait object cannot carry the cordis
+/// `Service::NAME`; this newtype does). The registry plugin publishes
+/// it; consumers resolve it and see only the trait.
+pub struct AgentRegistrySlot {
+    /// The registry implementation.
+    pub registry: Arc<dyn AgentRegistry>,
+}
+
+impl std::fmt::Debug for AgentRegistrySlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRegistrySlot").finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for AgentRegistrySlot {
+    const NAME: &'static str = <crate::service::AgentRegistry as cordis_core::Service>::NAME;
+}
+
+// ---------------------------------------------------------------------------
+// The compactor seam
+//
+// Post-turn context maintenance as the gateway calls it: decide whether a
+// session crossed the threshold, and compact it now. The compaction plugin
+// implements the trait over its engine (summaries come from the
+// [`Summarizer`] seam above) and publishes it under `prax/compactor`
+// through [`CompactorSlot`]; the gateway resolves that slot and names no
+// compaction crate — an alternative strategy drops in without a gateway
+// edit.
+// ---------------------------------------------------------------------------
+
+/// Compaction failure.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CompactionError {
+    /// The session store refused.
+    #[error("session store: {0}")]
+    Session(#[from] SessionError),
+    /// Compaction landed at an unsafe boundary (a tool call is awaiting
+    /// settlement — never compact mid-step).
+    #[error("cannot compact: a tool call is awaiting settlement")]
+    UnsafeBoundary,
+    /// Nothing to compact (fewer events than the minimum).
+    #[error("nothing to compact: the log is too short")]
+    TooShort,
+}
+
+/// The compactor seam: a frontend's post-turn maintenance checks and
+/// compacts a session through this interface. The compaction plugin
+/// implements it over its engine and publishes it as a
+/// [`CompactorSlot`]; a frontend resolves the slot and names no
+/// compaction crate.
+pub trait Compactor: Send + Sync {
+    /// Whether the session has crossed the compaction threshold.
+    fn should_compact(&self, session: &SessionHandle) -> bool;
+
+    /// Compact now: verify the boundary is safe, produce the summary,
+    /// commit the marker. The log is **never** rewritten — the marker is
+    /// an event. Awaited on the caller's executor (the [`Summarizer`]
+    /// seam is async, mirroring the model client).
+    ///
+    /// # Errors
+    ///
+    /// [`CompactionError::UnsafeBoundary`] mid-step;
+    /// [`CompactionError::TooShort`] for a short log; the session
+    /// store's refusal.
+    fn compact<'a>(
+        &'a self,
+        session: &'a SessionHandle,
+    ) -> Pin<Box<dyn Future<Output = Result<CompactionId, CompactionError>> + Send + 'a>>;
+}
+
+/// The publishable wrapper for a [`Compactor`] under the `prax/compactor`
+/// slot (a trait object cannot carry the cordis `Service::NAME`; this
+/// newtype does). The compaction plugin publishes it; the gateway
+/// resolves it and sees only the trait.
+pub struct CompactorSlot {
+    /// The compactor implementation.
+    pub compactor: Arc<dyn Compactor>,
+}
+
+impl std::fmt::Debug for CompactorSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactorSlot").finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for CompactorSlot {
+    const NAME: &'static str = <crate::service::Compactor as cordis_core::Service>::NAME;
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+    use crate::auth::CommandId;
+    use crate::llm::RequestMessage;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+
+    /// A fake log: proves ANY type satisfying [`SessionLog`] sits under a
+    /// [`SessionHandle`] and answers every consumer-facing method through
+    /// the facade. A contiguous in-memory ledger with live feeds.
+    struct FakeLog {
+        id: SessionId,
+        events: Mutex<Vec<SessionEvent>>,
+        live: broadcast::Sender<SessionEvent>,
+        transient: broadcast::Sender<AssistantDelta>,
+    }
+
+    impl FakeLog {
+        fn new(id: SessionId) -> Self {
+            Self {
+                id,
+                events: Mutex::new(Vec::new()),
+                live: broadcast::channel(16).0,
+                transient: broadcast::channel(16).0,
+            }
+        }
+    }
+
+    impl SessionLog for FakeLog {
+        fn id(&self) -> SessionId {
+            self.id.clone()
+        }
+
+        fn append(
+            &self,
+            batch: Vec<SessionEventData>,
+            now: Timestamp,
+        ) -> Result<Vec<SessionEvent>, SessionError> {
+            let mut events = self.events.lock().expect("fake log lock");
+            let base = u64::try_from(events.len()).expect("event count fits u64");
+            let committed: Vec<SessionEvent> = batch
+                .into_iter()
+                .enumerate()
+                .map(|(index, data)| SessionEvent {
+                    seq: SessionSeq(base + u64::try_from(index).expect("index fits u64")),
+                    time: now,
+                    data,
+                })
+                .collect();
+            events.extend(committed.iter().cloned());
+            for event in &committed {
+                let _ = self.live.send(event.clone());
+            }
+            Ok(committed)
+        }
+
+        fn events(&self, from: Option<SessionSeq>) -> Vec<SessionEvent> {
+            let events = self.events.lock().expect("fake log lock");
+            match from {
+                Some(from) => events
+                    .iter()
+                    .filter(|event| event.seq >= from)
+                    .cloned()
+                    .collect(),
+                None => events.clone(),
+            }
+        }
+
+        fn projection(&self) -> Projection {
+            let messages = self
+                .events
+                .lock()
+                .expect("fake log lock")
+                .iter()
+                .filter_map(|event| match &event.data {
+                    SessionEventData::SystemMessage { message, .. } => {
+                        Some(RequestMessage::System {
+                            text: message.clone(),
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            Projection { messages }
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
+            self.live.subscribe()
+        }
+
+        fn subscribe_transient(&self) -> broadcast::Receiver<AssistantDelta> {
+            self.transient.subscribe()
+        }
+
+        fn publish_transient(&self, delta: AssistantDelta) {
+            let _ = self.transient.send(delta);
+        }
+
+        fn is_settled(&self, operation: &OperationId) -> bool {
+            self.events
+                .lock()
+                .expect("fake log lock")
+                .iter()
+                .any(|event| matches!(&event.data, SessionEventData::Operation(OperationEvent::Settled { operation: settled, .. }) if settled == operation))
+        }
+    }
+
+    /// A fake store: proves ANY type satisfying [`SessionStore`] wraps
+    /// into the publication slot — a consumer creating or opening
+    /// sessions resolves the slot and never needs the session plugin's
+    /// concrete store.
+    struct FakeStore {
+        logs: Mutex<BTreeMap<Uuid, Arc<FakeLog>>>,
+    }
+
+    impl FakeStore {
+        fn new() -> Self {
+            Self {
+                logs: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn insert(
+            &self,
+            id: &SessionId,
+            parent: Option<&SessionId>,
+            now: Timestamp,
+        ) -> SessionHandle {
+            let log = Arc::new(FakeLog::new(id.clone()));
+            self.logs
+                .lock()
+                .expect("fake store lock")
+                .insert(id.0, Arc::clone(&log));
+            let handle = SessionHandle::new(log);
+            let _ = handle
+                .append(
+                    vec![SessionEventData::SystemMessage {
+                        message: parent.map_or_else(
+                            || "header".to_owned(),
+                            |parent| format!("header parent {}", parent.0),
+                        ),
+                        surface: DerivedSurface {
+                            op: SurfaceOp::Append,
+                            source_event_seqs: vec![],
+                        },
+                    }],
+                    now,
+                )
+                .expect("the fake commits its own header");
+            handle
+        }
+    }
+
+    impl SessionStore for FakeStore {
+        fn create(
+            &self,
+            parent: Option<SessionId>,
+            now: Timestamp,
+        ) -> Result<SessionHandle, SessionError> {
+            Ok(self.insert(&SessionId(Uuid::new_v4()), parent.as_ref(), now))
+        }
+
+        fn create_with_id(
+            &self,
+            id: SessionId,
+            parent: Option<SessionId>,
+            now: Timestamp,
+        ) -> Result<SessionHandle, SessionError> {
+            if self
+                .logs
+                .lock()
+                .expect("fake store lock")
+                .contains_key(&id.0)
+            {
+                return Err(SessionError::Persistence {
+                    detail: format!("session {} already exists", id.0),
+                });
+            }
+            Ok(self.insert(&id, parent.as_ref(), now))
+        }
+
+        fn open(&self, id: &SessionId) -> Result<SessionHandle, SessionError> {
+            let log = self
+                .logs
+                .lock()
+                .expect("fake store lock")
+                .get(&id.0)
+                .cloned();
+            log.map(|log| {
+                // Move-and-coerce: the unsizing happens at the binding,
+                // never through a cast.
+                let log: Arc<dyn SessionLog> = log;
+                SessionHandle::new(log)
+            })
+            .ok_or(SessionError::UnknownSession)
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_store_and_log_satisfy_the_seam_through_the_slot() {
+        let slot = SessionStoreSlot {
+            store: Arc::new(FakeStore::new()),
+        };
+        let now = now_millis();
+
+        // The facade carries the SAME method names the concrete handle
+        // always had — a consumer changes its import, not its logic.
+        let parent = slot
+            .store
+            .create(None, now)
+            .expect("the fake creates through the seam");
+        assert!(!parent.id().0.is_nil(), "the store minted an id");
+        let committed = parent
+            .append(vec![SessionEventData::TurnStart { turn: TurnId(1) }], now)
+            .expect("the fake appends through the facade");
+        assert_eq!(committed.len(), 1, "the batch settles exactly its events");
+        assert_eq!(
+            committed[0].seq,
+            SessionSeq(1),
+            "contiguous after the fake's own header"
+        );
+        assert_eq!(
+            parent.events(Some(SessionSeq(1))).len(),
+            1,
+            "the cursor cut reaches the fake"
+        );
+        assert_eq!(
+            parent.projection().messages.len(),
+            1,
+            "the fake's header is the one visible message"
+        );
+        assert!(
+            !parent.is_settled(&OperationId(Uuid::new_v4())),
+            "nothing settled"
+        );
+
+        // The live pair: a subscriber sees the next commit and the next
+        // transient fragment through the facade.
+        let mut live = parent.subscribe();
+        let mut transient = parent.subscribe_transient();
+        parent
+            .append(
+                vec![SessionEventData::TurnEnd {
+                    turn: TurnId(1),
+                    reason: TurnEndReason::Completed,
+                }],
+                now,
+            )
+            .expect("the fake appends again");
+        parent.publish_transient(AssistantDelta {
+            turn: TurnId(1),
+            step: StepId(1),
+            fragment: "hi".to_owned(),
+        });
+        assert_eq!(
+            live.recv().await.expect("the commit is live").seq,
+            SessionSeq(2),
+            "the live feed carries the committed seq"
+        );
+        assert_eq!(
+            transient.recv().await.expect("the delta is live").fragment,
+            "hi",
+            "the transient feed carries the fragment"
+        );
+
+        // Open is idempotent on the id; a duplicate id is refused.
+        let child_id = SessionId(Uuid::new_v4());
+        let child = slot
+            .store
+            .create_with_id(child_id.clone(), Some(parent.id()), now)
+            .expect("the caller's id is materialized");
+        assert_eq!(child.id(), child_id, "exactly the caller's id");
+        assert_eq!(
+            slot.store.open(&child_id).expect("reopens").id(),
+            child_id,
+            "open hands back the same session"
+        );
+        assert_eq!(
+            slot.store
+                .create_with_id(child_id.clone(), None, now)
+                .expect_err("a duplicate id is refused"),
+            SessionError::Persistence {
+                detail: format!("session {} already exists", child_id.0)
+            },
+            "the fake's refusal reaches the caller unmapped"
+        );
+        assert_eq!(
+            slot.store
+                .open(&SessionId(Uuid::new_v4()))
+                .expect_err("an unknown id is refused"),
+            SessionError::UnknownSession,
+        );
+        assert_eq!(
+            <SessionStoreSlot as cordis_core::Service>::NAME,
+            <crate::service::SessionStore as cordis_core::Service>::NAME,
+            "the slot publishes under the catalogue's rendezvous name"
+        );
+
+        // The facade's Debug names the session without exposing the log.
+        assert!(
+            format!("{parent:?}").contains("SessionHandle"),
+            "Debug is derived-shaped: {parent:?}"
+        );
+    }
+
+    #[test]
+    fn the_wire_error_folds_into_the_session_error() {
+        let folded = SessionError::from(WireError::UnknownMandatoryVariant("x".to_owned()));
+        assert_eq!(
+            folded,
+            SessionError::BadWire {
+                detail: "unknown mandatory tag x".to_owned()
+            }
+        );
+    }
+
+    /// A fake registry: proves ANY type satisfying [`AgentRegistry`]
+    /// wraps into the publication slot and admits through it — a
+    /// frontend names no registry plugin. It mints each agent's session
+    /// through the fake store, exactly as the concrete registry does
+    /// through the real one, and deduplicates admissions in a set.
+    struct FakeRegistry {
+        store: Arc<FakeStore>,
+        agents: Mutex<BTreeMap<Uuid, AgentEntry>>,
+        admitted: Mutex<BTreeSet<(String, String, String)>>,
+    }
+
+    impl AgentRegistry for FakeRegistry {
+        fn create(
+            &self,
+            principal: PrincipalId,
+            now: Timestamp,
+        ) -> Result<AgentEntry, RegistryError> {
+            let session = self.store.create(None, now)?;
+            let entry = AgentEntry {
+                id: AgentId(Uuid::new_v4()),
+                principal,
+                session: session.id(),
+            };
+            self.agents
+                .lock()
+                .expect("fake registry lock")
+                .insert(entry.id.0, entry.clone());
+            Ok(entry)
+        }
+
+        fn get(&self, agent: &AgentId) -> Result<AgentEntry, RegistryError> {
+            self.agents
+                .lock()
+                .expect("fake registry lock")
+                .get(&agent.0)
+                .cloned()
+                .ok_or(RegistryError::UnknownAgent)
+        }
+
+        fn session(&self, agent: &AgentId) -> Result<SessionHandle, RegistryError> {
+            let entry = self.get(agent)?;
+            Ok(self.store.open(&entry.session)?)
+        }
+
+        fn submit(&self, command: AdmittedCommand) -> Result<Admission, RegistryError> {
+            self.get(&command.agent)?;
+            let key = (
+                command.principal.0,
+                command.agent.0.to_string(),
+                command.command.0,
+            );
+            if !self
+                .admitted
+                .lock()
+                .expect("fake admitted lock")
+                .insert(key)
+            {
+                return Ok(Admission::Duplicate);
+            }
+            Ok(Admission::Admitted)
+        }
+    }
+
+    /// The consumer side of the seam: everything below resolves the slot
+    /// and drives the registry through `dyn AgentRegistry` — a
+    /// frontend's create → lookup → submit → replay path, and the
+    /// refusal it maps, read the contract error, never a registry
+    /// plugin's type.
+    #[test]
+    fn a_fake_registry_satisfies_the_seam_and_admits_through_the_slot() {
+        let slot = AgentRegistrySlot {
+            registry: Arc::new(FakeRegistry {
+                store: Arc::new(FakeStore::new()),
+                agents: Mutex::new(BTreeMap::new()),
+                admitted: Mutex::new(BTreeSet::new()),
+            }),
+        };
+        let principal = PrincipalId("alice".to_owned());
+        let entry = slot
+            .registry
+            .create(principal.clone(), Timestamp(1_000))
+            .expect("the fake mints an agent through the seam");
+        assert!(!entry.id.0.is_nil(), "the registry minted an id");
+        assert_eq!(
+            slot.registry
+                .get(&entry.id)
+                .expect("the fake looks the agent up")
+                .session,
+            entry.session,
+            "lookup returns the minted session"
+        );
+        assert_eq!(
+            slot.registry
+                .session(&entry.id)
+                .expect("the fake opens the agent's log")
+                .id(),
+            entry.session,
+            "the handle is the agent's session"
+        );
+
+        let command = AdmittedCommand {
+            principal,
+            agent: entry.id,
+            command: CommandId("cmd-1".to_owned()),
+        };
+        assert_eq!(
+            slot.registry
+                .submit(command.clone())
+                .expect("the fake admits through the seam"),
+            Admission::Admitted,
+            "first arrival admits"
+        );
+        assert_eq!(
+            slot.registry
+                .submit(command)
+                .expect("the fake answers the replay"),
+            Admission::Duplicate,
+            "the replay admits nothing"
+        );
+
+        let stranger = AgentId(Uuid::new_v4());
+        assert_eq!(
+            slot.registry
+                .get(&stranger)
+                .expect_err("an unknown agent has no entry"),
+            RegistryError::UnknownAgent,
+            "the fake's refusal reaches the caller unmapped"
+        );
+        assert_eq!(
+            slot.registry
+                .session(&stranger)
+                .expect_err("an unknown agent has no session"),
+            RegistryError::UnknownAgent,
+            "the refusal is the contract error, never a store error"
+        );
+        assert_eq!(
+            slot.registry
+                .submit(AdmittedCommand {
+                    principal: PrincipalId("mallory".to_owned()),
+                    agent: stranger,
+                    command: CommandId("x".to_owned()),
+                })
+                .expect_err("a stranger's command is refused"),
+            RegistryError::UnknownAgent,
+            "a stranger's command is refused"
+        );
+        assert_eq!(
+            <AgentRegistrySlot as cordis_core::Service>::NAME,
+            <crate::service::AgentRegistry as cordis_core::Service>::NAME,
+            "the slot publishes under the catalogue's rendezvous name"
+        );
+    }
+
+    /// A fake compactor: proves ANY type satisfying [`Compactor`] wraps
+    /// into the publication slot and answers through the trait alone —
+    /// the gateway's post-turn maintenance names no compaction plugin.
+    /// It wants every session compacted and refuses every boundary.
+    struct RefusingCompactor;
+
+    impl Compactor for RefusingCompactor {
+        fn should_compact(&self, _session: &SessionHandle) -> bool {
+            true
+        }
+
+        fn compact<'a>(
+            &'a self,
+            _session: &'a SessionHandle,
+        ) -> Pin<Box<dyn Future<Output = Result<CompactionId, CompactionError>> + Send + 'a>>
+        {
+            Box::pin(async move { Err(CompactionError::UnsafeBoundary) })
+        }
+    }
+
+    /// The consumer side of the seam: the gateway's post-turn pair —
+    /// check, then compact — crosses the slot as `dyn Compactor`, and
+    /// the fake's refusal reaches the caller as the contract error.
+    #[tokio::test]
+    async fn a_fake_compactor_satisfies_the_seam_through_the_slot() {
+        let slot = CompactorSlot {
+            compactor: Arc::new(RefusingCompactor),
+        };
+        let handle = FakeStore::new()
+            .create(None, now_millis())
+            .expect("a session to maintain");
+        assert!(
+            slot.compactor.should_compact(&handle),
+            "the fake's verdict reaches the caller through the slot"
+        );
+        assert_eq!(
+            slot.compactor.compact(&handle).await,
+            Err(CompactionError::UnsafeBoundary),
+            "the fake's refusal reaches the caller unmapped"
+        );
+        assert_eq!(
+            <CompactorSlot as cordis_core::Service>::NAME,
+            <crate::service::Compactor as cordis_core::Service>::NAME,
+            "the slot publishes under the catalogue's rendezvous name"
+        );
+    }
 }

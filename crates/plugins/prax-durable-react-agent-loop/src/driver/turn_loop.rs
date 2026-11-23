@@ -8,10 +8,10 @@ use prax_contract::llm::{
 };
 use prax_contract::prompt::PromptRequest;
 use prax_contract::session::{AgentId, SessionEventData, SessionId, StepId, TurnEndReason, TurnId};
+use prax_contract::session::{SessionHandle, now_millis};
 use prax_contract::tool::CancellationToken;
-use prax_sessions::core::{SessionError, SessionHandle, now_millis};
 
-use super::{DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink};
+use super::{DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink, session_failure};
 
 /// How the run-keeper paces retries: exponential from `base`, capped at
 /// `ceiling`, always respecting a server `retry_after` that is larger.
@@ -180,7 +180,10 @@ impl ReactDriver {
         };
         let session_lock = self.lock_for(session);
         let _one_writer_per_session = session_lock.lock().await;
-        let handle = self.sessions.open(session)?;
+        let handle = self
+            .sessions
+            .open(session)
+            .map_err(|error| session_failure(&error))?;
         // Fail-closed admission: a still-open turn means the previous
         // run died mid-turn — nesting a new turn over it would bury the
         // crash and break the bracket discipline. Refuse BEFORE anything
@@ -188,9 +191,11 @@ impl ReactDriver {
         if let Some(open) = Self::open_turn(&handle) {
             return Err(DriverError::TurnOpen { turn: open });
         }
-        Self::admit_user_message(&handle, user_text)?;
+        Self::admit_user_message(&handle, user_text).map_err(|error| session_failure(&error))?;
         let turn = Self::next_turn(&handle);
-        handle.append(vec![SessionEventData::TurnStart { turn }], now_millis())?;
+        handle
+            .append(vec![SessionEventData::TurnStart { turn }], now_millis())
+            .map_err(|error| session_failure(&error))?;
         self.drive_turn(agent, &handle, turn, &token, sink).await
     }
 
@@ -219,10 +224,8 @@ impl ReactDriver {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|error| {
-                        DriverError::Session(SessionError::Persistence {
-                            detail: format!("bridge runtime: {error}"),
-                        })
+                    .map_err(|error| DriverError::Infrastructure {
+                        detail: format!("the blocking bridge runtime could not be built: {error}"),
                     })?;
                 runtime.block_on(self.run_turn(agent, session, user_text))
             }
@@ -233,22 +236,22 @@ impl ReactDriver {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .map_err(|error| {
-                            DriverError::Session(SessionError::Persistence {
-                                detail: format!("bridge runtime: {error}"),
-                            })
+                        .map_err(|error| DriverError::Infrastructure {
+                            detail: format!(
+                                "the blocking bridge runtime could not be built: {error}"
+                            ),
                         })?;
                     runtime.block_on(self.run_turn(agent, session, user_text))
                 })
             }
             // Current-thread runtime: blocking here deadlocks the only
             // worker; refuse instead of panicking it.
-            Ok(_) => Err(DriverError::Session(SessionError::Persistence {
+            Ok(_) => Err(DriverError::Infrastructure {
                 detail: "run_turn_blocking was called from inside a \
                          current-thread runtime, where it would deadlock — \
                          call the async run_turn instead"
                     .to_owned(),
-            })),
+            }),
         }
     }
 
@@ -276,20 +279,25 @@ impl ReactDriver {
         };
         let session_lock = self.lock_for(session);
         let _one_writer_per_session = session_lock.lock().await;
-        let handle = self.sessions.open(session)?;
+        let handle = self
+            .sessions
+            .open(session)
+            .map_err(|error| session_failure(&error))?;
         let Some(turn) = Self::open_turn(&handle) else {
             return Ok(None);
         };
         // Deterministic bracket repair: a StepStart without StepEnd is a
         // step that died mid-flight — close it, then continue.
         if Self::step_is_open(&handle, turn) {
-            handle.append(
-                vec![SessionEventData::StepEnd {
-                    turn,
-                    step: Self::last_step(&handle, turn),
-                }],
-                now_millis(),
-            )?;
+            handle
+                .append(
+                    vec![SessionEventData::StepEnd {
+                        turn,
+                        step: Self::last_step(&handle, turn),
+                    }],
+                    now_millis(),
+                )
+                .map_err(|error| session_failure(&error))?;
         }
         // Bracket repair alone is not enough: a crash can land AFTER a
         // ToolCall was ledgered but BEFORE its ToolResult, or between the
@@ -342,13 +350,15 @@ impl ReactDriver {
             }
             steps += 1;
             if steps > MAX_STEPS_PER_TURN {
-                handle.append(
-                    vec![SessionEventData::TurnEnd {
-                        turn,
-                        reason: TurnEndReason::MaxTokens,
-                    }],
-                    now_millis(),
-                )?;
+                handle
+                    .append(
+                        vec![SessionEventData::TurnEnd {
+                            turn,
+                            reason: TurnEndReason::MaxTokens,
+                        }],
+                        now_millis(),
+                    )
+                    .map_err(|error| session_failure(&error))?;
                 return Ok(TurnReport {
                     turn,
                     steps: steps - 1,
@@ -357,10 +367,12 @@ impl ReactDriver {
                 });
             }
             let step = StepId(u64::try_from(steps).expect("step fits u64"));
-            handle.append(
-                vec![SessionEventData::StepStart { turn, step }],
-                now_millis(),
-            )?;
+            handle
+                .append(
+                    vec![SessionEventData::StepStart { turn, step }],
+                    now_millis(),
+                )
+                .map_err(|error| session_failure(&error))?;
 
             let (snapshot, request) = self.step_request(AgentId(agent.0), handle, turn, step);
 
@@ -406,7 +418,9 @@ impl ReactDriver {
                         token,
                     )
                     .await?;
-                    handle.append(vec![SessionEventData::StepEnd { turn, step }], now_millis())?;
+                    handle
+                        .append(vec![SessionEventData::StepEnd { turn, step }], now_millis())
+                        .map_err(|error| session_failure(&error))?;
                 }
                 FinishReason::Stop => {
                     return Self::finish_stop(handle, turn, step, steps, &attempt, sink);

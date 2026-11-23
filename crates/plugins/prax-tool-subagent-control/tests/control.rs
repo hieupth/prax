@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use prax_contract::error::Error;
 use prax_contract::orchestration::{ActivationId, SubagentStop};
-use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent};
+use prax_contract::session::{AgentId, SessionEventData, SessionId, SessionStore, SubagentEvent};
 use prax_contract::tool::ToolImpl;
 use prax_contract::tool::ToolOutcome;
 use prax_orchestration::manager::SubagentManagerService;
@@ -14,12 +14,12 @@ use prax_tool_subagent_control::{ControlBoard, InterruptTool, ListTool};
 
 /// A real manager over `sessions` — the concrete type is a test fixture;
 /// production resolves the contract `SubagentInterrupt` seam.
-fn manager_over(sessions: &Arc<SessionCore>) -> Arc<SubagentManagerService> {
+fn manager_over(sessions: &Arc<dyn SessionStore>) -> Arc<SubagentManagerService> {
     Arc::new(SubagentManagerService::new(Arc::clone(sessions)))
 }
 
 /// One activation, live in `session`'s durable ledger.
-fn activate_in(sessions: &SessionCore, session: &SessionId) -> ActivationId {
+fn activate_in(sessions: &Arc<dyn SessionStore>, session: &SessionId) -> ActivationId {
     let activation = ActivationId(uuid::Uuid::new_v4());
     sessions
         .open(session)
@@ -67,7 +67,7 @@ fn ctx_for(session: &SessionId) -> prax_contract::tool::ToolContext {
 
 #[test]
 fn list_reads_settled_flags_from_the_durable_ledger() {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let board = ControlBoard::new(Arc::clone(&sessions));
 
@@ -130,7 +130,7 @@ fn list_schema_declares_no_arguments() {
 
 #[test]
 fn interrupt_schema_requires_the_activation_it_reads() {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let board = ControlBoard::new(Arc::clone(&sessions));
     let definition = InterruptTool::new(Arc::new(board), manager_over(&sessions)).definition();
     assert_eq!(definition.name.name, "interrupt");
@@ -156,7 +156,7 @@ fn interrupt_schema_requires_the_activation_it_reads() {
 
 #[test]
 fn interrupt_of_a_settled_activation_is_a_noop_success() {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let activation = activate_in(&sessions, &session);
     sessions
@@ -198,7 +198,7 @@ fn interrupt_of_a_settled_activation_is_a_noop_success() {
 /// same one a foreign caller gets.
 #[test]
 fn interrupt_of_a_live_but_untracked_activation_denies() {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let activation = activate_in(&sessions, &session);
     let tool = InterruptTool::new(
@@ -228,7 +228,7 @@ fn interrupt_of_a_live_but_untracked_activation_denies() {
 
 #[test]
 fn interrupt_without_a_session_refuses_instead_of_fabricating_ownership() {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let activation = activate_in(&sessions, &session);
     let tool = InterruptTool::new(
@@ -317,7 +317,7 @@ impl ChildExecutor for ParkedChild {
 }
 
 /// The activation id the manager ledgered before the child ran.
-fn live_activation_of(sessions: &SessionCore, session: &SessionId) -> ActivationId {
+fn live_activation_of(sessions: &Arc<dyn SessionStore>, session: &SessionId) -> ActivationId {
     sessions
         .open(session)
         .expect("opens")
@@ -354,7 +354,7 @@ fn start_parked(
 /// The parked rig: a live manager activation owned by `owner` in
 /// `owner`'s session, its child parked inside the executor.
 struct ParkedRig {
-    sessions: Arc<SessionCore>,
+    sessions: Arc<dyn SessionStore>,
     manager: Arc<SubagentManagerService>,
     session: SessionId,
     owner: AgentId,
@@ -364,7 +364,7 @@ struct ParkedRig {
 }
 
 fn parked_rig() -> ParkedRig {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
     let owner = AgentId(uuid::Uuid::new_v4());

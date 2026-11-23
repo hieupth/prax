@@ -85,12 +85,12 @@ fn load_toml() -> Option<toml::Table> {
 
 /// The whole file-backed config: `[llm]`, `[server]`, `[workspace]`,
 /// `[selector]` — every field with a default, env where noted.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FileConfig {
     /// Gateway port (env `PRAX_PORT` wins).
     pub port: u16,
-    /// Gateway bearer token; published as `PRAX_GATEWAY_TOKEN` for the
-    /// gateway crate at boot (None = auth off, loopback-only).
+    /// Gateway bearer token (env `PRAX_GATEWAY_TOKEN` wins); handed to
+    /// the gateway as data at boot (None = auth off, loopback-only).
     pub token: Option<String>,
     /// Workspace root (env `PRAX_WORKSPACE` wins).
     pub workspace: PathBuf,
@@ -98,6 +98,20 @@ pub struct FileConfig {
     pub data_dir: PathBuf,
     /// Mount the heuristic step selector.
     pub selector: bool,
+}
+
+impl std::fmt::Debug for FileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The token is a secret: its presence is diagnosable, its value
+        // is not printed — the same rule `StackConfig` follows.
+        f.debug_struct("FileConfig")
+            .field("port", &self.port)
+            .field("token", &self.token.is_some())
+            .field("workspace", &self.workspace)
+            .field("data_dir", &self.data_dir)
+            .field("selector", &self.selector)
+            .finish()
+    }
 }
 
 /// Read `prax.toml` + env overrides into a [`FileConfig`].
@@ -164,5 +178,29 @@ pub fn load_config() -> FileConfig {
         workspace,
         data_dir,
         selector,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bearer token is a secret: Debug says that one is configured
+    /// and never prints its value.
+    #[test]
+    fn debug_never_prints_the_gateway_token() {
+        let config = FileConfig {
+            port: 7481,
+            token: Some("top-secret-bearer".to_owned()),
+            workspace: PathBuf::from("/ws"),
+            data_dir: PathBuf::from("/data"),
+            selector: false,
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("token: true"), "{rendered}");
+        assert!(
+            !rendered.contains("top-secret-bearer"),
+            "the bearer leaked through Debug: {rendered}"
+        );
     }
 }

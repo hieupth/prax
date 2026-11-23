@@ -4,8 +4,9 @@
 //! symlinked component (intermediate or final) and a symlinked root,
 //! because `create_dir_all`/`fs::write`/`fs::rename`/`fs::read` all
 //! FOLLOW symlinks. Write and edit settle their external effect through
-//! the checkpoint ledger (`builtin/run`'s intent → dispatch → settle
-//! transaction); read serves bytes and mutates nothing.
+//! the checkpoint ledger (the intent → dispatch → settle transaction
+//! every effectful built-in tool opens through [`crate::effect`]);
+//! read serves bytes and mutates nothing.
 //!
 //! Writes and edits serialize two ways (red-team: parallel same-path
 //! effects could invert the rename order against the ledger's settle
@@ -21,17 +22,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use prax_contract::auth::PrincipalId;
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
+use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
-use prax_contract::session::{AgentId, SessionId, Timestamp};
+use prax_contract::session::{SessionId, Timestamp};
 use prax_contract::tool::{
     NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
 };
-use prax_sessions::checkpoint::{CheckpointPolicyService, EffectPermit};
 
+use crate::effect::{Transaction, arguments_hash, unix_millis};
 use crate::invalid;
-use crate::run::{arguments_hash, unix_millis, unknown};
 
 /// Failure specific to file tools.
 #[derive(Debug, thiserror::Error)]
@@ -173,17 +173,26 @@ impl ReadTool {
 /// The `builtin/write` tool (atomic tmp+rename). The effect settles
 /// through the checkpoint ledger like `builtin/run`: a durable intent
 /// before the bytes move, a dispatch marker, then one terminal receipt.
-#[derive(Debug)]
 pub struct WriteTool {
     root: WorkspaceRoot,
-    checkpoint: Arc<CheckpointPolicyService>,
+    ledger: Arc<dyn EffectLedger>,
+}
+
+impl std::fmt::Debug for WriteTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteTool").finish_non_exhaustive()
+    }
 }
 
 impl WriteTool {
-    /// Confine to `root`; settle the effect through `checkpoint`.
+    /// Confine to `root`; settle the effect through the `ledger` seam —
+    /// any implementation of the seam (the tool stores the trait object).
     #[must_use]
-    pub fn new(root: WorkspaceRoot, checkpoint: Arc<CheckpointPolicyService>) -> Self {
-        Self { root, checkpoint }
+    pub fn new<L>(root: WorkspaceRoot, ledger: Arc<L>) -> Self
+    where
+        L: EffectLedger + 'static,
+    {
+        Self { root, ledger }
     }
 
     /// The session-aware entry: argument checks and confinement first
@@ -230,18 +239,18 @@ impl WriteTool {
         // order and the disk's order cannot invert.
         let _write_guard = self.root.write_guard();
         let now = Timestamp(unix_millis());
-        let permit = match begin_transaction(
-            &self.checkpoint,
+        let transaction = match Transaction::open(
+            self.ledger.as_ref(),
             session,
             &operation_hash(&[path, content]),
             "builtin/write",
             now,
         ) {
-            Ok(permit) => permit,
-            Err(reason) => return ledger_refused("builtin/write", &reason),
+            Ok(transaction) => transaction,
+            Err(outcome) => return *outcome,
         };
-        if self.checkpoint.mark_dispatched(&permit, now).is_err() {
-            return dispatch_marker_failed(&self.checkpoint, &permit, "builtin/write", now);
+        if let Err(outcome) = transaction.mark_dispatched() {
+            return *outcome;
         }
         match write_atomically(&resolved, content) {
             Ok(()) => {
@@ -251,29 +260,25 @@ impl WriteTool {
                         evidence: serde_json::json!({ "bytes": content.len() }),
                     },
                 };
-                if let Some(outcome) = settle(&self.checkpoint, &permit, status, now) {
-                    return outcome;
+                if let Err(outcome) = transaction.settle(status) {
+                    return *outcome;
                 }
                 ToolOutcome::Succeeded {
                     value: serde_json::json!({ "bytes": content.len() }),
                     content: vec![ContentBlock::Text {
                         text: format!("wrote {path} ({} bytes)", content.len()),
                     }],
-                    provenance: settled_provenance("write", &permit),
+                    provenance: settled_provenance("write", transaction.permit()),
                 }
             }
             Err(reason) => {
-                if let Some(outcome) = settle(
-                    &self.checkpoint,
-                    &permit,
-                    EffectStatus::Failed {
-                        error: Error::Internal {
-                            cause: Arc::new(std::io::Error::other(reason.clone())),
-                        },
+                let status = EffectStatus::Failed {
+                    error: Error::Internal {
+                        cause: Arc::new(std::io::Error::other(reason.clone())),
                     },
-                    now,
-                ) {
-                    return outcome;
+                };
+                if let Err(outcome) = transaction.settle(status) {
+                    return *outcome;
                 }
                 io_failed(&resolved, &reason)
             }
@@ -285,17 +290,26 @@ impl WriteTool {
 /// The rewrite settles through the checkpoint ledger exactly like
 /// write; the pre-effect read and the ambiguity refusals mutate
 /// nothing, so they stay outside the transaction.
-#[derive(Debug)]
 pub struct EditTool {
     root: WorkspaceRoot,
-    checkpoint: Arc<CheckpointPolicyService>,
+    ledger: Arc<dyn EffectLedger>,
+}
+
+impl std::fmt::Debug for EditTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EditTool").finish_non_exhaustive()
+    }
 }
 
 impl EditTool {
-    /// Confine to `root`; settle the effect through `checkpoint`.
+    /// Confine to `root`; settle the effect through the `ledger` seam —
+    /// any implementation of the seam (the tool stores the trait object).
     #[must_use]
-    pub fn new(root: WorkspaceRoot, checkpoint: Arc<CheckpointPolicyService>) -> Self {
-        Self { root, checkpoint }
+    pub fn new<L>(root: WorkspaceRoot, ledger: Arc<L>) -> Self
+    where
+        L: EffectLedger + 'static,
+    {
+        Self { root, ledger }
     }
 
     /// The session-aware entry: the read and ambiguity checks run first
@@ -339,18 +353,18 @@ impl EditTool {
                 updated.push_str(new);
                 updated.push_str(&text[at + old.len()..]);
                 let now = Timestamp(unix_millis());
-                let permit = match begin_transaction(
-                    &self.checkpoint,
+                let transaction = match Transaction::open(
+                    self.ledger.as_ref(),
                     session,
                     &operation_hash(&[path, old, new]),
                     "builtin/edit",
                     now,
                 ) {
-                    Ok(permit) => permit,
-                    Err(reason) => return ledger_refused("builtin/edit", &reason),
+                    Ok(transaction) => transaction,
+                    Err(outcome) => return *outcome,
                 };
-                if self.checkpoint.mark_dispatched(&permit, now).is_err() {
-                    return dispatch_marker_failed(&self.checkpoint, &permit, "builtin/edit", now);
+                if let Err(outcome) = transaction.mark_dispatched() {
+                    return *outcome;
                 }
                 match replace_atomically(&resolved, &updated) {
                     Ok(()) => {
@@ -360,8 +374,8 @@ impl EditTool {
                                 evidence: serde_json::json!({ "replaced": 1 }),
                             },
                         };
-                        if let Some(outcome) = settle(&self.checkpoint, &permit, status, now) {
-                            return outcome;
+                        if let Err(outcome) = transaction.settle(status) {
+                            return *outcome;
                         }
                         // Feedback-agentic (SWE-agent): an edit that breaks the
                         // syntax is reported with its location immediately, so
@@ -375,21 +389,17 @@ impl EditTool {
                         ToolOutcome::Succeeded {
                             value: serde_json::json!({ "replaced": 1 }),
                             content: vec![ContentBlock::Text { text }],
-                            provenance: settled_provenance("edit", &permit),
+                            provenance: settled_provenance("edit", transaction.permit()),
                         }
                     }
                     Err(reason) => {
-                        if let Some(outcome) = settle(
-                            &self.checkpoint,
-                            &permit,
-                            EffectStatus::Failed {
-                                error: Error::Internal {
-                                    cause: Arc::new(std::io::Error::other(reason.clone())),
-                                },
+                        let status = EffectStatus::Failed {
+                            error: Error::Internal {
+                                cause: Arc::new(std::io::Error::other(reason.clone())),
                             },
-                            now,
-                        ) {
-                            return outcome;
+                        };
+                        if let Err(outcome) = transaction.settle(status) {
+                            return *outcome;
                         }
                         io_failed(&resolved, &reason)
                     }
@@ -576,99 +586,6 @@ fn settled_provenance(action: &str, permit: &EffectPermit) -> Provenance {
     }
 }
 
-/// Open the ledger transaction for one file effect — run.rs's pattern:
-/// a durable intent before anything external, then dispatch, then one
-/// settlement. `Err` carries the ledger's refusal message; a refusal to
-/// open happens BEFORE the effect, so the caller settles it as an
-/// honest Failed (not `UnknownEffect`, which would forbid a retry that
-/// is actually safe).
-fn begin_transaction(
-    checkpoint: &CheckpointPolicyService,
-    session: &SessionId,
-    input_hash: &str,
-    policy: &str,
-    now: Timestamp,
-) -> Result<EffectPermit, String> {
-    checkpoint
-        .begin_effect(
-            session,
-            input_hash,
-            PrincipalId("agent".to_owned()),
-            PolicyRef(policy.to_owned()),
-            (AgentId(session.0), SessionId(session.0)),
-            now,
-        )
-        .map_err(|error| error.to_string())
-}
-
-/// The honest pre-dispatch refusal outcome: nothing external has run,
-/// so this is a plain Failed with the story attached — never
-/// `UnknownEffect`.
-fn ledger_refused(policy: &str, reason: &str) -> ToolOutcome {
-    ToolOutcome::Failed {
-        error: Error::Internal {
-            cause: Arc::new(std::io::Error::other(reason.to_owned())),
-        },
-        content: vec![ContentBlock::Text {
-            text: format!(
-                "the effect ledger refused to open this {policy} \
-                 transaction ({reason}); nothing was written"
-            ),
-        }],
-    }
-}
-
-/// The dispatch marker could not be recorded: write and edit dispatch
-/// strictly AFTER the marker, so the external effect provably never ran
-/// and `UnknownEffect` ("dispatch may have happened") would contradict
-/// the contract and forbid a retry that is actually safe. The failed
-/// settlement is recorded first — run.rs's open-refusal pattern — and
-/// only a ledger that refuses even THAT surfaces as the honest unknown.
-fn dispatch_marker_failed(
-    checkpoint: &CheckpointPolicyService,
-    permit: &EffectPermit,
-    policy: &str,
-    now: Timestamp,
-) -> ToolOutcome {
-    let reason = format!("the {policy} dispatch marker could not be recorded");
-    let status = EffectStatus::Failed {
-        error: Error::Internal {
-            cause: Arc::new(std::io::Error::other(format!(
-                "{reason}; nothing was executed"
-            ))),
-        },
-    };
-    if let Some(outcome) = settle(checkpoint, permit, status, now) {
-        return outcome;
-    }
-    ToolOutcome::Failed {
-        error: Error::Internal {
-            cause: Arc::new(std::io::Error::other(reason.clone())),
-        },
-        content: vec![ContentBlock::Text {
-            text: format!(
-                "{reason}, so nothing was executed; the ledger \
-                 transaction is settled failed"
-            ),
-        }],
-    }
-}
-
-/// Settle the transaction; `Some` is the honest `UnknownEffect` to
-/// return when the settlement itself could not be recorded — a ledger
-/// refusal dropped with `let _ =` leaves the effect dispatched-forever.
-fn settle(
-    checkpoint: &CheckpointPolicyService,
-    permit: &EffectPermit,
-    status: EffectStatus,
-    now: Timestamp,
-) -> Option<ToolOutcome> {
-    checkpoint
-        .settle(permit, status, now)
-        .err()
-        .map(|error| unknown(permit, &error.to_string()))
-}
-
 /// Digest of the exact mutation payload: FNV-1a over NUL-separated
 /// parts — a path cannot carry NUL on Unix, so the split is
 /// unambiguous — the same published algorithm as `builtin/run`.
@@ -733,23 +650,39 @@ fn io_failed(path: &Path, reason: &str) -> ToolOutcome {
 }
 
 /// Register read/write/edit into a registry under one workspace root,
-/// with write/edit settling through `checkpoint`. The registry is the
-/// CONTRACT seam (`prax_contract::tool::ToolRegistry`): the built-ins
-/// register into whatever implementation the host mounted.
+/// with write/edit settling through any implementation of the `ledger`
+/// seam. The registry is the CONTRACT seam
+/// (`prax_contract::tool::ToolRegistry`): the built-ins register into
+/// whatever implementation the host mounted.
 ///
 /// # Errors
 ///
 /// The registry's conflict error when a name is taken.
-pub fn register_all(
+pub fn register_all<L>(
     registry: &dyn prax_contract::tool::ToolRegistry,
     root: WorkspaceRoot,
-    checkpoint: Arc<CheckpointPolicyService>,
+    ledger: Arc<L>,
+) -> Result<(), Error>
+where
+    L: EffectLedger + 'static,
+{
+    let ledger: Arc<dyn EffectLedger> = ledger;
+    register_seams(registry, root, ledger)
+}
+
+/// The same registration over the seam trait object a resolved slot
+/// already carries (the stable-Rust limit [`RunTool::from_seams`]
+/// documents applies here too).
+pub(crate) fn register_seams(
+    registry: &dyn prax_contract::tool::ToolRegistry,
+    root: WorkspaceRoot,
+    ledger: Arc<dyn EffectLedger>,
 ) -> Result<(), Error> {
     registry.register(Arc::new(ReadTool { root: root.clone() }))?;
     registry.register(Arc::new(WriteTool {
         root: root.clone(),
-        checkpoint: Arc::clone(&checkpoint),
+        ledger: Arc::clone(&ledger),
     }))?;
-    registry.register(Arc::new(EditTool { root, checkpoint }))?;
+    registry.register(Arc::new(EditTool { root, ledger }))?;
     Ok(())
 }

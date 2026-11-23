@@ -91,6 +91,23 @@ impl prax_contract::tool::PolicyGate for PermissionPolicyService {
     }
 }
 
+/// The same policy through the self-gated tools' contract seam: a tool
+/// that carries its own guard chain decides, seals, and rechecks through
+/// `VerdictPolicy` and never names this crate.
+impl prax_contract::tool::VerdictPolicy for PermissionPolicyService {
+    fn decide(&self, tool: &prax_contract::tool::NamespacedName) -> crate::policy::Decision {
+        self.policy.decide(tool)
+    }
+
+    fn seal(&self, decision: crate::policy::Decision) -> crate::policy::SealedDecision {
+        self.policy.seal(decision)
+    }
+
+    fn still_current(&self, sealed: &crate::policy::SealedDecision) -> bool {
+        self.policy.still_current(sealed)
+    }
+}
+
 impl PermissionPolicyService {
     /// The gate vocabulary for a decision: the executor seam is
     /// verdict-shaped; the policy reasons in decisions.
@@ -100,6 +117,12 @@ impl PermissionPolicyService {
             crate::policy::Decision::Allow => GateVerdict::Allow,
             crate::policy::Decision::Ask { .. } => GateVerdict::Ask,
             crate::policy::Decision::Deny { reason } => GateVerdict::Deny { reason },
+            // The decision vocabulary is contract-owned and open; a kind
+            // this gate does not know refuses closed — the policy's
+            // whole posture.
+            _ => GateVerdict::Deny {
+                reason: "policy verdict of an unknown kind".to_owned(),
+            },
         }
     }
 }
@@ -188,6 +211,20 @@ impl Plugin for PermissionPlugin {
         };
         let _gate_publication = ctx
             .provide(Arc::new(gate))
+            .map_err(|error| PermissionPluginError(error.to_string()))?;
+        // The self-gated tools' seam (`prax/verdict-policy`) sits beside
+        // the concrete service exactly like the gate: the built-in
+        // command tool resolves `VerdictPolicySlot` and sees only the
+        // trait. Move-and-coerce: `Arc::clone` would infer T before the
+        // unsizing coercion and fail to typecheck.
+        let verdicts = Arc::new(PermissionPolicyService {
+            policy: Arc::clone(&input.policy),
+        });
+        let verdicts: Arc<dyn prax_contract::tool::VerdictPolicy> = verdicts;
+        let _verdict_publication = ctx
+            .provide(Arc::new(prax_contract::tool::VerdictPolicySlot {
+                policy: verdicts,
+            }))
             .map_err(|error| PermissionPluginError(error.to_string()))?;
         Ok(())
     }

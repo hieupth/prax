@@ -6,13 +6,18 @@ use std::sync::{Arc, Mutex};
 use cordis_core::Plugin as _;
 use prax_approval::approval::ApprovalService;
 use prax_builtin_tools::BuiltinToolsPlugin;
+use prax_contract::approval::{ApprovalLedger, ApprovalLedgerSlot};
+use prax_contract::ledger::{EffectLedger, EffectLedgerSlot};
 use prax_contract::llm::{
     ContentBlock, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelClient, ModelRoute,
 };
 use prax_contract::orchestration::ChildTurnRunner;
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::SessionId;
-use prax_contract::tool::{ToolExecutor, ToolRegistry, ToolRegistrySlot};
+use prax_contract::session::{SessionStore, SessionStoreSlot};
+use prax_contract::tool::{
+    ToolExecutor, ToolRegistry, ToolRegistrySlot, VerdictPolicy, VerdictPolicySlot,
+};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ReactDriver};
 use prax_llm_openai_provider::client::AssembledAttempt;
 use prax_permission_policy::PermissionPolicyService;
@@ -113,8 +118,8 @@ pub struct Sim {
     pub registry: Arc<ToolRegistryService>,
     /// The approval service (direct assertions).
     pub approval: Arc<ApprovalService>,
-    /// The session core (replay assertions).
-    pub sessions: Arc<SessionCore>,
+    /// The session store (replay assertions).
+    pub sessions: Arc<dyn SessionStore>,
     /// The conversation's session.
     pub session: SessionId,
     /// The agent id the driver uses (session-keyed, like production).
@@ -137,7 +142,7 @@ impl Sim {
         std::fs::create_dir_all(&workspace).expect("workspace mkdir");
 
         let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
-        let sessions = Arc::new(SessionCore::new(sink));
+        let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
         let session = sessions
             .create(None, prax_sessions::core::now_millis())
             .expect("session")
@@ -151,10 +156,11 @@ impl Sim {
         });
 
         // Mount the builtin tools through the plugin's real apply: the
-        // plugin resolves its seams (registry, executor seam, policy,
-        // approval, checkpoint) from a live context — exactly what the
-        // assembler does after boot. The registry rides the CONTRACT
-        // slot (`prax/tool-registry`) over the concrete service.
+        // plugin resolves its seams (registry, executor seam, verdict
+        // policy, approval ledger, effect ledger) from a live context —
+        // exactly what the assembler does after boot. Every seam rides
+        // its CONTRACT slot over the concrete service, wired with the
+        // provider plugins' own move-and-coerce discipline.
         let ctx = cordis_core::Context::new();
         let registry_seam = Arc::clone(&registry);
         let registry_seam: Arc<dyn ToolRegistry> = registry_seam;
@@ -168,19 +174,32 @@ impl Sim {
                 executor,
             }))
             .expect("provide executor");
+        let verdicts = Arc::new(PermissionPolicyService {
+            policy: Arc::new(Policy::from_rules(
+                vec![Rule::exact("builtin/*", Effect::Allow)],
+                Effect::Deny,
+            )),
+        });
+        let verdict_seam = Arc::clone(&verdicts);
+        let verdict_seam: Arc<dyn VerdictPolicy> = verdict_seam;
         let _seat_policy = ctx
-            .provide(Arc::new(PermissionPolicyService {
-                policy: Arc::new(Policy::from_rules(
-                    vec![Rule::exact("builtin/*", Effect::Allow)],
-                    Effect::Deny,
-                )),
+            .provide(Arc::new(VerdictPolicySlot {
+                policy: verdict_seam,
             }))
             .expect("provide policy");
+        let approval_seam = Arc::clone(&approval);
+        let approval_seam: Arc<dyn ApprovalLedger> = approval_seam;
         let _seat_approval = ctx
-            .provide(Arc::clone(&approval))
+            .provide(Arc::new(ApprovalLedgerSlot {
+                ledger: approval_seam,
+            }))
             .expect("provide approval");
+        let ledger_seam = Arc::clone(&checkpoint);
+        let ledger_seam: Arc<dyn EffectLedger> = ledger_seam;
         let _seat_checkpoint = ctx
-            .provide(Arc::clone(&checkpoint))
+            .provide(Arc::new(EffectLedgerSlot {
+                ledger: ledger_seam,
+            }))
             .expect("provide checkpoint");
 
         let builtin = BuiltinToolsPlugin::new(workspace.clone());
@@ -266,7 +285,9 @@ impl Sim {
             .provide(Arc::new(ToolRegistrySlot { registry }))
             .expect("provide registry for delegation");
         let _seat_sessions = ctx
-            .provide(Arc::clone(&self.sessions))
+            .provide(Arc::new(SessionStoreSlot {
+                store: Arc::clone(&self.sessions),
+            }))
             .expect("provide session store for delegation");
 
         let runner = Arc::clone(&self.driver);

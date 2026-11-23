@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use prax_contract::error::Error;
 use prax_contract::orchestration::SubagentStop;
-use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent};
+use prax_contract::session::{AgentId, SessionEventData, SessionId, SessionStore, SubagentEvent};
 use prax_contract::tool::ToolImpl;
 use prax_contract::tool::{ToolContext, ToolOutcome};
 use prax_orchestration::manager::{Budget, ChildOutcome, SubagentManagerService};
@@ -30,10 +30,10 @@ fn rig(
     output: &'static str,
 ) -> (
     prax_orchestration::task_tool::TaskTool,
-    Arc<SessionCore>,
+    Arc<dyn SessionStore>,
     SessionId,
 ) {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
     let tool = prax_orchestration::task_tool::TaskTool::new(
@@ -88,7 +88,7 @@ fn task_returns_the_child_output_and_ledgers_lineage() {
 
 #[test]
 fn task_at_max_depth_fails_honestly() {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
     let tool = prax_orchestration::task_tool::TaskTool::new(
@@ -205,7 +205,7 @@ impl ChildExecutor for NeverRuns {
 /// the child normally.
 #[test]
 fn child_delegation_goes_through_policy_ceiling() {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
     let denied = prax_orchestration::task_tool::TaskTool::new(

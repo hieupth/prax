@@ -1,0 +1,558 @@
+//! The checkpoint-ledger effect transaction, ONCE: durable intent →
+//! dispatch marker → one terminal settlement, with the
+//! Failed-vs-UnknownEffect discipline every effectful built-in tool
+//! settles by. `run`, `write`, and `edit` open their transactions here
+//! and never talk to the ledger directly, so the three cannot drift.
+//!
+//! The discipline, in one breath: a refusal BEFORE dispatch — the intent
+//! would not open, the marker would not land, the sandbox said no —
+//! settles the call as a plain `Failed` saying nothing was executed,
+//! never `UnknownEffect`, which would forbid a retry that is actually
+//! safe. Only a ledger that refuses even that failure settlement, or the
+//! settlement of an effect that already ran, surfaces as the honest
+//! unknown.
+
+use std::sync::Arc;
+
+use prax_contract::auth::PrincipalId;
+use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
+use prax_contract::ledger::{EffectLedger, EffectPermit};
+use prax_contract::llm::ContentBlock;
+use prax_contract::session::{AgentId, OperationId, SessionId, Timestamp};
+use prax_contract::tool::ToolOutcome;
+
+/// One opened ledger transaction: the intent is durable; the dispatch
+/// marker and the one settlement are still owed. `policy` names the
+/// tool in the ledger's intent and in the model-facing wording.
+///
+/// Every fallible step returns the tool's final outcome boxed: an
+/// outcome is large, and the step's `Ok` side is all the tool wants on
+/// the common path.
+pub(crate) struct Transaction<'a> {
+    ledger: &'a dyn EffectLedger,
+    policy: &'a str,
+    permit: EffectPermit,
+    /// Every fact of the transaction is stamped with the clock reading
+    /// taken when it opened (never one borrowed from the call's start —
+    /// an approval may have waited minutes for a human).
+    now: Timestamp,
+}
+
+impl std::fmt::Debug for Transaction<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transaction")
+            .field("policy", &self.policy)
+            .field("permit", &self.permit)
+            .field("now", &self.now)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Transaction<'a> {
+    /// Open the transaction: record the intent durably. Nothing external
+    /// may run before this returns `Ok`. `Err` is the honest
+    /// pre-dispatch refusal — a plain `Failed` saying nothing was
+    /// executed, never `UnknownEffect`.
+    pub(crate) fn open(
+        ledger: &'a dyn EffectLedger,
+        session: &SessionId,
+        input_hash: &str,
+        policy: &'a str,
+        now: Timestamp,
+    ) -> Result<Self, Box<ToolOutcome>> {
+        let permit = ledger.begin_effect(
+            session,
+            input_hash,
+            PrincipalId("agent".to_owned()),
+            PolicyRef(policy.to_owned()),
+            (AgentId(session.0), SessionId(session.0)),
+            now,
+        );
+        match permit {
+            Ok(permit) => Ok(Self {
+                ledger,
+                policy,
+                permit,
+                now,
+            }),
+            Err(reason) => {
+                let text = format!(
+                    "the effect ledger refused to open this {policy} transaction \
+                     ({reason}); nothing was executed"
+                );
+                Err(Box::new(failed(internal(reason), text)))
+            }
+        }
+    }
+
+    /// The permit every provenance of this effect traces back to.
+    pub(crate) fn permit(&self) -> &EffectPermit {
+        &self.permit
+    }
+
+    /// Record the dispatch marker. The external effect runs strictly
+    /// AFTER this returns `Ok(())`. `Err` is the settled failure saying
+    /// nothing was executed — or the honest unknown when even that
+    /// settlement was refused.
+    pub(crate) fn mark_dispatched(&self) -> Result<(), Box<ToolOutcome>> {
+        if self.ledger.mark_dispatched(&self.permit, self.now).is_err() {
+            let reason = format!("the {} dispatch marker could not be recorded", self.policy);
+            return Err(Box::new(self.settle_before_dispatch(
+                internal(format!("{reason}; nothing was executed")),
+                format!(
+                    "{reason}, so nothing was executed; the ledger transaction is \
+                     settled failed"
+                ),
+                "the dispatch-marker failure could not be recorded",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Settle a refusal that happened BEFORE dispatch: nothing external
+    /// ran, so the honest settlement is `Failed(error)` and the call
+    /// reads `text`. Only a ledger that refuses even this settlement
+    /// surfaces as the unknown — with `unknown_reason` as its diagnostic.
+    pub(crate) fn settle_before_dispatch(
+        &self,
+        error: Error,
+        text: String,
+        unknown_reason: &str,
+    ) -> ToolOutcome {
+        if self
+            .ledger
+            .settle(
+                &self.permit,
+                EffectStatus::Failed {
+                    error: error.clone(),
+                },
+                self.now,
+            )
+            .is_err()
+        {
+            return unknown(&self.permit, unknown_reason);
+        }
+        failed(error, text)
+    }
+
+    /// Settle the effect that RAN with its observed status. `Err` is the
+    /// honest `UnknownEffect`: the ledger could not record the receipt,
+    /// so the call must not read as a known outcome.
+    pub(crate) fn settle(&self, status: EffectStatus) -> Result<(), Box<ToolOutcome>> {
+        if self.ledger.settle(&self.permit, status, self.now).is_err() {
+            return Err(Box::new(unknown(
+                &self.permit,
+                "the settlement could not be recorded",
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn failed(error: Error, text: String) -> ToolOutcome {
+    ToolOutcome::Failed {
+        error,
+        content: vec![ContentBlock::Text { text }],
+    }
+}
+
+fn internal(reason: String) -> Error {
+    Error::Internal {
+        cause: Arc::new(std::io::Error::other(reason)),
+    }
+}
+
+/// The honest unknown: dispatch may have happened and no receipt exists,
+/// so automatic retry is forbidden. The reason rides as the diagnostic
+/// receipt an operator reads.
+pub(crate) fn unknown(permit: &EffectPermit, reason: &str) -> ToolOutcome {
+    ToolOutcome::UnknownEffect {
+        operation: OperationId(permit.operation.0),
+        last_observed: Some(Receipt {
+            kind: "diagnostic".to_owned(),
+            evidence: serde_json::Value::String(reason.to_owned()),
+        }),
+    }
+}
+
+/// Hash of the exact payload an intent (and an approval) binds to.
+/// FNV-1a (64-bit, a fixed published algorithm): the digest is persisted
+/// in the durable ledger and approval events, and std's `DefaultHasher`
+/// explicitly does NOT stabilize its algorithm across releases or runs —
+/// which would make cross-run audit correlation meaningless.
+pub(crate) fn arguments_hash(payload: &str) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for byte in payload.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:016x}")
+}
+
+/// Wall-clock now in epoch millis.
+pub(crate) fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prax_contract::error::CancelCause;
+    use std::sync::Mutex;
+
+    /// Which ledger step the fake refuses.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Refusal {
+        /// `begin_effect` refuses: the intent never opens.
+        Begin,
+        /// `mark_dispatched` refuses: the marker never lands.
+        Marker,
+        /// Every `settle` refuses.
+        Settle,
+        /// The marker refuses AND the failure settlement refuses too.
+        MarkerAndSettle,
+    }
+
+    /// The ledger as the effect module's consumer sees it: a fake that
+    /// records every step it was asked (and every status it settled) and
+    /// refuses the chosen one, so each discipline path is exercised at
+    /// the module seam without a session store or a failing-sink rig.
+    #[derive(Debug, Default)]
+    struct FakeLedger {
+        steps: Mutex<Vec<&'static str>>,
+        settled: Mutex<Vec<EffectStatus>>,
+        refusals: Mutex<Vec<Refusal>>,
+    }
+
+    impl FakeLedger {
+        fn refusing(refusals: &[Refusal]) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(Vec::new()),
+                settled: Mutex::new(Vec::new()),
+                refusals: Mutex::new(refusals.to_vec()),
+            })
+        }
+
+        /// Record one step; refuse it when the script names any of
+        /// `refused_by`.
+        fn step(&self, step: &'static str, refused_by: &[Refusal]) -> Result<(), String> {
+            self.steps.lock().expect("steps lock").push(step);
+            let refusals = self.refusals.lock().expect("refusals lock");
+            if refusals.iter().any(|refusal| refused_by.contains(refusal)) {
+                return Err(format!("injected refusal at {step}"));
+            }
+            Ok(())
+        }
+
+        fn steps(&self) -> Vec<&'static str> {
+            self.steps.lock().expect("steps lock").clone()
+        }
+
+        fn settlements(&self) -> Vec<EffectStatus> {
+            self.settled.lock().expect("settled lock").clone()
+        }
+    }
+
+    impl EffectLedger for FakeLedger {
+        fn begin_effect(
+            &self,
+            session: &SessionId,
+            _input_hash: &str,
+            _actor: PrincipalId,
+            _policy: PolicyRef,
+            _parent: (AgentId, SessionId),
+            _now: Timestamp,
+        ) -> Result<EffectPermit, String> {
+            self.step("begin", &[Refusal::Begin])?;
+            Ok(EffectPermit {
+                operation: OperationId(uuid::Uuid::new_v4()),
+                session: session.clone(),
+            })
+        }
+
+        fn mark_dispatched(&self, _permit: &EffectPermit, _now: Timestamp) -> Result<(), String> {
+            self.step("mark", &[Refusal::Marker, Refusal::MarkerAndSettle])
+        }
+
+        fn settle(
+            &self,
+            _permit: &EffectPermit,
+            status: EffectStatus,
+            _now: Timestamp,
+        ) -> Result<(), String> {
+            self.step("settle", &[Refusal::Settle, Refusal::MarkerAndSettle])?;
+            self.settled.lock().expect("settled lock").push(status);
+            Ok(())
+        }
+    }
+
+    fn session() -> SessionId {
+        SessionId(uuid::Uuid::new_v4())
+    }
+
+    /// The text block of a failed/unknown outcome, for the assertions.
+    fn text_of(outcome: &ToolOutcome) -> &str {
+        match outcome {
+            ToolOutcome::Failed { content, .. } | ToolOutcome::Succeeded { content, .. } => {
+                match content.first() {
+                    Some(ContentBlock::Text { text }) => text,
+                    other => panic!("no text block, got {other:?}"),
+                }
+            }
+            other => panic!("expected a settled content outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_opened_transaction_runs_intent_marker_settlement_in_order() {
+        let ledger = FakeLedger::refusing(&[]);
+        let session = session();
+        let transaction = Transaction::open(
+            ledger.as_ref(),
+            &session,
+            "hash",
+            "builtin/run",
+            Timestamp(1),
+        )
+        .expect("nothing refuses: the transaction opens");
+        transaction.mark_dispatched().expect("the marker lands");
+        let status = EffectStatus::Succeeded {
+            receipt: Receipt {
+                kind: "exit".to_owned(),
+                evidence: serde_json::json!({ "code": 0 }),
+            },
+        };
+        transaction
+            .settle(status.clone())
+            .expect("the settlement lands");
+        assert_eq!(
+            ledger.steps(),
+            vec!["begin", "mark", "settle"],
+            "intent, dispatch marker, one settlement — in that order"
+        );
+        assert_eq!(
+            ledger.settlements(),
+            vec![status],
+            "the caller's status is what the ledger settled"
+        );
+    }
+
+    /// A refused open happens BEFORE anything dispatched, yet must settle
+    /// as a plain failure — `UnknownEffect` ("dispatch may have happened,
+    /// never retry") would forbid a retry that is actually safe.
+    #[test]
+    fn a_refused_open_is_a_failed_call_where_nothing_executed() {
+        let ledger = FakeLedger::refusing(&[Refusal::Begin]);
+        let session = session();
+        let outcome = *Transaction::open(
+            ledger.as_ref(),
+            &session,
+            "hash",
+            "builtin/write",
+            Timestamp(1),
+        )
+        .expect_err("the open refuses");
+        match &outcome {
+            ToolOutcome::Failed {
+                error: Error::Internal { .. },
+                ..
+            } => {}
+            other => panic!("a pre-dispatch refusal is a Failed, got {other:?}"),
+        }
+        let text = text_of(&outcome);
+        assert!(text.contains("ledger"), "names the refusing ledger: {text}");
+        assert!(text.contains("builtin/write"), "names the effect: {text}");
+        assert!(
+            text.contains("nothing was executed"),
+            "states that nothing ran: {text}"
+        );
+        assert!(
+            text.contains("injected refusal at begin"),
+            "carries the ledger's own words: {text}"
+        );
+        assert_eq!(
+            ledger.steps(),
+            vec!["begin"],
+            "nothing was marked or settled for a refused open"
+        );
+    }
+
+    /// A refused dispatch marker: the effect dispatches strictly AFTER
+    /// the marker, so nothing ran. The ledger records a failed
+    /// settlement that says so, and the call settles Failed — the
+    /// original red-team bug settled this as `UnknownEffect`.
+    #[test]
+    fn a_refused_marker_settles_failed_and_nothing_executed() {
+        let ledger = FakeLedger::refusing(&[Refusal::Marker]);
+        let session = session();
+        let transaction = Transaction::open(
+            ledger.as_ref(),
+            &session,
+            "hash",
+            "builtin/edit",
+            Timestamp(1),
+        )
+        .expect("the intent opens");
+        let outcome = *transaction
+            .mark_dispatched()
+            .expect_err("the marker refuses");
+        assert!(
+            matches!(
+                &outcome,
+                ToolOutcome::Failed {
+                    error: Error::Internal { .. },
+                    ..
+                }
+            ),
+            "a refused marker is a Failed, never UnknownEffect: {outcome:?}"
+        );
+        let text = text_of(&outcome);
+        assert!(
+            text.contains("the builtin/edit dispatch marker could not be recorded"),
+            "names the refused step and the effect: {text}"
+        );
+        assert!(
+            text.contains("nothing was executed"),
+            "states that nothing ran: {text}"
+        );
+        assert_eq!(
+            ledger.steps(),
+            vec!["begin", "mark", "settle"],
+            "the refused marker is settled failed exactly once"
+        );
+        let settled = ledger.settlements();
+        assert_eq!(settled.len(), 1, "one settlement, got {settled:?}");
+        assert!(
+            matches!(
+                &settled[0],
+                EffectStatus::Failed {
+                    error: Error::Internal { .. },
+                    ..
+                }
+            ),
+            "the ledger holds the Failed(Internal) settlement: {:?}",
+            settled[0]
+        );
+    }
+
+    /// The marker refused AND the ledger refused even the failure
+    /// settlement: the transaction is left open, so the honest outcome
+    /// is the unknown — carrying the permit's operation.
+    #[test]
+    fn a_refused_marker_whose_failure_settlement_is_refused_is_the_unknown() {
+        let ledger = FakeLedger::refusing(&[Refusal::MarkerAndSettle]);
+        let session = session();
+        let transaction = Transaction::open(
+            ledger.as_ref(),
+            &session,
+            "hash",
+            "builtin/run",
+            Timestamp(1),
+        )
+        .expect("the intent opens");
+        let operation = transaction.permit().operation.clone();
+        let outcome = *transaction
+            .mark_dispatched()
+            .expect_err("the marker refuses");
+        match &outcome {
+            ToolOutcome::UnknownEffect {
+                operation: settled,
+                last_observed: Some(receipt),
+            } => {
+                assert_eq!(settled, &operation, "the unknown names the operation");
+                assert_eq!(receipt.kind, "diagnostic");
+                assert_eq!(
+                    receipt.evidence,
+                    serde_json::Value::String(
+                        "the dispatch-marker failure could not be recorded".to_owned()
+                    ),
+                    "the diagnostic says which settlement was refused"
+                );
+            }
+            other => panic!("expected the honest unknown, got {other:?}"),
+        }
+        assert_eq!(
+            ledger.steps(),
+            vec!["begin", "mark", "settle"],
+            "the failure settlement was attempted exactly once"
+        );
+        assert!(
+            ledger.settlements().is_empty(),
+            "nothing landed: the ledger holds the intent and no settlement"
+        );
+    }
+
+    /// The effect RAN and the ledger refused the settlement: the
+    /// operation is dispatched-forever in the ledger, so the call must
+    /// read as the unknown — a dropped `let _ =` here once reported a
+    /// success the durable log could not prove.
+    #[test]
+    fn a_refused_settlement_after_the_effect_ran_is_the_unknown() {
+        let ledger = FakeLedger::refusing(&[Refusal::Settle]);
+        let session = session();
+        let transaction = Transaction::open(
+            ledger.as_ref(),
+            &session,
+            "hash",
+            "builtin/run",
+            Timestamp(1),
+        )
+        .expect("the intent opens");
+        transaction
+            .mark_dispatched()
+            .expect("the marker lands: the effect dispatches");
+        let operation = transaction.permit().operation.clone();
+        let outcome = *transaction
+            .settle(EffectStatus::Failed {
+                error: Error::Cancelled {
+                    cause: CancelCause::Requested,
+                },
+            })
+            .expect_err("the settlement refuses");
+        match &outcome {
+            ToolOutcome::UnknownEffect {
+                operation: settled,
+                last_observed: Some(receipt),
+            } => {
+                assert_eq!(settled, &operation, "the unknown names the operation");
+                assert_eq!(
+                    receipt.evidence,
+                    serde_json::Value::String("the settlement could not be recorded".to_owned()),
+                    "the diagnostic says what could not be recorded"
+                );
+            }
+            other => panic!("expected the honest unknown, got {other:?}"),
+        }
+        assert_eq!(
+            ledger.steps(),
+            vec!["begin", "mark", "settle"],
+            "the settlement was attempted exactly once and never landed"
+        );
+        assert!(
+            ledger.settlements().is_empty(),
+            "the ledger is left dispatched-forever — which is exactly why the call is unknown"
+        );
+    }
+
+    #[test]
+    fn arguments_hash_is_the_published_fnv1a_digest() {
+        assert_eq!(arguments_hash("cargo build"), fnv1a64_hex("cargo build"));
+        assert_eq!(arguments_hash(""), "cbf29ce484222325");
+    }
+
+    /// FNV-1a (64-bit), computed independently of the implementation.
+    fn fnv1a64_hex(text: &str) -> String {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in text.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+}

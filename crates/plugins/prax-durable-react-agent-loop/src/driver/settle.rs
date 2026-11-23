@@ -10,12 +10,14 @@ use prax_contract::session::{
     AgentId, AssistantSurface, DerivedSurface, OperationEvent, OperationId, SessionEventData,
     SessionSeq, StepId, SurfaceOp, TurnEndReason, TurnId,
 };
+use prax_contract::session::{SessionError, SessionHandle, now_millis};
 use prax_contract::tool::{
     CancellationToken, NamespacedName, SettledCall, ToolBatch, ToolCallId, ToolOutcome,
 };
-use prax_sessions::core::{SessionError, SessionHandle, now_millis};
 
-use super::{DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink, emit_turn_event};
+use super::{
+    DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink, emit_turn_event, session_failure,
+};
 
 impl ReactDriver {
     /// Repair a crash mid-tool-step: scan the open turn's ledger for
@@ -125,7 +127,9 @@ impl ReactDriver {
                 },
             })
             .collect();
-        handle.append(results, now_millis())?;
+        handle
+            .append(results, now_millis())
+            .map_err(|error| session_failure(&error))?;
         Ok(())
     }
 
@@ -141,18 +145,22 @@ impl ReactDriver {
         let failure = match &error {
             DriverError::ModelFatal(failure)
             | DriverError::ModelExhausted { last: failure, .. } => failure.clone(),
-            DriverError::Session(_) | DriverError::TurnOpen { .. } => return Err(error),
+            // Not a model death — a store refusal, an open turn, or any
+            // category the contract adds later: surface it as-is.
+            _ => return Err(error),
         };
-        handle.append(
-            vec![
-                SessionEventData::StepEnd { turn, step },
-                SessionEventData::TurnEnd {
-                    turn,
-                    reason: TurnEndReason::Error { failure },
-                },
-            ],
-            now_millis(),
-        )?;
+        handle
+            .append(
+                vec![
+                    SessionEventData::StepEnd { turn, step },
+                    SessionEventData::TurnEnd {
+                        turn,
+                        reason: TurnEndReason::Error { failure },
+                    },
+                ],
+                now_millis(),
+            )
+            .map_err(|error| session_failure(&error))?;
         Err(error)
     }
 
@@ -200,7 +208,7 @@ impl ReactDriver {
             Ok(_) => "the turn was closed to avoid an orphan tool_use".to_owned(),
             Err(closure) => format!("the closing append was refused too ({closure})"),
         };
-        DriverError::Session(SessionError::Persistence {
+        session_failure(&SessionError::Persistence {
             detail: format!(
                 "tool settlement for call {call} could not be ledgered ({failure_text}); {closure}"
             ),
@@ -236,7 +244,9 @@ impl ReactDriver {
             turn,
             reason: TurnEndReason::Interrupted,
         });
-        handle.append(events, now_millis())?;
+        handle
+            .append(events, now_millis())
+            .map_err(|error| session_failure(&error))?;
         Ok(TurnReport {
             turn,
             steps,
@@ -255,26 +265,28 @@ impl ReactDriver {
         sink: &mut TurnSink<'_>,
     ) -> Result<TurnReport, DriverError> {
         let final_text = text_of(&attempt.content);
-        handle.append(
-            vec![
-                SessionEventData::AssistantMessage {
-                    turn,
-                    step,
-                    attempt: prax_contract::session::AttemptId(1),
-                    content: attempt.content.clone(),
-                    usage: attempt.usage,
-                    surface: AssistantSurface {
-                        op: SurfaceOp::Append,
+        handle
+            .append(
+                vec![
+                    SessionEventData::AssistantMessage {
+                        turn,
+                        step,
+                        attempt: prax_contract::session::AttemptId(1),
+                        content: attempt.content.clone(),
+                        usage: attempt.usage,
+                        surface: AssistantSurface {
+                            op: SurfaceOp::Append,
+                        },
                     },
-                },
-                SessionEventData::StepEnd { turn, step },
-                SessionEventData::TurnEnd {
-                    turn,
-                    reason: TurnEndReason::Completed,
-                },
-            ],
-            now_millis(),
-        )?;
+                    SessionEventData::StepEnd { turn, step },
+                    SessionEventData::TurnEnd {
+                        turn,
+                        reason: TurnEndReason::Completed,
+                    },
+                ],
+                now_millis(),
+            )
+            .map_err(|error| session_failure(&error))?;
         // The answer has LANDED (committed) — tell the live observer.
         // A turn that ends without text emits nothing here.
         if !final_text.is_empty() {
@@ -304,32 +316,36 @@ impl ReactDriver {
         steps: usize,
         fatal: &prax_contract::llm::FinishReason,
     ) -> Result<TurnReport, DriverError> {
-        handle.append(
-            vec![
-                SessionEventData::AssistantAttempt {
-                    turn,
-                    step,
-                    attempt: prax_contract::session::AttemptId(1),
-                },
-                SessionEventData::StepEnd { turn, step },
-                SessionEventData::TurnEnd {
-                    turn,
-                    reason: TurnEndReason::Error {
-                        failure: prax_contract::llm::LlmFailure {
-                            message: prax_contract::error::SafeString(format!(
-                                "turn ended on {fatal:?}"
-                            )),
-                            code: prax_contract::error::ProviderFailureCode("finish".to_owned()),
-                            kind: prax_contract::llm::FailureKind::Other,
-                            status: None,
-                            provider_request_id: None,
-                            retry_after: None,
+        handle
+            .append(
+                vec![
+                    SessionEventData::AssistantAttempt {
+                        turn,
+                        step,
+                        attempt: prax_contract::session::AttemptId(1),
+                    },
+                    SessionEventData::StepEnd { turn, step },
+                    SessionEventData::TurnEnd {
+                        turn,
+                        reason: TurnEndReason::Error {
+                            failure: prax_contract::llm::LlmFailure {
+                                message: prax_contract::error::SafeString(format!(
+                                    "turn ended on {fatal:?}"
+                                )),
+                                code: prax_contract::error::ProviderFailureCode(
+                                    "finish".to_owned(),
+                                ),
+                                kind: prax_contract::llm::FailureKind::Other,
+                                status: None,
+                                provider_request_id: None,
+                                retry_after: None,
+                            },
                         },
                     },
-                },
-            ],
-            now_millis(),
-        )?;
+                ],
+                now_millis(),
+            )
+            .map_err(|error| session_failure(&error))?;
         Ok(TurnReport {
             turn,
             steps,
@@ -365,10 +381,8 @@ impl ReactDriver {
         let executor = Arc::clone(&self.executor);
         let settled = tokio::task::spawn_blocking(move || executor.execute(&batch, now_millis()))
             .await
-            .map_err(|error| {
-                DriverError::Session(SessionError::Persistence {
-                    detail: format!("tool execution task panicked: {error}"),
-                })
+            .map_err(|error| DriverError::Infrastructure {
+                detail: format!("tool execution task panicked: {error}"),
             })?;
         let mut result_events = Vec::new();
         let mut call_ids: Vec<String> = Vec::new();
@@ -497,7 +511,9 @@ pub(super) fn speak_and_ledger_calls(
             });
         }
     }
-    handle.append(ledger, now_millis())?;
+    handle
+        .append(ledger, now_millis())
+        .map_err(|error| session_failure(&error))?;
     // Landed (committed) — tell the live observer in landing order: the
     // spoken text first, then each call AS IT IS LEDGERED (before
     // execution, so a UI shows the tool block mid-turn rather than

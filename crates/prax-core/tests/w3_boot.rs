@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use cordis_core::Context;
 use prax_agent_registry::AgentRegistryPlugin;
-use prax_agent_registry::registry::AgentRegistryService;
 use prax_approval::ApprovalPlugin;
 use prax_approval::approval::ApprovalService;
 use prax_contract::prompt::SystemPromptSlot;
+use prax_contract::session::{AgentRegistrySlot, SessionStoreSlot};
 use prax_core::contract::service::KNOWN_SERVICES;
 use prax_core::error::HostError;
 use prax_core::host::{Host, ReadinessProbe};
@@ -20,7 +20,7 @@ use prax_core::resolver::PluginRegistry;
 use prax_sessions::SessionPlugin;
 use prax_sessions::checkpoint::CheckpointPolicyService;
 use prax_sessions::checkpoint_plugin::CheckpointPolicyPlugin;
-use prax_sessions::core::{EventSink, SessionCore};
+use prax_sessions::core::EventSink;
 use prax_system_prompt::SystemPromptPlugin;
 
 fn registry_with_w3_plugins() -> PluginRegistry {
@@ -58,11 +58,11 @@ async fn w1_to_w3_plugins_boot_and_resolve_each_other() {
         &registry_with_w3_plugins(),
         KNOWN_SERVICES,
         vec![
-            ReadinessProbe::published::<SessionCore>("prax/session-store"),
+            ReadinessProbe::published::<SessionStoreSlot>("prax/session-store"),
             ReadinessProbe::published::<SystemPromptSlot>("prax/system-prompt"),
             ReadinessProbe::published::<ApprovalService>("prax/approval"),
             ReadinessProbe::published::<CheckpointPolicyService>("prax/checkpoint-policy"),
-            ReadinessProbe::published::<AgentRegistryService>("prax/agent-registry"),
+            ReadinessProbe::published::<AgentRegistrySlot>("prax/agent-registry"),
         ],
     )
     .await
@@ -72,20 +72,24 @@ async fn w1_to_w3_plugins_boot_and_resolve_each_other() {
     // Cross-crate service consumption, exactly how plugins do it:
     // the agent registry creates an agent through the session store.
     let registry = ctx
-        .try_service::<AgentRegistryService>()
+        .try_service::<AgentRegistrySlot>()
         .expect("registry published");
     let agent = registry
+        .registry
         .create(
             prax_contract::auth::PrincipalId("fixture".to_owned()),
             prax_sessions::core::now_millis(),
         )
         .expect("agent creation runs through the booted session store");
-    let session = registry.session(&agent.id).expect("session resolves");
+    let session = registry
+        .registry
+        .session(&agent.id)
+        .expect("session resolves");
     assert_eq!(session.events(None).len(), 0, "fresh log");
 
     host.shutdown().await.expect("reverse-order teardown");
     assert!(
-        ctx.try_service::<SessionCore>().is_err(),
+        ctx.try_service::<SessionStoreSlot>().is_err(),
         "teardown withdraws services"
     );
 }
@@ -112,9 +116,9 @@ async fn approval_without_session_fails_closed() {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Arc<dyn EventSink>>();
-    assert_send_sync::<SessionCore>();
+    assert_send_sync::<SessionStoreSlot>();
     assert_send_sync::<ApprovalService>();
     assert_send_sync::<CheckpointPolicyService>();
-    assert_send_sync::<AgentRegistryService>();
+    assert_send_sync::<AgentRegistrySlot>();
     assert_send_sync::<SystemPromptSlot>();
 };

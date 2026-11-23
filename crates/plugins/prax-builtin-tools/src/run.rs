@@ -12,23 +12,23 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use prax_approval::approval::{ApprovalRequest, ApprovalService, Recheck};
 use prax_contract::approval::{
-    ApprovalAsk, ApprovalDecider, ApprovalId, Decision as ApprovalDecision,
+    ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, ApprovalRequest,
+    Decision as ApprovalDecision, Recheck,
 };
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::{CancelCause, EffectStatus, Error, PolicyRef, Receipt};
+use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
+use prax_contract::sandbox::{EnforcementReport, SandboxPreflight};
 use prax_contract::session::{AgentId, SessionId, Timestamp};
 use prax_contract::terminal::{TerminalExecutor, TerminalOutput};
 use prax_contract::tool::{
-    NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
+    Decision as PolicyDecision, NamespacedName, Provenance, Scheduling, ToolContext,
+    ToolDefinition, ToolImpl, ToolOutcome, VerdictPolicy,
 };
-use prax_permission_policy::PermissionPolicyService;
-use prax_permission_policy::policy::Decision as PolicyDecision;
-use prax_sandbox_linux::{EnforcementReport, SandboxError, SandboxService};
-use prax_sessions::checkpoint::{CheckpointPolicyService, EffectPermit};
 
+use crate::effect::{Transaction, arguments_hash, unix_millis, unknown};
 use crate::invalid;
 
 /// How long an approval request stays answerable.
@@ -70,11 +70,11 @@ struct ApprovalPermit {
 /// The `builtin/run` tool.
 pub struct RunTool {
     executor: Arc<dyn TerminalExecutor>,
-    policy: Arc<PermissionPolicyService>,
-    approval: Arc<ApprovalService>,
-    checkpoint: Arc<CheckpointPolicyService>,
+    policy: Arc<dyn VerdictPolicy>,
+    approval: Arc<dyn ApprovalLedger>,
+    ledger: Arc<dyn EffectLedger>,
     decider: Mutex<Option<Arc<dyn ApprovalDecider>>>,
-    sandbox: Mutex<Option<Arc<SandboxService>>>,
+    sandbox: Mutex<Option<Arc<dyn SandboxPreflight>>>,
     /// How long one approval request stays answerable. Production uses
     /// [`APPROVAL_TTL_MS`]; this crate's own tests shorten it to prove
     /// that an allow granted after the expiry never dispatches.
@@ -88,25 +88,44 @@ impl std::fmt::Debug for RunTool {
 }
 
 impl RunTool {
-    /// Assemble from the contract executor seam and the live guard
-    /// services. `decider` answers `ask` verdicts; attach one with
+    /// Assemble from the contract seams: the executor plus any
+    /// implementation of the verdict policy, the approval ledger, and
+    /// the effect ledger (the tool stores each as its trait object).
+    /// `decider` answers `ask` verdicts; attach one with
     /// [`attach_decider`](Self::attach_decider) — until then, `ask`
     /// refuses (deny-by-default, the safe direction). `sandbox`
     /// preflights every command; attach one with
     /// [`attach_sandbox`](Self::attach_sandbox) — until then, the run
     /// output states the missing enforcement instead of staying silent.
     #[must_use]
-    pub fn new(
+    pub fn new<P, A, L>(
         executor: Arc<dyn TerminalExecutor>,
-        policy: Arc<PermissionPolicyService>,
-        approval: Arc<ApprovalService>,
-        checkpoint: Arc<CheckpointPolicyService>,
+        policy: Arc<P>,
+        approval: Arc<A>,
+        ledger: Arc<L>,
+    ) -> Self
+    where
+        P: VerdictPolicy + 'static,
+        A: ApprovalLedger + 'static,
+        L: EffectLedger + 'static,
+    {
+        Self::from_seams(executor, policy, approval, ledger)
+    }
+
+    /// The same assembly over the seam trait objects a resolved slot
+    /// already carries (a generic constructor cannot take those on
+    /// stable Rust: the `Unsize` bound it would need is not stable).
+    pub(crate) fn from_seams(
+        executor: Arc<dyn TerminalExecutor>,
+        policy: Arc<dyn VerdictPolicy>,
+        approval: Arc<dyn ApprovalLedger>,
+        ledger: Arc<dyn EffectLedger>,
     ) -> Self {
         Self {
             executor,
             policy,
             approval,
-            checkpoint,
+            ledger,
             decider: Mutex::new(None),
             sandbox: Mutex::new(None),
             approval_ttl_ms: APPROVAL_TTL_MS,
@@ -132,14 +151,14 @@ impl RunTool {
     /// # Panics
     ///
     /// Panics if the sandbox lock is poisoned.
-    pub fn attach_sandbox(&self, sandbox: Arc<SandboxService>) {
+    pub fn attach_sandbox(&self, sandbox: Arc<dyn SandboxPreflight>) {
         self.sandbox
             .lock()
             .expect("run sandbox lock poisoned")
             .replace(sandbox);
     }
 
-    fn sandbox_slot(&self) -> Option<Arc<SandboxService>> {
+    fn sandbox_slot(&self) -> Option<Arc<dyn SandboxPreflight>> {
         self.sandbox
             .lock()
             .expect("run sandbox lock poisoned")
@@ -205,8 +224,8 @@ impl RunTool {
         //    verdict yields the ledgered approval that dispatch rechecks;
         //    an outright `allow` carries none.
         let name = Self::tool_name();
-        let decision = self.policy.policy.decide(&name);
-        let sealed = self.policy.policy.seal(decision.clone());
+        let decision = self.policy.decide(&name);
+        let sealed = self.policy.seal(decision.clone());
         let approval = match &decision {
             PolicyDecision::Deny { reason } => return refused(reason),
             PolicyDecision::Ask { reason } => {
@@ -221,7 +240,7 @@ impl RunTool {
 
         // 2. Dispatch-time revalidation: the policy may have swapped
         //    between the check and this spawn.
-        if !self.policy.policy.still_current(&sealed) {
+        if !self.policy.still_current(&sealed) {
             return refused("the permission policy changed mid-flight; retry the call");
         }
 
@@ -260,33 +279,17 @@ impl RunTool {
             }
         }
 
-        // 4. Checkpoint transaction around the real effect.
-        let permit = match self.checkpoint.begin_effect(
+        // 4. Checkpoint transaction around the real effect. A refused
+        //    open is a pre-dispatch failure: nothing ran.
+        let transaction = match Transaction::open(
+            self.ledger.as_ref(),
             &ctx.session,
             &arguments_hash(command),
-            PrincipalId("agent".to_owned()),
-            PolicyRef("builtin/run".to_owned()),
-            (AgentId(ctx.session.0), SessionId(ctx.session.0)),
+            "builtin/run",
             now,
         ) {
-            Ok(permit) => permit,
-            // The ledger refused to open the transaction: nothing ran.
-            // `UnknownEffect` would mean "dispatch may have happened"
-            // and forbid retry for no reason — a pre-dispatch refusal
-            // is an honest failed settlement instead.
-            Err(error) => {
-                return ToolOutcome::Failed {
-                    error: Error::Internal {
-                        cause: Arc::new(std::io::Error::other(error.to_string())),
-                    },
-                    content: vec![ContentBlock::Text {
-                        text: format!(
-                            "the effect ledger refused to open this run's \
-                             transaction ({error}); nothing was executed"
-                        ),
-                    }],
-                };
-            }
+            Ok(transaction) => transaction,
+            Err(outcome) => return *outcome,
         };
         // 4.5 Sandbox preflight, BEFORE the dispatch marker: with a
         //    sandbox mounted, every command answers to it first. A
@@ -301,12 +304,23 @@ impl RunTool {
             Some(sandbox) => match sandbox.preflight_command(command) {
                 Ok(report) => Some(report),
                 Err(refusal) => {
-                    return settle_sandbox_refusal(&self.checkpoint, &permit, &refusal, now);
+                    let reason = refusal.to_string();
+                    let error = Error::SecurityDenied {
+                        policy: PolicyRef(format!("sandbox preflight refused: {reason}")),
+                    };
+                    return transaction.settle_before_dispatch(
+                        error,
+                        format!(
+                            "the sandbox refused this command before dispatch, so nothing \
+                             was executed ({reason})"
+                        ),
+                        "the sandbox-refusal settlement could not be recorded",
+                    );
                 }
             },
         };
-        if self.checkpoint.mark_dispatched(&permit, now).is_err() {
-            return settle_marker_failure(&self.checkpoint, &permit, now);
+        if let Err(outcome) = transaction.mark_dispatched() {
+            return *outcome;
         }
 
         // 5. The effect itself. The shell context is keyed by the
@@ -328,12 +342,12 @@ impl RunTool {
                 // `let _ =` — a ledger that refuses the settle left the
                 // operation dispatched-forever. Surface it as the
                 // honest unknown instead of silently succeeding.
-                if self.checkpoint.settle(&permit, settled, now).is_err() {
-                    return unknown(&permit, "the settlement could not be recorded");
+                if let Err(outcome) = transaction.settle(settled) {
+                    return *outcome;
                 }
-                present(&outcome, &permit, &status, self.absence_note())
+                present(&outcome, transaction.permit(), &status, self.absence_note())
             }
-            Err(error) => unknown(&permit, &error.to_string()),
+            Err(error) => unknown(transaction.permit(), &error.to_string()),
         }
     }
 
@@ -427,85 +441,6 @@ impl ToolImpl for RunTool {
     /// IT instead of refusing the call closed.
     fn self_gated(&self) -> bool {
         true
-    }
-}
-
-/// Settle a refused dispatch marker: the command dispatches strictly
-/// AFTER the marker, so nothing external ran. The honest settlement is
-/// a failure saying so — never `UnknownEffect` ("dispatch may have
-/// happened"), which would forbid a retry that is actually safe. Only a
-/// ledger that refuses even this settlement surfaces as the unknown.
-fn settle_marker_failure(
-    checkpoint: &CheckpointPolicyService,
-    permit: &EffectPermit,
-    now: Timestamp,
-) -> ToolOutcome {
-    let reason = "the dispatch marker could not be recorded";
-    let error = Error::Internal {
-        cause: Arc::new(std::io::Error::other(format!(
-            "{reason}; nothing was executed"
-        ))),
-    };
-    if checkpoint
-        .settle(
-            permit,
-            EffectStatus::Failed {
-                error: error.clone(),
-            },
-            now,
-        )
-        .is_err()
-    {
-        return unknown(permit, "the dispatch-marker failure could not be recorded");
-    }
-    ToolOutcome::Failed {
-        error,
-        content: vec![ContentBlock::Text {
-            text: format!(
-                "{reason}, so nothing was executed; the ledger \
-                 transaction is settled failed"
-            ),
-        }],
-    }
-}
-
-/// Settle a sandbox preflight refusal: the command never dispatched, so
-/// the ledger records one failed settlement carrying the sandbox's own
-/// reason (mapped to the contract's `SecurityDenied` verdict), and the
-/// model is told exactly that — refused before dispatch, nothing ran.
-fn settle_sandbox_refusal(
-    checkpoint: &Arc<CheckpointPolicyService>,
-    permit: &EffectPermit,
-    refusal: &SandboxError,
-    now: Timestamp,
-) -> ToolOutcome {
-    let reason = refusal.to_string();
-    let error = Error::SecurityDenied {
-        policy: PolicyRef(format!("sandbox preflight refused: {reason}")),
-    };
-    if checkpoint
-        .settle(
-            permit,
-            EffectStatus::Failed {
-                error: error.clone(),
-            },
-            now,
-        )
-        .is_err()
-    {
-        return unknown(
-            permit,
-            "the sandbox-refusal settlement could not be recorded",
-        );
-    }
-    ToolOutcome::Failed {
-        error,
-        content: vec![ContentBlock::Text {
-            text: format!(
-                "the sandbox refused this command before dispatch, so nothing \
-                 was executed ({reason})"
-            ),
-        }],
     }
 }
 
@@ -649,47 +584,16 @@ fn refused(reason: &str) -> ToolOutcome {
     }
 }
 
-pub(crate) fn unknown(permit: &EffectPermit, reason: &str) -> ToolOutcome {
-    ToolOutcome::UnknownEffect {
-        operation: prax_contract::session::OperationId(permit.operation.0),
-        last_observed: Some(Receipt {
-            kind: "diagnostic".to_owned(),
-            evidence: serde_json::Value::String(reason.to_owned()),
-        }),
-    }
-}
-
-/// Hash of the exact payload the approval binds to. FNV-1a (64-bit, a
-/// fixed published algorithm): the digest is persisted in the durable
-/// ledger and approval events, and std's `DefaultHasher` explicitly
-/// does NOT stabilize its algorithm across releases or runs — which
-/// would make cross-run audit correlation meaningless.
-pub(crate) fn arguments_hash(command: &str) -> String {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET_BASIS;
-    for byte in command.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    format!("{hash:016x}")
-}
-
-/// Wall-clock now in epoch millis.
-pub(crate) fn unix_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prax_approval::approval::ApprovalService;
+    use prax_contract::session::SessionStore;
     use prax_contract::terminal::TerminalFailure;
     use prax_contract::tool::CancellationToken;
+    use prax_permission_policy::PermissionPolicyService;
     use prax_permission_policy::policy::{Effect, Policy, Rule};
+    use prax_sessions::checkpoint::CheckpointPolicyService;
     use prax_sessions::core::{InMemorySink, SessionCore};
 
     /// A terminal seam that records every command it was asked to run.
@@ -730,7 +634,8 @@ mod tests {
     /// A `run` tool over in-memory services, asked for approval, whose
     /// requests expire after `ttl_ms`.
     fn asking_tool(ttl_ms: u64, executor: Arc<dyn TerminalExecutor>) -> (RunTool, SessionId) {
-        let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+        let sessions: Arc<dyn SessionStore> =
+            Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
         let session = sessions
             .create(None, prax_sessions::core::now_millis())
             .expect("session")

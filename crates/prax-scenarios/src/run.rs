@@ -4,8 +4,8 @@
 use std::path::Path;
 use std::time::Instant;
 
-use prax_agent_registry::registry::AgentRegistryService;
-use prax_durable_react_agent_loop::ReactDriverService;
+use prax_contract::session::AgentRegistrySlot;
+use prax_contract::turn::TurnDriverSlot;
 
 use crate::ScenarioResult;
 
@@ -55,21 +55,23 @@ pub async fn run_one(scenario: Scenario, base: &Path) -> Result<ScenarioResult, 
         workspace: dir.clone(),
         data_dir: dir.join(".data"),
         port: 0,
+        token: None,
     })
     .await?;
 
     let agents = stack
         .ctx
-        .try_service::<AgentRegistryService>()
+        .try_service::<AgentRegistrySlot>()
         .map_err(|e| format!("registry: {e}"))?;
     let driver = stack
         .ctx
-        .try_service::<ReactDriverService>()
+        .try_service::<TurnDriverSlot>()
         .map_err(|e| format!("driver: {e}"))?;
     let agent = agents
+        .registry
         .create(
             prax_contract::auth::PrincipalId("operator".to_owned()),
-            prax_sessions::core::now_millis(),
+            prax_contract::session::now_millis(),
         )
         .map_err(|e| e.to_string())?;
 

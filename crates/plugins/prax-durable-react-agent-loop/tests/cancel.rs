@@ -10,6 +10,7 @@ use prax_builtin_tools::{Always, RunTool};
 use prax_contract::approval::Decision as ApprovalDecision;
 use prax_contract::llm::{ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelRoute};
 use prax_contract::prompt::SystemPrompt;
+use prax_contract::session::SessionStore;
 use prax_contract::session::{AgentId, SessionEventData, SessionId, TurnEndReason};
 use prax_contract::tool::{ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
@@ -76,8 +77,8 @@ impl ModelClient for MidStreamStall {
 
 /// The full rig from `chat.rs`, minus the model. The driver is `Arc`
 /// so the turn can run on a spawned task while the test cancels.
-fn rig(model: Arc<dyn ModelClient>) -> (Arc<ReactDriver>, Arc<SessionCore>, SessionId) {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+fn rig(model: Arc<dyn ModelClient>) -> (Arc<ReactDriver>, Arc<dyn SessionStore>, SessionId) {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
 
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());

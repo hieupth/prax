@@ -20,69 +20,17 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use prax_contract::session::{AssistantDelta, SessionId, SessionSeq};
 use prax_contract::session::{
     OperationEvent, OperationId, SESSION_FORMAT_VERSION, SessionEvent, SessionEventData,
-    SessionHeader, Timestamp,
+    SessionHeader, SessionLog, SessionStore, Timestamp,
 };
-use prax_contract::session::{SessionId, SessionSeq};
 use tokio::sync::broadcast;
 
-/// The contract-layer wire error folds into the session error: callers
-/// of the store see one error type, while the codec stays plugin-free.
-impl From<prax_contract::session::WireError> for SessionError {
-    fn from(error: prax_contract::session::WireError) -> Self {
-        match error {
-            prax_contract::session::WireError::NotSerializable { detail } => {
-                SessionError::NotSerializable { detail }
-            }
-            prax_contract::session::WireError::BadWire { detail } => {
-                SessionError::BadWire { detail }
-            }
-            prax_contract::session::WireError::UnknownMandatoryVariant(tag) => {
-                SessionError::BadWire {
-                    detail: format!("unknown mandatory tag {tag}"),
-                }
-            }
-            // The wire error is non_exhaustive — future codec failures
-            // land as generic bad-wire data until callers know them.
-            _ => SessionError::BadWire {
-                detail: error.to_string(),
-            },
-        }
-    }
-}
-
-/// Failure of a session operation.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[non_exhaustive]
-pub enum SessionError {
-    /// The batch payload cannot be represented on the wire, so it may not
-    /// enter the log.
-    #[error("event is not wire-serializable: {detail}")]
-    NotSerializable {
-        /// Why serialization failed.
-        detail: String,
-    },
-    /// A log line does not match the wire format.
-    #[error("bad wire data: {detail}")]
-    BadWire {
-        /// What was wrong with the line.
-        detail: String,
-    },
-    /// An append was attempted from inside the publish path of the same
-    /// session on the same thread.
-    #[error("session append cannot reenter while another append is being published")]
-    ReentrantAppend,
-    /// The persistence backend refused or failed.
-    #[error("persistence failed: {detail}")]
-    Persistence {
-        /// Backend diagnostic.
-        detail: String,
-    },
-    /// No session exists under this id.
-    #[error("unknown session")]
-    UnknownSession,
-}
+// The error, the clock, and the model-visible projection moved to the
+// contract with the store seam (consumers of the seam name no plugin
+// type); re-exported so the crate's public surface keeps its shape.
+pub use prax_contract::session::{SessionError, now_millis};
 
 /// Where a session's committed events are durably stored. Implemented by
 /// the JSONL backend plugin; tests use an in-memory sink.
@@ -367,6 +315,48 @@ impl SessionHandle {
     }
 }
 
+/// The contract seam over the concrete handle: every method is the
+/// inherent one above, so a consumer holding
+/// `prax_contract::session::SessionHandle` sees exactly the concrete
+/// behavior.
+impl SessionLog for SessionHandle {
+    fn id(&self) -> SessionId {
+        SessionHandle::id(self)
+    }
+
+    fn append(
+        &self,
+        batch: Vec<SessionEventData>,
+        now: Timestamp,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        SessionHandle::append(self, batch, now)
+    }
+
+    fn events(&self, from: Option<SessionSeq>) -> Vec<SessionEvent> {
+        SessionHandle::events(self, from)
+    }
+
+    fn projection(&self) -> prax_contract::session::Projection {
+        SessionHandle::projection(self)
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
+        SessionHandle::subscribe(self)
+    }
+
+    fn subscribe_transient(&self) -> broadcast::Receiver<AssistantDelta> {
+        SessionHandle::subscribe_transient(self)
+    }
+
+    fn publish_transient(&self, delta: AssistantDelta) {
+        SessionHandle::publish_transient(self, delta);
+    }
+
+    fn is_settled(&self, operation: &OperationId) -> bool {
+        SessionHandle::is_settled(self, operation)
+    }
+}
+
 /// Pops the session id from the reentrancy stack when dropped, even on
 /// early return.
 struct ReentrancyGuard {
@@ -386,8 +376,10 @@ impl Drop for ReentrancyGuard {
     }
 }
 
-/// The registry of live sessions; this is the value published as the
-/// `prax/session-store` Cordis service.
+/// The registry of live sessions: the concrete store behind the
+/// `prax/session-store` slot (published as
+/// [`SessionStoreSlot`](prax_contract::session::SessionStoreSlot), never
+/// under its own type).
 pub struct SessionCore {
     sessions: Mutex<BTreeMap<String, SessionHandle>>,
     sink: Arc<dyn EventSink>,
@@ -397,10 +389,6 @@ impl std::fmt::Debug for SessionCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionCore").finish_non_exhaustive()
     }
-}
-
-impl cordis_core::Service for SessionCore {
-    const NAME: &'static str = <prax_contract::service::SessionStore as cordis_core::Service>::NAME;
 }
 
 impl SessionCore {
@@ -598,6 +586,34 @@ impl SessionCore {
     }
 }
 
+/// The contract seam over the concrete core: each method is the inherent
+/// one, handing the live handle out behind the contract facade.
+impl SessionStore for SessionCore {
+    fn create(
+        &self,
+        parent: Option<SessionId>,
+        now: Timestamp,
+    ) -> Result<prax_contract::session::SessionHandle, SessionError> {
+        SessionCore::create(self, parent, now)
+            .map(|handle| prax_contract::session::SessionHandle::new(Arc::new(handle)))
+    }
+
+    fn create_with_id(
+        &self,
+        id: SessionId,
+        parent: Option<SessionId>,
+        now: Timestamp,
+    ) -> Result<prax_contract::session::SessionHandle, SessionError> {
+        SessionCore::create_with_id(self, id, parent, now)
+            .map(|handle| prax_contract::session::SessionHandle::new(Arc::new(handle)))
+    }
+
+    fn open(&self, id: &SessionId) -> Result<prax_contract::session::SessionHandle, SessionError> {
+        SessionCore::open(self, id)
+            .map(|handle| prax_contract::session::SessionHandle::new(Arc::new(handle)))
+    }
+}
+
 /// Replayed events must carry contiguous seqs from zero: an accepted
 /// event's seq is the log length before it, so a gap or duplicate means
 /// the log is corrupt or hand-edited — and the next append would collide
@@ -640,17 +656,6 @@ impl std::fmt::Debug for SessionPersistenceService {
 impl cordis_core::Service for SessionPersistenceService {
     const NAME: &'static str =
         <prax_contract::service::SessionPersistence as cordis_core::Service>::NAME;
-}
-
-/// Wall-clock now, in epoch milliseconds.
-#[must_use]
-pub fn now_millis() -> Timestamp {
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0_u64, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        });
-    Timestamp(millis)
 }
 
 /// A once-initialized global in-memory sink for plugins that run without a

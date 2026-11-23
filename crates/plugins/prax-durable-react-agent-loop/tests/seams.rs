@@ -13,6 +13,7 @@ use prax_contract::llm::{
     AssembledAttempt, ContentBlock, FinishReason, LlmRequest, ModelClient, ModelRoute,
 };
 use prax_contract::prompt::{Prompt, PromptRequest, SystemPrompt};
+use prax_contract::session::SessionStore;
 use prax_contract::session::{SessionEventData, Timestamp};
 use prax_contract::tool::{
     Registration, ResolvedTool, SettledCall, ToolDefinition, ToolExecutor, ToolImpl, ToolRegistry,
@@ -175,7 +176,7 @@ impl SystemPrompt for FakePrompt {
 
 #[tokio::test]
 async fn the_driver_runs_entirely_over_the_contract_seams() {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
 
     // Concrete-free wiring: fakes behind the three contract traits.

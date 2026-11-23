@@ -25,7 +25,6 @@ uuid = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-prax-agent-registry = { workspace = true }
 prax = { workspace = true }
 
 [lints]

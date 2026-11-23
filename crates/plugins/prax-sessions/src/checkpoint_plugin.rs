@@ -34,14 +34,15 @@
 //! ```
 //! use prax_contract::error::PolicyRef;
 //! use prax_contract::auth::PrincipalId;
-//! use prax_contract::session::{AgentId, OperationId};
+//! use prax_contract::session::{AgentId, OperationId, SessionStore};
 //! use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
 //! use prax_sessions::checkpoint::{
 //!     CheckpointPolicyService, Evidence,
 //! };
 //! use std::sync::Arc;
 //!
-//! let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+//! let sessions: Arc<dyn SessionStore> =
+//!     Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
 //! let policy = CheckpointPolicyService::new(Arc::clone(&sessions));
 //! let session = sessions.create(None, now_millis()).expect("session");
 //!
@@ -72,9 +73,9 @@
 
 use std::sync::Arc;
 
-use crate::core::SessionCore;
 use cordis_core::{Context, Plugin};
 use prax_contract::service::CheckpointPolicy as CheckpointPolicyName;
+use prax_contract::session::SessionStoreSlot;
 
 use crate::checkpoint::CheckpointPolicyService;
 
@@ -111,13 +112,24 @@ impl Plugin for CheckpointPolicyPlugin {
         ctx: Context,
         _input: &CheckpointPolicyInput,
     ) -> Result<(), Self::ApplyError> {
-        let session_core = ctx.try_service::<SessionCore>().map_err(|error| {
+        let sessions = ctx.try_service::<SessionStoreSlot>().map_err(|error| {
             CheckpointPluginError(format!(
                 "checkpoints live in the session log; spawn the session plugin first: {error}"
             ))
         })?;
+        let service = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions.store)));
         let _publication = ctx
-            .provide(Arc::new(CheckpointPolicyService::new(session_core)))
+            .provide(Arc::clone(&service))
+            .map_err(|error| CheckpointPluginError(error.to_string()))?;
+        // The CONTRACT seam goes beside the concrete service
+        // (`prax/effect-ledger`): effectful tools resolve
+        // `EffectLedgerSlot` and see only the trait — never this crate's
+        // concrete engine. Move-and-coerce: `Arc::clone` would infer T
+        // before the unsizing coercion and fail to typecheck.
+        let ledger = Arc::clone(&service);
+        let ledger: Arc<dyn prax_contract::ledger::EffectLedger> = ledger;
+        let _ledger_publication = ctx
+            .provide(Arc::new(prax_contract::ledger::EffectLedgerSlot { ledger }))
             .map_err(|error| CheckpointPluginError(error.to_string()))?;
         let _ = <CheckpointPolicyName as cordis_core::Service>::NAME;
         Ok(())

@@ -3,8 +3,10 @@
 use std::collections::BTreeSet;
 
 use prax_contract::orchestration::{WorkflowNodeId, WorkflowRunId, WorkflowStop};
-use prax_contract::session::{AgentId, SessionEventData, SessionId, Timestamp, WorkflowEvent};
-use prax_sessions::core::{SessionCore, SessionError, now_millis};
+use prax_contract::session::{
+    AgentId, SessionError, SessionEventData, SessionId, SessionStore, Timestamp, WorkflowEvent,
+    now_millis,
+};
 
 use crate::dag::WorkflowSpec;
 
@@ -33,7 +35,7 @@ pub struct RunHandle {
 
 /// The `prax/workflow` service: the run registry over the ledger.
 pub struct WorkflowService {
-    sessions: std::sync::Arc<SessionCore>,
+    sessions: std::sync::Arc<dyn SessionStore>,
 }
 
 impl std::fmt::Debug for WorkflowService {
@@ -50,7 +52,7 @@ impl cordis_core::Service for WorkflowService {
 impl WorkflowService {
     /// Build over the session store.
     #[must_use]
-    pub fn new(sessions: std::sync::Arc<SessionCore>) -> Self {
+    pub fn new(sessions: std::sync::Arc<dyn SessionStore>) -> Self {
         Self { sessions }
     }
 

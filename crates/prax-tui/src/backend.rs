@@ -92,8 +92,8 @@ pub struct LocalBackend {
     /// Mutex: `cancel` reads it from the UI thread while the worker
     /// thread may be minting — shared `&self`, interior mutability.
     conversation: std::sync::Mutex<Option<Conversation>>,
-    driver: std::sync::Arc<prax_durable_react_agent_loop::ReactDriverService>,
-    agents: std::sync::Arc<prax_agent_registry::registry::AgentRegistryService>,
+    driver: std::sync::Arc<prax_contract::turn::TurnDriverSlot>,
+    agents: std::sync::Arc<dyn prax_contract::session::AgentRegistry>,
     /// The booted host, when this backend booted one. Test assemblies
     /// that wire the services directly carry `None` — the services are
     /// `Arc`-held and need no host fibers to stay alive.
@@ -119,21 +119,22 @@ impl LocalBackend {
             workspace,
             data_dir,
             port: 0,
+            token: None,
         };
         let stack = prax::boot_stack(&config).await?;
         let driver = stack
             .ctx
-            .try_service::<prax_durable_react_agent_loop::ReactDriverService>()
+            .try_service::<prax_contract::turn::TurnDriverSlot>()
             .map_err(|error| format!("driver unavailable: {error}"))?;
         let agents = stack
             .ctx
-            .try_service::<prax_agent_registry::registry::AgentRegistryService>()
+            .try_service::<prax_contract::session::AgentRegistrySlot>()
             .map_err(|error| format!("agent registry unavailable: {error}"))?;
         Ok(Self {
             conversation: std::sync::Mutex::new(None),
             ctx: stack.ctx,
             driver,
-            agents,
+            agents: std::sync::Arc::clone(&agents.registry),
             host: Some(stack.host),
             label: "glm".to_owned(),
         })
@@ -149,8 +150,8 @@ impl LocalBackend {
     /// scripted model), with no booted host behind it.
     #[cfg(test)]
     fn for_test(
-        driver: std::sync::Arc<prax_durable_react_agent_loop::ReactDriverService>,
-        agents: std::sync::Arc<prax_agent_registry::registry::AgentRegistryService>,
+        driver: std::sync::Arc<prax_contract::turn::TurnDriverSlot>,
+        agents: std::sync::Arc<dyn prax_contract::session::AgentRegistry>,
     ) -> Self {
         Self {
             conversation: std::sync::Mutex::new(None),
@@ -195,7 +196,7 @@ impl ChatBackend for LocalBackend {
             .agents
             .create(
                 prax_contract::auth::PrincipalId("operator".to_owned()),
-                prax_sessions::core::now_millis(),
+                prax_contract::session::now_millis(),
             )
             .map_err(|error| format!("agent creation failed: {error:?}"))?;
         let minted = Conversation {
@@ -301,10 +302,8 @@ impl ChatBackend for LocalBackend {
 /// The transcript block one driver event lands as — `None` for an
 /// event this TUI version does not know (the enum is
 /// `#[non_exhaustive]`; newer drivers may emit more).
-fn block_of_event(
-    event: prax_durable_react_agent_loop::driver::TurnEvent,
-) -> Option<crate::blocks::Block> {
-    use prax_durable_react_agent_loop::driver::TurnEvent;
+fn block_of_event(event: prax_contract::turn::TurnEvent) -> Option<crate::blocks::Block> {
+    use prax_contract::turn::TurnEvent;
     match event {
         // The result body is unknown at call time; the block arrives
         // when the call lands, not after the turn.
@@ -325,13 +324,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use prax_agent_registry::registry::AgentRegistryService;
-    use prax_contract::llm::{ContentBlock, FinishReason, ModelRoute};
+    use prax_contract::llm::{
+        AssembledAttempt, ContentBlock, FinishReason, ModelClient, ModelRoute,
+    };
     use prax_contract::orchestration::ChildTurnRunner;
     use prax_contract::prompt::SystemPrompt;
+    use prax_contract::session::SessionStore;
     use prax_contract::tool::{ToolExecutor, ToolRegistry};
-    use prax_durable_react_agent_loop::driver::{
-        AssembledAttempt, BackoffPolicy, ModelClient, ReactDriver,
-    };
+    use prax_durable_react_agent_loop::driver::{BackoffPolicy, ReactDriver};
     use prax_sessions::core::{InMemorySink, SessionCore};
     use prax_tools::executor::ToolExecutorService;
     use prax_tools::registry::ToolRegistryService;
@@ -376,7 +376,8 @@ mod tests {
     /// streamed nothing (one synthetic note after settlement).
     #[test]
     fn local_backend_forwards_driver_events_to_the_sink() {
-        let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+        let sessions: Arc<dyn SessionStore> =
+            Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
         // An EMPTY registry on purpose: the ToolCall event fires when
         // the call is LEDGERED, before any execution — whether or not
         // the tool exists must not change what the sink observes.
@@ -422,7 +423,7 @@ mod tests {
         ));
         let runner: Arc<dyn ChildTurnRunner> = std::sync::Arc::<ReactDriver>::clone(&driver);
         let backend = LocalBackend::for_test(
-            Arc::new(prax_durable_react_agent_loop::ReactDriverService { driver, runner }),
+            Arc::new(prax_contract::turn::TurnDriverSlot { driver, runner }),
             Arc::new(AgentRegistryService::new(Arc::clone(&sessions))),
         );
         let session = backend.new_session().expect("session mints");

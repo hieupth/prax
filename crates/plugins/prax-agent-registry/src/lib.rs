@@ -11,13 +11,15 @@
 //!
 //! The agent loop (a later plugin) registers its factory lease here and
 //! drains the inbox; frontends submit through the gateway, which calls
-//! [`AgentRegistryService::submit`].
+//! `submit` on the contract's `AgentRegistry` seam — the trait this
+//! plugin implements and publishes as `AgentRegistrySlot`.
 //!
 //! # Reading order
 //!
 //! 1. `registry` — `AgentRegistryService`, `AdmittedCommand`,
 //!    `Admission`
-//! 2. this module — the Cordis wiring (spawn **after** `session`)
+//! 2. this module — the Cordis wiring (spawn **after** `session`); the
+//!    publication is the CONTRACT slot `prax/agent-registry`
 //!
 //! # Quick tour
 //!
@@ -27,10 +29,12 @@
 //! };
 //! use prax_contract::session::{AgentId};
 //! use prax_contract::auth::{CommandId, PrincipalId};
-//! use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
+//! use prax_contract::session::{SessionStore, now_millis};
+//! use prax_sessions::core::{InMemorySink, SessionCore};
 //! use std::sync::Arc;
 //!
-//! let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+//! let sessions: Arc<dyn SessionStore> =
+//!     Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
 //! let registry = AgentRegistryService::new(sessions);
 //! let agent = registry
 //!     .create(PrincipalId("alice".to_owned()), now_millis())
@@ -58,8 +62,7 @@ pub mod registry;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
-use prax_contract::service::AgentRegistry as AgentRegistryName;
-use prax_sessions::core::SessionCore;
+use prax_contract::session::{AgentRegistrySlot, SessionStoreSlot};
 
 use crate::registry::AgentRegistryService;
 
@@ -97,16 +100,21 @@ impl Plugin for AgentRegistryPlugin {
         ctx: Context,
         _input: &AgentRegistryInput,
     ) -> Result<(), Self::ApplyError> {
-        let session_core = ctx.try_service::<SessionCore>().map_err(|error| {
+        let sessions = ctx.try_service::<SessionStoreSlot>().map_err(|error| {
             AgentRegistryPluginError(format!(
                 "agents need a session store; spawn the session plugin first: {error}"
             ))
         })?;
-        let service = Arc::new(AgentRegistryService::new(session_core));
+        let service = Arc::new(AgentRegistryService::new(Arc::clone(&sessions.store)));
+        // The CONTRACT slot goes into the rendezvous (`prax/agent-registry`):
+        // the gateway resolves `AgentRegistrySlot` and sees only the trait —
+        // never this crate's concrete registry. Move-and-coerce: `Arc::clone`
+        // would infer T before the unsizing coercion and fail to typecheck.
+        let registry = service;
+        let registry: Arc<dyn prax_contract::session::AgentRegistry> = registry;
         let _publication = ctx
-            .provide(service)
+            .provide(Arc::new(AgentRegistrySlot { registry }))
             .map_err(|error| AgentRegistryPluginError(error.to_string()))?;
-        let _ = <AgentRegistryName as cordis_core::Service>::NAME;
         Ok(())
     }
 }

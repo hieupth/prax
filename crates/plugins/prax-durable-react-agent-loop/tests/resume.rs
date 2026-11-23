@@ -17,7 +17,7 @@ use prax_contract::llm::{
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::{
     AgentId, AssistantSurface, DerivedSurface, OperationEvent, OperationId, SessionEventData,
-    SessionId, StepId, SurfaceOp, TurnId,
+    SessionId, SessionStore, StepId, SurfaceOp, TurnId,
 };
 use prax_contract::tool::{ToolCallId, ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
@@ -74,8 +74,8 @@ fn text_attempt(text: &str, finish: FinishReason) -> AssembledAttempt {
 fn rig_over(
     sink: Arc<dyn EventSink>,
     model: Arc<dyn ModelClient>,
-) -> (ReactDriver, Arc<SessionCore>, SessionId) {
-    let sessions = Arc::new(SessionCore::new(sink));
+) -> (ReactDriver, Arc<dyn SessionStore>, SessionId) {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
     let session = sessions.create(None, now_millis()).expect("session").id();
 
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
@@ -119,7 +119,7 @@ fn rig_over(
     (driver, sessions, session)
 }
 
-fn rig(model: Arc<dyn ModelClient>) -> (ReactDriver, Arc<SessionCore>, SessionId) {
+fn rig(model: Arc<dyn ModelClient>) -> (ReactDriver, Arc<dyn SessionStore>, SessionId) {
     rig_over(Arc::new(InMemorySink::new()), model)
 }
 
@@ -187,7 +187,7 @@ impl EventSink for TransientRefusingSink {
 /// message carries `tool_use`, the calls were ledgered, and NO result
 /// ever settled — the exact artifact a crash between the `ToolCall` and
 /// `ToolResult` appends leaves behind.
-fn crash_artifact_tool_step(handle: &prax_sessions::core::SessionHandle, turn: TurnId) {
+fn crash_artifact_tool_step(handle: &prax_contract::session::SessionHandle, turn: TurnId) {
     let step = prax_contract::session::StepId(1);
     let tool_block = |id: &str| ContentBlock::ToolCall {
         id: ToolCallId(id.to_owned()),
@@ -719,7 +719,7 @@ async fn failed_settlement_append_failure_closes_the_turn() {
 /// `ToolCall` event — the exact artifact the old per-call speak appends
 /// (message first, then each call separately) left behind when the
 /// process died between them.
-fn never_ledgered_artifact(handle: &prax_sessions::core::SessionHandle, turn: TurnId) {
+fn never_ledgered_artifact(handle: &prax_contract::session::SessionHandle, turn: TurnId) {
     let step = StepId(1);
     handle
         .append(
@@ -830,7 +830,7 @@ async fn speak_half_still_says_interrupted_before_execution() {
 /// ledgering and settlement (in-flight execution, or the speak half's
 /// crash before dispatch ever started).
 fn ledgered_orphan_turn(
-    handle: &prax_sessions::core::SessionHandle,
+    handle: &prax_contract::session::SessionHandle,
     turn: TurnId,
     ask: &str,
     call: &str,
@@ -883,7 +883,7 @@ fn ledgered_orphan_turn(
 
 /// One dispatched effect with no settlement — the durable trace a crash
 /// mid-execution leaves in the checkpoint ledger.
-fn dispatch_operation(handle: &prax_sessions::core::SessionHandle) -> OperationId {
+fn dispatch_operation(handle: &prax_contract::session::SessionHandle) -> OperationId {
     let operation = OperationId(uuid::Uuid::new_v4());
     handle
         .append(
@@ -911,7 +911,7 @@ fn dispatch_operation(handle: &prax_sessions::core::SessionHandle) -> OperationI
 /// A fully settled turn that dispatched one effect and closed cleanly —
 /// its dispatch marker stays in the ledger forever.
 fn settled_dispatched_turn(
-    handle: &prax_sessions::core::SessionHandle,
+    handle: &prax_contract::session::SessionHandle,
     turn: TurnId,
     call: &str,
     command: &str,

@@ -2,12 +2,19 @@
 //! the lifecycle, and every missing or refusing dependency fails the
 //! apply closed.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use cordis_core::{Context, Plugin};
 use prax_contract::orchestration::{ChildTurnReport, ChildTurnRunner};
-use prax_contract::session::SessionId;
+use prax_contract::session::broadcast;
+use prax_contract::session::{
+    AgentId, AssistantDelta, Projection, SessionError, SessionEvent, SessionEventData,
+    SessionHandle, SessionId, SessionLog, SessionSeq, SessionStore, SessionStoreSlot, Timestamp,
+    WorkflowEvent, now_millis,
+};
 use prax_contract::tool::{
     NamespacedName, ToolDefinition, ToolImpl, ToolOutcome, ToolRegistrySlot,
 };
@@ -16,6 +23,8 @@ use prax_core::host::Host;
 use prax_core::profile::{ProviderSelection, TrustedProfile};
 use prax_core::resolver::PluginRegistry;
 use prax_orchestration::OrchestrationPlugin;
+use prax_orchestration::dag::{NodeSpec, WorkflowSpec};
+use prax_orchestration::run::WorkflowService;
 use prax_sessions::SessionPlugin;
 use prax_sessions::core::{InMemorySink, SessionCore};
 use prax_tools::registry::ToolRegistryService;
@@ -45,7 +54,9 @@ fn healthy_ctx() -> Context {
     let ctx = Context::new();
     let registry: Arc<dyn prax_contract::tool::ToolRegistry> = Arc::new(ToolRegistryService::new());
     let _registry_seat = ctx.provide(Arc::new(ToolRegistrySlot { registry }));
-    let _session_seat = ctx.provide(Arc::new(SessionCore::new(Arc::new(InMemorySink::new()))));
+    let _session_seat = ctx.provide(Arc::new(SessionStoreSlot {
+        store: Arc::new(SessionCore::new(Arc::new(InMemorySink::new()))),
+    }));
     ctx
 }
 
@@ -87,7 +98,9 @@ async fn a_missing_registry_slot_fails_the_apply() {
     // nowhere to register, so the plugin must refuse instead of
     // mounting into nothing.
     let ctx = Context::new();
-    let _session_seat = ctx.provide(Arc::new(SessionCore::new(Arc::new(InMemorySink::new()))));
+    let _session_seat = ctx.provide(Arc::new(SessionStoreSlot {
+        store: Arc::new(SessionCore::new(Arc::new(InMemorySink::new()))),
+    }));
     let plugin = OrchestrationPlugin::new(Arc::new(ScriptedRunner));
     let input = plugin
         .prepare(())
@@ -137,7 +150,9 @@ async fn a_refusing_registry_fails_the_apply() {
     let _registry_seat = ctx.provide(Arc::new(ToolRegistrySlot {
         registry: registry_trait,
     }));
-    let _session_seat = ctx.provide(Arc::new(SessionCore::new(Arc::new(InMemorySink::new()))));
+    let _session_seat = ctx.provide(Arc::new(SessionStoreSlot {
+        store: Arc::new(SessionCore::new(Arc::new(InMemorySink::new()))),
+    }));
 
     let plugin = OrchestrationPlugin::new(Arc::new(ScriptedRunner));
     let input = plugin
@@ -227,7 +242,7 @@ async fn a_failing_apply_shuts_the_host_down() {
         "the plugin error surfaces as a boot failure: {error:?}"
     );
     assert!(
-        ctx.try_service::<SessionCore>().is_err(),
+        ctx.try_service::<SessionStoreSlot>().is_err(),
         "rollback withdraws the session store — the host was shut down"
     );
 }
@@ -290,5 +305,212 @@ async fn the_manager_slot_admits_exactly_one_publication() {
     assert!(
         squat.is_err(),
         "a second claimant on prax/subagent-manager refuses: {squat:?}"
+    );
+}
+
+// ---------- the seam: a store that is not the session plugin's ----------
+
+type Logs = Arc<Mutex<BTreeMap<uuid::Uuid, Arc<FakeLog>>>>;
+
+/// A second session store — an in-memory ledger that is NOT a
+/// `SessionCore`. Seated under `prax/session-store`, it proves the plugin
+/// resolves the CONTRACT slot, never the session plugin's concrete core.
+struct FakeStore {
+    logs: Logs,
+}
+
+struct FakeLog {
+    id: SessionId,
+    events: Mutex<Vec<SessionEvent>>,
+    live: broadcast::Sender<SessionEvent>,
+    transient: broadcast::Sender<AssistantDelta>,
+}
+
+impl FakeStore {
+    fn new() -> (Arc<Self>, Logs) {
+        let logs = Arc::new(Mutex::new(BTreeMap::new()));
+        (
+            Arc::new(Self {
+                logs: Arc::clone(&logs),
+            }),
+            logs,
+        )
+    }
+
+    fn insert(&self, id: &SessionId) -> SessionHandle {
+        let log = Arc::new(FakeLog {
+            id: id.clone(),
+            events: Mutex::new(Vec::new()),
+            live: broadcast::channel(16).0,
+            transient: broadcast::channel(16).0,
+        });
+        self.logs
+            .lock()
+            .expect("fake store lock")
+            .insert(id.0, Arc::clone(&log));
+        let log: Arc<dyn SessionLog> = log;
+        SessionHandle::new(log)
+    }
+}
+
+impl SessionStore for FakeStore {
+    fn create(
+        &self,
+        _parent: Option<SessionId>,
+        _now: Timestamp,
+    ) -> Result<SessionHandle, SessionError> {
+        Ok(self.insert(&SessionId(uuid::Uuid::new_v4())))
+    }
+
+    fn create_with_id(
+        &self,
+        id: SessionId,
+        _parent: Option<SessionId>,
+        _now: Timestamp,
+    ) -> Result<SessionHandle, SessionError> {
+        if self
+            .logs
+            .lock()
+            .expect("fake store lock")
+            .contains_key(&id.0)
+        {
+            return Err(SessionError::Persistence {
+                detail: format!("session {} already exists", id.0),
+            });
+        }
+        Ok(self.insert(&id))
+    }
+
+    fn open(&self, id: &SessionId) -> Result<SessionHandle, SessionError> {
+        self.logs
+            .lock()
+            .expect("fake store lock")
+            .get(&id.0)
+            .cloned()
+            .map(|log| {
+                let log: Arc<dyn SessionLog> = log;
+                SessionHandle::new(log)
+            })
+            .ok_or(SessionError::UnknownSession)
+    }
+}
+
+impl SessionLog for FakeLog {
+    fn id(&self) -> SessionId {
+        self.id.clone()
+    }
+
+    fn append(
+        &self,
+        batch: Vec<SessionEventData>,
+        now: Timestamp,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        let mut events = self.events.lock().expect("fake log lock");
+        let base = u64::try_from(events.len()).expect("event count fits u64");
+        let committed: Vec<SessionEvent> = batch
+            .into_iter()
+            .enumerate()
+            .map(|(index, data)| SessionEvent {
+                seq: SessionSeq(base + u64::try_from(index).expect("index fits u64")),
+                time: now,
+                data,
+            })
+            .collect();
+        events.extend(committed.iter().cloned());
+        for event in &committed {
+            let _ = self.live.send(event.clone());
+        }
+        Ok(committed)
+    }
+
+    fn events(&self, from: Option<SessionSeq>) -> Vec<SessionEvent> {
+        let events = self.events.lock().expect("fake log lock");
+        match from {
+            Some(from) => events
+                .iter()
+                .filter(|event| event.seq >= from)
+                .cloned()
+                .collect(),
+            None => events.clone(),
+        }
+    }
+
+    fn projection(&self) -> Projection {
+        Projection::default()
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
+        self.live.subscribe()
+    }
+
+    fn subscribe_transient(&self) -> broadcast::Receiver<AssistantDelta> {
+        self.transient.subscribe()
+    }
+
+    fn publish_transient(&self, delta: AssistantDelta) {
+        let _ = self.transient.send(delta);
+    }
+
+    fn is_settled(&self, _operation: &prax_contract::session::OperationId) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn orchestration_plugin_boots_over_a_foreign_session_store() {
+    let ctx = Context::new();
+    let registry: Arc<dyn prax_contract::tool::ToolRegistry> = Arc::new(ToolRegistryService::new());
+    let _registry_seat = ctx
+        .provide(Arc::new(ToolRegistrySlot { registry }))
+        .expect("seat the registry");
+    let (fake, logs) = FakeStore::new();
+    let store: Arc<dyn SessionStore> = fake;
+    let _session_seat = ctx
+        .provide(Arc::new(SessionStoreSlot {
+            store: Arc::clone(&store),
+        }))
+        .expect("seat the foreign store under prax/session-store");
+
+    let plugin = OrchestrationPlugin::new(Arc::new(ScriptedRunner));
+    let input = plugin
+        .prepare(())
+        .expect("orchestration prepare is infallible");
+    plugin
+        .apply(ctx.clone(), &input)
+        .await
+        .expect("apply boots over a store that is not the session plugin's");
+    ctx.try_service::<ToolRegistrySlot>()
+        .expect("registry slot resolves after apply");
+
+    // The seam is live end to end: a run opened through the workflow
+    // service lands in the FOREIGN store's ledger.
+    let parent = store
+        .create(None, now_millis())
+        .expect("the foreign store mints a session")
+        .id();
+    let spec = WorkflowSpec {
+        nodes: vec![NodeSpec {
+            id: "a".to_owned(),
+            task: "first".to_owned(),
+            depends_on: Vec::new(),
+        }],
+    };
+    let run = WorkflowService::new(Arc::clone(&store))
+        .open(&AgentId(uuid::Uuid::new_v4()), &parent, &spec)
+        .expect("opens a run through the seam");
+    let logs = logs.lock().expect("fake store lock");
+    let events = logs
+        .get(&parent.0)
+        .expect("the parent has a fake log")
+        .events
+        .lock()
+        .expect("fake log lock");
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.data,
+            SessionEventData::Workflow(WorkflowEvent::Started { run: started, .. }) if started.0 == run.run.0
+        )),
+        "the run's `workflow/started` landed through the seam: {:?}",
+        events.iter().map(|event| &event.data).collect::<Vec<_>>()
     );
 }

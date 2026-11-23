@@ -4,14 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use prax_agent_registry::registry::{Admission, AdmittedCommand, AgentRegistryService};
-use prax_approval::approval::{ApprovalService, Decision as ApprovalDecision};
-use prax_contract::approval::{ApprovalAsk, ApprovalDecider};
+use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision};
 use prax_contract::auth::{CommandId, PrincipalId};
+use prax_contract::session::{Admission, AdmittedCommand, AgentRegistry, Compactor};
 use prax_contract::session::{AgentId, SessionId};
-use prax_contract::session::{DerivedSurface, SessionEventData, SurfaceOp, Timestamp};
-use prax_durable_react_agent_loop::driver::{DriverError, ReactDriver};
-use prax_sessions::core::{SessionCore, SessionError, now_millis};
+use prax_contract::session::{DerivedSurface, SessionEventData, SurfaceOp};
+use prax_contract::session::{SessionError, SessionStore, now_millis};
+use prax_contract::turn::{TurnDriver, TurnError};
 
 /// How long a human may answer before the bridge denies. Declared
 /// default; `PRAX_APPROVAL_BRIDGE_TIMEOUT_SECS` overrides it for live
@@ -78,21 +77,22 @@ pub enum GatewayError {
 /// Everything the handlers share.
 pub struct GatewayState {
     /// Session store (create + event reads).
-    pub sessions: Arc<SessionCore>,
-    /// Agent registry (idempotent admission).
-    pub agents: Arc<AgentRegistryService>,
-    /// Approval service (durable decisions).
-    pub approvals: Arc<ApprovalService>,
-    /// The driver (turns run as spawned tasks).
-    pub driver: Arc<ReactDriver>,
+    pub sessions: Arc<dyn SessionStore>,
+    /// Agent registry (idempotent admission) — the CONTRACT seam, so any
+    /// implementation can sit underneath the gateway.
+    pub agents: Arc<dyn AgentRegistry>,
+    /// The driver turns run through (spawned tasks) — the CONTRACT seam,
+    /// so any implementation can sit underneath the gateway.
+    pub driver: Arc<dyn TurnDriver>,
     /// Static bearer token; `None` disables auth (tests, loopback).
     pub token: Option<String>,
     /// The principal every authenticated caller maps to in M1.
     pub principal: PrincipalId,
     pending: Mutex<BTreeMap<String, PendingBridge>>,
     notices: tokio::sync::broadcast::Sender<ApprovalNotice>,
-    /// Post-turn context compaction (None until attached).
-    compaction: Option<Arc<prax_compaction::compact::CompactionService>>,
+    /// Post-turn context compaction (None until attached) — the
+    /// CONTRACT seam.
+    compaction: Option<Arc<dyn Compactor>>,
 }
 
 impl std::fmt::Debug for PendingBridge {
@@ -119,22 +119,21 @@ impl std::fmt::Debug for GatewayState {
 }
 
 impl GatewayState {
-    /// Build over the live services; auth token from
-    /// `PRAX_GATEWAY_TOKEN` when set.
+    /// Build over the live services. `token` is the static bearer token
+    /// requests must present; `None` leaves every route open.
     #[must_use]
     pub fn new(
-        sessions: Arc<SessionCore>,
-        agents: Arc<AgentRegistryService>,
-        approvals: Arc<ApprovalService>,
-        driver: Arc<ReactDriver>,
+        sessions: Arc<dyn SessionStore>,
+        agents: Arc<dyn AgentRegistry>,
+        driver: Arc<dyn TurnDriver>,
+        token: Option<String>,
     ) -> Self {
         let (notices, _) = tokio::sync::broadcast::channel(64);
         Self {
             sessions,
             agents,
-            approvals,
             driver,
-            token: std::env::var("PRAX_GATEWAY_TOKEN").ok(),
+            token,
             principal: PrincipalId("operator".to_owned()),
             pending: Mutex::new(BTreeMap::new()),
             notices,
@@ -283,7 +282,7 @@ impl GatewayState {
             // turn: it was never admitted, and dropping it would
             // silently lose the user's ask.
             let outcome = match driver.run_turn(agent.clone(), &session, &text).await {
-                Err(DriverError::TurnOpen { turn }) => {
+                Err(TurnError::TurnOpen { turn }) => {
                     warn_operator(&format!(
                         "gateway: turn {turn:?} is still open (previous crash); \
                          resuming it before the new message"
@@ -305,7 +304,7 @@ impl GatewayState {
                     "gateway: turn for agent {agent_id} failed: {error}"
                 ));
                 ledger_session_note(
-                    &gateway.sessions,
+                    gateway.sessions.as_ref(),
                     &session,
                     &format!("turn failed: {error}"),
                     "the failed-turn",
@@ -323,7 +322,7 @@ impl GatewayState {
             {
                 warn_operator(&format!("gateway: compaction failed: {error}"));
                 ledger_session_note(
-                    &gateway.sessions,
+                    gateway.sessions.as_ref(),
                     &session,
                     &format!("compaction failed: {error}"),
                     "the compaction-failure",
@@ -442,12 +441,6 @@ impl ApprovalDecider for HumanDecider {
     }
 }
 
-/// Timestamp helper (exported for handler tests).
-#[must_use]
-pub fn now() -> Timestamp {
-    now_millis()
-}
-
 /// Operator-facing warning channel for a turn the gateway spawned:
 /// stderr is the one operator surface that works even when no frontend
 /// is subscribed.
@@ -465,7 +458,7 @@ fn warn_operator(message: &str) {
 /// ("the failed-turn", "the compaction-failure") so a refusal is still
 /// diagnosable.
 fn ledger_session_note(
-    sessions: &SessionCore,
+    sessions: &dyn SessionStore,
     session: &SessionId,
     message: &str,
     note_kind: &str,
@@ -496,10 +489,7 @@ fn ledger_session_note(
 impl GatewayState {
     /// Attach post-turn compaction (maintenance — never fatal).
     #[must_use]
-    pub fn with_compaction(
-        mut self,
-        service: Arc<prax_compaction::compact::CompactionService>,
-    ) -> Self {
+    pub fn with_compaction(mut self, service: Arc<dyn Compactor>) -> Self {
         self.compaction = Some(service);
         self
     }

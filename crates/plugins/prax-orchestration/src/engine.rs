@@ -290,7 +290,7 @@ impl WorkflowEngine {
                     &node.id,
                     node_outcome,
                     detail,
-                    prax_sessions::core::now_millis(),
+                    prax_contract::session::now_millis(),
                 );
                 if let Err(error) = recorded {
                     // The wave joined before any settle, so this node's
@@ -351,7 +351,7 @@ impl WorkflowEngine {
         refused_record: Option<String>,
     ) -> Result<WorkflowStop, EngineError> {
         self.runs
-            .settle_run(handle, stop, prax_sessions::core::now_millis())
+            .settle_run(handle, stop, prax_contract::session::now_millis())
             .map_err(|error| match refused_record {
                 Some(record) => EngineError::Run(format!(
                     "a node settlement was refused after its child ran ({record}); \

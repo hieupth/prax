@@ -13,7 +13,8 @@ use prax_builtin_tools::{
 use prax_contract::approval::Decision as ApprovalDecision;
 use prax_contract::approval::{ApprovalAsk, ApprovalDecider};
 use prax_contract::error::Error;
-use prax_contract::session::SessionId;
+use prax_contract::sandbox::{EnforcementReport, SandboxError, SandboxMode, SandboxPreflight};
+use prax_contract::session::{SessionId, SessionStore};
 use prax_contract::terminal::{TerminalExecutor, TerminalFailure, TerminalOutput};
 use prax_contract::tool::{ToolImpl, ToolOutcome};
 use prax_permission_policy::PermissionPolicyService;
@@ -198,7 +199,7 @@ struct Rig {
 
 fn rig() -> Rig {
     let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
-    let sessions = Arc::new(SessionCore::new(sink));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
     let now = prax_sessions::core::now_millis();
     let session = sessions.create(None, now).expect("session").id();
     Rig {
@@ -488,7 +489,7 @@ fn run_ledger_refusal_settles_failed_not_unknown() {
     // "dispatch may have happened, never retry". Nothing ran; the
     // honest settlement is Failed with the story attached.
     let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
-    let sessions = Arc::new(SessionCore::new(sink));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
     let ghost = SessionId(uuid::Uuid::new_v4()); // never created in the store
     let tool = RunTool::new(
         stub(0, ""),
@@ -596,18 +597,57 @@ fn view_is_honest_when_a_window_reaches_past_the_scan_cap() {
 
 // ---------- w2b: the sandbox slot is consumed or its absence is stated ----------
 
+/// A sandbox test double wearing the contract seam: answers every
+/// command with the M1 unconfined report and records what it was asked
+/// (in `asked`, which the test keeps a handle on).
+struct UnconfinedSandbox {
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl SandboxPreflight for UnconfinedSandbox {
+    fn preflight_command(&self, command: &str) -> Result<EnforcementReport, SandboxError> {
+        self.asked
+            .lock()
+            .expect("sandbox lock poisoned")
+            .push(command.to_owned());
+        Ok(EnforcementReport {
+            enforced: false,
+            details: "unconfined by explicit operator opt-in; OS isolation is NOT enforced"
+                .to_owned(),
+            evidence: serde_json::json!({
+                "mode": "unconfined",
+                "operator_opt_in": true,
+                "enforcement": "none",
+                "command": command,
+            }),
+        })
+    }
+}
+
+/// A sandbox that cannot answer for any execution: it fails closed
+/// with the contract's own refusal vocabulary instead of downgrading.
+struct RefusingSandbox;
+
+impl SandboxPreflight for RefusingSandbox {
+    fn preflight_command(&self, _command: &str) -> Result<EnforcementReport, SandboxError> {
+        Err(SandboxError::NotEnforceable {
+            mode: SandboxMode::Unconfined,
+        })
+    }
+}
+
 /// A rig that keeps the session store reachable, so the tests can read
 /// what the checkpoint ledger actually recorded.
 struct LedgerRig {
     approval: Arc<ApprovalService>,
     checkpoint: Arc<CheckpointPolicyService>,
-    sessions: Arc<SessionCore>,
+    sessions: Arc<dyn SessionStore>,
     session: SessionId,
 }
 
 fn ledger_rig() -> LedgerRig {
     let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
-    let sessions = Arc::new(SessionCore::new(sink));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
     let now = prax_sessions::core::now_millis();
     let session = sessions.create(None, now).expect("session").id();
     LedgerRig {
@@ -649,9 +689,10 @@ fn run_with_sandbox_mounted_records_preflight_evidence_in_the_ledger() {
         Arc::clone(&rig.approval),
         Arc::clone(&rig.checkpoint),
     );
-    tool.attach_sandbox(Arc::new(
-        prax_sandbox_linux::SandboxService::unconfined_by_operator(),
-    ));
+    let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    tool.attach_sandbox(Arc::new(UnconfinedSandbox {
+        asked: Arc::clone(&asked),
+    }));
     let outcome = tool
         .invoke_with_session(
             &run_ctx(&rig.session),
@@ -663,7 +704,11 @@ fn run_with_sandbox_mounted_records_preflight_evidence_in_the_ledger() {
         !text.contains("no sandbox enforcement mounted"),
         "a mounted sandbox is not reported as absent: {text}"
     );
-
+    assert_eq!(
+        *asked.lock().expect("sandbox lock poisoned"),
+        vec!["echo hi".to_owned()],
+        "the mounted sandbox preflighted exactly the command, through the seam"
+    );
     let settled = settled_status(&rig);
     let prax_contract::error::EffectStatus::Succeeded { receipt } = settled else {
         panic!("expected a settled success, got {settled:?}");
@@ -703,7 +748,7 @@ fn sandbox_refusal_settles_failed_with_the_reason_and_never_spawns() {
         Arc::clone(&rig.approval),
         Arc::clone(&rig.checkpoint),
     );
-    tool.attach_sandbox(Arc::new(prax_sandbox_linux::SandboxService::opt_in_absent()));
+    tool.attach_sandbox(Arc::new(RefusingSandbox));
     let outcome = tool
         .invoke_with_session(
             &run_ctx(&rig.session),
@@ -999,7 +1044,7 @@ fn write_refuses_content_over_the_one_mib_cap() {
 #[test]
 fn cancel_mid_command_interrupts_the_run_and_settles_cancelled() {
     let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
-    let sessions = Arc::new(SessionCore::new(sink));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
     let now = prax_sessions::core::now_millis();
     let session = sessions.create(None, now).expect("session").id();
     let tool = RunTool::new(
@@ -1119,7 +1164,7 @@ fn run_dispatch_marker_failure_settles_failed_and_runs_nothing() {
     // Appends: 1 = session header, 2 = intent, 3 = DISPATCHED (refused),
     // 4 = the failed settlement (a transient backend, so it lands).
     let sink: Arc<dyn EventSink> = Arc::new(FailingSink::failing_call(3));
-    let sessions = Arc::new(SessionCore::new(sink));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
     let session = sessions
         .create(None, prax_sessions::core::now_millis())
         .expect("session")

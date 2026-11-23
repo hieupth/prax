@@ -5,7 +5,7 @@ use std::sync::Arc;
 use prax_contract::error::Error;
 use prax_contract::orchestration::{SubagentStop, WorkflowStop};
 use prax_contract::session::{
-    AgentId, SessionEventData, SessionId, WorkflowEvent, WorkflowNodeOutcome,
+    AgentId, SessionEventData, SessionId, SessionStore, WorkflowEvent, WorkflowNodeOutcome,
 };
 use prax_contract::tool::ToolImpl;
 use prax_contract::tool::{ToolContext, ToolOutcome};
@@ -34,11 +34,11 @@ impl ChildExecutor for OkChild {
 /// too, so tests can craft interrupted runs for the resume surface.
 fn tool_with_session() -> (
     WorkflowTool,
-    Arc<SessionCore>,
+    Arc<dyn SessionStore>,
     SessionId,
     Arc<WorkflowService>,
 ) {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let runs = Arc::new(WorkflowService::new(Arc::clone(&sessions)));
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
@@ -323,7 +323,7 @@ fn resume_refusal_is_conflict_not_unavailable() {
     runs.settle_run(
         &settled_handle,
         WorkflowStop::Failed,
-        prax_sessions::core::now_millis(),
+        prax_contract::session::now_millis(),
     )
     .expect("terminal lands");
     let outcome = tool

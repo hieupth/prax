@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
 use prax_contract::orchestration::ChildTurnRunner;
+use prax_contract::session::SessionStoreSlot;
 use prax_contract::tool::{ChildCeiling, ToolRegistrySlot};
-use prax_sessions::core::SessionCore;
 
 use crate::engine::{EngineConfig, WorkflowEngine};
 use crate::in_process::InProcessExecutor;
@@ -120,13 +120,13 @@ impl Plugin for OrchestrationPlugin {
             .try_service::<ToolRegistrySlot>()
             .map_err(|_| missing("a tool registry"))?;
         let sessions = ctx
-            .try_service::<SessionCore>()
+            .try_service::<SessionStoreSlot>()
             .map_err(|_| missing("a session store"))?;
         // The registry seam is the CONTRACT trait: whatever
         // implementation the host mounted under `prax/tool-registry`
         // receives the tools.
         let registry = Arc::clone(&registry.registry);
-        let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
+        let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions.store)));
         // The manager's INTERRUPT seam goes on the rendezvous under
         // `prax/subagent-manager`: the control tools resolve it from
         // here, so ownership denials come from the manager (the single
@@ -139,7 +139,7 @@ impl Plugin for OrchestrationPlugin {
             ))
             .map_err(|error| OrchestrationPluginError(error.to_string()))?;
         let child_executor: Arc<dyn ChildExecutor> = Arc::new(InProcessExecutor::new(
-            Arc::clone(&sessions),
+            Arc::clone(&sessions.store),
             Arc::clone(&input.child_runner),
         ));
         let mut task = TaskTool::new(
@@ -154,7 +154,7 @@ impl Plugin for OrchestrationPlugin {
         registry
             .register(Arc::new(task))
             .map_err(|error| OrchestrationPluginError(error.to_string()))?;
-        let runs = Arc::new(WorkflowService::new(Arc::clone(&sessions)));
+        let runs = Arc::new(WorkflowService::new(Arc::clone(&sessions.store)));
         let engine = Arc::new(WorkflowEngine::new(
             runs,
             manager,

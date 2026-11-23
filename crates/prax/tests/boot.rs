@@ -10,23 +10,30 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use cordis_core::{Plugin, Service};
 use prax::BootStackBuilder;
 use prax::BootedStack;
 use prax::StackConfig;
-use prax::contract::auth::{PrincipalId, WorkspaceId};
+use prax::contract::auth::{CommandId, PrincipalId, WorkspaceId};
 use prax::contract::error::Error;
 use prax::contract::llm::{
     AssembledAttempt, ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelClient,
     ModelClientService,
 };
 use prax::contract::prompt::{PromptRequest, SystemPromptSlot};
-use prax::contract::session::{AgentId, SessionEventData, SessionId};
+use prax::contract::session::{
+    AgentId, CompactionError, CompactionId, CompactorSlot, SessionEventData, SessionHandle,
+    SessionId,
+};
+use prax::contract::terminal::{
+    TerminalExecutor, TerminalExecutorService, TerminalFailure, TerminalOutput,
+};
 use prax::contract::tool::{Generation, ToolOutcome, ToolSnapshot};
-use prax_agent_registry::registry::AgentRegistryService;
-use prax_durable_react_agent_loop::ReactDriverService;
+use prax::contract::turn::TurnDriverSlot;
+use prax_contract::session::{AgentRegistrySlot, SessionStoreSlot};
 use prax_permission_policy::PermissionPlugin;
 use prax_permission_policy::policy::{Effect, Policy, Rule};
-use prax_sessions::core::{SessionCore, now_millis};
+use prax_sessions::core::now_millis;
 use prax_system_prompt::SystemPromptPlugin;
 
 fn boot_dir(tag: &str) -> PathBuf {
@@ -58,6 +65,7 @@ fn config(dir: &Path, posture: Posture, port: u16) -> StackConfig {
         workspace: dir.to_path_buf(),
         data_dir: dir.join("data"),
         port,
+        token: None,
     }
 }
 
@@ -73,6 +81,7 @@ async fn gateway_permissive_pairing_is_refused() {
         workspace: dir.clone(),
         data_dir: dir.join("data"),
         port: 0,
+        token: None,
     };
     let Err(error) = prax::boot_stack(&config).await else {
         panic!("gateway + permissive must refuse to boot");
@@ -235,13 +244,14 @@ async fn builder_with_custom_model_client_boots_and_serves_a_turn() {
         .expect("scripted boot");
     let agents = stack
         .ctx
-        .try_service::<AgentRegistryService>()
+        .try_service::<AgentRegistrySlot>()
         .expect("agent registry resolves after boot");
     let driver = stack
         .ctx
-        .try_service::<ReactDriverService>()
+        .try_service::<TurnDriverSlot>()
         .expect("driver resolves after boot");
     let agent = agents
+        .registry
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation");
     let report = driver
@@ -253,6 +263,145 @@ async fn builder_with_custom_model_client_boots_and_serves_a_turn() {
         report.final_text, "scripted reply",
         "the turn rode the scripted seam, not the OpenAI provider"
     );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+/// A compactor that counts the gateway's post-turn checks and never
+/// compacts: the fake a serve boot publishes in place of the engine.
+struct CountingCompactor {
+    checks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl prax::contract::session::Compactor for CountingCompactor {
+    fn should_compact(&self, _session: &SessionHandle) -> bool {
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        false
+    }
+
+    fn compact<'a>(
+        &'a self,
+        _session: &'a SessionHandle,
+    ) -> Pin<Box<dyn Future<Output = Result<CompactionId, CompactionError>> + Send + 'a>> {
+        Box::pin(async move { Err(CompactionError::TooShort) })
+    }
+}
+
+/// Failure while publishing the counting fake.
+#[derive(Debug)]
+struct CountingCompactionError(String);
+
+impl std::fmt::Display for CountingCompactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "counting compaction plugin failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for CountingCompactionError {}
+
+/// A single-plugin swap for `compaction`: publishes the counting fake
+/// under the CONTRACT slot the default plugin publishes its engine under.
+#[derive(Clone)]
+struct CountingCompactionPlugin {
+    checks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::fmt::Debug for CountingCompactionPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CountingCompactionPlugin")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Plugin for CountingCompactionPlugin {
+    type Config = ();
+    type Input = Arc<CountingCompactor>;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = CountingCompactionError;
+
+    fn prepare(&self, (): ()) -> Result<Self::Input, Self::PrepareError> {
+        Ok(Arc::new(CountingCompactor {
+            checks: Arc::clone(&self.checks),
+        }))
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
+    )]
+    async fn apply(
+        &self,
+        ctx: cordis_core::Context,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        // Move-and-coerce: `Arc::clone` would infer T before the unsizing
+        // coercion and fail to typecheck.
+        let compactor = Arc::clone(input);
+        let compactor: Arc<dyn prax::contract::session::Compactor> = compactor;
+        ctx.provide(Arc::new(CompactorSlot { compactor }))
+            .map(|_| ())
+            .map_err(|error| CountingCompactionError(error.to_string()))
+    }
+}
+
+/// The gateway resolves its compactor through the CONTRACT slot
+/// (`prax/compactor`): a serve boot spawns the compaction plugin BEFORE
+/// the gateway, and a single-plugin swap of `compaction` reaches the
+/// real gateway's post-turn maintenance — the counting fake sees the
+/// check the gateway makes once a turn settles. Red on the
+/// constructor-injected wiring by construction: no slot existed, and the
+/// gateway took whatever the composition root handed it.
+#[tokio::test]
+async fn serve_boot_hands_the_gateway_the_compactor_published_under_the_slot() {
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dir = boot_dir("serve-compactor-slot");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Serve, 0))
+        .model_client(Arc::new(ScriptedModel::with_replies(&["done"])))
+        .plugin_override(
+            "compaction",
+            CountingCompactionPlugin {
+                checks: Arc::clone(&checks),
+            },
+        )
+        .build()
+        .await
+        .expect("serve boot");
+    assert_eq!(
+        <CompactorSlot as Service>::NAME,
+        "prax/compactor",
+        "the swap publishes under the catalogue's rendezvous name"
+    );
+    assert!(
+        stack.ctx.try_service::<CompactorSlot>().is_ok(),
+        "the compactor slot resolves after the boot"
+    );
+    let gateway = stack
+        .ctx
+        .try_service::<prax_frontend_gateway::GatewayService>()
+        .expect("the gateway resolves after boot");
+    let agent = gateway
+        .state
+        .create_agent()
+        .expect("the gateway mints an agent through the registry slot");
+    assert!(
+        gateway
+            .state
+            .submit_message(
+                &agent,
+                CommandId("compactor-slot".to_owned()),
+                "ping".to_owned()
+            )
+            .expect("admits"),
+        "the message spawns the turn"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while checks.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the gateway never checked the compactor through the slot"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     stack.host.shutdown().await.expect("clean teardown");
 }
 
@@ -348,6 +497,7 @@ async fn builder_refuses_the_gateway_permissive_pairing() {
         workspace: dir.clone(),
         data_dir: dir.join("data"),
         port: 0,
+        token: None,
     })
     .build()
     .await
@@ -442,9 +592,9 @@ fn tool_call_attempt(name: &str, arguments: &str) -> AssembledAttempt {
 fn ledger(stack: &BootedStack, session: &SessionId) -> Vec<SessionEventData> {
     let sessions = stack
         .ctx
-        .try_service::<SessionCore>()
-        .expect("the session core resolves after boot");
-    let handle = sessions.open(session).expect("open the session log");
+        .try_service::<SessionStoreSlot>()
+        .expect("the session store resolves after boot");
+    let handle = sessions.store.open(session).expect("open the session log");
     handle
         .events(None)
         .into_iter()
@@ -480,13 +630,14 @@ async fn serve_boot_executes_a_deny_rule_as_security_denied() {
         .expect("serve boot");
     let agents = stack
         .ctx
-        .try_service::<AgentRegistryService>()
+        .try_service::<AgentRegistrySlot>()
         .expect("agent registry resolves after boot");
     let driver = stack
         .ctx
-        .try_service::<ReactDriverService>()
+        .try_service::<TurnDriverSlot>()
         .expect("driver resolves after boot");
     let agent = agents
+        .registry
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation");
     let report = driver
@@ -553,13 +704,14 @@ async fn permissive_boot_still_allows_builtin_tools() {
         .expect("headless boot");
     let agents = stack
         .ctx
-        .try_service::<AgentRegistryService>()
+        .try_service::<AgentRegistrySlot>()
         .expect("agent registry resolves after boot");
     let driver = stack
         .ctx
-        .try_service::<ReactDriverService>()
+        .try_service::<TurnDriverSlot>()
         .expect("driver resolves after boot");
     let agent = agents
+        .registry
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation");
     driver
@@ -604,4 +756,229 @@ async fn permissive_boot_still_allows_builtin_tools() {
         "nothing was refused in the permissive posture: {events:?}"
     );
     stack.host.shutdown().await.expect("clean teardown");
+}
+
+// ---------- the boot requires the terminal SEAM, not the shell engine ----------
+
+/// A different terminal engine: not prax-shell, meeting only the
+/// CONTRACT seam. Records every command it is asked to run and answers
+/// with a fixed marker output.
+struct FakeEngine {
+    /// The commands dispatched through the seam, in order.
+    commands: Mutex<Vec<String>>,
+}
+
+impl TerminalExecutor for FakeEngine {
+    fn run(
+        &self,
+        _agent: &AgentId,
+        command: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<TerminalOutput, TerminalFailure> {
+        self.commands
+            .lock()
+            .expect("engine lock")
+            .push(command.to_owned());
+        Ok(TerminalOutput {
+            output: "ran behind the seam".to_owned(),
+            exit_code: Some(0),
+            timed_out: false,
+            truncated: false,
+            cancelled: false,
+        })
+    }
+}
+
+/// A `terminal` plugin whose engine is [`FakeEngine`]: it publishes the
+/// `prax/terminal-executor` slot and NOTHING else — no prax-shell type.
+#[derive(Clone)]
+struct SeamOnlyTerminalPlugin {
+    engine: Arc<FakeEngine>,
+}
+
+impl std::fmt::Debug for SeamOnlyTerminalPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeamOnlyTerminalPlugin")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure while publishing the fake engine.
+#[derive(Debug)]
+struct SeamOnlyTerminalError(String);
+
+impl std::fmt::Display for SeamOnlyTerminalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "seam-only terminal plugin failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for SeamOnlyTerminalError {}
+
+impl Plugin for SeamOnlyTerminalPlugin {
+    type Config = ();
+    type Input = Arc<FakeEngine>;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = SeamOnlyTerminalError;
+
+    fn prepare(&self, (): ()) -> Result<Self::Input, Self::PrepareError> {
+        Ok(Arc::clone(&self.engine))
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
+    )]
+    async fn apply(
+        &self,
+        ctx: cordis_core::Context,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        // Move-and-coerce: `Arc::clone` would infer T before the unsizing
+        // coercion and fail to typecheck.
+        let executor = Arc::clone(input);
+        let executor: Arc<dyn TerminalExecutor> = executor;
+        ctx.provide(Arc::new(TerminalExecutorService { executor }))
+            .map(|_| ())
+            .map_err(|error| SeamOnlyTerminalError(error.to_string()))
+    }
+}
+
+/// The boot requires the terminal SEAM, never the shell engine's
+/// private type. The type-keyed probe under `prax/terminal` used to
+/// close the seam the boot advertises: an alternative engine publishing
+/// ONLY `prax/terminal-executor` was refused with
+/// `Readiness { service: "prax/terminal" }`. Red on that probe by
+/// construction — the stack here publishes no prax-shell type at all.
+/// The fake is also the one the real consumer reaches: `builtin/run`,
+/// mounted post-boot through the slot, dispatches to it and its output
+/// settles in the ledger.
+#[tokio::test]
+async fn a_seam_only_terminal_engine_boots_and_serves_runs() {
+    let dir = boot_dir("seam-only-terminal");
+    let engine = Arc::new(FakeEngine {
+        commands: Mutex::new(Vec::new()),
+    });
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .model_client(Arc::new(ScriptedAttempts::with(vec![tool_call_attempt(
+            "builtin/run",
+            r#"{"command":"echo hello"}"#,
+        )])))
+        .plugin_override(
+            "terminal",
+            SeamOnlyTerminalPlugin {
+                engine: Arc::clone(&engine),
+            },
+        )
+        .build()
+        .await
+        .expect("a seam-only engine is a valid terminal provider");
+    let agents = stack
+        .ctx
+        .try_service::<AgentRegistrySlot>()
+        .expect("agent registry resolves after boot");
+    let driver = stack
+        .ctx
+        .try_service::<TurnDriverSlot>()
+        .expect("driver resolves after boot");
+    let agent = agents
+        .registry
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    driver
+        .driver
+        .run_turn(agent.id, &agent.session, "run echo hello")
+        .await
+        .expect("one scripted turn");
+    assert_eq!(
+        *engine.commands.lock().expect("engine lock"),
+        vec!["echo hello".to_owned()],
+        "the command tool dispatched through the seam to the fake engine"
+    );
+    let events = ledger(&stack, &agent.session);
+    let outcomes: Vec<&ToolOutcome> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEventData::ToolResult { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "exactly one settled call in the ledger: {outcomes:?}"
+    );
+    let ToolOutcome::Succeeded { content, .. } = outcomes[0] else {
+        panic!("the command ran behind the seam: {:?}", outcomes[0]);
+    };
+    assert!(
+        content.iter().any(|block| match block {
+            ContentBlock::Text { text } => text.contains("ran behind the seam"),
+            _ => false,
+        }),
+        "the fake engine's output settled through the seam: {content:?}"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+// ---------- the gateway token travels as data through the boot ----------
+
+/// Serve the booted gateway in the background; returns its base URL and
+/// the host for teardown.
+fn serve_gateway(stack: BootedStack) -> (String, prax::core::host::Host) {
+    let BootedStack {
+        ctx: _,
+        host,
+        addr,
+        app,
+        listener,
+    } = stack;
+    let listener = listener.expect("serve mode binds a listener");
+    let app = app.expect("serve mode assembles a router");
+    let addr = addr.expect("serve mode reports its address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), host)
+}
+
+/// `StackConfig::token` reaches the served router as DATA. The only
+/// path used to be a round-trip through the process environment —
+/// `set_var` in the binary, `env::var` in the gateway — with no test
+/// on it. Through the REAL serve boot: a configured token gates the
+/// listener (401 without the bearer) and the right bearer passes; no
+/// token leaves it open, as before.
+#[tokio::test]
+async fn serve_boot_hands_the_configured_token_to_the_listener() {
+    let client = reqwest::Client::new();
+    for (token, without_bearer) in [(None, 200), (Some("boot-token".to_owned()), 401)] {
+        let configured = token.is_some();
+        let dir = boot_dir("gateway-token");
+        let config = StackConfig {
+            token,
+            ..config(&dir, Posture::Serve, 0)
+        };
+        let stack = prax::boot_stack(&config).await.expect("serve boot");
+        let (base, host) = serve_gateway(stack);
+        let status = |bearer: Option<&str>| {
+            let request = client.get(format!("{base}/v1/approvals/pending"));
+            match bearer {
+                Some(bearer) => request.bearer_auth(bearer),
+                None => request,
+            }
+        };
+        let missing = status(None).send().await.expect("gets").status().as_u16();
+        assert_eq!(
+            missing, without_bearer,
+            "token configured = {configured}: a request without a bearer"
+        );
+        let right = status(Some("boot-token"))
+            .send()
+            .await
+            .expect("gets")
+            .status()
+            .as_u16();
+        assert_eq!(right, 200, "the configured bearer passes");
+        host.shutdown().await.expect("clean teardown");
+    }
 }

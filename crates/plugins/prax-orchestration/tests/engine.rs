@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use prax_contract::orchestration::{SubagentStop, WorkflowStop};
 use prax_contract::session::{
-    AgentId, SessionEventData, SessionId, WorkflowEvent, WorkflowNodeOutcome,
+    AgentId, SessionEventData, SessionId, SessionStore, WorkflowEvent, WorkflowNodeOutcome,
 };
 use prax_orchestration::dag::WorkflowSpec;
 use prax_orchestration::engine::{EngineConfig, WorkflowEngine};
@@ -86,11 +86,11 @@ fn engine_with(
     executor: Arc<dyn ChildExecutor>,
 ) -> (
     WorkflowEngine,
-    Arc<SessionCore>,
+    Arc<dyn SessionStore>,
     SessionId,
     Arc<WorkflowService>,
 ) {
-    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let runs = Arc::new(WorkflowService::new(Arc::clone(&sessions)));
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
@@ -646,7 +646,7 @@ fn settle_failure_after_effect_produces_needs_reconciliation() {
         // (index 1) is refused; the run terminal must still land.
         refuse_index: 1,
     });
-    let store: Arc<SessionCore> = Arc::new(SessionCore::new(sink));
+    let store: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
     let session = store.create(None, now_millis()).expect("session").id();
     let runs = Arc::new(WorkflowService::new(Arc::clone(&store)));
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&store)));
