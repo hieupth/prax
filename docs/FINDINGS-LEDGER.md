@@ -10,12 +10,27 @@ from fix agents, and the design-level backlog. Updated per wave.
 | R1 (8 lenses) | 37 | 1baffe8 | 4 refuted |
 | R2 (5 lenses) | 13 | fff8c25 | 1 refuted |
 | SOLID lens | 7 | f559f28 | 2 refuted |
-| R3 (17 finders, 6 lanes) | 71 + 14 ledger items | this wave | 4 refuted; the diff-seams lens died on rate limits (its file scope re-reviewed by this wave's fix agents) |
+| R3 (17 finders, 6 lanes) | 71 + 14 ledger items | ce08868 | 4 refuted; the diff-seams lens died on rate limits (its file scope re-reviewed by later rounds) |
+| R4 (8 finders) | 12 | ccea696 | 1 refuted; caught 2 bugs introduced by earlier fixes |
+| R5 FINAL (7 finders) | 5 | 366b0b4 | 2 refuted; red-team rig A: 0 defects; regression/mutation: 0 |
+| R6 CLOSING (3 finders) | **0** | — | **CONVERGED.** Round-5 fixes verified (mutation twin re-run), gateway/tools diff verified, battery 541 green, scenarios 10/10 |
+
+Final tree: HEAD 366b0b4 · 541 tests green (×2) · clippy -D warnings clean ·
+fmt clean · scenarios GLM 10/10 (four consecutive runs: ce08868, ccea696 ×2,
+366b0b4) · user-sim 13/13 · every plugin depends on prax-contract only.
+
+Honest caveats: (1) the R3 diff-seams lens died on API rate limits — its file
+scope was re-reviewed by the R3 fix agents and the R4/R5 lenses, but never by
+its own dedicated lens; (2) the design/roadmap list below (D1–D10) is proposals,
+not defects — documented, needs decisions, does not block convergence; (3) the
+scenario suite is model-dependent (GLM) — one doc-constraint flake was observed
+across five full runs and passed on rerun.
 
 ## Commits (this batch)
 
 b7fed25 W1 contract/wire · af5ef33 W2 runtime · 0c1eb16 W3 architecture ·
-1baffe8 R1 fixes · fff8c25 R2 fixes · f559f28 SOLID wave · (this commit) R3 fixes.
+1baffe8 R1 fixes · fff8c25 R2 fixes · f559f28 SOLID wave · ce08868 R3 fixes ·
+ccea696 R4 fixes · 366b0b4 R5 fixes.
 
 ## Fixed in this wave (R3 confirmed + ledger B-items)
 
