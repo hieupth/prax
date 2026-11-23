@@ -6,6 +6,8 @@
 //! first, bounded tail, honest timeout), and a shell context keyed by
 //! SESSION so `cd`/`export` persist across the calls of one
 //! conversation — through the contract seam, never naming the engine.
+//! When a sandbox is mounted, every command also answers the sandbox
+//! preflight before dispatch; when none is, the output says so.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,15 +15,17 @@ use std::time::Duration;
 use prax_approval::approval::{ApprovalRequest, ApprovalService};
 use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision};
 use prax_contract::auth::PrincipalId;
-use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
+use prax_contract::error::{CancelCause, EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId, Timestamp};
 use prax_contract::terminal::{TerminalExecutor, TerminalOutput};
 use prax_contract::tool::{
-    NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
+    CancellationToken, NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition,
+    ToolImpl, ToolOutcome,
 };
 use prax_permission_policy::PermissionPolicyService;
 use prax_permission_policy::policy::Decision as PolicyDecision;
+use prax_sandbox_linux::{EnforcementReport, SandboxError, SandboxService};
 use prax_sessions::checkpoint::{CheckpointPolicyService, EffectPermit};
 
 use crate::invalid;
@@ -60,6 +64,7 @@ pub struct RunTool {
     approval: Arc<ApprovalService>,
     checkpoint: Arc<CheckpointPolicyService>,
     decider: Mutex<Option<Arc<dyn ApprovalDecider>>>,
+    sandbox: Mutex<Option<Arc<SandboxService>>>,
 }
 
 impl std::fmt::Debug for RunTool {
@@ -72,7 +77,10 @@ impl RunTool {
     /// Assemble from the contract executor seam and the live guard
     /// services. `decider` answers `ask` verdicts; attach one with
     /// [`attach_decider`](Self::attach_decider) — until then, `ask`
-    /// refuses (deny-by-default, the safe direction).
+    /// refuses (deny-by-default, the safe direction). `sandbox`
+    /// preflights every command; attach one with
+    /// [`attach_sandbox`](Self::attach_sandbox) — until then, the run
+    /// output states the missing enforcement instead of staying silent.
     #[must_use]
     pub fn new(
         executor: Arc<dyn TerminalExecutor>,
@@ -86,6 +94,7 @@ impl RunTool {
             approval,
             checkpoint,
             decider: Mutex::new(None),
+            sandbox: Mutex::new(None),
         }
     }
 
@@ -101,6 +110,37 @@ impl RunTool {
             .replace(decider);
     }
 
+    /// Mount the sandbox slot every command of this tool must preflight
+    /// against, exactly like the optional approval decider. Without it,
+    /// no preflight is possible — and the tool says so in its output.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the sandbox lock is poisoned.
+    pub fn attach_sandbox(&self, sandbox: Arc<SandboxService>) {
+        self.sandbox
+            .lock()
+            .expect("run sandbox lock poisoned")
+            .replace(sandbox);
+    }
+
+    fn sandbox_slot(&self) -> Option<Arc<SandboxService>> {
+        self.sandbox
+            .lock()
+            .expect("run sandbox lock poisoned")
+            .clone()
+    }
+
+    /// The visible honesty line for a no-sandbox boot: the command runs
+    /// with full host authority and nothing preflighted it. Returned
+    /// once per call as the output's suffix line — the absence of
+    /// enforcement must be seen, never silent.
+    fn absence_note(&self) -> Option<&'static str> {
+        self.sandbox_slot()
+            .is_none()
+            .then_some("[prax] note: no sandbox enforcement mounted")
+    }
+
     fn tool_name() -> NamespacedName {
         NamespacedName {
             namespace: "builtin".to_owned(),
@@ -110,6 +150,23 @@ impl RunTool {
 
     /// Run the full guard chain for one call (the executor's entry).
     pub fn invoke_for(&self, session: &SessionId, arguments: &serde_json::Value) -> ToolOutcome {
+        // Direct entry without a batch: there is no token to honor, so
+        // the command is bounded by its timeout alone. The executor's
+        // session-aware path (invoke_with_session) carries the real
+        // batch token.
+        self.invoke_ctx(
+            &ToolContext {
+                session: SessionId(session.0),
+                agent: AgentId(session.0),
+                cancellation: CancellationToken::new(),
+            },
+            arguments,
+        )
+    }
+
+    /// The guard chain for one session-aware call, honoring the batch's
+    /// cancellation token.
+    fn invoke_ctx(&self, ctx: &ToolContext, arguments: &serde_json::Value) -> ToolOutcome {
         let now = Timestamp(unix_millis());
         let Some(command) = arguments.get("command").and_then(|value| value.as_str()) else {
             return invalid("run requires a `command` string");
@@ -150,7 +207,9 @@ impl RunTool {
         match &decision {
             PolicyDecision::Deny { reason } => return refused(reason),
             PolicyDecision::Ask { reason } => {
-                if self.ask_approval(session, command, reason, now) != ApprovalDecision::AllowOnce {
+                if self.ask_approval(&ctx.session, command, reason, now)
+                    != ApprovalDecision::AllowOnce
+                {
                     return refused("run call was rejected by the approver");
                 }
             }
@@ -164,24 +223,24 @@ impl RunTool {
             return refused("the permission policy changed mid-flight; retry the call");
         }
 
-        self.dispatch_and_settle(session, command, timeout, now)
+        self.dispatch_and_settle(ctx, command, timeout, now)
     }
 
     /// Open the ledger transaction, run the command, settle it.
     fn dispatch_and_settle(
         &self,
-        session: &SessionId,
+        ctx: &ToolContext,
         command: &str,
         timeout: Duration,
         now: Timestamp,
     ) -> ToolOutcome {
         // 3. Checkpoint transaction around the real effect.
         let permit = match self.checkpoint.begin_effect(
-            session,
+            &ctx.session,
             &arguments_hash(command),
             PrincipalId("agent".to_owned()),
             PolicyRef("builtin/run".to_owned()),
-            (AgentId(session.0), SessionId(session.0)),
+            (AgentId(ctx.session.0), SessionId(ctx.session.0)),
             now,
         ) {
             Ok(permit) => permit,
@@ -203,17 +262,41 @@ impl RunTool {
                 };
             }
         };
+        // 3.5 Sandbox preflight, BEFORE the dispatch marker: with a
+        //    sandbox mounted, every command answers to it first. A
+        //    refusal means nothing was ever dispatched — the ledger
+        //    reads intent → settled-failed with the sandbox's reason
+        //    (`SecurityDenied` semantics), and no process spawns.
+        //    Acceptance is kept as the enforcement evidence the success
+        //    settlement records below; a missing sandbox is stated in
+        //    the output instead of silently enforcing nothing.
+        let preflight = match self.sandbox_slot() {
+            None => None,
+            Some(sandbox) => match sandbox.preflight_command(command) {
+                Ok(report) => Some(report),
+                Err(refusal) => {
+                    return settle_sandbox_refusal(&self.checkpoint, &permit, &refusal, now);
+                }
+            },
+        };
         if self.checkpoint.mark_dispatched(&permit, now).is_err() {
             return unknown(&permit, "the dispatch marker could not be recorded");
         }
 
         // 4. The effect itself. The shell context is keyed by the
         //    SESSION: cwd and exports persist across this conversation's
-        //    calls, and a fresh random key would throw that away.
-        let shell_key = AgentId(session.0);
-        match self.executor.run(&shell_key, command, timeout) {
+        //    calls, and a fresh random key would throw that away. The
+        //    batch token rides along: a mid-command flip kills the
+        //    process group (an OBSERVED kill, so the settlement below is
+        //    an honest Cancelled — never an UnknownEffect).
+        let shell_key = AgentId(ctx.session.0);
+        match self
+            .executor
+            .run_cancellable(&shell_key, command, timeout, &ctx.cancellation)
+        {
             Ok(outcome) => {
-                let status = settle_status(&outcome, timeout);
+                let mut status = settle_status(&outcome, timeout);
+                stamp_preflight_receipt(&mut status, preflight.as_ref(), outcome.exit_code);
                 let settled = status.clone();
                 // ATTACK (hunt): this settlement was dropped with
                 // `let _ =` — a ledger that refuses the settle left the
@@ -222,7 +305,7 @@ impl RunTool {
                 if self.checkpoint.settle(&permit, settled, now).is_err() {
                     return unknown(&permit, "the settlement could not be recorded");
                 }
-                present(&outcome, &permit, &status)
+                present(&outcome, &permit, &status, self.absence_note())
             }
             Err(error) => unknown(&permit, &error.to_string()),
         }
@@ -299,7 +382,7 @@ impl ToolImpl for RunTool {
         ctx: &ToolContext,
         arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
-        Some(self.invoke_for(&ctx.session, arguments))
+        Some(self.invoke_ctx(ctx, arguments))
     }
 
     /// `run` carries its own guard chain (policy → `ask` ⇒ approval →
@@ -310,8 +393,81 @@ impl ToolImpl for RunTool {
     }
 }
 
+/// Settle a sandbox preflight refusal: the command never dispatched, so
+/// the ledger records one failed settlement carrying the sandbox's own
+/// reason (mapped to the contract's `SecurityDenied` verdict), and the
+/// model is told exactly that — refused before dispatch, nothing ran.
+fn settle_sandbox_refusal(
+    checkpoint: &Arc<CheckpointPolicyService>,
+    permit: &EffectPermit,
+    refusal: &SandboxError,
+    now: Timestamp,
+) -> ToolOutcome {
+    let reason = refusal.to_string();
+    let error = Error::SecurityDenied {
+        policy: PolicyRef(format!("sandbox preflight refused: {reason}")),
+    };
+    if checkpoint
+        .settle(
+            permit,
+            EffectStatus::Failed {
+                error: error.clone(),
+            },
+            now,
+        )
+        .is_err()
+    {
+        return unknown(
+            permit,
+            "the sandbox-refusal settlement could not be recorded",
+        );
+    }
+    ToolOutcome::Failed {
+        error,
+        content: vec![ContentBlock::Text {
+            text: format!(
+                "the sandbox refused this command before dispatch, so nothing \
+                 was executed ({reason})"
+            ),
+        }],
+    }
+}
+
+/// Record the preflight evidence as the success settlement's checkpoint
+/// receipt (kind `"sandbox"`): the ledger then proves the command
+/// answered to the mounted sandbox, and WHAT the sandbox said — the M1
+/// answer honestly being "not enforced". The observed exit code stays
+/// in the evidence so the receipt still proves the outcome.
+fn stamp_preflight_receipt(
+    status: &mut EffectStatus,
+    report: Option<&EnforcementReport>,
+    exit_code: Option<i32>,
+) {
+    let Some(report) = report else {
+        return;
+    };
+    if let EffectStatus::Succeeded { receipt } = status {
+        let mut evidence = serde_json::to_value(report).unwrap_or(serde_json::Value::Null);
+        evidence["exit_code"] = serde_json::json!(exit_code);
+        *receipt = Receipt {
+            kind: "sandbox".to_owned(),
+            evidence,
+        };
+    }
+}
+
 /// Map an engine outcome onto the ledger's settlement vocabulary.
 fn settle_status(outcome: &TerminalOutput, timeout: Duration) -> EffectStatus {
+    // RT-4: a cancellation is an OBSERVED kill — the process group died
+    // under SIGKILL and nothing is in flight, so the honest settlement
+    // is a failed Cancelled, never an UnknownEffect.
+    if outcome.cancelled {
+        return EffectStatus::Failed {
+            error: Error::Cancelled {
+                cause: CancelCause::Requested,
+            },
+        };
+    }
     if outcome.timed_out {
         return EffectStatus::Failed {
             error: Error::Timeout { after: timeout },
@@ -336,8 +492,14 @@ fn settle_status(outcome: &TerminalOutput, timeout: Duration) -> EffectStatus {
 }
 
 /// The agent-shaped presentation: exit code first (the most
-/// decision-relevant fact), then a bounded tail of the output.
-fn present(outcome: &TerminalOutput, permit: &EffectPermit, status: &EffectStatus) -> ToolOutcome {
+/// decision-relevant fact), then a bounded tail of the output, then —
+/// when no sandbox is mounted — the one-line statement of that absence.
+fn present(
+    outcome: &TerminalOutput,
+    permit: &EffectPermit,
+    status: &EffectStatus,
+    note: Option<&str>,
+) -> ToolOutcome {
     let header = format!(
         "exit: {}",
         outcome
@@ -354,8 +516,15 @@ fn present(outcome: &TerminalOutput, permit: &EffectPermit, status: &EffectStatu
     if outcome.timed_out {
         body.push_str("\n(timed out; the process group was killed)");
     }
+    if outcome.cancelled {
+        body.push_str("\n(cancelled; the command was interrupted)");
+    }
     if outcome.truncated {
         body.push_str("\n(output truncated at the terminal engine bound)");
+    }
+    if let Some(note) = note {
+        body.push('\n');
+        body.push_str(note);
     }
     match status {
         EffectStatus::Succeeded { .. } => ToolOutcome::Succeeded {
@@ -404,7 +573,7 @@ fn refused(reason: &str) -> ToolOutcome {
     }
 }
 
-fn unknown(permit: &EffectPermit, reason: &str) -> ToolOutcome {
+pub(crate) fn unknown(permit: &EffectPermit, reason: &str) -> ToolOutcome {
     ToolOutcome::UnknownEffect {
         operation: prax_contract::session::OperationId(permit.operation.0),
         last_observed: Some(Receipt {
@@ -419,7 +588,7 @@ fn unknown(permit: &EffectPermit, reason: &str) -> ToolOutcome {
 /// ledger and approval events, and std's `DefaultHasher` explicitly
 /// does NOT stabilize its algorithm across releases or runs — which
 /// would make cross-run audit correlation meaningless.
-fn arguments_hash(command: &str) -> String {
+pub(crate) fn arguments_hash(command: &str) -> String {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = OFFSET_BASIS;
@@ -431,7 +600,7 @@ fn arguments_hash(command: &str) -> String {
 }
 
 /// Wall-clock now in epoch millis.
-fn unix_millis() -> u64 {
+pub(crate) fn unix_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {

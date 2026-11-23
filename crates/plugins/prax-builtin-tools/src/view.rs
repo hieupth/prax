@@ -53,12 +53,10 @@ impl ToolImpl for ViewTool {
                 return invalid(&format!("{path}: escapes the workspace root"));
             }
         };
-        // ATTACKS (hunt): (a) view had NO size bound while read had
-        // one — a huge file drowned the model through the "bounded"
-        // tool; (b) symlinked targets exposed host files.
-        if resolved.is_symlink() {
-            return invalid(&format!("{path}: escapes the workspace root"));
-        }
+        // ATTACKS (hunt): view had NO size bound while read had one —
+        // a huge file drowned the model through the "bounded" tool.
+        // Symlinked components (the other hunt leak) are refused by
+        // `resolve`'s no-follow walk above.
         // The window arithmetic is decided BEFORE any scanning, exactly
         // as before — only the read below changed shape.
         let start: usize = arguments

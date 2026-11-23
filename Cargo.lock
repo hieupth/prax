@@ -1124,6 +1124,7 @@ dependencies = [
  "prax-approval",
  "prax-contract",
  "prax-permission-policy",
+ "prax-sandbox-linux",
  "prax-sessions",
  "prax-shell",
  "prax-tools",
@@ -1247,6 +1248,7 @@ dependencies = [
  "cordis-core",
  "prax-contract",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

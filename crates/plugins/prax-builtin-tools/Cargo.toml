@@ -12,6 +12,7 @@ prax-contract = { workspace = true }
 prax-sessions = { workspace = true }
 prax-approval = { workspace = true }
 prax-permission-policy = { workspace = true }
+prax-sandbox-linux = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }

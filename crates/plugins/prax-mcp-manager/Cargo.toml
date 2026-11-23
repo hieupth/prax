@@ -11,5 +11,8 @@ cordis-core = { workspace = true }
 prax-contract = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+tokio = { workspace = true }
+
 [lints]
 workspace = true

@@ -14,6 +14,7 @@ use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
 
 use prax_contract::session::AgentId;
+use prax_contract::tool::CancellationToken;
 
 /// One command execution's observable outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,8 @@ pub struct TerminalOutcome {
     pub timed_out: bool,
     /// Whether `output` was truncated at the byte bound.
     pub truncated: bool,
+    /// Whether a cancellation killed the process group mid-command.
+    pub cancelled: bool,
     /// The agent's working directory after this command.
     pub cwd: String,
 }
@@ -49,8 +52,16 @@ pub const OUTPUT_BOUND_BYTES: usize = 256 * 1024;
 
 /// The terminal service (`prax/terminal`): one persistent bash context
 /// per agent — working directory and exported variables survive across
-/// commands; each command runs in its own process group so a timeout can
-/// reap the whole tree.
+/// commands; each command runs in its own process group so a timeout or
+/// a cancellation reaps the whole tree.
+///
+/// # Backgrounded jobs do NOT survive their command
+///
+/// The group is reaped on EVERY exit path — timeout, cancellation, or a
+/// clean exit. Approved bound-effect decision: a `yes > /dev/null &`
+/// behind an exiting leader must not spin CPU forever with no kill path.
+/// A job meant to outlive a command belongs in a supervisor, not a bare
+/// `&` inside this shell.
 pub struct TerminalService {
     agents: Mutex<BTreeMap<String, AgentShell>>,
     output_bound: usize,
@@ -120,7 +131,9 @@ impl TerminalService {
         }
     }
 
-    /// The agent's current working directory (or the home default).
+    /// The agent's current working directory (or the configured initial
+    /// default for an agent not seen yet — the same directory its first
+    /// command would start in, never a different fallback).
     ///
     /// # Panics
     ///
@@ -131,7 +144,7 @@ impl TerminalService {
             .lock()
             .expect("terminal lock poisoned")
             .get(&agent.0.to_string())
-            .map_or_else(Self::home_default, |shell| shell.cwd.clone())
+            .map_or_else(|| self.initial_cwd(), |shell| shell.cwd.clone())
     }
 
     /// Set an environment variable for the agent's shell context.
@@ -153,7 +166,8 @@ impl TerminalService {
 
     /// Run one command in the agent's context and update the context
     /// (working directory) from what the command left behind. The command
-    /// runs in its own process group; `timeout` reaps the whole group.
+    /// runs in its own process group; `timeout` reaps the whole group,
+    /// and so does the command's own clean exit (see the service docs).
     ///
     /// # Errors
     ///
@@ -169,6 +183,59 @@ impl TerminalService {
         command: &str,
         timeout: Duration,
     ) -> Result<TerminalOutcome, TerminalError> {
+        self.run_inner(agent, command, timeout, None)
+    }
+
+    /// Like [`run`](Self::run), but the command aborts the moment
+    /// `token` flips: the process group is killed where it stands and
+    /// the outcome reports `cancelled`. A token already flipped before
+    /// the spawn means the command never runs at all and the context
+    /// stands exactly as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`TerminalError::Spawn`] when bash cannot start;
+    /// [`TerminalError::Wait`] when waiting fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lock is poisoned.
+    pub fn run_cancellable(
+        self: &Arc<Self>,
+        agent: &AgentId,
+        command: &str,
+        timeout: Duration,
+        token: &CancellationToken,
+    ) -> Result<TerminalOutcome, TerminalError> {
+        self.run_inner(agent, command, timeout, Some(token))
+    }
+
+    fn run_inner(
+        self: &Arc<Self>,
+        agent: &AgentId,
+        command: &str,
+        timeout: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<TerminalOutcome, TerminalError> {
+        // RT-4: a token flipped BEFORE the spawn means the command never
+        // runs — not even an agent context is created for it.
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            let cwd = self
+                .agents
+                .lock()
+                .expect("terminal lock poisoned")
+                .get(&agent.0.to_string())
+                .map_or_else(|| self.initial_cwd(), |shell| shell.cwd.clone());
+            return Ok(TerminalOutcome {
+                output: String::new(),
+                exit_code: None,
+                timed_out: false,
+                truncated: false,
+                cancelled: true,
+                cwd,
+            });
+        }
+
         let shell = {
             let mut agents = self.agents.lock().expect("terminal lock poisoned");
             agents
@@ -182,63 +249,14 @@ impl TerminalService {
         };
 
         let script = script_for(command, &shell.env, &shell.state_file);
-
-        let spawn_in = |cwd: &str| -> Result<std::process::Child, std::io::Error> {
-            let mut command = Command::new("bash");
-            command
-                .arg("-c")
-                .arg(&script)
-                .current_dir(cwd)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .stdin(Stdio::null())
-                // RT-2 (red-team, critical ×5 reports): env_clear
-                // stripped the operator env (HOME, CC, cargo linker
-                // vars...) and every in-agent build died with "linker
-                // cc not found". Inherit the operator env; tracked
-                // exports overlay it.
-                .envs(&shell.env);
-            // Give the child its own process group *before exec* — a
-            // post-spawn setpgid races the child's exec and loses
-            // (EACCES), which would leave timeouts killing nobody.
-            //
-            // SAFETY: the pre_exec closure performs exactly one async-
-            // signal-safe libc call (setpgid) between fork and exec;
-            // nothing here allocates or touches thread state.
-            unsafe {
-                command.pre_exec(|| {
-                    nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0))
-                        .map_err(std::io::Error::from)
-                });
-            }
-            command.spawn()
-        };
-        let (mut child, recovered_to) = match spawn_in(&shell.cwd) {
-            Ok(child) => (child, None),
-            // RED-TEAM: a deleted cwd (`rm -rf` of the working
-            // directory, a tmp cleanup) used to brick the session —
-            // every later spawn died with ENOENT and nothing could
-            // recover it. When the stored directory is gone, restart
-            // from the baseline and SAY so in the output.
-            Err(_) if !std::path::Path::new(&shell.cwd).exists() => {
-                let baseline = self.initial_cwd();
-                let child =
-                    spawn_in(&baseline).map_err(|error| TerminalError::Spawn(error.to_string()))?;
-                let note = format!(
-                    "[prax] the previous working directory `{}` no longer \
-                     exists; recovered to `{baseline}`\n",
-                    shell.cwd
-                );
-                (child, Some(note))
-            }
-            Err(error) => return Err(TerminalError::Spawn(error.to_string())),
-        };
-        let waited = wait_with_drain(&mut child, timeout, self.output_bound)?;
-        let (exit_code, collected, timed_out, overflowed) = (
+        let (mut child, recovered_to) = self.spawn_with_recovery(&script, &shell)?;
+        let waited = wait_with_drain(&mut child, timeout, self.output_bound, cancel)?;
+        let (exit_code, collected, timed_out, overflowed, cancelled) = (
             waited.exit_code,
             waited.collected,
             waited.timed_out,
             waited.overflowed,
+            waited.cancelled,
         );
 
         // The sliding window already holds at most `output_bound` bytes.
@@ -247,14 +265,14 @@ impl TerminalService {
             output.insert_str(0, &note);
         }
         let truncated = overflowed;
-        // ATTACK (hunt, critical): on a TIMED-OUT command bash dies
-        // before printing its own sentinels, so whatever markers the
-        // captured output contains are ATTACKER-CONTROLLED (any command
-        // can echo a fake sentinel). Adoption is skipped entirely on
-        // timeout; the previous state stands.
-        // ATTACK (hunt, critical): state adoption is skipped entirely
-        // on timeout — a killed command's file content is untrusted.
-        let (cwd, captured_env) = if timed_out {
+        // ATTACK (hunt, critical): a KILLED command (timeout or
+        // cancellation) leaves bash dead before it can finish writing
+        // its own state, so whatever the captured output or state file
+        // contains is ATTACKER-CONTROLLED (any command can echo a fake
+        // sentinel or truncate the file mid-write). Adoption is skipped
+        // entirely on a kill; the previous state stands.
+        let mut dropped_env = 0_usize;
+        let (cwd, captured_env) = if timed_out || cancelled {
             (shell.cwd.clone(), None)
         } else {
             let raw = std::fs::read_to_string(&shell.state_file).unwrap_or_default();
@@ -263,7 +281,11 @@ impl TerminalService {
                 .next()
                 .filter(|s| !s.is_empty())
                 .map_or_else(|| shell.cwd.clone(), str::to_owned);
-            let env = lines.next().and_then(decode_env);
+            let env = lines.next().and_then(|line| {
+                let (env, dropped) = decode_env(line)?;
+                dropped_env = dropped;
+                Some(env)
+            });
             (cwd, env)
         };
         let _ = std::fs::remove_file(&shell.state_file);
@@ -272,6 +294,13 @@ impl TerminalService {
         }
         if truncated {
             output.push_str("\n[prax] output truncated");
+        }
+        if dropped_env > 0 {
+            let _ = write!(
+                output,
+                "\n[prax] note: {dropped_env} tracked variable(s) were \
+                 dropped at capture (key/value/count bounds)"
+            );
         }
 
         {
@@ -288,6 +317,7 @@ impl TerminalService {
             exit_code,
             timed_out,
             truncated,
+            cancelled,
             cwd,
         })
     }
@@ -295,12 +325,93 @@ impl TerminalService {
     fn home_default() -> String {
         std::env::var("HOME").unwrap_or_else(|_| ".".to_owned())
     }
+
+    /// Spawn the wrapper script in the agent's stored directory, falling
+    /// back to the baseline when that directory no longer exists (RED-
+    /// TEAM: a deleted cwd, `rm -rf` of the working directory or a tmp
+    /// cleanup, used to brick the session — every later spawn died with
+    /// ENOENT and nothing could recover it). The fallback SAYS so in the
+    /// returned note.
+    ///
+    /// # Errors
+    ///
+    /// [`TerminalError::Spawn`] when neither directory can host the
+    /// spawn.
+    fn spawn_with_recovery(
+        self: &Arc<Self>,
+        script: &str,
+        shell: &AgentShell,
+    ) -> Result<(std::process::Child, Option<String>), TerminalError> {
+        match spawn_shell(script, &shell.cwd, &shell.env) {
+            Ok(child) => Ok((child, None)),
+            Err(_) if !std::path::Path::new(&shell.cwd).exists() => {
+                let child = spawn_shell(script, &self.initial_cwd(), &shell.env)
+                    .map_err(|error| TerminalError::Spawn(error.to_string()))?;
+                let note = format!(
+                    "[prax] the previous working directory `{}` no longer \
+                     exists; recovered to `{}`\n",
+                    shell.cwd,
+                    self.initial_cwd()
+                );
+                Ok((child, Some(note)))
+            }
+            Err(error) => Err(TerminalError::Spawn(error.to_string())),
+        }
+    }
 }
 
-/// What one `wait_with_drain` produced — named fields, because two bare
+/// Spawn one wrapper script as its own process group in `cwd`, with the
+/// tracked environment overlaid on the operator's.
+///
+/// # Errors
+///
+/// The underlying `spawn` failure, verbatim.
+fn spawn_shell(
+    script: &str,
+    cwd: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<std::process::Child, std::io::Error> {
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(script)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null())
+        // RT-2 (red-team, critical ×5 reports): env_clear
+        // stripped the operator env (HOME, CC, cargo linker
+        // vars...) and every in-agent build died with "linker
+        // cc not found". Inherit the operator env; tracked
+        // exports overlay it.
+        .envs(env);
+    // Give the child its own process group *before exec* — a
+    // post-spawn setpgid races the child's exec and loses
+    // (EACCES), which would leave timeouts killing nobody.
+    //
+    // SAFETY: the pre_exec closure performs exactly one async-
+    // signal-safe libc call (setpgid) between fork and exec;
+    // nothing here allocates or touches thread state.
+    unsafe {
+        command.pre_exec(|| {
+            nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0)).map_err(std::io::Error::from)
+        });
+    }
+    command.spawn()
+}
+
+/// SIGKILL the child's whole process group. ESRCH (nothing left alive in
+/// the group) is the normal no-op here, not an error.
+fn kill_process_group(child: &std::process::Child) {
+    if let Ok(pid) = i32::try_from(child.id()) {
+        let _ = signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+}
+
+/// What one `wait_with_drain` produced — named fields, because bare
 /// bools in a positional tuple invite silent swaps at the call site.
 struct Waited {
-    /// The command's own exit code (`None` when the timeout killed it).
+    /// The command's own exit code (`None` when a kill ended it).
     exit_code: Option<i32>,
     /// The sliding output window (at most `bound` bytes, the tail).
     collected: Vec<u8>,
@@ -308,11 +419,13 @@ struct Waited {
     timed_out: bool,
     /// Whether bytes were dropped once the window filled.
     overflowed: bool,
+    /// Whether a cancellation killed the process group.
+    cancelled: bool,
 }
 
-/// Wait for `child` to exit (killing the process group at `timeout`),
-/// draining stdout into a sliding window as it arrives so the pipe
-/// never blocks the child.
+/// Wait for `child` to exit (killing the process group at `timeout` or
+/// the moment `cancel` flips), draining stdout into a sliding window as
+/// it arrives so the pipe never blocks the child.
 ///
 /// # Errors
 ///
@@ -321,6 +434,7 @@ fn wait_with_drain(
     child: &mut std::process::Child,
     timeout: Duration,
     bound: usize,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Waited, TerminalError> {
     // The pipe must never block the wait loop: O_NONBLOCK makes drain
     // reads stop at WouldBlock instead of sleeping for more data.
@@ -335,6 +449,7 @@ fn wait_with_drain(
     let mut collected: Vec<u8> = Vec::new();
     let mut timed_out = false;
     let mut overflowed = false;
+    let mut cancelled = false;
     let exit_code = loop {
         let waited = child
             .try_wait()
@@ -345,15 +460,28 @@ fn wait_with_drain(
         if started.elapsed() >= timeout {
             timed_out = true;
             // Reap the whole process group.
-            if let Ok(pid) = i32::try_from(child.id()) {
-                let _ = signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
-            }
+            kill_process_group(child);
+            let _ = child.wait();
+            break None;
+        }
+        // RT-4: the batch token flipped mid-command — kill the group
+        // where it stands and report the run cancelled. Checked AFTER
+        // the exit and timeout polls, so a command that already
+        // finished keeps its honest outcome and a timeout firing in the
+        // same tick still wins the race.
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            cancelled = true;
+            kill_process_group(child);
             let _ = child.wait();
             break None;
         }
         drain_available(child, &mut collected, bound, &mut overflowed);
         std::thread::sleep(Duration::from_millis(5));
     };
+    // APPROVED: reap on EVERY exit path — a clean leader exit included.
+    // Backgrounded grandchildren do not survive their command; ESRCH
+    // (group already empty) is the normal no-op.
+    kill_process_group(child);
     drain_available(child, &mut collected, bound, &mut overflowed);
     let _ = child.wait();
     Ok(Waited {
@@ -361,6 +489,7 @@ fn wait_with_drain(
         collected,
         timed_out,
         overflowed,
+        cancelled,
     })
 }
 
@@ -396,24 +525,29 @@ fn drain_available(
 }
 
 /// Decode the captured environment (base64 of `KEY=VALUE` lines), with
-/// sane bounds so a chatty command cannot balloon agent state.
-fn decode_env(encoded: &str) -> Option<BTreeMap<String, String>> {
+/// sane bounds so a chatty command cannot balloon agent state. Returns
+/// the kept map AND how many entries were dropped at the bounds — the
+/// caller names the drops, because silence would leave the model
+/// believing its exports survived.
+fn decode_env(encoded: &str) -> Option<(BTreeMap<String, String>, usize)> {
     use base64::Engine as _;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim().as_bytes())
         .ok()?;
     let text = String::from_utf8(decoded).ok()?;
     let mut env = BTreeMap::new();
+    let mut dropped = 0_usize;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         if key.is_empty() || key.len() > 256 || value.len() > 8192 || env.len() >= 128 {
+            dropped += 1;
             continue;
         }
         env.insert(key.to_owned(), value.to_owned());
     }
-    Some(env)
+    Some((env, dropped))
 }
 
 /// The private per-agent state file (RT-1 fix): tracked cwd/env/rc

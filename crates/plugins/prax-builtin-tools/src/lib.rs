@@ -8,15 +8,20 @@
 //! interface design alone moved SWE-bench from ~4% to 12.5%):
 //!
 //! - `builtin/read` / `builtin/write` / `builtin/edit` — workspace files,
-//!   confined to one root, atomic writes, edits that refuse ambiguity
-//!   instead of guessing — and **lint Rust after edit** so a broken
-//!   change is reported with its location immediately
+//!   confined to one root (the resolve walk refuses any symlinked
+//!   component — the kernel follows symlinks), atomic writes, edits
+//!   that refuse ambiguity instead of guessing — and **lint Rust after
+//!   edit** so a broken change is reported with its location
+//!   immediately; write and edit settle their external effect through
+//!   the checkpoint ledger like `run`
 //! - `builtin/view` — a windowed file view with line numbers (bounded)
 //! - `builtin/run` — the ONE gated command door: permission policy →
 //!   `ask` ⇒ approval by the contract decider (absent ⇒ deny) →
-//!   dispatch-time revalidation → checkpoint ledger → the contract
-//!   `terminal-executor` seam. The shell context is keyed by session, so
-//!   `cd`/`export` persist across calls of one conversation
+//!   sandbox preflight (mounted ⇒ its evidence lands in the ledger's
+//!   receipt and a refusal fails the run closed; absent ⇒ the output
+//!   says so) → dispatch-time revalidation → checkpoint ledger → the
+//!   contract `terminal-executor` seam. The shell context is keyed by
+//!   session, so `cd`/`export` persist across calls of one conversation
 //! - `builtin/find` / `builtin/search` — glob and content search over
 //!   the workspace (gitignore-aware, bounded, `X of Y` counts)
 //!
@@ -43,6 +48,7 @@ use prax_contract::tool::{
     NamespacedName, ToolDefinition, ToolImpl, ToolOutcome, ToolRegistrySlot,
 };
 use prax_permission_policy::PermissionPolicyService;
+use prax_sandbox_linux::SandboxService;
 use prax_sessions::checkpoint::CheckpointPolicyService;
 
 mod files;
@@ -146,13 +152,20 @@ impl Plugin for BuiltinToolsPlugin {
             .try_service::<prax_contract::approval::ApprovalDeciderService>()
             .ok()
             .map(|service| Arc::clone(&service.decider));
+        // Optional the same way: a posture without the sandbox slot
+        // mounted cannot preflight — `run` states that absence in its
+        // output instead of silently enforcing nothing.
+        let sandbox = ctx.try_service::<SandboxService>().ok();
 
         let root = WorkspaceRoot::new(input.workspace_root.clone());
-        files::register_all(registry.as_ref(), root.clone())
+        files::register_all(registry.as_ref(), root.clone(), Arc::clone(&checkpoint))
             .map_err(|error| BuiltinToolsPluginError(error.to_string()))?;
         let run = RunTool::new(Arc::clone(&executor.executor), policy, approval, checkpoint);
         if let Some(decider) = decider {
             run.attach_decider(decider);
+        }
+        if let Some(sandbox) = sandbox {
+            run.attach_sandbox(sandbox);
         }
         let tools: Vec<Arc<dyn ToolImpl>> = vec![
             Arc::new(ViewTool::new(input.workspace_root.clone())),

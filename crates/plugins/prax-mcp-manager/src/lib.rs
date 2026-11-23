@@ -94,11 +94,19 @@ pub struct McpManagerInput {
     service: std::sync::Arc<McpManagerService>,
 }
 
+/// Failure while publishing the manager service.
+#[derive(Debug, thiserror::Error)]
+#[error("mcp-manager plugin failed: {0}")]
+pub struct McpManagerPluginError(
+    /// The underlying publication failure.
+    pub String,
+);
+
 impl cordis_core::Plugin for McpManagerPlugin {
     type Config = ();
     type Input = McpManagerInput;
     type PrepareError = std::convert::Infallible;
-    type ApplyError = std::convert::Infallible;
+    type ApplyError = McpManagerPluginError;
 
     fn prepare(&self, (): ()) -> Result<McpManagerInput, std::convert::Infallible> {
         Ok(McpManagerInput {
@@ -115,7 +123,9 @@ impl cordis_core::Plugin for McpManagerPlugin {
         ctx: cordis_core::Context,
         input: &McpManagerInput,
     ) -> Result<(), Self::ApplyError> {
-        let _publication = ctx.provide(std::sync::Arc::clone(&input.service));
+        let _publication = ctx
+            .provide(std::sync::Arc::clone(&input.service))
+            .map_err(|error| McpManagerPluginError(error.to_string()))?;
         Ok(())
     }
 }
@@ -123,6 +133,7 @@ impl cordis_core::Plugin for McpManagerPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cordis_core::Plugin as _;
 
     #[test]
     fn zero_servers_is_a_valid_state() {
@@ -135,5 +146,32 @@ mod tests {
     fn client_configuration_is_always_refused() {
         let manager = McpManagerService::default();
         assert_eq!(manager.configure(), Err(McpError::ConfigureRefused));
+    }
+
+    #[tokio::test]
+    async fn a_refused_publication_fails_the_plugin_apply() {
+        let plugin = McpManagerPlugin;
+        let input = plugin.prepare(()).expect("infallible prepare");
+        let ctx = cordis_core::Context::new();
+        // Squat the exact `prax/mcp-manager` slot first: the plugin's own
+        // publication is then refused (DuplicatePublication), and a
+        // fail-closed apply must surface that refusal instead of dropping
+        // it and reporting boot success with the service missing.
+        let _squatting_publication = ctx
+            .provide(std::sync::Arc::new(McpManagerService::default()))
+            .expect("squatting publication");
+        let error = plugin
+            .apply(ctx, &input)
+            .await
+            .expect_err("a refused publication must fail the plugin apply");
+        let message = error.to_string();
+        assert!(
+            message.contains("prax/mcp-manager"),
+            "error names the conflicting service: {message}"
+        );
+        assert!(
+            message.contains("already has a publication"),
+            "error names the refusal kind: {message}"
+        );
     }
 }

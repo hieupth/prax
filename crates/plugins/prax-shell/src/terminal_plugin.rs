@@ -121,20 +121,40 @@ impl prax_contract::terminal::TerminalExecutor for ConcreteTerminalExecutor {
         timeout: std::time::Duration,
     ) -> Result<prax_contract::terminal::TerminalOutput, prax_contract::terminal::TerminalFailure>
     {
-        use crate::terminal::TerminalError;
-        use prax_contract::terminal::{TerminalFailure, TerminalOutput};
-        match self.engine.run(agent, command, timeout) {
-            Ok(outcome) => Ok(TerminalOutput {
-                output: outcome.output,
-                exit_code: outcome.exit_code,
-                timed_out: outcome.timed_out,
-                truncated: outcome.truncated,
-            }),
-            Err(error) => Err(match error {
-                TerminalError::Spawn(detail) => TerminalFailure::Spawn(detail),
-                TerminalError::Wait(detail) => TerminalFailure::Wait(detail),
-            }),
-        }
+        adapt(self.engine.run(agent, command, timeout))
+    }
+
+    fn run_cancellable(
+        &self,
+        agent: &prax_contract::session::AgentId,
+        command: &str,
+        timeout: std::time::Duration,
+        token: &prax_contract::tool::CancellationToken,
+    ) -> Result<prax_contract::terminal::TerminalOutput, prax_contract::terminal::TerminalFailure>
+    {
+        adapt(self.engine.run_cancellable(agent, command, timeout, token))
+    }
+}
+
+/// Translate the engine's outcome and error kinds into the contract
+/// vocabulary, `cancelled` included.
+fn adapt(
+    outcome: Result<crate::terminal::TerminalOutcome, crate::terminal::TerminalError>,
+) -> Result<prax_contract::terminal::TerminalOutput, prax_contract::terminal::TerminalFailure> {
+    use crate::terminal::TerminalError;
+    use prax_contract::terminal::{TerminalFailure, TerminalOutput};
+    match outcome {
+        Ok(outcome) => Ok(TerminalOutput {
+            output: outcome.output,
+            exit_code: outcome.exit_code,
+            timed_out: outcome.timed_out,
+            truncated: outcome.truncated,
+            cancelled: outcome.cancelled,
+        }),
+        Err(error) => Err(match error {
+            TerminalError::Spawn(detail) => TerminalFailure::Spawn(detail),
+            TerminalError::Wait(detail) => TerminalFailure::Wait(detail),
+        }),
     }
 }
 

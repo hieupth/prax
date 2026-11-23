@@ -112,12 +112,23 @@ impl cordis_core::Service for SandboxService {
 }
 
 impl SandboxService {
-    /// The only M1-constructible service: the operator explicitly
-    /// accepted unconfined execution.
+    /// The opted-in M1 service: the operator explicitly accepted
+    /// unconfined execution.
     #[must_use]
     pub fn unconfined_by_operator() -> Self {
         Self {
             operator_opted_in: true,
+        }
+    }
+
+    /// The fail-closed sibling: the trusted profile did NOT record the
+    /// operator's unconfined opt-in, and this build cannot enforce any
+    /// confined mode — so every preflight refuses rather than silently
+    /// downgrading. For postures (and tests) that must prove refusal.
+    #[must_use]
+    pub fn opt_in_absent() -> Self {
+        Self {
+            operator_opted_in: false,
         }
     }
 
@@ -150,6 +161,28 @@ impl SandboxService {
                 Err(SandboxError::NotEnforceable { mode: *mode })
             }
         }
+    }
+
+    /// Answer the preflight question for ONE command execution under the
+    /// platform profile this service was built from. This is the hook a
+    /// command executor calls before dispatch: acceptance returns the
+    /// enforcement evidence the executor records in its checkpoint
+    /// receipt, and a refusal (with `SecurityDenied` semantics) means
+    /// the command must never spawn. The command itself rides in the
+    /// evidence, so the audit trail names exactly what was preflighted.
+    ///
+    /// # Errors
+    ///
+    /// [`SandboxError::NotEnforceable`] when this service's profile
+    /// cannot answer for the execution (fail closed, never a downgrade).
+    pub fn preflight_command(&self, command: &str) -> Result<EnforcementReport, SandboxError> {
+        // The command executes under the profile's one M1 mode, and the
+        // mode preflight carries the fail-closed refusals — route
+        // through it so both answers can never drift apart.
+        let mut report = self.preflight(&SandboxMode::Unconfined)?;
+        report.details = format!("command preflight: {}", report.details);
+        report.evidence["command"] = serde_json::Value::String(command.to_owned());
+        Ok(report)
     }
 }
 
@@ -239,5 +272,35 @@ mod tests {
             mode: SandboxMode::ReadOnly,
         });
         assert!(matches!(error, Error::SecurityDenied { .. }));
+    }
+
+    #[test]
+    fn command_preflight_names_the_command_and_never_overclaims() {
+        let sandbox = SandboxService::unconfined_by_operator();
+        let report = sandbox
+            .preflight_command("cargo build")
+            .expect("the opted-in profile answers for one command");
+        assert!(!report.enforced, "M1 never claims confinement");
+        assert!(report.details.contains("NOT enforced"));
+        assert_eq!(
+            report.evidence["command"], "cargo build",
+            "the evidence names exactly what was preflighted"
+        );
+    }
+
+    #[test]
+    fn opt_in_absent_refuses_every_command_fail_closed() {
+        let sandbox = SandboxService::opt_in_absent();
+        let error = sandbox
+            .preflight_command("echo hi")
+            .expect_err("no opt-in means no preflight answer");
+        assert!(
+            matches!(error, SandboxError::NotEnforceable { .. }),
+            "refused instead of silently downgrading: {error:?}"
+        );
+        assert!(
+            matches!(Error::from(error), Error::SecurityDenied { .. }),
+            "a refusal is a SecurityDenied, the contract's policy verdict"
+        );
     }
 }

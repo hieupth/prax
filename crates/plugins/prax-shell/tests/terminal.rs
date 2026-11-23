@@ -1,9 +1,11 @@
 //! Terminal behavior: context persistence, isolation, timeouts, bounds.
 
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use prax_contract::session::AgentId;
+use prax_contract::tool::CancellationToken;
 use prax_shell::terminal::{TerminalOutcome, TerminalService};
 
 fn agent() -> AgentId {
@@ -20,8 +22,12 @@ fn working_directory_persists_across_commands() {
     let outcome = terminal
         .run(&agent, "pwd", Duration::from_secs(5))
         .expect("pwd runs");
+    // The engine may append its own `[prax]` notes after the command's
+    // output (capture-drop notes); the persistence claim is about the
+    // command's own output, so check the pwd line itself.
+    let pwd_line = outcome.output.lines().next().unwrap_or_default();
     assert!(
-        outcome.output.trim().ends_with("/tmp"),
+        pwd_line.trim().ends_with("/tmp"),
         "cwd persisted, got: {}",
         outcome.output
     );
@@ -166,6 +172,170 @@ fn a_deleted_cwd_recovers_to_the_baseline_instead_of_bricking() {
         outcome.cwd,
         base.to_string_lossy(),
         "state re-anchored at the baseline"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// RT-4 (critical): `cancel_turn` used to flip the batch token while the
+/// shell engine kept running the command to completion — the cancel
+/// returned at once yet the turn settled minutes later. `run_cancellable`
+/// now kills the process group mid-command and reports the run
+/// cancelled.
+#[test]
+fn cancel_flips_mid_command_and_returns_within_one_second() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    let token = CancellationToken::new();
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let runner = scope
+            .spawn(|| terminal.run_cancellable(&agent, "sleep 5", Duration::from_secs(30), &token));
+        std::thread::sleep(Duration::from_millis(200));
+        token.cancel();
+        let outcome = runner.join().expect("the run thread").expect("runs");
+        assert!(outcome.cancelled, "the mid-flight flip must cancel the run");
+        assert!(!outcome.timed_out, "a cancellation is not a timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must return promptly, took {:?}",
+            started.elapsed()
+        );
+    });
+}
+
+/// RT-4: a token that flipped BEFORE the spawn means the command never
+/// runs at all — not even the side effect it would have had.
+#[test]
+fn cancel_before_spawn_never_runs_the_command() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    let marker = std::env::temp_dir().join(format!(
+        "prax-cancel-marker-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let token = CancellationToken::new();
+    token.cancel();
+    let outcome = terminal
+        .run_cancellable(
+            &agent,
+            &format!("touch {}", marker.display()),
+            Duration::from_secs(5),
+            &token,
+        )
+        .expect("a pre-cancelled run still returns an outcome");
+    assert!(outcome.cancelled, "the run reports cancelled");
+    assert!(
+        !marker.exists(),
+        "a pre-cancelled token must never spawn the command"
+    );
+}
+
+/// APPROVED: a command that exits normally used to leave backgrounded
+/// grandchildren running forever — `yes > /dev/null & true` spun CPU with
+/// no kill path, because the process-group kill existed only in the
+/// timeout branch. The engine reaps the whole group on EVERY exit path:
+/// backgrounded jobs do not survive their leader (bound-effect over
+/// job-keeping).
+#[test]
+fn backgrounded_grandchild_is_reaped_when_leader_exits() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    let marker = format!("prax-grandchild-{}", uuid::Uuid::new_v4().simple());
+    // NOTE: no `timeout` wrapper — GNU timeout deliberately moves its
+    // child into a NEW process group, which would let the grandchild
+    // escape exactly the kill this test exercises. The leader exits
+    // instantly; `yes` is the backgrounded grandchild spinning CPU with
+    // no kill path of its own.
+    let command = format!("yes {marker} > /dev/null & true");
+    let outcome = terminal
+        .run(&agent, &command, Duration::from_secs(10))
+        .expect("the leader runs");
+    assert_eq!(outcome.exit_code, Some(0), "the leader exits cleanly");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut alive = process_with_marker_alive(&marker);
+    while alive && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        alive = process_with_marker_alive(&marker);
+    }
+    if alive {
+        // Only reachable when the reap is missing: stop the leaked
+        // spinner before failing, so a red run leaves nothing behind.
+        let _ = Command::new("pkill").arg("-f").arg(&marker).status();
+    }
+    assert!(
+        !alive,
+        "a backgrounded grandchild must not outlive its leader's exit"
+    );
+}
+
+/// Whether any live process command line contains `marker` (a /proc scan,
+/// so the check itself never spawns anything that could match).
+fn process_with_marker_alive(marker: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        // Cannot inspect the table: assume alive rather than pass vacuously.
+        return true;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue; // exited between the listing and the read
+        };
+        if String::from_utf8_lossy(&cmdline).contains(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+/// APPROVED: `decode_env` silently dropped captured variables past the
+/// key/value/count bounds while the model had SEEN its export succeed.
+/// The drop is now named in the output instead of silently shrinking the
+/// shell state.
+#[test]
+fn oversized_env_capture_is_named_in_the_output() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    let outcome = terminal
+        .run(
+            &agent,
+            "for i in $(seq 1 130); do export PRAX_BATCH_$i=$i; done; echo batch exported",
+            Duration::from_secs(10),
+        )
+        .expect("the export batch runs");
+    assert!(
+        outcome.output.contains("batch exported"),
+        "the command itself succeeded: {}",
+        outcome.output
+    );
+    assert!(
+        outcome
+            .output
+            .contains("tracked variable(s) were dropped at capture"),
+        "the capture drop must be named in the output: {}",
+        outcome.output
+    );
+}
+
+/// APPROVED: `cwd()` fell back to `$HOME` for an unseen agent while
+/// `run`/`set_env` initialize from the configured default — a pre-run
+/// read reported `$HOME` even with `with_default_cwd` configured.
+#[test]
+fn cwd_reports_the_configured_default_before_the_first_run() {
+    let base = std::env::temp_dir().join(format!("prax-cwd-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("mkdir the baseline");
+    let terminal = Arc::new(TerminalService::with_default_cwd(base.clone()));
+    let unseen = agent();
+    assert_eq!(
+        terminal.cwd(&unseen),
+        base.to_string_lossy(),
+        "an unseen agent reports the configured default, not $HOME"
     );
     let _ = std::fs::remove_dir_all(&base);
 }

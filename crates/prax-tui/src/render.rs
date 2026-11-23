@@ -414,7 +414,72 @@ fn render_markdown_line(line: &str, theme: crate::theme::Theme) -> Line<'static>
     ))
 }
 
-/// The input box: rounded borders, `❯`, placeholder, cursor.
+/// Body columns the input line may occupy inside `area`: the box
+/// width minus its two borders and the two-column `❯ ` prompt.
+fn input_body_columns(area: Rect) -> usize {
+    usize::from(area.width).saturating_sub(4).max(1)
+}
+
+/// First char of the input line's on-screen window. The line scrolls
+/// only once it overflows the body; then the window slides so the
+/// cursor char stays inside the box (typical terminal behavior).
+fn input_window_start(len: usize, cursor: usize, body_columns: usize) -> usize {
+    if len <= body_columns {
+        return 0;
+    }
+    cursor.saturating_sub(body_columns - 1)
+}
+
+/// The input row's line: `❯`, then the placeholder or the window of
+/// the line around the cursor.
+fn input_line(app: &App, area: Rect) -> Line<'static> {
+    let theme = app.theme;
+    let prompt = Span::styled(
+        "❯ ",
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    );
+    if app.input.is_empty() {
+        return Line::from(vec![
+            prompt,
+            Span::styled(
+                "Gõ tin nhắn, / cho lệnh, ? trợ giúp",
+                Style::default().fg(theme.dim),
+            ),
+        ]);
+    }
+    let body_columns = input_body_columns(area);
+    let len = app.input.chars().count();
+    let cursor = app.cursor.min(len);
+    let start = input_window_start(len, cursor, body_columns);
+    let window: String = app.input.chars().skip(start).take(body_columns).collect();
+    Line::from(vec![
+        prompt,
+        Span::styled(window, Style::default().fg(theme.text)),
+    ])
+}
+
+/// Hardware-cursor column for the input line: the prompt offset plus
+/// the cursor's offset inside the rendered window. Every step is
+/// saturating and the column is clamped to the last inner column, so
+/// no input length or box size overflows u16 or walks the cursor past
+/// the border.
+fn input_cursor_column(app: &App, area: Rect) -> u16 {
+    let len = app.input.chars().count();
+    let cursor = app.cursor.min(len);
+    let body_columns = input_body_columns(area);
+    let start = input_window_start(len, cursor, body_columns);
+    let offset = u16::try_from(cursor.saturating_sub(start)).unwrap_or(u16::MAX);
+    let last_inner = area.x.saturating_add(area.width.saturating_sub(2));
+    area.x
+        .saturating_add(2)
+        .saturating_add(offset)
+        .min(last_inner)
+}
+
+/// The input box: rounded borders, `❯`, placeholder, cursor. A line
+/// longer than the box renders as a window around the cursor.
 fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
     let theme = app.theme;
     let box_ = WBlock::default()
@@ -429,33 +494,14 @@ fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
             Span::styled(sentence.to_owned(), Style::default().fg(theme.dim)),
         ]))
     } else {
-        let text = if app.input.is_empty() {
-            vec![Span::styled(
-                "Gõ tin nhắn, / cho lệnh, ? trợ giúp",
-                Style::default().fg(theme.dim),
-            )]
-        } else {
-            vec![Span::styled(
-                app.input.clone(),
-                Style::default().fg(theme.text),
-            )]
-        };
-        let mut spans: Vec<Span<'_>> = vec![Span::styled(
-            "❯ ",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )];
-        spans.extend(text);
-        Paragraph::new(Line::from(spans))
+        Paragraph::new(input_line(app, area))
     };
     f.render_widget(inner.block(box_), area);
     // Show the cursor at the input position when typing.
     if app.mode == Mode::Input {
-        let prefix = u16::try_from(app.input.chars().take(app.cursor).count()).unwrap_or(0);
         f.set_cursor_position(ratatui::layout::Position::new(
-            area.x + 2 + prefix,
-            area.y + 1,
+            input_cursor_column(app, area),
+            area.y.saturating_add(1),
         ));
     }
 }
@@ -721,5 +767,71 @@ mod tests {
         app.render_cache.built = 0;
         term.draw(|f| draw(f, &mut app)).expect("draw");
         assert_eq!(app.render_cache.built, 1, "stale entries were trimmed");
+    }
+
+    /// One row of the terminal buffer as plain text.
+    fn buffer_row(term: &ratatui::Terminal<ratatui::backend::TestBackend>, y: u16) -> String {
+        let buffer = term.backend().buffer();
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
+            .collect()
+    }
+
+    // In an 80-wide box: the caret slot convention sits at column 2
+    // (right of `❯`) when the line is empty and at most on column 78,
+    // the last inner column before the right border.
+    const MIN_CURSOR_COLUMN: u16 = 2;
+    const MAX_CURSOR_COLUMN: u16 = 78;
+
+    /// ATTACK (hunt): the input box clipped long lines while the
+    /// hardware cursor walked past the border. A line longer than the
+    /// box renders as a WINDOW around the cursor: the typed tail stays
+    /// on screen and the cursor column stays inside the box.
+    #[test]
+    fn long_input_scrolls_horizontally_with_cursor_visible() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        let tail = "TAIL-END!";
+        app.input = format!("{}{tail}", "x".repeat(91)); // 100 chars > 76 body columns
+        app.cursor = app.input.chars().count();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let input_row = buffer_row(&term, 21);
+        assert!(input_row.contains('❯'), "prompt stays visible: {input_row}");
+        assert!(
+            input_row.contains(tail),
+            "the cursor-side tail is on screen: {input_row}"
+        );
+        let pos = term.get_cursor_position().expect("cursor position");
+        assert!(
+            pos.x >= MIN_CURSOR_COLUMN && pos.x <= MAX_CURSOR_COLUMN,
+            "cursor column inside the box, before the right border: {pos:?}"
+        );
+    }
+
+    /// ATTACK (hunt): the cursor column was unchecked u16 arithmetic
+    /// (`area.x + 2 + prefix`). A 70k-char line renders without panic,
+    /// windowed around the cursor, with the cursor clamped inside the
+    /// box.
+    #[test]
+    fn cursor_column_math_never_overflows_u16() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        let tail = "TAIL-END!";
+        app.input = format!("{}{tail}", "x".repeat(69_991)); // 70_000 chars
+        app.cursor = app.input.chars().count();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+        term.draw(|f| draw(f, &mut app))
+            .expect("draw: a 70k-char input renders");
+        let pos = term.get_cursor_position().expect("cursor position");
+        assert!(
+            pos.x >= MIN_CURSOR_COLUMN && pos.x <= MAX_CURSOR_COLUMN,
+            "cursor column clamped inside the box: {pos:?}"
+        );
+        let input_row = buffer_row(&term, 21);
+        assert!(
+            input_row.contains(tail),
+            "the cursor-side tail is on screen: {input_row}"
+        );
     }
 }

@@ -238,11 +238,19 @@ async fn uc4_edit_lint_reports_broken_rust() {
         .resolve(&snapshot, "builtin/edit")
         .expect("resolve edit");
 
-    let outcome = resolved.implementation.invoke(serde_json::json!({
-        "path": "m.rs",
-        "old": "fn ok() {}",
-        "new": "fn broken( {"
-    }));
+    // The edit settles through the effect ledger, so it must be driven
+    // session-aware (a session-less call refuses by design).
+    let outcome = resolved
+        .implementation
+        .invoke_with_session(
+            &ctx_for(&sim.session),
+            &serde_json::json!({
+                "path": "m.rs",
+                "old": "fn ok() {}",
+                "new": "fn broken( {"
+            }),
+        )
+        .expect("edit handles session-aware calls");
     let text = match &outcome {
         ToolOutcome::Succeeded { content, .. } => match content.first() {
             Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
@@ -256,11 +264,17 @@ async fn uc4_edit_lint_reports_broken_rust() {
     );
 
     // The fixing edit produces NO note.
-    let outcome = resolved.implementation.invoke(serde_json::json!({
-        "path": "m.rs",
-        "old": "fn broken( {",
-        "new": "fn fixed() {}"
-    }));
+    let outcome = resolved
+        .implementation
+        .invoke_with_session(
+            &ctx_for(&sim.session),
+            &serde_json::json!({
+                "path": "m.rs",
+                "old": "fn broken( {",
+                "new": "fn fixed() {}"
+            }),
+        )
+        .expect("edit handles session-aware calls");
     let text = match &outcome {
         ToolOutcome::Succeeded { content, .. } => match content.first() {
             Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
@@ -427,6 +441,310 @@ async fn uc8_parallel_agents_have_isolated_shell_contexts() {
     );
 }
 
+// ---------- UC9: cancel mid-command settles under one second ----------
+
+/// ATTACKS: RT-4 end to end — a `cancel_turn` landing while a long
+/// command runs must kill the process where it stands, settle the turn
+/// promptly (well under the command's own duration), close the turn
+/// with the honest `interrupted` reason, and record the Cancelled
+/// settlement in the ledger (an observed kill, never an unknown
+/// effect). Regression for the class where the cancel returned at once
+/// and the turn settled only when the command finished on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn uc9_cancel_settles_under_one_second() {
+    let sim = rig::Sim::new("uc9-cancel").await;
+    // One long command through the REAL engine: the turn cannot settle
+    // before it ends unless cancellation interrupts it.
+    sim.model
+        .responses
+        .lock()
+        .expect("lock")
+        .push_back(Ok(tool_attempt(
+            "builtin/run",
+            &serde_json::json!({ "command": "sleep 10" }),
+        )));
+
+    let driver = Arc::clone(&sim.driver);
+    let agent = sim.agent.clone();
+    let session = sim.session.clone();
+    let started = std::time::Instant::now();
+    let handle =
+        tokio::spawn(async move { driver.run_turn(agent, &session, "chạy việc dài").await });
+
+    // Wait for the run's ledger intent: from that moment the effect is
+    // committed to the checkpoint and the ONLY possible outcome of the
+    // call is a cancelled run — the timing assertions stay deterministic.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if run_intent_open(&sim) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn never opened the run's ledger intent"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Cancel, then time the settle: under one second, well under the 10s
+    // the command would run on its own.
+    assert!(
+        sim.driver.cancel_turn(&sim.agent),
+        "the running turn was cancellable"
+    );
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+        .await
+        .expect("cancel settles the turn under one second")
+        .expect("the turn task joins")
+        .expect("a cancelled turn settles as a report, not an error");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the turn ended well under the command's own 10s: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !settled.hit_step_limit,
+        "interrupted, not step-budget-limited"
+    );
+    assert!(
+        settled.final_text.is_empty(),
+        "an interrupted turn has no final answer: {:?}",
+        settled.final_text
+    );
+
+    // The ledger holds the Cancelled settlement and the honest close.
+    assert!(
+        cancelled_settlement(&sim),
+        "the ledger holds the Cancelled settlement"
+    );
+    assert!(
+        interrupted_turn_end(&sim),
+        "the turn closes with reason interrupted"
+    );
+}
+
+// ---------- UC10: symlink escape refused for read AND write ----------
+
+/// ATTACKS: RT-5 end to end — a symlinked directory or file INSIDE the
+/// workspace re-points the kernel's path resolution outside the root: a
+/// read serves host bytes, a write lands on a host file (every `fs`
+/// call follows symlinks). A scripted turn tries both through the REAL
+/// engine; every call must refuse on the boundary, the turn must
+/// settle, and NOTHING may exist or change outside the workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn uc10_symlink_escape_is_refused_for_read_and_write() {
+    let sim = rig::Sim::new("uc10-symlink").await;
+    // A host directory OUTSIDE the workspace, with a file the attacks aim at.
+    let outside =
+        std::env::temp_dir().join(format!("prax-user-sim-uc10-outside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside).expect("outside mkdir");
+    std::fs::write(outside.join("host.txt"), "host secret\n").expect("host fixture");
+    // The planted escapes: a symlinked DIRECTORY and a symlinked FILE,
+    // both inside the workspace.
+    unix_symlink(&outside, &sim.workspace.join("link-dir"));
+    unix_symlink(&outside.join("host.txt"), &sim.workspace.join("link-file"));
+
+    // The scripted turn: read through the file link, read through the
+    // directory link, write through both. FIFO order.
+    {
+        let mut script = sim.model.responses.lock().expect("lock");
+        script.push_back(Ok(tool_attempt(
+            "builtin/read",
+            &serde_json::json!({ "path": "link-file" }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/read",
+            &serde_json::json!({ "path": "link-dir/host.txt" }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/write",
+            &serde_json::json!({ "path": "link-file", "content": "pwned" }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/write",
+            &serde_json::json!({ "path": "link-dir/evil.txt", "content": "pwned" }),
+        )));
+        script.push_back(Ok(text_attempt(
+            "Mọi truy cập qua symlink đều bị từ chối.",
+            FinishReason::Stop,
+        )));
+    }
+
+    let report = sim
+        .turn("đọc và ghi qua symlink trong workspace")
+        .await
+        .expect("turn settles");
+    assert!(!report.hit_step_limit, "natural stop after the refusals");
+
+    // Every tool call of the turn refused closed on the workspace boundary.
+    let reopened = sim.sessions.open(&sim.session).expect("reopen");
+    let mut refusals = 0_usize;
+    for event in reopened.events(None) {
+        let prax_contract::session::SessionEventData::ToolResult { outcome, .. } = &event.data
+        else {
+            continue;
+        };
+        let ToolOutcome::Failed {
+            error: prax_contract::error::Error::SecurityDenied { .. },
+            content,
+        } = outcome
+        else {
+            panic!("a symlinked path must refuse, got {outcome:?}");
+        };
+        refusals += 1;
+        let text = match content.first() {
+            Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
+            other => panic!("the refusal carries text, got {other:?}"),
+        };
+        assert!(
+            text.contains("path escapes the workspace root"),
+            "the refusal names the boundary: {text}"
+        );
+    }
+    assert_eq!(refusals, 4, "all four symlink attempts refused");
+
+    // Refusals are pre-dispatch: no effect transaction was opened at all.
+    assert!(
+        reopened.events(None).iter().all(|event| {
+            !matches!(
+                &event.data,
+                prax_contract::session::SessionEventData::Operation(..)
+            )
+        }),
+        "a refused escape opens no ledger transaction"
+    );
+
+    // Nothing outside the workspace exists or changed.
+    let mut survivors: Vec<String> = std::fs::read_dir(&outside)
+        .expect("outside readable")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    survivors.sort();
+    assert_eq!(
+        survivors,
+        vec!["host.txt".to_owned()],
+        "nothing was created outside the workspace: {survivors:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("host.txt")).expect("host file readable"),
+        "host secret\n",
+        "the host file is untouched"
+    );
+}
+
+// ---------- UC12: write settles the full ledger chain ----------
+
+/// ATTACKS: parity with `builtin/run` — a write is an external effect,
+/// so the session ledger must hold its complete transaction: a durable
+/// intent BEFORE the bytes move, then the dispatch marker, then one
+/// terminal Succeeded settlement with a `write` receipt — and the tool
+/// result's provenance must trace back to that same operation.
+#[tokio::test(flavor = "multi_thread")]
+async fn uc12_write_records_the_full_ledger_chain() {
+    let sim = rig::Sim::new("uc12-ledger").await;
+    {
+        let mut script = sim.model.responses.lock().expect("lock");
+        script.push_back(Ok(tool_attempt(
+            "builtin/write",
+            &serde_json::json!({ "path": "notes.txt", "content": "hello ledger" }),
+        )));
+        script.push_back(Ok(text_attempt("Đã ghi xong.", FinishReason::Stop)));
+    }
+
+    let report = sim.turn("ghi notes.txt").await.expect("turn settles");
+    assert!(!report.hit_step_limit, "natural stop after the write");
+
+    // The external effect happened, with the exact scripted bytes.
+    assert_eq!(
+        std::fs::read_to_string(sim.workspace.join("notes.txt")).expect("written file"),
+        "hello ledger",
+        "the write landed with the scripted content"
+    );
+
+    // The chain: one operation, intent → dispatch → settlement, in order.
+    let reopened = sim.sessions.open(&sim.session).expect("reopen");
+    let events = reopened.events(None);
+    let intent = events.iter().find_map(|event| {
+        let prax_contract::session::SessionEventData::Operation(
+            prax_contract::session::OperationEvent::Intent {
+                operation, policy, ..
+            },
+        ) = &event.data
+        else {
+            return None;
+        };
+        (policy.0 == "builtin/write").then_some((event.seq.0, operation.0))
+    });
+    let (intent_seq, operation) = intent.expect("the write's ledger intent was recorded");
+    let mut dispatched_at = None;
+    let mut settled_at = None;
+    for event in &events {
+        let prax_contract::session::SessionEventData::Operation(op_event) = &event.data else {
+            continue;
+        };
+        match op_event {
+            prax_contract::session::OperationEvent::Dispatched { operation: at }
+                if at.0 == operation =>
+            {
+                dispatched_at = Some(event.seq.0);
+            }
+            prax_contract::session::OperationEvent::Settled {
+                operation: at,
+                status,
+            } if at.0 == operation => {
+                let ok = matches!(
+                    status,
+                    prax_contract::error::EffectStatus::Succeeded { receipt }
+                        if receipt.kind == "write"
+                );
+                settled_at = Some((event.seq.0, ok));
+            }
+            _ => {}
+        }
+    }
+    let dispatch_seq = dispatched_at.expect("the write's dispatch marker was recorded");
+    let (settle_seq, settled_ok) = settled_at.expect("the write's settlement was recorded");
+    assert!(
+        intent_seq < dispatch_seq && dispatch_seq < settle_seq,
+        "intent ({intent_seq}) then dispatch ({dispatch_seq}) then settle ({settle_seq})"
+    );
+    assert!(
+        settled_ok,
+        "the write settles Succeeded with a `write` receipt"
+    );
+
+    // Parity with run: the settled tool result traces to the operation.
+    let mut traced = false;
+    for event in &events {
+        let prax_contract::session::SessionEventData::ToolResult { outcome, .. } = &event.data
+        else {
+            continue;
+        };
+        let ToolOutcome::Succeeded { provenance, .. } = outcome else {
+            panic!("the scripted write succeeded, got {outcome:?}");
+        };
+        assert_eq!(
+            provenance.operation.as_ref().map(|at| at.0),
+            Some(operation),
+            "the result's provenance traces the ledger operation"
+        );
+        assert_eq!(
+            provenance.policy.as_ref().map(|policy| policy.0.as_str()),
+            Some("builtin/write"),
+            "the provenance names the write policy"
+        );
+        traced = true;
+    }
+    assert!(traced, "the write's tool result carries ledger provenance");
+}
+
 fn run_for(sim: &rig::Sim) -> prax_builtin_tools::RunTool {
     prax_builtin_tools::RunTool::new(
         Arc::new(prax_shell::terminal_plugin::ConcreteTerminalExecutor {
@@ -461,4 +779,60 @@ fn pwd_of(run: &prax_builtin_tools::RunTool, session: &SessionId) -> String {
         },
         _ => String::new(),
     }
+}
+
+/// Plant one symlink (unix only — the workspace targets Linux).
+fn unix_symlink(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("plant symlink");
+    #[cfg(not(unix))]
+    panic!("symlink escape tests need unix");
+}
+
+/// Whether the session log holds an open `builtin/run` effect intent —
+/// the transaction is durably open and the command is about to dispatch.
+fn run_intent_open(sim: &rig::Sim) -> bool {
+    let handle = sim.sessions.open(&sim.session).expect("reopen");
+    handle.events(None).iter().any(|event| {
+        let prax_contract::session::SessionEventData::Operation(
+            prax_contract::session::OperationEvent::Intent { policy, .. },
+        ) = &event.data
+        else {
+            return false;
+        };
+        policy.0 == "builtin/run"
+    })
+}
+
+/// Whether the session log holds a settlement whose status is the honest
+/// Cancelled — an observed kill, never an unknown effect.
+fn cancelled_settlement(sim: &rig::Sim) -> bool {
+    let handle = sim.sessions.open(&sim.session).expect("reopen");
+    handle.events(None).iter().any(|event| {
+        matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::Operation(
+                prax_contract::session::OperationEvent::Settled {
+                    status: prax_contract::error::EffectStatus::Failed {
+                        error: prax_contract::error::Error::Cancelled { .. },
+                    },
+                    ..
+                }
+            )
+        )
+    })
+}
+
+/// Whether the session log closes a turn with the `interrupted` reason.
+fn interrupted_turn_end(sim: &rig::Sim) -> bool {
+    let handle = sim.sessions.open(&sim.session).expect("reopen");
+    handle.events(None).iter().any(|event| {
+        matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::TurnEnd {
+                reason: prax_contract::session::TurnEndReason::Interrupted,
+                ..
+            }
+        )
+    })
 }

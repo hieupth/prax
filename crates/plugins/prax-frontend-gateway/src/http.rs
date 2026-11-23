@@ -11,13 +11,15 @@ use axum::{Json, Router};
 use futures_util::StreamExt as _;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use prax_contract::auth::CommandId;
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::wire;
 
-use crate::state::{ApprovalAnswer, GatewayError, GatewayState};
+use crate::state::{ApprovalAnswer, ApprovalNotice, GatewayError, GatewayState};
 use prax_sessions::core::SessionError;
 
 /// The assembled axum router (a newtype so callers never depend on axum
@@ -174,24 +176,29 @@ async fn session_events(
     // Gap-free cut: everything committed strictly after the cursor
     // first (the cursor itself is never redelivered; `after=0` means
     // the whole log), then the live feed. The catch-up/live seam may
-    // still overlap — consumers dedup by seq.
+    // still overlap — consumers dedup by seq. A live subscriber that
+    // overruns the broadcast buffer is never left guessing: the feed
+    // surfaces a visible `events/gap` frame (missed count + resume
+    // cursor) instead of silently skipping committed events.
     let catch_up: Vec<_> = handle
         .events(Some(after))
         .into_iter()
         .filter(|event| after.0 == 0 || event.seq.0 > after.0)
         .collect();
+    // The resume cursor seeds at the catch-up tail — the last seq this
+    // stream has delivered — so a lagged client re-pages from exactly
+    // what it has seen.
+    let cursor = catch_up
+        .last()
+        .map_or(prax_contract::session::SessionSeq(0), |event| event.seq);
     let live = handle.subscribe();
     let catch_up_stream = futures_util::stream::iter(
         catch_up
             .into_iter()
             .map(|event| Ok::<_, Infallible>(line_event(&event))),
     );
-    let live_stream = tokio_stream::wrappers::BroadcastStream::new(live).filter_map(|item| {
-        futures_util::future::ready(
-            item.ok()
-                .map(|event| Ok::<_, Infallible>(line_event(&event))),
-        )
-    });
+    let live_stream = committed_live_stream(live, cursor)
+        .filter_map(|frame| futures_util::future::ready(render_committed(frame)));
     // Transient token deltas ride the SAME stream under their own tag:
     // `assistant/delta` lines are lossy (no seq, no replay — a client
     // joining late waits for the next fragment; the committed
@@ -227,6 +234,95 @@ fn line_event(event: &prax_contract::session::SessionEvent) -> Event {
     // with Last-Event-ID later. Transient delta frames stay id-less —
     // they are lossy by design and must never anchor a cursor.
     Event::default().id(event.seq.0.to_string()).data(wire_line)
+}
+
+/// One live-feed broadcast item's frame.
+#[derive(Debug, Clone, PartialEq)]
+enum FeedFrame<T> {
+    /// A live item, rendered the way the feed renders its items.
+    Item(T),
+    /// The subscriber lagged: `missed` buffered items were overwritten
+    /// before it read them. `resume` is the cursor to re-page after —
+    /// the durable log still holds everything the live buffer lost.
+    Lagged {
+        /// How many items were skipped.
+        missed: u64,
+        /// The seq to re-page after (`None` when the feed has none).
+        resume: Option<prax_contract::session::SessionSeq>,
+    },
+    /// The feed closed; the stream ends.
+    End,
+}
+
+/// Widen the wrapper's item error to the full receive domain. The
+/// wrapper itself ends the stream on `Closed`, so only `Lagged` ever
+/// arrives as an item — the widening lets the frame mappers be total
+/// over the three receive shapes (item, lag, close).
+fn broadcast_item_error(error: &BroadcastStreamRecvError) -> broadcast::error::RecvError {
+    match error {
+        BroadcastStreamRecvError::Lagged(n) => broadcast::error::RecvError::Lagged(*n),
+    }
+}
+
+/// The committed live leg: every broadcast item — lags included — maps
+/// to a frame. The cursor starts at the catch-up tail (the last seq
+/// already delivered on this stream) and follows live commits.
+fn committed_live_stream(
+    live: broadcast::Receiver<prax_contract::session::SessionEvent>,
+    mut cursor: prax_contract::session::SessionSeq,
+) -> impl futures_util::Stream<Item = FeedFrame<prax_contract::session::SessionEvent>> {
+    tokio_stream::wrappers::BroadcastStream::new(live).map(move |item| {
+        committed_frame(
+            item.map_err(|error| broadcast_item_error(&error)),
+            &mut cursor,
+        )
+    })
+}
+
+/// Map one committed-live item (and the resume cursor it leaves) to a
+/// frame: a commit carries the event and advances the cursor, a lag
+/// becomes a visible gap frame keeping the cursor, a close ends.
+fn committed_frame(
+    item: Result<prax_contract::session::SessionEvent, broadcast::error::RecvError>,
+    cursor: &mut prax_contract::session::SessionSeq,
+) -> FeedFrame<prax_contract::session::SessionEvent> {
+    match item {
+        Ok(event) => {
+            *cursor = event.seq;
+            FeedFrame::Item(event)
+        }
+        Err(broadcast::error::RecvError::Lagged(missed)) => FeedFrame::Lagged {
+            missed,
+            resume: Some(*cursor),
+        },
+        Err(broadcast::error::RecvError::Closed) => FeedFrame::End,
+    }
+}
+
+/// The gap frame body: the tag, the missed count, the resume cursor.
+fn gap_body(missed: u64, resume: Option<prax_contract::session::SessionSeq>) -> String {
+    serde_json::json!({
+        "event": "events/gap",
+        "missed": missed,
+        "resume": resume.map_or(0, |seq| seq.0),
+    })
+    .to_string()
+}
+
+/// Render a committed frame: the wire line with the seq as the SSE id
+/// (Last-Event-ID fuel), a lag as an id-less `events/gap` body — the
+/// resume cursor travels inside the body because a gap must never
+/// anchor Last-Event-ID — and nothing once the feed ends.
+fn render_committed(
+    frame: FeedFrame<prax_contract::session::SessionEvent>,
+) -> Option<Result<Event, Infallible>> {
+    match frame {
+        FeedFrame::Item(event) => Some(Ok(line_event(&event))),
+        FeedFrame::Lagged { missed, resume } => {
+            Some(Ok(Event::default().data(gap_body(missed, resume))))
+        }
+        FeedFrame::End => None,
+    }
 }
 
 /// The committed-events PAGE (the app-core `fetchEventPage` seam, FE-A3):
@@ -277,17 +373,54 @@ async fn session_events_json(
     Ok(Json(json!({ "events": lines, "has_more": has_more })))
 }
 
+/// Map one approval-feed item to a frame: a notice, a lag gap, or the
+/// end. The feed has no cursor — the reliable resume is the snapshot
+/// route — so `resume` is `None`.
+fn approval_frame(
+    item: Result<ApprovalNotice, broadcast::error::RecvError>,
+) -> FeedFrame<ApprovalNotice> {
+    match item {
+        Ok(notice) => FeedFrame::Item(notice),
+        Err(broadcast::error::RecvError::Lagged(missed)) => FeedFrame::Lagged {
+            missed,
+            resume: None,
+        },
+        Err(broadcast::error::RecvError::Closed) => FeedFrame::End,
+    }
+}
+
+/// The approval gap body: the missed count and the snapshot route that
+/// never misses an ask.
+fn approval_gap_body(missed: u64) -> String {
+    serde_json::json!({
+        "missed": missed,
+        "resume": "GET /v1/approvals/pending",
+    })
+    .to_string()
+}
+
+/// Render an approval frame: the notice under the `approval` tag (a
+/// notice that fails to serialize is dropped, as before), a lag under
+/// `approval/gap` pointing at the snapshot route, nothing at the end.
+fn render_approval(frame: FeedFrame<ApprovalNotice>) -> Option<Result<Event, Infallible>> {
+    match frame {
+        FeedFrame::Item(notice) => serde_json::to_string(&notice)
+            .ok()
+            .map(|data| Ok::<_, Infallible>(Event::default().event("approval").data(data))),
+        FeedFrame::Lagged { missed, .. } => Some(Ok(Event::default()
+            .event("approval/gap")
+            .data(approval_gap_body(missed)))),
+        FeedFrame::End => None,
+    }
+}
+
 async fn approval_stream(
     State(state): State<Arc<GatewayState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let feed = state.approval_feed();
-    let stream = tokio_stream::wrappers::BroadcastStream::new(feed).filter_map(|item| {
-        futures_util::future::ready(item.ok().and_then(|notice| {
-            serde_json::to_string(&notice)
-                .ok()
-                .map(|data| Ok::<_, Infallible>(Event::default().event("approval").data(data)))
-        }))
-    });
+    let stream = tokio_stream::wrappers::BroadcastStream::new(feed)
+        .map(|item| approval_frame(item.map_err(|error| broadcast_item_error(&error))))
+        .filter_map(|frame| futures_util::future::ready(render_approval(frame)));
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
@@ -313,7 +446,9 @@ async fn cancel_agent_turn(
 
 /// The reliable approvals contract: a snapshot of what currently waits
 /// for a human. Polling this never misses an ask (the SSE feed is
-/// best-effort live push on top of the same state).
+/// best-effort live push on top of the same state; when that feed
+/// overruns its buffer it says so with an `approval/gap` frame that
+/// points back here).
 ///
 /// FE-A5 note: each notice carries `approval`, `summary`, `expires_at`
 /// and the `operation_hash` the decision binds to. `scope`, risk tier
@@ -383,3 +518,202 @@ impl std::fmt::Display for GatewayApiError {
 }
 
 impl std::error::Error for GatewayApiError {}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use prax_contract::session::{SessionEventData, TurnId};
+
+    fn turn_start(turn: u64) -> prax_contract::session::SessionEvent {
+        prax_contract::session::SessionEvent {
+            seq: prax_contract::session::SessionSeq(turn),
+            time: prax_contract::session::Timestamp(0),
+            data: SessionEventData::TurnStart { turn: TurnId(turn) },
+        }
+    }
+
+    /// All three receive shapes map honestly on the committed feed: a
+    /// commit carries the event and advances the cursor, a lag becomes
+    /// a visible gap keeping the cursor, a close ends the stream.
+    #[test]
+    fn committed_frame_maps_the_three_receive_shapes() {
+        let mut cursor = prax_contract::session::SessionSeq(41);
+
+        assert_eq!(
+            committed_frame(Ok(turn_start(42)), &mut cursor),
+            FeedFrame::Item(turn_start(42)),
+            "a committed item carries the event itself"
+        );
+        assert_eq!(
+            cursor,
+            prax_contract::session::SessionSeq(42),
+            "delivery advances the resume cursor"
+        );
+
+        assert_eq!(
+            committed_frame(Err(broadcast::error::RecvError::Lagged(3)), &mut cursor),
+            FeedFrame::Lagged {
+                missed: 3,
+                resume: Some(prax_contract::session::SessionSeq(42)),
+            },
+            "a lag is a visible gap carrying missed count + resume cursor"
+        );
+        assert_eq!(
+            cursor,
+            prax_contract::session::SessionSeq(42),
+            "a lag never advances the resume cursor"
+        );
+
+        assert_eq!(
+            committed_frame(Err(broadcast::error::RecvError::Closed), &mut cursor),
+            FeedFrame::End,
+            "a closed feed ends the stream"
+        );
+    }
+
+    /// Rendering drops nothing but the feed's own end: committed items
+    /// and gaps render, the end does not.
+    #[test]
+    fn committed_render_yields_items_and_gaps_but_not_the_end() {
+        assert!(
+            render_committed(FeedFrame::Item(turn_start(1))).is_some(),
+            "committed events always render"
+        );
+        assert!(
+            render_committed(FeedFrame::Lagged {
+                missed: 1,
+                resume: None
+            })
+            .is_some(),
+            "a gap renders — never silence"
+        );
+        assert!(
+            render_committed(FeedFrame::End).is_none(),
+            "the feed's end renders nothing"
+        );
+    }
+
+    /// The gap frame body carries the tag, the missed count, and the
+    /// resume cursor; the rendered frame itself never carries an SSE id
+    /// (a gap must not anchor Last-Event-ID — the resume cursor travels
+    /// in the body).
+    #[test]
+    fn the_gap_frame_carries_missed_and_resume_without_an_id() {
+        assert_eq!(
+            gap_body(3, Some(prax_contract::session::SessionSeq(41))),
+            r#"{"event":"events/gap","missed":3,"resume":41}"#,
+            "the body names the gap, the loss, and where to resume"
+        );
+        assert_eq!(
+            gap_body(1, None),
+            r#"{"event":"events/gap","missed":1,"resume":0}"#,
+            "without a cursor the safe resume is the whole log"
+        );
+
+        let rendered = render_committed(FeedFrame::Lagged {
+            missed: 3,
+            resume: Some(prax_contract::session::SessionSeq(41)),
+        })
+        .expect("a lag renders a visible frame")
+        .expect("frame errors are infallible");
+        let wire = format!("{rendered:?}");
+        assert!(
+            !wire.contains("id:"),
+            "a gap never anchors Last-Event-ID: {wire}"
+        );
+    }
+
+    /// A lagged subscriber sees a gap event, not silence: with a
+    /// two-slot buffer and five unread sends, the stream surfaces the
+    /// three lost events as a gap frame before the retained tail, then
+    /// ends cleanly when the sender closes.
+    #[tokio::test]
+    async fn lagged_subscriber_sees_a_gap_event_not_silence() {
+        let (tx, rx) = broadcast::channel::<prax_contract::session::SessionEvent>(2);
+        for turn in 1..=5 {
+            tx.send(turn_start(turn))
+                .expect("send into an open channel");
+        }
+        drop(tx);
+
+        let frames = tokio::time::timeout(
+            Duration::from_secs(2),
+            committed_live_stream(rx, prax_contract::session::SessionSeq(0)).collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the stream ends once the sender closes");
+
+        assert_eq!(
+            frames,
+            vec![
+                FeedFrame::Lagged {
+                    missed: 3,
+                    resume: Some(prax_contract::session::SessionSeq(0)),
+                },
+                FeedFrame::Item(turn_start(4)),
+                FeedFrame::Item(turn_start(5)),
+            ],
+            "the lag surfaces as a gap frame (missed + resume), not silence"
+        );
+    }
+
+    /// The approval feed maps its three receive shapes; its gap has no
+    /// cursor — the reliable resume is the snapshot route.
+    #[test]
+    fn approval_frame_maps_the_three_receive_shapes() {
+        let notice = ApprovalNotice {
+            approval: "ask-1".to_owned(),
+            summary: "run echo".to_owned(),
+            expires_at: 1,
+            operation_hash: "0123456789abcdef".to_owned(),
+        };
+
+        assert_eq!(
+            approval_frame(Ok(notice.clone())),
+            FeedFrame::Item(notice),
+            "a notice carries itself"
+        );
+        assert_eq!(
+            approval_frame(Err(broadcast::error::RecvError::Lagged(2))),
+            FeedFrame::Lagged {
+                missed: 2,
+                resume: None
+            },
+            "an approval lag has no cursor to resume from"
+        );
+        assert_eq!(
+            approval_frame(Err(broadcast::error::RecvError::Closed)),
+            FeedFrame::End,
+            "a closed feed ends the stream"
+        );
+    }
+
+    /// An approval gap names the loss and the reliable recovery route,
+    /// under its own tag; the feed's end renders nothing.
+    #[test]
+    fn the_approval_gap_points_at_the_snapshot_route() {
+        assert_eq!(
+            approval_gap_body(7),
+            r#"{"missed":7,"resume":"GET /v1/approvals/pending"}"#,
+            "the gap carries the missed count and the snapshot resume"
+        );
+
+        let rendered = render_approval(FeedFrame::Lagged {
+            missed: 7,
+            resume: None,
+        })
+        .expect("a lag renders a visible frame")
+        .expect("frame errors are infallible");
+        let wire = format!("{rendered:?}");
+        assert!(
+            wire.contains("approval/gap"),
+            "the gap is visible under its own tag: {wire}"
+        );
+        assert!(
+            render_approval(FeedFrame::End).is_none(),
+            "the feed's end renders nothing"
+        );
+    }
+}

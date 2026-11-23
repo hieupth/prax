@@ -179,8 +179,15 @@ fn stub(exit: i32, output: &str) -> Arc<StubExecutor> {
             exit_code: Some(exit),
             timed_out: false,
             truncated: false,
+            cancelled: false,
         },
     })
+}
+
+/// The stub wearing the contract seam, for call sites that hand the
+/// tool a trait object while the test keeps the typed handle.
+fn stub_seam(executor: Arc<StubExecutor>) -> Arc<dyn TerminalExecutor> {
+    executor
 }
 
 struct Rig {
@@ -587,6 +594,196 @@ fn view_is_honest_when_a_window_reaches_past_the_scan_cap() {
     );
 }
 
+// ---------- w2b: the sandbox slot is consumed or its absence is stated ----------
+
+/// A rig that keeps the session store reachable, so the tests can read
+/// what the checkpoint ledger actually recorded.
+struct LedgerRig {
+    approval: Arc<ApprovalService>,
+    checkpoint: Arc<CheckpointPolicyService>,
+    sessions: Arc<SessionCore>,
+    session: SessionId,
+}
+
+fn ledger_rig() -> LedgerRig {
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let sessions = Arc::new(SessionCore::new(sink));
+    let now = prax_sessions::core::now_millis();
+    let session = sessions.create(None, now).expect("session").id();
+    LedgerRig {
+        approval: Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+        checkpoint: Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions))),
+        sessions,
+        session,
+    }
+}
+
+/// The settlement status recorded for the (single) operation of the rig
+/// session's ledger.
+fn settled_status(rig: &LedgerRig) -> prax_contract::error::EffectStatus {
+    use prax_contract::session::{OperationEvent, SessionEventData};
+    let handle = rig.sessions.open(&rig.session).expect("the session opens");
+    handle
+        .events(None)
+        .into_iter()
+        .find_map(|event| match event.data {
+            SessionEventData::Operation(OperationEvent::Settled { status, .. }) => Some(status),
+            _ => None,
+        })
+        .expect("one settled operation in the ledger")
+}
+
+#[test]
+fn run_with_sandbox_mounted_records_preflight_evidence_in_the_ledger() {
+    // The sandbox was a REQUIRED profile service nobody consumed: runs
+    // executed with full host authority and no evidence ever landed.
+    // With the slot mounted, the success settlement's checkpoint
+    // receipt must carry the preflight evidence (kind "sandbox") — the
+    // honest M1 answer included — and the output carries no absence
+    // note, because enforcement is mounted.
+    let rig = ledger_rig();
+    let executor: Arc<dyn TerminalExecutor> = stub(0, "out\n");
+    let tool = RunTool::new(
+        executor,
+        policy_service(Effect::Allow),
+        Arc::clone(&rig.approval),
+        Arc::clone(&rig.checkpoint),
+    );
+    tool.attach_sandbox(Arc::new(
+        prax_sandbox_linux::SandboxService::unconfined_by_operator(),
+    ));
+    let outcome = tool
+        .invoke_with_session(
+            &run_ctx(&rig.session),
+            &serde_json::json!({ "command": "echo hi" }),
+        )
+        .expect("run handles sessions");
+    let text = succeeded_text(outcome);
+    assert!(
+        !text.contains("no sandbox enforcement mounted"),
+        "a mounted sandbox is not reported as absent: {text}"
+    );
+
+    let settled = settled_status(&rig);
+    let prax_contract::error::EffectStatus::Succeeded { receipt } = settled else {
+        panic!("expected a settled success, got {settled:?}");
+    };
+    assert_eq!(
+        receipt.kind, "sandbox",
+        "the receipt names the enforcement evidence: {receipt:?}"
+    );
+    assert_eq!(
+        receipt.evidence["enforced"],
+        serde_json::Value::Bool(false),
+        "the M1 answer is honest about NOT enforcing: {receipt:?}"
+    );
+    assert_eq!(
+        receipt.evidence["evidence"]["command"], "echo hi",
+        "the evidence names exactly what was preflighted: {receipt:?}"
+    );
+    assert_eq!(
+        receipt.evidence["exit_code"],
+        serde_json::Value::Number(serde_json::Number::from(0)),
+        "the receipt still proves the observed outcome: {receipt:?}"
+    );
+}
+
+#[test]
+fn sandbox_refusal_settles_failed_with_the_reason_and_never_spawns() {
+    // A sandbox that cannot answer for the execution fails closed: the
+    // command must not spawn, the ledger must settle the operation as
+    // failed with the sandbox's own reason (SecurityDenied semantics),
+    // and the model must be told nothing was executed.
+    let rig = ledger_rig();
+    let stubbed = stub(0, "should never run");
+    let executor = stub_seam(Arc::clone(&stubbed));
+    let tool = RunTool::new(
+        executor,
+        policy_service(Effect::Allow),
+        Arc::clone(&rig.approval),
+        Arc::clone(&rig.checkpoint),
+    );
+    tool.attach_sandbox(Arc::new(prax_sandbox_linux::SandboxService::opt_in_absent()));
+    let outcome = tool
+        .invoke_with_session(
+            &run_ctx(&rig.session),
+            &serde_json::json!({ "command": "rm -rf /" }),
+        )
+        .expect("run handles sessions");
+    match &outcome {
+        ToolOutcome::Failed {
+            error: Error::SecurityDenied { policy },
+            content,
+        } => {
+            assert!(
+                policy.0.contains("sandbox preflight refused"),
+                "names the refusing layer: {}",
+                policy.0
+            );
+            assert!(
+                policy.0.contains("no silent downgrade"),
+                "carries the sandbox's own reason: {}",
+                policy.0
+            );
+            let text = match content.first() {
+                Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
+                other => panic!("expected a text block, got {other:?}"),
+            };
+            assert!(
+                text.contains("nothing was executed"),
+                "states the command never ran: {text}"
+            );
+        }
+        other => panic!("expected a SecurityDenied failure, got {other:?}"),
+    }
+    assert!(
+        stubbed.calls.lock().expect("stub lock poisoned").is_empty(),
+        "a refused command never spawns"
+    );
+    assert!(
+        matches!(
+            settled_status(&rig),
+            prax_contract::error::EffectStatus::Failed {
+                error: Error::SecurityDenied { .. },
+                ..
+            }
+        ),
+        "the ledger holds the failed settlement with the sandbox reason"
+    );
+}
+
+#[test]
+fn boot_without_sandbox_prints_the_absence_note_in_run_output() {
+    const NOTE: &str = "[prax] note: no sandbox enforcement mounted";
+    // The sandbox is a REQUIRED profile service, but `run` resolved the
+    // slot never — commands executed with full host authority and no
+    // evidence ever landed. A posture that legitimately runs
+    // unsandboxed must still SAY so, once per call, in the run output.
+    let rig = rig();
+    let executor = stub(0, "hello\n");
+    let tool = run_with(&rig, Effect::Allow, executor); // no sandbox attached
+    let outcome = tool
+        .invoke_with_session(
+            &run_ctx(&rig.session),
+            &serde_json::json!({ "command": "echo hello" }),
+        )
+        .expect("run handles sessions");
+    let text = succeeded_text(outcome);
+    assert!(
+        text.contains(NOTE),
+        "the missing enforcement is stated, not silent: {text}"
+    );
+    assert!(
+        text.trim_end().ends_with(NOTE),
+        "the note is the short suffix line of the run output: {text}"
+    );
+    assert_eq!(
+        text.matches(NOTE).count(),
+        1,
+        "stated exactly once per call: {text}"
+    );
+}
+
 // ---------- run: persistence against the REAL engine ----------
 
 /// Adapter: the concrete engine wearing the contract seam, exactly like
@@ -611,6 +808,7 @@ impl TerminalExecutor for EngineSeam {
             exit_code: outcome.exit_code,
             timed_out: outcome.timed_out,
             truncated: outcome.truncated,
+            cancelled: outcome.cancelled,
         })
     }
 }
@@ -667,6 +865,7 @@ fn schemas_advertise_exactly_their_own_parameters() {
                 exit_code: Some(0),
                 timed_out: false,
                 truncated: false,
+                cancelled: false,
             },
         }),
         policy_service(Effect::Allow),
@@ -773,9 +972,97 @@ fn run_non_zero_exit_is_execution_failed_not_invalid_input() {
 #[test]
 fn write_refuses_content_over_the_one_mib_cap() {
     let root = fixture("write-cap");
-    let tool = WriteTool::new(WorkspaceRoot::new(root.clone()));
+    let rig = rig();
+    let tool = WriteTool::new(
+        WorkspaceRoot::new(root.clone()),
+        Arc::clone(&rig.checkpoint),
+    );
     let fat = "x".repeat(1024 * 1024 + 1);
-    let text = failed_text(&tool.invoke(serde_json::json!({ "path": "fat.txt", "content": fat })));
+    let text = failed_text(
+        &tool
+            .invoke_with_session(
+                &run_ctx(&rig.session),
+                &serde_json::json!({ "path": "fat.txt", "content": fat }),
+            )
+            .expect("write handles session-aware calls"),
+    );
     assert!(text.contains("over the 1048576 byte cap"), "{text}");
     assert!(!root.join("fat.txt").exists(), "nothing was written");
+}
+
+/// RT-4 (critical): `cancel_turn` used to flip the batch token while `run`
+/// kept the command running to completion — the cancel returned at once
+/// and the turn settled minutes later. The tool now hands the token to
+/// the executor: the command is killed where it stands, the call returns
+/// promptly, and the ledger settles CANCELLED — an observed kill, not an
+/// unknown effect.
+#[test]
+fn cancel_mid_command_interrupts_the_run_and_settles_cancelled() {
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let sessions = Arc::new(SessionCore::new(sink));
+    let now = prax_sessions::core::now_millis();
+    let session = sessions.create(None, now).expect("session").id();
+    let tool = RunTool::new(
+        Arc::new(prax_shell::terminal_plugin::ConcreteTerminalExecutor {
+            engine: Arc::new(prax_shell::terminal::TerminalService::default()),
+        }),
+        policy_service(Effect::Allow),
+        Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+        Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions))),
+    );
+    let token = prax_contract::tool::CancellationToken::new();
+    let ctx = prax_contract::tool::ToolContext {
+        session: SessionId(session.0),
+        agent: prax_contract::session::AgentId(session.0),
+        cancellation: token.clone(),
+    };
+    let started = std::time::Instant::now();
+    let runner = std::thread::spawn(move || {
+        tool.invoke_with_session(&ctx, &serde_json::json!({ "command": "sleep 5" }))
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    token.cancel();
+    let outcome = runner
+        .join()
+        .expect("the run thread")
+        .expect("run handles sessions");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "a mid-command cancel must return promptly, took {:?}",
+        started.elapsed()
+    );
+    match &outcome {
+        ToolOutcome::Failed {
+            error:
+                Error::Cancelled {
+                    cause: prax_contract::error::CancelCause::Requested,
+                },
+            content,
+        } => {
+            let text = match content.first() {
+                Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
+                other => panic!("expected a text block, got {other:?}"),
+            };
+            assert!(
+                text.contains("(cancelled; the command was interrupted)"),
+                "the interruption is presented: {text}"
+            );
+        }
+        other => panic!("expected a Cancelled settlement, got {other:?}"),
+    }
+    let handle = sessions.open(&session).expect("the session opens");
+    let settled = handle.events(None).into_iter().any(|event| {
+        matches!(
+            event.data,
+            prax_contract::session::SessionEventData::Operation(
+                prax_contract::session::OperationEvent::Settled {
+                    status: prax_contract::error::EffectStatus::Failed {
+                        error: prax_contract::error::Error::Cancelled { .. },
+                    },
+                    ..
+                }
+            )
+        )
+    });
+    assert!(settled, "the ledger holds the Cancelled settlement");
 }

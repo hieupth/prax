@@ -206,8 +206,9 @@ impl Attempt {
     ///
     /// # Errors
     ///
-    /// [`LlmFailure`] when a tool call never received an id: nothing can
-    /// answer it consistently, so the attempt carries no executable call.
+    /// [`LlmFailure`] when a tool call never received an id or a function
+    /// name: nothing can answer or dispatch it consistently, so the attempt
+    /// carries no executable call.
     pub fn assemble(&self) -> Result<AssembledAttempt, LlmFailure> {
         let mut content: ContentBlocks = Vec::new();
         let mut text = String::new();
@@ -225,9 +226,13 @@ impl Attempt {
                     self.transport_failure("tool call fragment stream never carried a call id")
                 );
             };
+            let Some(name) = &accumulator.name else {
+                return Err(self
+                    .transport_failure("tool call fragment stream never carried a function name"));
+            };
             content.push(ContentBlock::ToolCall {
                 id: call_id.clone(),
-                name: accumulator.name.clone().unwrap_or_default(),
+                name: name.clone(),
                 arguments: accumulator.arguments.clone(),
             });
         }
@@ -363,6 +368,29 @@ mod tests {
                 .message
                 .to_string()
                 .contains("never carried a call id")
+        );
+    }
+
+    #[test]
+    fn tool_call_without_a_name_is_a_protocol_failure() {
+        // A call with no name cannot be dispatched: dispatching the empty
+        // string would only surface downstream as a misleading
+        // "unknown tool ``" refusal, hiding the protocol failure here.
+        let mut attempt = attempt();
+        attempt
+            .feed(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]}}]}"#,
+            )
+            .expect("feeds");
+        attempt.finish();
+        let failure = attempt
+            .assemble()
+            .expect_err("a call with no name cannot be dispatched");
+        assert!(
+            failure
+                .message
+                .to_string()
+                .contains("never carried a function name")
         );
     }
 }

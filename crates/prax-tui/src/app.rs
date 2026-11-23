@@ -421,6 +421,13 @@ impl App {
                 self.mode = Mode::SlashMenu;
                 self.slash_selected = 0;
             }
+            // ATTACK (hunt): the placeholder and the status line
+            // advertise `?` for help, but no arm matched it — the
+            // character typed instead. Only on an empty line, so a `?`
+            // typed after text stays an ordinary character.
+            (Mode::Input, K::Char('?')) if self.input.is_empty() => {
+                self.mode = Mode::Help;
+            }
             (Mode::Input, K::Char(c)) => {
                 // ATTACK (hunt, high): `cursor` is a CHAR index but
                 // String::insert/remove take BYTE indices — Vietnamese
@@ -492,5 +499,33 @@ impl App {
             self.transcript.note(format!("turn lỗi: {error}"));
             self.mode = Mode::Input;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::KeyEvent as K;
+
+    /// ATTACK (hunt): the input placeholder and the status line
+    /// advertise `?` as the help key, but no arm matched it — the
+    /// character typed into the line instead. Help opens only on an
+    /// EMPTY line, so a `?` typed after text stays an ordinary
+    /// character.
+    #[test]
+    fn question_mark_on_empty_input_opens_help() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.on_event(TermEvent::Key(K::Char('?')));
+        assert_eq!(app.mode, Mode::Help, "? on an empty line opens help");
+        assert!(app.input.is_empty(), "nothing was typed");
+
+        app.on_event(TermEvent::Key(K::Char('?')));
+        assert_eq!(app.mode, Mode::Input, "? closes help again");
+
+        app.on_event(TermEvent::Key(K::Char('a')));
+        app.on_event(TermEvent::Key(K::Char('?')));
+        assert_eq!(app.mode, Mode::Input, "? after text does not open help");
+        assert_eq!(app.input, "a?", "? typed into a non-empty line");
+        assert_eq!(app.cursor, 2, "cursor after the typed characters");
     }
 }

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::session::AgentId;
+use crate::tool::CancellationToken;
 
 /// What one command execution left behind. Only what a seam consumer may
 /// observe: the working directory is the engine's private state (bash's
@@ -21,12 +22,14 @@ pub struct TerminalOutput {
     /// Combined stdout (and stderr) text, already bounded by the engine.
     pub output: String,
     /// The process exit status code, when it exited on its own (`None`
-    /// means the timeout killed the process group).
+    /// means the timeout or a cancellation killed the process group).
     pub exit_code: Option<i32>,
     /// Whether the timeout killed the process group.
     pub timed_out: bool,
     /// Whether `output` was truncated at the engine's byte bound.
     pub truncated: bool,
+    /// Whether a cancellation killed the process group mid-command.
+    pub cancelled: bool,
 }
 
 /// Why a command could not run AT ALL. A command's own non-zero exit is
@@ -60,6 +63,30 @@ pub trait TerminalExecutor: Send + Sync {
         command: &str,
         timeout: Duration,
     ) -> Result<TerminalOutput, TerminalFailure>;
+
+    /// Cancellation-aware path: run `command`, but abort it the moment
+    /// `token` flips — the process group is killed where it stands and
+    /// the outcome reports `cancelled`. A token already flipped before
+    /// the spawn means the command never runs at all.
+    ///
+    /// The default delegates to [`TerminalExecutor::run`], so existing
+    /// implementations keep compiling: their runs simply cannot observe
+    /// a mid-flight flip and stay timeout-bounded only.
+    ///
+    /// # Errors
+    ///
+    /// [`TerminalFailure::Spawn`] when the command cannot start;
+    /// [`TerminalFailure::Wait`] when waiting on it fails.
+    fn run_cancellable(
+        &self,
+        agent: &AgentId,
+        command: &str,
+        timeout: Duration,
+        token: &CancellationToken,
+    ) -> Result<TerminalOutput, TerminalFailure> {
+        let _ = token; // the plain path cannot observe a mid-flight flip
+        self.run(agent, command, timeout)
+    }
 }
 
 /// The publishable wrapper for a [`TerminalExecutor`] under the
