@@ -4,11 +4,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use prax_builtin_tools::{EditTool, ReadTool, ViewTool, WorkspaceRoot, WriteTool, register_all};
+use prax_approval::approval::ApprovalService;
+use prax_builtin_tools::{
+    Always, EditTool, ReadTool, ViewTool, WorkspaceRoot, WriteTool, register_all,
+};
+use prax_contract::approval::Decision as ApprovalDecision;
 use prax_contract::error::{EffectStatus, Error};
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{OperationEvent, SessionEventData, SessionId, SessionStore};
 use prax_contract::tool::{ToolContext, ToolOutcome};
+use prax_permission_policy::PermissionPolicyService;
+use prax_permission_policy::policy::{Effect, Policy, Rule};
 use prax_sessions::checkpoint::CheckpointPolicyService;
 use prax_sessions::core::{EventSink, InMemorySink, SessionCore};
 // The registry's `ToolImpl` re-exports the contract trait.
@@ -49,12 +55,55 @@ fn read_of(root: &WorkspaceRoot) -> ReadTool {
 }
 
 // FINAL SHAPES: the ledger rides the session context, exactly like run.
+// The fixtures' policy ALLOWS the two mutations outright (headless
+// posture semantics), so the tests below exercise the effect and
+// confinement mechanics; the guard chain itself is exercised by the
+// `ask` tests at the bottom.
+
+/// A policy that allows the two persistent mutations outright — the
+/// headless posture's treatment of the shipped file tools.
+fn allow_mutations() -> Arc<PermissionPolicyService> {
+    Arc::new(PermissionPolicyService {
+        policy: Arc::new(Policy::from_rules(
+            vec![
+                Rule::exact("builtin/write", Effect::Allow),
+                Rule::exact("builtin/edit", Effect::Allow),
+            ],
+            Effect::Deny,
+        )),
+    })
+}
+
+/// A policy that ASKS for the two persistent mutations — the serve
+/// posture's treatment of the shipped file tools.
+fn ask_mutations() -> Arc<PermissionPolicyService> {
+    Arc::new(PermissionPolicyService {
+        policy: Arc::new(Policy::from_rules(
+            vec![
+                Rule::exact("builtin/write", Effect::Ask),
+                Rule::exact("builtin/edit", Effect::Ask),
+            ],
+            Effect::Deny,
+        )),
+    })
+}
+
 fn write_of(root: &WorkspaceRoot, rig: &Rig) -> WriteTool {
-    WriteTool::new(root.clone(), Arc::clone(&rig.checkpoint))
+    WriteTool::new(
+        root.clone(),
+        allow_mutations(),
+        Arc::new(ApprovalService::new(Arc::clone(&rig.sessions))),
+        Arc::clone(&rig.checkpoint),
+    )
 }
 
 fn edit_of(root: &WorkspaceRoot, rig: &Rig) -> EditTool {
-    EditTool::new(root.clone(), Arc::clone(&rig.checkpoint))
+    EditTool::new(
+        root.clone(),
+        allow_mutations(),
+        Arc::new(ApprovalService::new(Arc::clone(&rig.sessions))),
+        Arc::clone(&rig.checkpoint),
+    )
 }
 
 fn call(tool: &WriteTool, rig: &Rig, arguments: &serde_json::Value) -> ToolOutcome {
@@ -723,12 +772,17 @@ fn write_dispatch_marker_failure_settles_failed_not_unknown() {
         .id();
     let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions)));
     let root = temp_root("dispatch-marker");
-    let outcome = WriteTool::new(root.clone(), Arc::clone(&checkpoint))
-        .invoke_with_session(
-            &ctx(&session),
-            &serde_json::json!({ "path": "a.txt", "content": "x" }),
-        )
-        .expect("write handles session-aware calls");
+    let outcome = WriteTool::new(
+        root.clone(),
+        allow_mutations(),
+        Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+        Arc::clone(&checkpoint),
+    )
+    .invoke_with_session(
+        &ctx(&session),
+        &serde_json::json!({ "path": "a.txt", "content": "x" }),
+    )
+    .expect("write handles session-aware calls");
     match &outcome {
         ToolOutcome::UnknownEffect { .. } => panic!(
             "the marker failed BEFORE dispatch — UnknownEffect contradicts \
@@ -784,7 +838,16 @@ fn write_dispatch_marker_failure_settles_failed_not_unknown() {
 #[test]
 fn register_all_installs_three_tools() {
     let registry = ToolRegistryService::new();
-    register_all(&registry, temp_root("register"), rig().checkpoint).expect("registers");
+    let rig = rig();
+    register_all(
+        &registry,
+        temp_root("register"),
+        allow_mutations(),
+        Arc::new(ApprovalService::new(Arc::clone(&rig.sessions))),
+        rig.checkpoint,
+        None,
+    )
+    .expect("registers");
     let names: Vec<String> = registry
         .snapshot()
         .schemas
@@ -838,4 +901,168 @@ fn write_edit_descriptions_do_not_overclaim_serialization() {
             definition.description
         );
     }
+}
+
+// ---------- the guard chain: the serve posture's human gate ----------
+//
+// Write and edit are persistent mutations, so the serve posture's
+// policy asks; the tool rounds the ask to the attached decider through
+// the ledgered chain `run` uses. Nobody to ask is a refusal — the safe
+// direction — and an answer of AllowOnce is the only permit.
+
+/// An `ask` policy and no decider: the mutation refuses closed,
+/// lands nothing, and ledgered no external effect.
+#[test]
+fn an_ask_verdict_without_a_decider_refuses_the_write() {
+    let rig = rig();
+    let root = temp_root("ask-no-decider");
+    let write = WriteTool::new(
+        root.clone(),
+        ask_mutations(),
+        Arc::new(ApprovalService::new(Arc::clone(&rig.sessions))),
+        Arc::clone(&rig.checkpoint),
+    );
+    let outcome = call(
+        &write,
+        &rig,
+        &serde_json::json!({ "path": "a.txt", "content": "x" }),
+    );
+    assert!(
+        matches!(
+            &outcome,
+            ToolOutcome::Failed {
+                error: Error::SecurityDenied { .. },
+                ..
+            }
+        ),
+        "no decider is a refusal, not a write: {outcome:?}"
+    );
+    assert!(!root.as_path().join("a.txt").exists(), "nothing landed");
+    let effects = rig
+        .sessions
+        .open(&rig.session)
+        .expect("open")
+        .events(None)
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.data,
+                SessionEventData::Operation(_) | SessionEventData::ToolResult { .. }
+            )
+        })
+        .count();
+    assert_eq!(
+        effects, 0,
+        "a refused write never reached its effect ledger"
+    );
+}
+
+/// The same ask answered `AllowOnce` through the bridge equivalent: the
+/// exact approved payload lands.
+#[test]
+fn an_allowonce_answer_lets_the_write_run() {
+    let rig = rig();
+    let root = temp_root("ask-allowed");
+    let write = WriteTool::new(
+        root.clone(),
+        ask_mutations(),
+        Arc::new(ApprovalService::new(Arc::clone(&rig.sessions))),
+        Arc::clone(&rig.checkpoint),
+    );
+    write.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    let outcome = call(
+        &write,
+        &rig,
+        &serde_json::json!({ "path": "a.txt", "content": "human-ok" }),
+    );
+    assert!(
+        matches!(&outcome, ToolOutcome::Succeeded { .. }),
+        "an AllowOnce answer dispatches the write: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.as_path().join("a.txt")).expect("written"),
+        "human-ok",
+        "the approved payload is what landed"
+    );
+}
+
+/// A rejecting human blocks the mutation exactly like nobody answering.
+#[test]
+fn a_reject_answer_refuses_the_write() {
+    let rig = rig();
+    let root = temp_root("ask-reject");
+    let write = WriteTool::new(
+        root.clone(),
+        ask_mutations(),
+        Arc::new(ApprovalService::new(Arc::clone(&rig.sessions))),
+        Arc::clone(&rig.checkpoint),
+    );
+    write.attach_decider(Arc::new(Always(ApprovalDecision::Reject)));
+    let outcome = call(
+        &write,
+        &rig,
+        &serde_json::json!({ "path": "a.txt", "content": "x" }),
+    );
+    assert!(
+        matches!(
+            &outcome,
+            ToolOutcome::Failed {
+                error: Error::SecurityDenied { .. },
+                ..
+            }
+        ),
+        "a reject blocks: {outcome:?}"
+    );
+    assert!(!root.as_path().join("a.txt").exists(), "nothing landed");
+}
+
+/// An `ask` policy and no decider refuse the edit closed, and an
+/// `AllowOnce` answer lets the rewrite through.
+#[test]
+fn an_ask_verdict_gates_the_edit() {
+    let rig = rig();
+    let root = planted_root("ask-edit");
+    std::fs::write(root.as_path().join("m.txt"), "one two\n").expect("fixture");
+    let edit = EditTool::new(
+        root.clone(),
+        ask_mutations(),
+        Arc::new(ApprovalService::new(Arc::clone(&rig.sessions))),
+        Arc::clone(&rig.checkpoint),
+    );
+    let refused = call_edit(
+        &edit,
+        &rig,
+        &serde_json::json!({ "path": "m.txt", "old": "one", "new": "UNO" }),
+    );
+    assert!(
+        matches!(
+            &refused,
+            ToolOutcome::Failed {
+                error: Error::SecurityDenied { .. },
+                ..
+            }
+        ),
+        "no decider is a refusal: {refused:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.as_path().join("m.txt")).expect("unchanged"),
+        "one two\n",
+        "the refused edit mutated nothing"
+    );
+
+    edit.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    let outcome = call_edit(
+        &edit,
+        &rig,
+        &serde_json::json!({ "path": "m.txt", "old": "one", "new": "UNO" }),
+    );
+    assert!(
+        matches!(&outcome, ToolOutcome::Succeeded { .. }),
+        "the answered edit runs: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.as_path().join("m.txt")).expect("rewritten"),
+        "UNO two\n",
+        "the approved rewrite landed"
+    );
 }

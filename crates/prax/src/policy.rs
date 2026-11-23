@@ -1,18 +1,18 @@
 //! The two shipped permission postures: what the stack's tools may do
-//! in serve mode (a human decides `builtin/run`) and headless mode
-//! (everything the stack ships is allowed).
+//! in serve mode (a human decides every command and persistent file
+//! mutation) and headless mode (everything the stack ships is allowed).
 
 use prax_permission_policy::policy::{Effect, Policy, Rule};
 
-/// The serve posture: reads, delegation, and shipped workflows allowed,
-/// `builtin/run` asks the human behind the gateway, everything else
-/// denied.
+/// The serve posture: reads, delegation, and shipped workflows allowed;
+/// the persistent mutations — `builtin/run` commands and
+/// `builtin/write`/`builtin/edit` file effects — ask the human behind
+/// the gateway; everything else denied. Serve means a human is
+/// watching, and what they watch is exactly what mutates the world.
 pub(crate) fn serve_policy() -> Policy {
     Policy::from_rules(
         vec![
             Rule::exact("builtin/read", Effect::Allow),
-            Rule::exact("builtin/write", Effect::Allow),
-            Rule::exact("builtin/edit", Effect::Allow),
             Rule::exact("builtin/view", Effect::Allow),
             Rule::exact("builtin/find", Effect::Allow),
             Rule::exact("builtin/search", Effect::Allow),
@@ -20,6 +20,8 @@ pub(crate) fn serve_policy() -> Policy {
             Rule::exact("tool-subagent/*", Effect::Allow),
             Rule::exact("tool-workflow/*", Effect::Allow),
             Rule::exact("builtin/run", Effect::Ask),
+            Rule::exact("builtin/write", Effect::Ask),
+            Rule::exact("builtin/edit", Effect::Ask),
         ],
         Effect::Deny,
     )
@@ -61,6 +63,15 @@ mod tests {
             matches!(policy.decide(&tool("builtin/read")), Decision::Allow),
             "serve mode lets file reads through"
         );
+        // RED (round 4): writes are persistent mutations, and serve mode
+        // promises the human gate for exactly what matters — they must
+        // route to the decider like `builtin/run`, never run unattended.
+        for target in ["builtin/write", "builtin/edit"] {
+            assert!(
+                matches!(policy.decide(&tool(target)), Decision::Ask { .. }),
+                "serve mode routes the persistent mutation {target} to a human"
+            );
+        }
         assert!(
             matches!(
                 policy.decide(&tool("tool-workflow/workflow")),

@@ -39,7 +39,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::llm::ContentBlocks;
 use uuid::Uuid;
 
 /// How a subagent run stopped. A closed set: plugins must not mint new
@@ -82,41 +81,6 @@ pub enum WorkflowStop {
     /// uncertainty. Recovery must reconcile what actually ran before any
     /// replay (§4: never invent success or repeat side effects).
     NeedsReconciliation,
-}
-
-/// The settled result of one subagent activation. Child-level failures
-/// settle here (with [`SubagentStop::Error`]); only infrastructure faults
-/// reject the delivery itself — the ported upstream guarantee.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SubagentResult {
-    /// The child's final output.
-    pub output: ContentBlocks,
-    /// Structured output, when the activation requested a schema.
-    pub structured: Option<serde_json::Value>,
-    /// Operator-facing diagnostic, if any.
-    pub diagnostic: Option<String>,
-    /// How the child stopped.
-    pub stop: SubagentStop,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn subagent_result_round_trips_through_wire() {
-        let result = SubagentResult {
-            output: vec![crate::llm::ContentBlock::Text {
-                text: "done".to_owned(),
-            }],
-            structured: Some(serde_json::json!({ "files": 1 })),
-            diagnostic: None,
-            stop: SubagentStop::Completed,
-        };
-        let text = serde_json::to_string(&result).expect("serializes");
-        let back: SubagentResult = serde_json::from_str(&text).expect("deserializes");
-        assert_eq!(back, result, "wire text was {text}");
-    }
 }
 
 /// What a finished CHILD turn reports back to its delegator — the two

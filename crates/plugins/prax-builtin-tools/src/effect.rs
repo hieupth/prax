@@ -14,11 +14,14 @@
 
 use std::sync::Arc;
 
+use prax_contract::approval::{
+    ApprovalAsk, ApprovalDecider, ApprovalLedger, ApprovalRequest, Decision as ApprovalDecision,
+};
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
-use prax_contract::session::{AgentId, OperationId, SessionId, Timestamp};
+use prax_contract::session::{AgentId, OperationId, SessionId, Timestamp, now_millis};
 use prax_contract::tool::ToolOutcome;
 
 /// One opened ledger transaction: the intent is durable; the dispatch
@@ -204,6 +207,62 @@ pub(crate) fn arguments_hash(payload: &str) -> String {
         hash = hash.wrapping_mul(PRIME);
     }
     format!("{hash:016x}")
+}
+
+/// How long an approval request stays answerable (shared by the
+/// self-gated tools; `run` carries a test-shortened override, write and
+/// edit use this directly).
+pub(crate) const APPROVAL_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// The `ask` guard chain, ONCE for every self-gated built-in tool:
+/// open the approval request in the ledger, round it to the attached
+/// decider, and record the decision. `Some` is the ledgered approval id
+/// every dispatch rechecks right before the effect begins; `None` means
+/// the approver rejected (or could not be asked — no decider is
+/// deny-by-default, the safe direction).
+///
+/// The summary is built ONCE by the caller: the ledger records it and
+/// the SAME string reaches the decider, so a human approves exactly
+/// what the durable record proves was asked. Each ledger fact is
+/// stamped with the clock reading taken when it is written, never one
+/// borrowed from the call's start: the gateway's decider blocks until a
+/// human answers, so an allow that arrives after the request's expiry
+/// is decided — and refused — against the time it arrived. `AllowOnce`
+/// is the only permit an approval can grant; everything else collapses
+/// to Reject.
+pub(crate) fn round_ask_to_decider(
+    decider: Option<Arc<dyn ApprovalDecider>>,
+    approval: &dyn ApprovalLedger,
+    ttl_ms: u64,
+    session: &SessionId,
+    operation_hash: String,
+    summary: String,
+) -> Option<prax_contract::approval::ApprovalId> {
+    let decider = decider?;
+    let request = ApprovalRequest {
+        principal: PrincipalId("agent".to_owned()),
+        operation_hash,
+        summary: summary.clone(),
+        expires_after_ms: ttl_ms,
+    };
+    let pending = approval.request(session, request, now_millis()).ok()?;
+    // The decider sees what the ledger recorded — session, exact
+    // operation digest, summary, expiry — never more, never less.
+    let asked = decider.decide(&ApprovalAsk {
+        session: SessionId(session.0),
+        operation_hash: pending.operation_hash.clone(),
+        summary,
+        expires_at: pending.expires_at.0,
+    });
+    let decision = match asked {
+        ApprovalDecision::AllowOnce => ApprovalDecision::AllowOnce,
+        _ => ApprovalDecision::Reject,
+    };
+    let recorded = approval.decide(session, &pending.approval, decision, now_millis());
+    if recorded.is_err() || decision != ApprovalDecision::AllowOnce {
+        return None;
+    }
+    Some(pending.approval)
 }
 
 #[cfg(test)]

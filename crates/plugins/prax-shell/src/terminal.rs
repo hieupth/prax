@@ -1,9 +1,10 @@
 //! The terminal engine: per-agent persistent bash state, bounded output,
 //! process-group timeouts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -51,9 +52,9 @@ pub enum TerminalError {
 pub const OUTPUT_BOUND_BYTES: usize = 256 * 1024;
 
 /// The terminal engine (published behind `prax/terminal-executor`): one persistent bash context
-/// per agent — working directory and exported variables survive across
-/// commands; each command runs in its own process group so a timeout or
-/// a cancellation reaps the whole tree.
+/// per agent — the working directory and environment changes (exports
+/// AND unsets) survive across commands; each command runs in its own
+/// process group so a timeout or a cancellation reaps the whole tree.
 ///
 /// # Backgrounded jobs do NOT survive their command
 ///
@@ -70,10 +71,24 @@ pub struct TerminalService {
     default_cwd: Option<PathBuf>,
 }
 
+/// One agent's persistent bash context.
+///
+/// The tracked environment is a DELTA over the operator environment the
+/// wrapper inherits at spawn (RT-2): every command runs with
+/// `operator env − removes, then + env`. The two tracked sets are kept
+/// disjoint — a re-set key leaves `removes`, an unset key leaves `env`
+/// — so where both could speak about a key, `env` wins.
 #[derive(Debug, Clone)]
 struct AgentShell {
     cwd: String,
+    /// Tracked exports: values re-exported on top of the operator
+    /// environment at every spawn.
     env: BTreeMap<String, String>,
+    /// Tracked removals: operator-environment keys the agent unset
+    /// away, stripped at every spawn. Without this, the delta captured
+    /// the unset faithfully but the next spawn re-inherited the key and
+    /// it silently reappeared (round-4 fix).
+    removes: BTreeSet<String>,
     /// Red-team RT-1 (critical): sentinels on STDOUT interleaved with
     /// backgrounded children's output and poisoned the adopted cwd
     /// (one `echo x &` bricked the shell forever). State now travels
@@ -155,9 +170,12 @@ impl TerminalService {
             .or_insert_with(|| AgentShell {
                 cwd: self.initial_cwd(),
                 env: BTreeMap::new(),
+                removes: BTreeSet::new(),
                 state_file: state_file_for(agent),
             });
         shell.env.insert(key.to_owned(), value.to_owned());
+        // Keep the tracked sets disjoint: a set cancels a removal.
+        shell.removes.remove(key);
     }
 
     /// Run one command in the agent's context and update the context
@@ -239,6 +257,7 @@ impl TerminalService {
                 .or_insert_with(|| AgentShell {
                     cwd: self.initial_cwd(),
                     env: BTreeMap::new(),
+                    removes: BTreeSet::new(),
                     state_file: state_file_for(agent),
                 })
                 .clone()
@@ -311,11 +330,21 @@ impl TerminalService {
                     // Removals land first: a variable whose VALUE this
                     // command changed also appears in the removal list
                     // (its old declare line left the snapshot), and its
-                    // new value must win, not nothing.
+                    // new value must win, not nothing. A removal is
+                    // also REMEMBERED, so an operator-inherited key
+                    // stays gone across spawns (round-4: spawn
+                    // re-inherits the operator env, which would undo a
+                    // bare `env.remove`); a set clears its removal,
+                    // keeping the tracked sets disjoint with `env`
+                    // always the winner.
                     for key in delta.removes {
                         shell_state.env.remove(&key);
+                        shell_state.removes.insert(key);
                     }
-                    shell_state.env.extend(delta.sets);
+                    for (key, value) in delta.sets {
+                        shell_state.removes.remove(&key);
+                        shell_state.env.insert(key, value);
+                    }
                 }
             }
         }
@@ -349,10 +378,10 @@ impl TerminalService {
         script: &str,
         shell: &AgentShell,
     ) -> Result<(std::process::Child, Option<String>), TerminalError> {
-        match spawn_shell(script, &shell.cwd, &shell.env) {
+        match spawn_shell(script, &shell.cwd, &shell.env, &shell.removes) {
             Ok(child) => Ok((child, None)),
             Err(_) if !std::path::Path::new(&shell.cwd).exists() => {
-                let child = spawn_shell(script, &self.initial_cwd(), &shell.env)
+                let child = spawn_shell(script, &self.initial_cwd(), &shell.env, &shell.removes)
                     .map_err(|error| TerminalError::Spawn(error.to_string()))?;
                 let note = format!(
                     "[prax] the previous working directory `{}` no longer \
@@ -368,7 +397,8 @@ impl TerminalService {
 }
 
 /// Spawn one wrapper script as its own process group in `cwd`, with the
-/// tracked environment overlaid on the operator's.
+/// tracked delta applied to the operator environment: keys in `removes`
+/// stripped first, tracked exports overlaid after.
 ///
 /// # Errors
 ///
@@ -377,6 +407,7 @@ fn spawn_shell(
     script: &str,
     cwd: &str,
     env: &BTreeMap<String, String>,
+    removes: &BTreeSet<String>,
 ) -> Result<std::process::Child, std::io::Error> {
     let mut command = Command::new("bash");
     command
@@ -385,13 +416,19 @@ fn spawn_shell(
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        // RT-2 (red-team, critical ×5 reports): env_clear
-        // stripped the operator env (HOME, CC, cargo linker
-        // vars...) and every in-agent build died with "linker
-        // cc not found". Inherit the operator env; tracked
-        // exports overlay it.
-        .envs(env);
+        .stdin(Stdio::null());
+    // Round-4: tracked removals strip operator-inherited keys BEFORE the
+    // tracked exports overlay the rest — an unset must survive the
+    // re-inherit.
+    for key in removes {
+        command.env_remove(key);
+    }
+    // RT-2 (red-team, critical ×5 reports): env_clear
+    // stripped the operator env (HOME, CC, cargo linker
+    // vars...) and every in-agent build died with "linker
+    // cc not found". Inherit the operator env; tracked
+    // exports overlay it.
+    command.envs(env);
     // Give the child its own process group *before exec* — a
     // post-spawn setpgid races the child's exec and loses
     // (EACCES), which would leave timeouts killing nobody.
@@ -549,28 +586,57 @@ struct EnvDelta {
 /// command still cannot balloon agent state.
 const DELTA_PAYLOAD_BOUND_BYTES: usize = 128 * 8192;
 
+/// Per-entry bound on a decoded variable VALUE in bytes — the same 8 KiB
+/// per-entry cap the old whole-environment capture bounded values by.
+const MAX_VALUE_BYTES: usize = 8192;
+
+/// The encoded twin of [`MAX_VALUE_BYTES`]: values travel base64, 4
+/// chars per 3 bytes, so 8192 decoded bytes is exactly 10924 encoded
+/// chars (ceil(8192 / 3) = 2731 groups). A cheap pre-filter keeps
+/// decoding bounded before any allocation.
+const MAX_ENCODED_VALUE_CHARS: usize = 4 * 2731;
+
 /// A variable name bash can export: a C identifier (the export
 /// attribute only ever attaches to these, so delta keys and removal
-/// names are identifiers; anything else in the payload is junk from a
-/// multiline value's continuation and is skipped).
+/// names are identifiers; anything else in the payload is junk and is
+/// skipped).
 fn is_valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     matches!(chars.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
         && chars.all(|rest| rest == '_' || rest.is_ascii_alphanumeric())
 }
 
-/// Decode the captured delta (a `1` prefix, then base64 of `KEY=VALUE`
-/// lines for sets and bare-name lines for removals), under the
-/// per-entry key/value bounds and the payload-size budget. Returns the
+/// Decode one per-key VALUE: base64 bytes back to UTF-8, bounded by
+/// [`MAX_ENCODED_VALUE_CHARS`]. `None` on anything undecodable — the
+/// caller counts the drop.
+fn decode_value(encoded: &str) -> Option<String> {
+    use base64::Engine as _;
+    if encoded.len() > MAX_ENCODED_VALUE_CHARS {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Decode the captured delta (a `2` prefix, then base64 of per-entry
+/// lines: `KEY=<base64 VALUE>` for sets, bare names for removals),
+/// under the per-entry key/value bounds and the payload-size budget.
+/// Values travel base64 per key so a multi-line value stays ONE
+/// payload line — raw values (round-3 binaries, prefix `1`) used to be
+/// truncated at the first newline, with their continuation lines
+/// decoded as phantom removals of other tracked keys. Returns the
 /// delta AND how many entries were dropped at the bounds — the caller
 /// names the drops, because silence would leave the model believing
-/// its exports survived. `None` refuses the payload outright: no
-/// prefix (a file written by a pre-delta binary, which held the whole
-/// operator environment and must never merge into tracked state) or
-/// undecodable bytes.
+/// its exports survived. `None` refuses the payload outright: no or
+/// unknown prefix (older binaries' files — prefix-less held the whole
+/// operator environment, `1` carried raw values — and must never merge
+/// into tracked state; their filenames carry their own dead pids and
+/// are swept) or undecodable bytes.
 fn decode_env(encoded: &str) -> Option<(EnvDelta, usize)> {
     use base64::Engine as _;
-    let payload = encoded.trim().strip_prefix('1')?;
+    let payload = encoded.trim().strip_prefix('2')?;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(payload.as_bytes())
         .ok()?;
@@ -579,35 +645,88 @@ fn decode_env(encoded: &str) -> Option<(EnvDelta, usize)> {
     let mut used = 0_usize;
     let mut dropped = 0_usize;
     for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            // A bare name: the command removed the variable (or left it
-            // exported but valueless — nothing tracked to keep).
+        let Some((key, encoded_value)) = line.split_once('=') else {
+            // A bare name: the command removed the variable.
             if is_valid_env_key(line) {
                 delta.removes.push(line.to_owned());
             }
             continue;
         };
+        let Some(value) = decode_value(encoded_value) else {
+            dropped += 1;
+            continue;
+        };
         if !is_valid_env_key(key)
             || key.len() > 256
-            || value.len() > 8192
+            || value.len() > MAX_VALUE_BYTES
             || used + key.len() + value.len() + 2 > DELTA_PAYLOAD_BOUND_BYTES
         {
             dropped += 1;
             continue;
         }
         used += key.len() + value.len() + 2;
-        delta.sets.insert(key.to_owned(), value.to_owned());
+        delta.sets.insert(key.to_owned(), value);
     }
     Some((delta, dropped))
 }
 
 /// The private per-agent state file (RT-1 fix): tracked cwd/env/rc
 /// travel through here instead of stdout, so a backgrounded child's
-/// output can never interleave onto tracked state.
+/// output can never interleave onto tracked state. The directory is
+/// pinned to 0700 (round-4: it sat world-traversable in /tmp,
+/// contradicting the "private" docstring) and swept of dead processes'
+/// files; the wrapper creates the file itself 0600.
 fn state_file_for(agent: &prax_contract::session::AgentId) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join("prax-shell-state");
     let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    sweep_stale_state_files(&dir);
     dir.join(format!("{}-{}.state", agent.0.simple(), std::process::id()))
+}
+
+/// Remove state files whose writing process is GONE: the filename
+/// carries that pid (`{agent}-{pid}.state`) and it is the only reader,
+/// so a dead pid makes the file unreachable garbage. Files of live
+/// processes — this one included — are never touched, and anything not
+/// matching the naming pattern is left alone. Skipped entirely where
+/// /proc is unavailable: liveness is undecidable there, and deleting a
+/// live session's in-flight file would be the worse failure. (No
+/// mtime-based sweep: a long-lived process may legitimately hold a
+/// days-old file, which another process's sweep must not delete.)
+fn sweep_stale_state_files(dir: &std::path::Path) {
+    if !std::path::Path::new("/proc").exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = state_file_pid(&entry.file_name().to_string_lossy()) else {
+            continue;
+        };
+        if pid == std::process::id() || process_alive(pid) {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
+/// The writing pid out of a state-file name, `None` for anything that
+/// does not match this engine's exact `{32-hex-agent}-{pid}.state`
+/// pattern.
+fn state_file_pid(file_name: &str) -> Option<u32> {
+    let (agent, rest) = file_name.rsplit_once('-')?;
+    let pid = rest.strip_suffix(".state")?;
+    if agent.len() != 32 || !agent.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// Whether a process with this pid exists right now (a /proc probe: no
+/// signals sent, nothing allocated beyond the path).
+fn process_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Assemble one command's wrapper script.
@@ -633,7 +752,13 @@ fn state_file_for(agent: &prax_contract::session::AgentId) -> std::path::PathBuf
 /// whole-`printenv` capture copied the inherited OPERATOR environment
 /// into the /tmp state file after every command — operator secrets
 /// landed there, and ambient keys crowded model exports out at the
-/// old entry cap.
+/// old entry cap; (f) the state file sat world-readable in /tmp — its
+/// creation runs under a umask scoped to one subshell, 0600 regardless
+/// of the operator's umask and without touching the command's own
+/// file-creation behavior; (g) raw multi-line values broke the
+/// line-oriented delta payload (truncated at the first newline,
+/// continuation lines decoded as phantom removals) — each changed key
+/// travels as `KEY=<base64 VALUE>`, one line-safe entry.
 fn script_for(
     command: &str,
     env: &BTreeMap<String, String>,
@@ -684,18 +809,26 @@ fn script_for(
     // commands stay syntactically valid.
     script.push_str("\n__prax_rc=$?; }; ");
     script.push_str("__prax_a=$(declare -px | LC_ALL=C sort) || :; ");
-    let _ = write!(script, "printf '%s' \"$PWD\" > {state_q}; ");
-    // The delta payload: a `1` version prefix, then base64 of the
-    // changed keys (first comm: added or value-changed) and the removed
-    // keys (second comm), housekeeping filtered. Plain `push_str` —
-    // the bash braces would need escaping inside a format string.
+    // The file is CREATED here, under a umask scoped to one subshell:
+    // 0600 no matter the operator's umask (round-4 fix), while the
+    // command itself keeps its operator umask. Later writes append to
+    // the existing 0600 file.
+    let _ = write!(script, "( umask 077; printf '%s' \"$PWD\" > {state_q} ); ");
+    // The delta payload: a `2` version prefix, then base64 of the
+    // changed keys (first comm: added or value-changed, each emitted as
+    // `KEY=<base64 VALUE>` so a multi-line value stays ONE payload
+    // line — round-4) and the removed keys (second comm, bare names),
+    // housekeeping filtered. Indirect expansion `${!key}` (not
+    // `printenv`) so the value carries no invented trailing newline.
+    // Plain `push_str` — the bash braces would need escaping inside a
+    // format string.
     script.push_str(
-        "printf '\\n1%s' \"$({ \
+        "printf '\\n2%s' \"$({ \
          LC_ALL=C comm -13 <(printf '%s\\n' \"$__prax_b\") <(printf '%s\\n' \"$__prax_a\") 2>/dev/null \
          | sed -e 's/^declare -x //' -e 's/=.*//' \
          | grep -vE '^(PWD|OLDPWD|SHLVL|_)$' \
          | while IFS= read -r __prax_k; do [ -n \"$__prax_k\" ] || continue; \
-         if [[ -n ${!__prax_k+x} ]]; then printf '%s=' \"$__prax_k\"; printenv \"$__prax_k\"; \
+         if [[ -n ${!__prax_k+x} ]]; then printf '%s=%s\\n' \"$__prax_k\" \"$(printf '%s' \"${!__prax_k}\" | base64 -w0)\"; \
          else printf '%s\\n' \"$__prax_k\"; fi; done; \
          LC_ALL=C comm -23 <(printf '%s\\n' \"$__prax_b\") <(printf '%s\\n' \"$__prax_a\") 2>/dev/null \
          | sed -e 's/^declare -x //' -e 's/=.*//' \
@@ -768,10 +901,12 @@ mod tests {
         );
     }
 
-    /// The `1` version prefix: a state file written by a pre-delta
-    /// binary held the WHOLE operator environment; adopting it would
-    /// import operator secrets into tracked state. It must be refused,
-    /// and a v1 payload must decode into sets and removals.
+    /// The `2` version prefix: every OLDER wire format must be refused
+    /// outright — a prefix-less file (pre-delta binaries) held the WHOLE
+    /// operator environment and adopting it would import operator
+    /// secrets into tracked state; a `1` file (round-3 binaries)
+    /// carried RAW values, which do not survive line-safe decoding. A
+    /// v2 payload must decode into sets and removals.
     #[test]
     fn a_pre_delta_state_file_is_never_adopted() {
         use base64::Engine as _;
@@ -784,20 +919,27 @@ mod tests {
         );
         assert!(decode_env("").is_none(), "an empty line carries no payload");
         assert!(
-            decode_env("2not-a-payload").is_none(),
+            decode_env(&format!("1{}", engine.encode("PRAX_NEW=1\n"))).is_none(),
+            "the round-3 raw-value wire format is refused: only the current version decodes"
+        );
+        assert!(
+            decode_env("3not-a-payload").is_none(),
             "an unknown version is refused"
         );
 
-        let v1 = format!(
-            "1{}",
-            engine.encode("PRAX_NEW=1\nPRAX_GONE\nnot an identifier line")
+        let v2 = format!(
+            "2{}",
+            engine.encode(format!(
+                "PRAX_NEW={}\nPRAX_GONE\nnot an identifier line",
+                engine.encode("1")
+            ))
         );
-        let (delta, dropped) = decode_env(&v1).expect("a v1 payload decodes");
+        let (delta, dropped) = decode_env(&v2).expect("a v2 payload decodes");
         assert_eq!(dropped, 0);
         assert_eq!(
             delta.sets.get("PRAX_NEW").map(String::as_str),
             Some("1"),
-            "a set key lands in the delta"
+            "a set key lands in the delta, its value base64-decoded"
         );
         assert_eq!(
             delta.removes,
@@ -806,7 +948,134 @@ mod tests {
         );
         assert!(
             !delta.removes.contains(&"not an identifier line".to_owned()),
-            "a non-identifier bare line is junk (a multiline value's continuation), silently skipped"
+            "a non-identifier bare line is junk, silently skipped"
         );
+    }
+
+    /// Round 4: a multi-line VALUE must survive the decoder intact — it
+    /// travels base64 per key, so the payload stays line-oriented and a
+    /// continuation line can never be mistaken for another entry.
+    #[test]
+    fn a_multiline_value_survives_the_decoder() {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let payload = format!(
+            "2{}",
+            engine.encode(format!(
+                "PRAX_ML={}\nPRAX_SECRET={}",
+                engine.encode("first\nsecond"),
+                engine.encode("tok123")
+            ))
+        );
+        let (delta, dropped) = decode_env(&payload).expect("the payload decodes");
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            delta.sets.get("PRAX_ML").map(String::as_str),
+            Some("first\nsecond"),
+            "the multi-line value must round-trip byte-for-byte"
+        );
+        assert_eq!(
+            delta.sets.get("PRAX_SECRET").map(String::as_str),
+            Some("tok123"),
+            "the value's second line must not become a phantom removal"
+        );
+        assert!(delta.removes.is_empty(), "no phantom removals: {delta:?}");
+    }
+
+    /// Restores the process umask on drop — umask is process-global, so
+    /// even a panicking test must not leave the rest of the suite with
+    /// the pinned value.
+    struct UmaskGuard(nix::sys::stat::Mode);
+
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            nix::sys::stat::umask(self.0);
+        }
+    }
+
+    /// Round 4: the state file sat world-readable (0664 under a normal
+    /// umask) in /tmp, contradicting the "private" docstring. The
+    /// wrapper must create it 0600 regardless of the operator's umask.
+    #[test]
+    fn the_state_file_is_0600_even_under_a_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let state_file = std::env::temp_dir().join(format!(
+            "prax-mode-probe-{}-{}.state",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        // 0666 & ~002 = 0664: what a bare bash redirection used to
+        // produce in this environment.
+        let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o002));
+        let guard = UmaskGuard(previous);
+        let script = script_for("true", &BTreeMap::new(), &state_file);
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .output()
+            .expect("the wrapper runs");
+        drop(guard);
+        assert!(
+            output.status.success(),
+            "the wrapper exits with the command's own rc: {output:?}"
+        );
+        let mode = std::fs::metadata(&state_file)
+            .expect("the state file is written")
+            .permissions()
+            .mode();
+        let _ = std::fs::remove_file(&state_file);
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "the state file must be private (0600) regardless of umask, got {mode:o}"
+        );
+    }
+
+    /// Round 4: state files of DEAD processes lingered in the state
+    /// directory forever (the filename carries the writing pid — the
+    /// only reader — so a dead pid makes the file unreachable garbage).
+    /// Initializing the directory must sweep them, and must never touch
+    /// a live process's file.
+    #[test]
+    fn a_dead_process_state_file_is_swept_but_a_live_one_survives_at_init() {
+        let dir = std::env::temp_dir().join("prax-shell-state");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut throwaway = Command::new("bash")
+            .arg("-c")
+            .arg("true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn a throwaway process");
+        let dead_pid = throwaway.id();
+        throwaway.wait().expect("reap the throwaway");
+        let stale = dir.join(format!(
+            "{}-{}.state",
+            uuid::Uuid::new_v4().simple(),
+            dead_pid
+        ));
+        std::fs::write(&stale, b"stale").expect("write the stale file");
+        let _ = state_file_for(&AgentId(uuid::Uuid::new_v4()));
+        assert!(
+            !stale.exists(),
+            "a dead process's state file is swept at init"
+        );
+
+        let live = dir.join(format!(
+            "{}-{}.state",
+            uuid::Uuid::new_v4().simple(),
+            std::process::id()
+        ));
+        std::fs::write(&live, b"live").expect("write the live file");
+        let _ = state_file_for(&AgentId(uuid::Uuid::new_v4()));
+        assert!(
+            live.exists(),
+            "a live process's state file must survive the sweep"
+        );
+        let _ = std::fs::remove_file(&live);
     }
 }

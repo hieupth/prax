@@ -476,7 +476,12 @@ async fn the_plugin_wires_fakes_from_every_slot_into_write() {
 fn an_effect_ledger_fake_drives_a_write() {
     let root = workspace("write");
     let ledger = Arc::new(RecordingLedger::default());
-    let write = WriteTool::new(WorkspaceRoot::new(root.clone()), Arc::clone(&ledger));
+    let write = WriteTool::new(
+        WorkspaceRoot::new(root.clone()),
+        FlippingPolicy::allowing(),
+        ScriptedApproval::answering(Recheck::Allow),
+        Arc::clone(&ledger),
+    );
 
     let outcome = write
         .invoke_with_session(

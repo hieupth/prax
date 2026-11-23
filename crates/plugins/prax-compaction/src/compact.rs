@@ -52,7 +52,10 @@ impl CompactionService {
         Self { summarizer, policy }
     }
 
-    /// Whether the session has crossed the token threshold.
+    /// Whether the session has crossed the token threshold. The
+    /// estimate reads the MODEL-VISIBLE surface — the same view the
+    /// projection fold builds — so a committed marker retires the
+    /// tokens it summarized instead of re-triggering every turn.
     ///
     /// # Panics
     ///
@@ -63,7 +66,7 @@ impl CompactionService {
         if events.len() < self.policy.min_events {
             return false;
         }
-        total_tokens(&events) >= self.policy.threshold_tokens
+        visible_tokens(&events) >= self.policy.threshold_tokens
     }
 
     /// Compact now: verify the boundary is safe, produce the summary,
@@ -138,22 +141,52 @@ fn at_safe_boundary(events: &[prax_contract::session::SessionEvent]) -> bool {
     open_calls.is_empty()
 }
 
-fn total_tokens(events: &[prax_contract::session::SessionEvent]) -> u64 {
+/// Rough token weight of one summary byte-string (≈4 bytes per token
+/// of English prose). The fold replaces the whole summarized prefix
+/// with the marker's summary, so the summary rides the visible
+/// estimate — this is an estimate, not a tokenizer, and errs are
+/// bounded to one early or one late compaction.
+const BYTES_PER_ESTIMATED_TOKEN: u64 = 4;
+
+/// The token estimate over the model-visible surface, mirroring
+/// `prax-sessions::projection::fold`: usage-bearing assistant events
+/// after the latest [`SessionEventData::Compaction`] marker's
+/// `through_seq`, plus the marker's summary (the message that replaces
+/// the summarized prefix). Summing the whole durable log instead made
+/// every post-marker pass re-compact: the marker never shrank the sum,
+/// so the session paid one summarizer call per turn for its whole life.
+fn visible_tokens(events: &[prax_contract::session::SessionEvent]) -> u64 {
     use prax_contract::session::SessionEventData;
-    events
+    // The LATEST marker wins: the fold clears earlier surfaces, so the
+    // cutoff that matters is the last one committed.
+    let marker = events.iter().rev().find_map(|event| match &event.data {
+        SessionEventData::Compaction {
+            through_seq,
+            summary,
+            ..
+        } => Some((through_seq.0, summary.len())),
+        _ => None,
+    });
+    let mut tokens: u64 = events
         .iter()
         .filter_map(|event| match &event.data {
             SessionEventData::AssistantMessage {
                 usage: Some(usage), ..
-            } => Some(
-                // Cache-read tokens ARE context tokens: a caching
-                // provider reports them separately from `input`, and
-                // ignoring them made the threshold unreachable.
-                usage.input + usage.output + usage.cache_read.unwrap_or(0),
-            ),
+            } if marker.is_none_or(|(cutoff, _)| event.seq.0 > cutoff) => {
+                Some(
+                    // Cache-read tokens ARE context tokens: a caching
+                    // provider reports them separately from `input`, and
+                    // ignoring them made the threshold unreachable.
+                    usage.input + usage.output + usage.cache_read.unwrap_or(0),
+                )
+            }
             _ => None,
         })
-        .sum()
+        .sum();
+    if let Some((_, summary_bytes)) = marker {
+        tokens += u64::try_from(summary_bytes).unwrap_or(u64::MAX) / BYTES_PER_ESTIMATED_TOKEN;
+    }
+    tokens
 }
 
 /// The timestamp helper re-exported for callers.

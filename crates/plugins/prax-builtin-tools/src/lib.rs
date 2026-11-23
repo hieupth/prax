@@ -13,8 +13,11 @@
 //!   that refuse ambiguity instead of guessing — and **lint Rust after
 //!   edit** so a broken change is reported with its location
 //!   immediately; write and edit settle their external effect through
-//!   the checkpoint ledger like `run`, declare `Exclusive`, and hold a
-//!   per-workspace write lock so same-path mutations serialize
+//!   the checkpoint ledger like `run`, declare `Exclusive`, hold a
+//!   per-workspace write lock so same-path mutations serialize, and
+//!   carry the same guard chain (`ask` ⇒ approval by the contract
+//!   decider, absent ⇒ deny — the serve posture's human gate over
+//!   persistent mutations)
 //! - `builtin/view` — a windowed file view with line numbers (bounded)
 //! - `builtin/run` — the ONE gated command door: permission policy →
 //!   `ask` ⇒ approval by the contract decider (absent ⇒ deny) →
@@ -165,8 +168,18 @@ impl Plugin for BuiltinToolsPlugin {
         let sandbox = ctx.try_service::<SandboxPreflightSlot>().ok();
 
         let root = WorkspaceRoot::new(input.workspace_root.clone());
-        files::register_seams(registry.as_ref(), root.clone(), Arc::clone(&ledger.ledger))
-            .map_err(|error| BuiltinToolsPluginError(error.to_string()))?;
+        // Write and edit guard their mutations through the SAME seams
+        // run carries: in the serve posture their `ask` verdicts round
+        // to the decider, and with none attached they refuse closed.
+        files::register_seams(
+            registry.as_ref(),
+            root.clone(),
+            Arc::clone(&policy.policy),
+            Arc::clone(&approval.ledger),
+            Arc::clone(&ledger.ledger),
+            decider.clone(),
+        )
+        .map_err(|error| BuiltinToolsPluginError(error.to_string()))?;
         let run = RunTool::from_seams(
             Arc::clone(&executor.executor),
             Arc::clone(&policy.policy),

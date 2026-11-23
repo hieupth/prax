@@ -414,7 +414,11 @@ impl App {
     /// so bodies land only with the settled report. Only this turn's
     /// blocks fill — the scan stops at the user block that opened the
     /// turn — and each settled body is consumed once, matched by tool
-    /// name in ledger order.
+    /// name. Both walks run in the SAME direction: the blocks and the
+    /// settled tools are each in ledger order, so the k-th call pairs
+    /// with the k-th settled tool. (ROUND 4: the blocks were walked in
+    /// reverse while the tools were consumed forward — two same-named
+    /// calls got each other's bodies.)
     fn fill_settled_tool_bodies(&mut self, tools: &[crate::backend::SettledTool]) {
         if tools.is_empty() {
             return;
@@ -424,7 +428,7 @@ impl App {
             match block {
                 crate::blocks::Block::User(_) => break,
                 crate::blocks::Block::ToolCall { name, body, .. } if body.is_empty() => {
-                    for (index, tool) in tools.iter().enumerate() {
+                    for (index, tool) in tools.iter().enumerate().rev() {
                         if !used[index] && &tool.name == name {
                             used[index] = true;
                             body.clone_from(&tool.body);
@@ -653,5 +657,111 @@ mod tests {
         assert_eq!(app.transcript.scroll, 3, "k scrolls while working");
         app.on_event(TermEvent::Key(K::Char('j')));
         assert_eq!(app.transcript.scroll, 0, "j scrolls back down");
+    }
+
+    /// A streaming backend: two same-named tool calls stream (ledger
+    /// order), then the turn settles with both bodies — the pairing the
+    /// body fill must get right.
+    struct TwoRunsBackend;
+
+    impl ChatBackend for TwoRunsBackend {
+        fn new_session(&self) -> Result<prax_contract::session::SessionId, String> {
+            Ok(prax_contract::session::SessionId(uuid::Uuid::new_v4()))
+        }
+
+        fn run_turn(
+            &self,
+            _session: &prax_contract::session::SessionId,
+            _text: &str,
+            _sink: &mut (dyn FnMut(crate::blocks::Block) + Send),
+        ) -> Result<crate::backend::TurnOutcome, String> {
+            unreachable!("run_turn_streaming is the path under test")
+        }
+
+        fn run_turn_streaming(
+            &self,
+            _session: &prax_contract::session::SessionId,
+            _text: &str,
+            sink: &mut (dyn FnMut(crate::blocks::Block) + Send),
+        ) -> Result<crate::backend::TurnOutcome, String> {
+            for summary in ["pwd", "ls"] {
+                sink(crate::blocks::Block::ToolCall {
+                    name: "builtin/run".to_owned(),
+                    summary: summary.to_owned(),
+                    body: String::new(),
+                    expanded: false,
+                });
+            }
+            Ok(crate::backend::TurnOutcome {
+                final_text: "done".to_owned(),
+                steps: 3,
+                tools: vec![
+                    crate::backend::SettledTool {
+                        name: "builtin/run".to_owned(),
+                        body: "BODY-OF-PWD".to_owned(),
+                    },
+                    crate::backend::SettledTool {
+                        name: "builtin/run".to_owned(),
+                        body: "BODY-OF-LS".to_owned(),
+                    },
+                ],
+            })
+        }
+
+        fn cancel(&self) {}
+
+        fn label(&self) -> String {
+            "scripted".to_owned()
+        }
+    }
+
+    /// ROUND 4: two same-named tool calls in one turn. The streamed
+    /// blocks and the settled tools are EACH in ledger order, so the
+    /// pwd call must land BODY-OF-PWD and the ls call BODY-OF-LS —
+    /// walking the blocks in reverse while consuming the settled vec
+    /// forward gave each header the OTHER call's body (verified
+    /// through `TurnWorker::spawn`, the live path).
+    #[test]
+    fn two_same_named_tool_bodies_land_under_their_own_headers() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        let (link, mut join) = TurnWorker::spawn(std::sync::Arc::new(TwoRunsBackend)).split();
+        app.attach_turns(link);
+        app.on_event(TermEvent::Key(K::Char('g')));
+        app.on_event(TermEvent::Key(K::Enter));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.mode != Mode::Input && std::time::Instant::now() < deadline {
+            app.on_event(TermEvent::Tick);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Drop the request sender first: the worker exits its recv loop
+        // only when every sender is gone, so joining without this
+        // waits forever.
+        app.turns = None;
+        join.join();
+
+        let calls: Vec<(&str, &str, &str)> = app
+            .transcript
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                crate::blocks::Block::ToolCall {
+                    name,
+                    summary,
+                    body,
+                    ..
+                } => Some((name.as_str(), summary.as_str(), body.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(app.mode, Mode::Input, "the turn settled");
+        assert_eq!(
+            calls,
+            vec![
+                ("builtin/run", "pwd", "BODY-OF-PWD"),
+                ("builtin/run", "ls", "BODY-OF-LS"),
+            ],
+            "each header carries its own settled body: {calls:?}"
+        );
     }
 }

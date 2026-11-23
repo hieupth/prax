@@ -183,6 +183,76 @@ async fn projection_shrinks_after_compaction() {
     );
 }
 
+/// RED (round 4): the threshold estimate summed the WHOLE durable log,
+/// and the marker never reset the sum — so every post-turn pass saw the
+/// pre-compaction tokens forever and re-compacted once a turn for the
+/// life of the session (one summarizer call per turn). The estimate
+/// must read the model-visible surface the way the projection fold
+/// does: events after the latest marker's `through_seq`, plus the
+/// marker summary that replaces the summarized prefix.
+#[tokio::test]
+async fn after_a_committed_marker_a_small_tail_does_not_re_compact() {
+    let service = service(100, 2);
+    let handle = session_with(vec![
+        user_event_data("old question"),
+        assistant_event_with_usage(TurnId(1), StepId(1), 50),
+        assistant_event_with_usage(TurnId(1), StepId(2), 60),
+    ]);
+    assert!(
+        service.should_compact(&handle),
+        "137 counted tokens > 100 threshold"
+    );
+    service.compact(&handle).await.expect("compacts");
+    handle
+        .append(vec![user_event_data("new question")], now_millis())
+        .expect("appends");
+    assert!(
+        !service.should_compact(&handle),
+        "the visible surface is the marker summary plus one small ask — \
+         the summarized prefix must not keep the threshold crossed"
+    );
+}
+
+/// The marker summary RIDES the estimate: it is the message that opens
+/// the model surface after the fold, so a summary that alone crosses
+/// the threshold keeps the trigger honest (a genuinely oversized
+/// surface is reported as one, not hidden by the compaction).
+#[tokio::test]
+async fn the_marker_summary_counts_toward_the_visible_estimate() {
+    struct LongSummary;
+    impl Summarizer for LongSummary {
+        fn summarize<'a>(
+            &'a self,
+            _events: &'a [prax_contract::session::SessionEvent],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
+            Box::pin(async move {
+                // ~480 bytes ≈ 120 estimated tokens > the 100 threshold.
+                "decision ".repeat(48)
+            })
+        }
+    }
+    let service = CompactionService::new(
+        Arc::new(LongSummary),
+        CompactionPolicy {
+            threshold_tokens: 100,
+            min_events: 2,
+        },
+    );
+    let handle = session_with(vec![
+        user_event_data("old question"),
+        assistant_event_with_usage(TurnId(1), StepId(1), 10),
+    ]);
+    service.compact(&handle).await.expect("compacts");
+    handle
+        .append(vec![user_event_data("new question")], now_millis())
+        .expect("appends");
+    assert!(
+        service.should_compact(&handle),
+        "the summary the model actually sees crossed the threshold: \
+         the estimate must not hide it behind the pre-marker tokens"
+    );
+}
+
 #[tokio::test]
 async fn replay_through_marker_is_deterministic() {
     let handle = session_with(vec![

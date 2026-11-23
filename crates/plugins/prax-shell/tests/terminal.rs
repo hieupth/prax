@@ -406,6 +406,134 @@ fn re_exporting_and_unsetting_persist_across_commands() {
     );
 }
 
+/// Round 4: the delta emitter wrote a multi-line value RAW into the
+/// line-oriented payload, so decode truncated it at the first newline.
+/// Values now travel base64 per key; the export must round-trip
+/// byte-for-byte, newline included ("first" + newline + "second" = 12).
+#[test]
+fn a_multiline_export_persists_intact_across_commands() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    terminal
+        .run(
+            &agent,
+            "export PRAX_ML=$'first\\nsecond'",
+            Duration::from_secs(5),
+        )
+        .expect("the export runs");
+    let outcome = terminal
+        .run(
+            &agent,
+            "printf '%s' \"$PRAX_ML\" | wc -c",
+            Duration::from_secs(5),
+        )
+        .expect("the count runs");
+    assert_eq!(
+        outcome.output.trim().lines().next(),
+        Some("12"),
+        "a multi-line export must persist intact, got: {:?}",
+        outcome.output
+    );
+}
+
+/// Round 4: a multi-line value's continuation lines were decoded as
+/// payload lines of their own — a continuation that spelled a tracked
+/// variable's name phantom-REMOVED that variable, silently. Exporting a
+/// value that merely CONTAINS another tracked key's name must leave
+/// that key untouched.
+#[test]
+fn a_value_spelling_another_tracked_key_no_longer_removes_it() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    terminal
+        .run(&agent, "export PRAX_SECRET=tok123", Duration::from_secs(5))
+        .expect("the first export runs");
+    terminal
+        .run(
+            &agent,
+            "export PRAX_TRICKY=$'a\\nPRAX_SECRET'",
+            Duration::from_secs(5),
+        )
+        .expect("the tricky export runs");
+    let outcome = terminal
+        .run(
+            &agent,
+            "printf '%s' \"$PRAX_SECRET\"",
+            Duration::from_secs(5),
+        )
+        .expect("the read runs");
+    assert!(
+        outcome.output.contains("tok123"),
+        "a value that names another tracked variable must not remove it, got: {:?}",
+        outcome.output
+    );
+}
+
+/// The empty-string export must keep its empty semantics through the
+/// line-safe per-key base64 encoding: empty value = empty base64.
+#[test]
+fn an_empty_export_still_round_trips_as_empty() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    terminal
+        .run(&agent, "export PRAX_EMPTY=", Duration::from_secs(5))
+        .expect("the export runs");
+    let outcome = terminal
+        .run(&agent, "echo \"[$PRAX_EMPTY]\"", Duration::from_secs(5))
+        .expect("the echo runs");
+    assert!(
+        outcome.output.contains("[]"),
+        "an empty export must stay empty, got: {:?}",
+        outcome.output
+    );
+}
+
+/// Round 4: the delta recorded an unset, but every spawn re-inherits
+/// the operator environment, so unsetting an OPERATOR-INHERITED
+/// variable made it silently reappear on the next command. The removal
+/// must persist.
+#[test]
+fn unsetting_an_operator_variable_persists_across_commands() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    // HOME is in this test process's — the operator's — environment.
+    terminal
+        .run(&agent, "unset HOME", Duration::from_secs(5))
+        .expect("the unset runs");
+    let outcome = terminal
+        .run(&agent, "echo \"[${HOME:-gone}]\"", Duration::from_secs(5))
+        .expect("the echo runs");
+    assert!(
+        outcome.output.contains("[gone]"),
+        "an unset of an operator-inherited variable must persist, got: {:?}",
+        outcome.output
+    );
+}
+
+/// RT-2 must not regress alongside the tracked-removal change: an
+/// operator variable the agent never unset still inherits — the
+/// removal set strips only the keys it names.
+#[test]
+fn an_operator_variable_that_was_never_unset_still_inherits() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    terminal
+        .run(&agent, "unset HOME", Duration::from_secs(5))
+        .expect("the unset runs");
+    let outcome = terminal
+        .run(
+            &agent,
+            "echo \"[${PATH:+operator}]\"",
+            Duration::from_secs(5),
+        )
+        .expect("the echo runs");
+    assert!(
+        outcome.output.contains("[operator]"),
+        "an operator variable that was not unset must still be inherited, got: {:?}",
+        outcome.output
+    );
+}
+
 /// APPROVED: `cwd()` fell back to `$HOME` for an unseen agent while
 /// `run`/`set_env` initialize from the configured default — a pre-run
 /// read reported `$HOME` even with `with_default_cwd` configured.

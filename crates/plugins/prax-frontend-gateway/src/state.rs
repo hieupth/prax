@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision};
 use prax_contract::auth::{CommandId, PrincipalId};
-use prax_contract::session::{Admission, AdmittedCommand, AgentRegistry, Compactor};
+use prax_contract::session::{Admission, AdmittedCommand, AgentRegistry, Compactor, RegistryError};
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::session::{DerivedSurface, SessionEventData, SurfaceOp};
 use prax_contract::session::{SessionError, SessionStore, now_millis};
@@ -63,12 +63,35 @@ pub enum ApprovalAnswer {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GatewayError {
-    /// Unknown agent.
+    /// Unknown agent (the wire maps it to 404).
     #[error("unknown agent")]
     UnknownAgent,
-    /// The session store refused.
+    /// The session store refused. An unknown session is the wire's 404
+    /// (the caller named a resource that does not exist); any other
+    /// refusal — persistence, wire, reentrancy — is the wire's 503,
+    /// because the store may fail without the caller having done
+    /// anything wrong.
     #[error("session store: {0}")]
     Session(#[from] SessionError),
+}
+
+/// The registry's errors map faithfully: an unknown-agent refusal is
+/// the gateway's unknown-agent error, a session-store refusal carries
+/// the store's own error — never swallowed into a 404.
+impl From<RegistryError> for GatewayError {
+    fn from(error: RegistryError) -> Self {
+        match error {
+            RegistryError::UnknownAgent => Self::UnknownAgent,
+            RegistryError::Session(session) => Self::Session(session),
+            // A future registry variant (`#[non_exhaustive]`) is still
+            // the server's, never the client's missing resource: it
+            // lands in the store's error class carrying the registry's
+            // own message.
+            other => Self::Session(SessionError::Persistence {
+                detail: other.to_string(),
+            }),
+        }
+    }
 }
 
 /// Everything the handlers share.
@@ -237,12 +260,12 @@ impl GatewayState {
     ///
     /// # Errors
     ///
-    /// [`GatewayError::UnknownAgent`] or the registry's session error.
+    /// [`GatewayError::UnknownAgent`] when the registry refuses the
+    /// creation, [`GatewayError::Session`] when the registry's session
+    /// store refuses — the store's own error is carried, never
+    /// swallowed into a 404.
     pub fn create_agent(&self) -> Result<AgentId, GatewayError> {
-        let entry = self
-            .agents
-            .create(self.principal.clone(), now_millis())
-            .map_err(|_| GatewayError::UnknownAgent)?;
+        let entry = self.agents.create(self.principal.clone(), now_millis())?;
         Ok(entry.id)
     }
 

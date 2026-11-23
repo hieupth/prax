@@ -13,10 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use prax_contract::approval::{
-    ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, ApprovalRequest,
-    Decision as ApprovalDecision, Recheck,
+    ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, Decision as ApprovalDecision, Recheck,
 };
-use prax_contract::auth::PrincipalId;
 use prax_contract::error::{CancelCause, EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
@@ -28,11 +26,8 @@ use prax_contract::tool::{
     ToolDefinition, ToolImpl, ToolOutcome, VerdictPolicy,
 };
 
-use crate::effect::{Transaction, arguments_hash, unknown};
+use crate::effect::{APPROVAL_TTL_MS, Transaction, arguments_hash, round_ask_to_decider, unknown};
 use crate::invalid;
-
-/// How long an approval request stays answerable.
-const APPROVAL_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// Default per-command budget.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -384,15 +379,12 @@ impl RunTool {
         }
     }
 
-    /// Open the approval request and round it to the attached decider.
+    /// Open the approval request and round it to the attached decider
+    /// (the shared chain in [`crate::effect::round_ask_to_decider`]).
     ///
     /// `Some` is the ledgered approval every dispatch rechecks; `None`
-    /// means the approver rejected (or could not be asked). Each ledger
-    /// fact is stamped with the clock reading taken when it is written,
-    /// never one borrowed from the call's start: the gateway's decider
-    /// blocks until a human answers, so an allow that arrives after the
-    /// request's expiry is decided — and refused — against the time it
-    /// arrived.
+    /// means the approver rejected (or could not be asked — no decider
+    /// is deny-by-default).
     fn ask_approval(
         &self,
         session: &SessionId,
@@ -403,42 +395,17 @@ impl RunTool {
             .decider
             .lock()
             .expect("run decider lock poisoned")
-            .clone()?;
-        // No decider is deny-by-default: no human-routing bridge attached.
-        // The summary is built ONCE: the ledger records it and the SAME
-        // string reaches the decider, so a human approves exactly what
-        // the durable record proves was asked.
+            .clone();
         let summary = format!("{reason}: `{command}`");
-        let request = ApprovalRequest {
-            principal: PrincipalId("agent".to_owned()),
-            operation_hash: arguments_hash(command),
-            summary: summary.clone(),
-            expires_after_ms: self.approval_ttl_ms,
-        };
-        let pending = self.approval.request(session, request, now_millis()).ok()?;
-        // The decider sees what the ledger recorded — session, exact
-        // operation digest, summary, expiry — never more, never less.
-        let asked = decider.decide(&ApprovalAsk {
-            session: SessionId(session.0),
-            operation_hash: pending.operation_hash.clone(),
+        round_ask_to_decider(
+            decider,
+            self.approval.as_ref(),
+            self.approval_ttl_ms,
+            session,
+            arguments_hash(command),
             summary,
-            expires_at: pending.expires_at.0,
-        });
-        // AllowOnce is the only permit an approval can grant; everything
-        // else collapses to Reject.
-        let decision = match asked {
-            ApprovalDecision::AllowOnce => ApprovalDecision::AllowOnce,
-            _ => ApprovalDecision::Reject,
-        };
-        let recorded = self
-            .approval
-            .decide(session, &pending.approval, decision, now_millis());
-        if recorded.is_err() || decision != ApprovalDecision::AllowOnce {
-            return None;
-        }
-        Some(ApprovalPermit {
-            approval: pending.approval,
-        })
+        )
+        .map(|approval| ApprovalPermit { approval })
     }
 }
 
@@ -625,6 +592,7 @@ fn refused(reason: &str) -> ToolOutcome {
 mod tests {
     use super::*;
     use prax_approval::approval::ApprovalService;
+    use prax_contract::approval::ApprovalRequest;
     use prax_contract::session::SessionStore;
     use prax_contract::terminal::TerminalFailure;
     use prax_contract::tool::CancellationToken;

@@ -1020,6 +1020,13 @@ fn write_refuses_content_over_the_one_mib_cap() {
     let rig = rig();
     let tool = WriteTool::new(
         WorkspaceRoot::new(root.clone()),
+        Arc::new(PermissionPolicyService {
+            policy: Arc::new(Policy::from_rules(
+                vec![Rule::exact("builtin/write", Effect::Allow)],
+                Effect::Deny,
+            )),
+        }),
+        Arc::clone(&rig.approval),
         Arc::clone(&rig.checkpoint),
     );
     let fat = "x".repeat(1024 * 1024 + 1);

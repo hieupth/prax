@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -191,14 +191,35 @@ struct EventCursor {
     after: Option<u64>,
 }
 
+/// The header a browser-native `EventSource` carries on reconnect: the
+/// id of the last event it saw — the seq each committed frame is
+/// emitted with.
+const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
+
+/// The resume cursor the client last saw, from its `Last-Event-ID`
+/// header. `None` when the header is absent or not a `u64` — the
+/// caller then starts from the whole log (a reconnect must not fail
+/// on a corrupted cursor).
+fn last_event_id(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(&LAST_EVENT_ID)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
 async fn session_events(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
     Query(cursor): Query<EventCursor>,
+    headers: HeaderMap,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, GatewayApiError> {
     let session = parse_session(&id)?;
     let handle = state.sessions.open(&session)?;
-    let after = cursor.after.map_or(
+    // Cursor precedence: an explicit `after` query param wins; without
+    // one, an EventSource reconnect resumes from its `Last-Event-ID`
+    // header; with neither (or an unparseable header), the whole log
+    // plays.
+    let after = cursor.after.or_else(|| last_event_id(&headers)).map_or(
         prax_contract::session::SessionSeq(0),
         prax_contract::session::SessionSeq,
     );
@@ -541,7 +562,13 @@ impl From<GatewayError> for GatewayApiError {
 impl axum::response::IntoResponse for GatewayApiError {
     fn into_response(self) -> axum::response::Response {
         let status = match &self.0 {
-            GatewayError::UnknownAgent | GatewayError::Session(_) => StatusCode::NOT_FOUND,
+            // Both "unknown" shapes are the client's missing resource.
+            GatewayError::UnknownAgent | GatewayError::Session(SessionError::UnknownSession) => {
+                StatusCode::NOT_FOUND
+            }
+            // A store refusal is not the client's missing resource and
+            // not (necessarily) a bug: name it as the store failing.
+            GatewayError::Session(_) => StatusCode::SERVICE_UNAVAILABLE,
         };
         (status, Json(json!({ "error": self.0.to_string() }))).into_response()
     }
@@ -849,6 +876,70 @@ mod tests {
         assert!(
             render_approval(FeedFrame::End).is_none(),
             "the feed's end renders nothing"
+        );
+    }
+
+    /// The wire mapping is honest: an unknown agent (or an unknown
+    /// session) is the client's missing resource — 404; a store
+    /// refusal is the server's — 503. One must never be dressed up as
+    /// the other (round 4: a store failure used to read as 404
+    /// "unknown agent").
+    #[test]
+    fn gateway_errors_map_to_honest_statuses() {
+        use axum::response::IntoResponse as _;
+        let status_of = |error: GatewayError| GatewayApiError::from(error).into_response().status();
+        assert_eq!(
+            status_of(GatewayError::UnknownAgent),
+            StatusCode::NOT_FOUND,
+            "an unknown agent is the client's missing resource"
+        );
+        assert_eq!(
+            status_of(GatewayError::Session(SessionError::UnknownSession)),
+            StatusCode::NOT_FOUND,
+            "an unknown session is the client's missing resource"
+        );
+        assert_eq!(
+            status_of(GatewayError::Session(SessionError::Persistence {
+                detail: "disk refused".to_owned(),
+            })),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a store refusal is the server's, not a missing resource"
+        );
+    }
+
+    /// The `Last-Event-ID` header parses as the resume cursor: a valid
+    /// seq is carried (whitespace tolerated), an absent header or a
+    /// corrupted value falls back to nothing — the whole log — rather
+    /// than failing the reconnect.
+    #[test]
+    fn last_event_id_parses_u64_and_defaults_to_nothing() {
+        let header = |value: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert(
+                    &LAST_EVENT_ID,
+                    HeaderValue::from_str(value).expect("header"),
+                );
+            }
+            last_event_id(&headers)
+        };
+        assert_eq!(header(Some("41")), Some(41), "a valid seq is the cursor");
+        assert_eq!(
+            header(Some(" 41 ")),
+            Some(41),
+            "surrounding whitespace is tolerated"
+        );
+        assert_eq!(header(Some("0")), Some(0), "seq 0 is a real cursor");
+        assert_eq!(header(None), None, "no header, no cursor");
+        assert_eq!(
+            header(Some("not-a-number")),
+            None,
+            "a corrupted cursor is the whole log, not a failure"
+        );
+        assert_eq!(
+            header(Some("-1")),
+            None,
+            "a negative seq is not a u64 cursor"
         );
     }
 }

@@ -1,6 +1,7 @@
 //! Gateway behavior over real HTTP: admission idempotency, gap-free SSE,
 //! the approval round-trip, auth.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -679,6 +680,89 @@ async fn events_json_page_is_gap_free_with_honest_has_more() {
     let third = page(5, 3).await;
     assert_eq!(seqs_of(&third), vec![6], "final page");
     assert_eq!(third["has_more"], serde_json::json!(false));
+}
+
+/// The SSE id is the resume cursor: a browser-native `EventSource`
+/// reconnect carries its last seen seq as the `Last-Event-ID` header —
+/// the route must resume strictly after it when no `after` param is
+/// present, and an explicit `after` still wins over the header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sse_resume_honors_last_event_id_and_after_wins() {
+    let (base, state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let client = reqwest::Client::new();
+    let (_, created) = post_json(
+        &client,
+        &format!("{base}/v1/sessions"),
+        serde_json::json!({}),
+    )
+    .await;
+    let session_uuid = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    let session = prax_contract::session::SessionId(
+        uuid::Uuid::parse_str(&session_uuid).expect("session uuid"),
+    );
+    let handle = state.sessions.open(&session).expect("opens");
+    for turn in 1_u64..=5 {
+        handle
+            .append(
+                vec![prax_contract::session::SessionEventData::TurnStart {
+                    turn: prax_contract::session::TurnId(turn),
+                }],
+                prax_sessions::core::now_millis(),
+            )
+            .expect("appends");
+    } // committed seqs 0..=4
+
+    assert_eq!(
+        resume_seqs(&client, &base, &session_uuid, "", Some("2")).await,
+        vec![3, 4],
+        "Last-Event-ID resumes strictly after the last seen seq"
+    );
+    assert_eq!(
+        resume_seqs(&client, &base, &session_uuid, "?after=1", Some("2")).await,
+        vec![2, 3, 4],
+        "an explicit `after` wins over the header"
+    );
+    assert_eq!(
+        resume_seqs(&client, &base, &session_uuid, "", None).await,
+        vec![0, 1, 2, 3, 4],
+        "no cursor anywhere replays the whole log"
+    );
+}
+
+/// The seqs one SSE catch-up delivers for the given query/header.
+fn resume_seqs<'a>(
+    client: &'a reqwest::Client,
+    base: &'a str,
+    session_uuid: &'a str,
+    query: &str,
+    last_event_id: Option<&'a str>,
+) -> impl Future<Output = Vec<u64>> + Send + 'a {
+    let url = format!("{base}/v1/sessions/{session_uuid}/events{query}");
+    async move {
+        let mut request = client.get(url);
+        if let Some(id) = last_event_id {
+            request = request.header("Last-Event-ID", id);
+        }
+        let mut stream = request.send().await.expect("sse").bytes_stream();
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+                Ok(Some(chunk)) => {
+                    text.push_str(&String::from_utf8_lossy(&chunk.expect("chunk")));
+                }
+                _ => break,
+            }
+        }
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|line| line["seq"].as_u64())
+            .collect::<Vec<u64>>()
+    }
 }
 
 /// Poll the agent until its turn settles (busy=false), bounded — used

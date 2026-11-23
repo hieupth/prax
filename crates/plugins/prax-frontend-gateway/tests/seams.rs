@@ -15,8 +15,8 @@ use std::time::Duration;
 use prax_contract::auth::{CommandId, PrincipalId};
 use prax_contract::session::{
     Admission, AdmittedCommand, AgentEntry, AgentId, AgentRegistry, CompactionError, CompactionId,
-    Compactor, RegistryError, SessionEventData, SessionHandle, SessionId, SessionStore, Timestamp,
-    TurnId,
+    Compactor, RegistryError, SessionError, SessionEventData, SessionHandle, SessionId,
+    SessionStore, Timestamp, TurnId,
 };
 use prax_contract::turn::{TurnDriver, TurnError, TurnEvent, TurnReport};
 use prax_frontend_gateway::state::{GatewayError, GatewayState};
@@ -132,6 +132,31 @@ impl Compactor for FailingCompactor {
         _session: &'a SessionHandle,
     ) -> Pin<Box<dyn Future<Output = Result<CompactionId, CompactionError>> + Send + 'a>> {
         Box::pin(async move { Err(CompactionError::UnsafeBoundary) })
+    }
+}
+
+/// A registry whose `create` refuses with a scripted error: a
+/// session-store refusal (what the real registry returns when its store
+/// fails) or an unknown-agent refusal.
+struct RefusingCreate {
+    refusal: RegistryError,
+}
+
+impl AgentRegistry for RefusingCreate {
+    fn create(
+        &self,
+        _principal: PrincipalId,
+        _now: Timestamp,
+    ) -> Result<AgentEntry, RegistryError> {
+        Err(self.refusal.clone())
+    }
+
+    fn get(&self, _agent: &AgentId) -> Result<AgentEntry, RegistryError> {
+        Err(RegistryError::UnknownAgent)
+    }
+
+    fn submit(&self, _command: AdmittedCommand) -> Result<Admission, RegistryError> {
+        Err(RegistryError::UnknownAgent)
     }
 }
 
@@ -268,5 +293,52 @@ async fn a_failing_fake_compactor_is_named_in_the_session() {
         note,
         format!("compaction failed: {}", CompactionError::UnsafeBoundary),
         "the note carries the fake's refusal verbatim"
+    );
+}
+
+/// The registry's refusal maps FAITHFULLY at agent creation: a
+/// session-store refusal carries the store's own error
+/// (`GatewayError::Session` — the wire's 503 class), it is not
+/// swallowed into a 404 "unknown agent"; an unknown-agent refusal
+/// stays `GatewayError::UnknownAgent`.
+#[test]
+fn agent_creation_maps_the_registry_refusal_faithfully() {
+    let sessions = store();
+    let store_refused = GatewayState::new(
+        Arc::clone(&sessions),
+        Arc::new(RefusingCreate {
+            refusal: RegistryError::Session(SessionError::Persistence {
+                detail: "disk refused".to_owned(),
+            }),
+        }),
+        Arc::new(SettlingDriver),
+        None,
+    );
+    let error = store_refused
+        .create_agent()
+        .expect_err("the store refusal must surface");
+    assert!(
+        matches!(
+            &error,
+            GatewayError::Session(SessionError::Persistence { detail })
+                if detail == "disk refused"
+        ),
+        "a store refusal surfaces as the session error, verbatim — not a 404: {error:?}"
+    );
+
+    let unknown_refused = GatewayState::new(
+        sessions,
+        Arc::new(RefusingCreate {
+            refusal: RegistryError::UnknownAgent,
+        }),
+        Arc::new(SettlingDriver),
+        None,
+    );
+    assert!(
+        matches!(
+            unknown_refused.create_agent(),
+            Err(GatewayError::UnknownAgent)
+        ),
+        "an unknown-agent refusal stays the unknown-agent error"
     );
 }

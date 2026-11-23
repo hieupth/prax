@@ -5,32 +5,39 @@
 //! because `create_dir_all`/`fs::write`/`fs::rename`/`fs::read` all
 //! FOLLOW symlinks. Write and edit settle their external effect through
 //! the checkpoint ledger (the intent → dispatch → settle transaction
-//! every effectful built-in tool opens through [`crate::effect`]);
-//! read serves bytes and mutates nothing.
+//! every effectful built-in tool opens through [`crate::effect`]) and
+//! carry the same guard chain `builtin/run` does — policy verdict →
+//! `ask` ⇒ approval by the contract decider (absent ⇒ deny) →
+//! dispatch-time revalidation — because a write is a persistent
+//! mutation: in the serve posture it must round to a human, and an
+//! unattended stack refuses it. Read serves bytes and mutates nothing.
 //!
 //! Writes and edits serialize two ways (red-team: parallel same-path
 //! effects could invert the rename order against the ledger's settle
 //! order, leaving a Succeeded receipt for bytes no longer on disk):
 //! both declare `Scheduling::Exclusive` — the executor runs such a call
 //! as a batch barrier — and every mutation holds a per-`WorkspaceRoot`
-//! write lock, so same-path effects serialize across batches too.
-//! Last-writer-wins ACROSS separate calls stays the semantic; each
-//! write is atomic and complete. The workspace root itself is not a
-//! file: a path that resolves onto it is refused before anything
-//! mutates.
+//! write lock, so same-path effects serialize across batches too. The
+//! approval ask waits OUTSIDE that lock: a human thinking must not
+//! freeze every other write in the workspace. Last-writer-wins ACROSS
+//! separate calls stays the semantic; each write is atomic and
+//! complete. The workspace root itself is not a file: a path that
+//! resolves onto it is refused before anything mutates.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use prax_contract::approval::{ApprovalDecider, ApprovalId, ApprovalLedger, Recheck};
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
-use prax_contract::session::now_millis;
+use prax_contract::session::{SessionId, Timestamp, now_millis};
 use prax_contract::tool::{
-    NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
+    Decision as PolicyDecision, NamespacedName, Provenance, Scheduling, ToolContext,
+    ToolDefinition, ToolImpl, ToolOutcome, VerdictPolicy,
 };
 
-use crate::effect::{Transaction, arguments_hash};
+use crate::effect::{APPROVAL_TTL_MS, Transaction, arguments_hash, round_ask_to_decider};
 use crate::invalid;
 
 /// Failure specific to file tools.
@@ -156,6 +163,141 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// The guard chain write and edit share — the same trio `builtin/run`
+/// carries: the verdict policy decides the door, the approval ledger
+/// records the ask, the decider answers it. One copy in this file, so
+/// the two file tools cannot drift apart on who may mutate what.
+struct GuardChain {
+    policy: Arc<dyn VerdictPolicy>,
+    approval: Arc<dyn ApprovalLedger>,
+    /// Who answers `ask` verdicts; until one is attached, an `ask`
+    /// refuses (deny-by-default, the safe direction — no human-routing
+    /// bridge in the stack).
+    decider: Mutex<Option<Arc<dyn ApprovalDecider>>>,
+}
+
+impl GuardChain {
+    fn new(policy: Arc<dyn VerdictPolicy>, approval: Arc<dyn ApprovalLedger>) -> Self {
+        Self {
+            policy,
+            approval,
+            decider: Mutex::new(None),
+        }
+    }
+
+    /// Set who answers `ask` verdicts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the decider lock is poisoned.
+    fn attach_decider(&self, decider: Arc<dyn ApprovalDecider>) {
+        self.decider
+            .lock()
+            .expect("file-tool decider lock poisoned")
+            .replace(decider);
+    }
+
+    fn decider(&self) -> Option<Arc<dyn ApprovalDecider>> {
+        self.decider
+            .lock()
+            .expect("file-tool decider lock poisoned")
+            .clone()
+    }
+
+    /// Open the approval request and round it to the attached decider
+    /// (the shared chain in [`crate::effect::round_ask_to_decider`]).
+    /// `Some` is the ledgered approval dispatch rechecks; `None` means
+    /// the approver rejected (or could not be asked).
+    fn ask(
+        &self,
+        session: &SessionId,
+        operation_hash: String,
+        summary: String,
+    ) -> Option<ApprovalId> {
+        round_ask_to_decider(
+            self.decider(),
+            self.approval.as_ref(),
+            APPROVAL_TTL_MS,
+            session,
+            operation_hash,
+            summary,
+        )
+    }
+
+    /// The dispatch-time approval recheck: `Ok(())` dispatches, `Err`
+    /// is the client-safe refusal naming the ledger's verdict.
+    fn recheck(
+        &self,
+        session: &SessionId,
+        approval: &ApprovalId,
+        operation_hash: &str,
+        now: Timestamp,
+    ) -> Result<(), String> {
+        match self
+            .approval
+            .recheck(session, approval, operation_hash, now)
+        {
+            Recheck::Allow => Ok(()),
+            verdict => Err(format!(
+                "the approval no longer permits this mutation at dispatch \
+                 ({verdict:?}); request it again"
+            )),
+        }
+    }
+
+    /// Steps 1–2 of the guard chain `builtin/run` carries: the policy
+    /// verdict decides the door; an `ask` verdict yields the ledgered
+    /// approval dispatch rechecks (nobody to ask is a refusal); an
+    /// outright `allow` carries none. The dispatch-time policy-swap
+    /// revalidation passes here too. `Err` is the settled refusal —
+    /// the call never reaches the mutation.
+    fn authorize(
+        &self,
+        session: &SessionId,
+        tool: &NamespacedName,
+        operation_hash: &str,
+        payload_summary: &str,
+    ) -> Result<Option<ApprovalId>, Box<ToolOutcome>> {
+        let decision = self.policy.decide(tool);
+        let sealed = self.policy.seal(decision.clone());
+        let approval = match &decision {
+            PolicyDecision::Deny { reason } => return Err(Box::new(refused(reason))),
+            PolicyDecision::Ask { reason } => {
+                let summary = format!("{reason}: {payload_summary}");
+                match self.ask(session, operation_hash.to_owned(), summary) {
+                    Some(approval) => Some(approval),
+                    None => {
+                        return Err(Box::new(refused(&format!(
+                            "{tool} call was rejected by the approver"
+                        ))));
+                    }
+                }
+            }
+            PolicyDecision::Allow => None,
+            _ => return Err(Box::new(refused("policy verdict of an unknown kind"))),
+        };
+        if !self.policy.still_current(&sealed) {
+            return Err(Box::new(refused(
+                "the permission policy changed mid-flight; retry the call",
+            )));
+        }
+        Ok(approval)
+    }
+}
+
+/// The guard-chain refusal: the call never reached the mutation, and
+/// the reason is the policy's or the approver's own client-safe wording.
+fn refused(reason: &str) -> ToolOutcome {
+    ToolOutcome::Failed {
+        error: Error::SecurityDenied {
+            policy: PolicyRef(reason.to_owned()),
+        },
+        content: vec![ContentBlock::Text {
+            text: reason.to_owned(),
+        }],
+    }
+}
+
 /// The `builtin/read` tool.
 #[derive(Debug)]
 pub struct ReadTool {
@@ -172,9 +314,13 @@ impl ReadTool {
 
 /// The `builtin/write` tool (atomic tmp+rename). The effect settles
 /// through the checkpoint ledger like `builtin/run`: a durable intent
-/// before the bytes move, a dispatch marker, then one terminal receipt.
+/// before the bytes move, a dispatch marker, then one terminal receipt —
+/// and it guards the mutation through the same chain `run` carries
+/// (policy → `ask` ⇒ approval → revalidation), because a write is a
+/// persistent mutation.
 pub struct WriteTool {
     root: WorkspaceRoot,
+    guard: GuardChain,
     ledger: Arc<dyn EffectLedger>,
 }
 
@@ -185,20 +331,63 @@ impl std::fmt::Debug for WriteTool {
 }
 
 impl WriteTool {
-    /// Confine to `root`; settle the effect through the `ledger` seam —
-    /// any implementation of the seam (the tool stores the trait object).
+    fn tool_name() -> NamespacedName {
+        NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: "write".to_owned(),
+        }
+    }
+
+    /// Confine to `root`; settle through the `ledger` seam and guard the
+    /// mutation through the `policy` + `approval` seams — any
+    /// implementation of each seam (the tool stores the trait objects).
+    /// An `ask` verdict rounds to the decider attached with
+    /// [`attach_decider`](Self::attach_decider); until then, an `ask`
+    /// refuses (deny-by-default, the safe direction).
     #[must_use]
-    pub fn new<L>(root: WorkspaceRoot, ledger: Arc<L>) -> Self
+    pub fn new<P, A, L>(
+        root: WorkspaceRoot,
+        policy: Arc<P>,
+        approval: Arc<A>,
+        ledger: Arc<L>,
+    ) -> Self
     where
+        P: VerdictPolicy + 'static,
+        A: ApprovalLedger + 'static,
         L: EffectLedger + 'static,
     {
-        Self { root, ledger }
+        Self::from_seams(root, policy, approval, ledger)
+    }
+
+    /// The same assembly over the seam trait objects a resolved slot
+    /// already carries (the stable-Rust limit [`RunTool::from_seams`]
+    /// documents applies here too).
+    pub(crate) fn from_seams(
+        root: WorkspaceRoot,
+        policy: Arc<dyn VerdictPolicy>,
+        approval: Arc<dyn ApprovalLedger>,
+        ledger: Arc<dyn EffectLedger>,
+    ) -> Self {
+        Self {
+            root,
+            guard: GuardChain::new(policy, approval),
+            ledger,
+        }
+    }
+
+    /// Set who answers `ask` verdicts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the decider lock is poisoned.
+    pub fn attach_decider(&self, decider: Arc<dyn ApprovalDecider>) {
+        self.guard.attach_decider(decider);
     }
 
     /// The session-aware entry: argument checks and confinement first
-    /// (refusals, not effects), then the ledger transaction around the
-    /// write itself. The intent is attributed to the REAL caller
-    /// (`ctx.agent`), never a session-derived stand-in.
+    /// (refusals, not effects), then the guard chain, then the ledger
+    /// transaction around the write itself. The intent is attributed to
+    /// the REAL caller (`ctx.agent`), never a session-derived stand-in.
     fn invoke_for(&self, ctx: &ToolContext, arguments: &serde_json::Value) -> ToolOutcome {
         let (Some(path), Some(content)) = (
             arguments.get("path").and_then(|value| value.as_str()),
@@ -234,23 +423,54 @@ impl WriteTool {
                  must name a file inside the workspace",
             );
         }
+
+        // 1–2. Permission — the guard chain `builtin/run` carries (see
+        //      [`GuardChain::authorize`]): the policy verdict, the ask
+        //      it yields, and the policy-swap revalidation, all before
+        //      anything mutates.
+        let hash = operation_hash(&[path, content]);
+        let approval = match self.guard.authorize(
+            &ctx.session,
+            &Self::tool_name(),
+            &hash,
+            &format!("write `{path}` ({} bytes)", content.len()),
+        ) {
+            Ok(approval) => approval,
+            Err(outcome) => return *outcome,
+        };
+
         // Serialize against every other write/edit on this root (the
         // executor barrier covers one batch; this lock covers the rest),
         // from the ledger intent through the settlement, so the ledger's
-        // order and the disk's order cannot invert.
+        // order and the disk's order cannot invert. The approval ask
+        // above waited OUTSIDE the lock: a human thinking must not
+        // freeze every other write in the workspace.
         let _write_guard = self.root.write_guard();
         let now = now_millis();
         let transaction = match Transaction::open(
             self.ledger.as_ref(),
             &ctx.session,
             &ctx.agent,
-            &operation_hash(&[path, content]),
+            &hash,
             "builtin/write",
             now,
         ) {
             Ok(transaction) => transaction,
             Err(outcome) => return *outcome,
         };
+
+        // 3. Dispatch-time approval recheck (contract §6): the ledgered
+        //    decision must be a terminal allow for the payload being
+        //    written, still unexpired, at the moment of dispatch. The
+        //    presented digest is RECOMPUTED from the path and content
+        //    about to land — the ledger compares it against the hash it
+        //    recorded durably (`HashMismatch` otherwise).
+        if let Some(approval) = &approval
+            && let Err(text) = self.guard.recheck(&ctx.session, approval, &hash, now)
+        {
+            return refused(&text);
+        }
+
         if let Err(outcome) = transaction.mark_dispatched() {
             return *outcome;
         }
@@ -290,10 +510,12 @@ impl WriteTool {
 
 /// The `builtin/edit` tool (unique old→new replacement, Rust linted).
 /// The rewrite settles through the checkpoint ledger exactly like
-/// write; the pre-effect read and the ambiguity refusals mutate
-/// nothing, so they stay outside the transaction.
+/// write, guarded by the same chain (`ask` ⇒ approval → revalidation);
+/// the pre-effect read and the ambiguity refusals mutate nothing, so
+/// they stay outside the transaction.
 pub struct EditTool {
     root: WorkspaceRoot,
+    guard: GuardChain,
     ledger: Arc<dyn EffectLedger>,
 }
 
@@ -304,14 +526,57 @@ impl std::fmt::Debug for EditTool {
 }
 
 impl EditTool {
-    /// Confine to `root`; settle the effect through the `ledger` seam —
-    /// any implementation of the seam (the tool stores the trait object).
+    fn tool_name() -> NamespacedName {
+        NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: "edit".to_owned(),
+        }
+    }
+
+    /// Confine to `root`; settle through the `ledger` seam and guard the
+    /// mutation through the `policy` + `approval` seams — any
+    /// implementation of each seam (the tool stores the trait objects).
+    /// An `ask` verdict rounds to the decider attached with
+    /// [`attach_decider`](Self::attach_decider); until then, an `ask`
+    /// refuses (deny-by-default, the safe direction).
     #[must_use]
-    pub fn new<L>(root: WorkspaceRoot, ledger: Arc<L>) -> Self
+    pub fn new<P, A, L>(
+        root: WorkspaceRoot,
+        policy: Arc<P>,
+        approval: Arc<A>,
+        ledger: Arc<L>,
+    ) -> Self
     where
+        P: VerdictPolicy + 'static,
+        A: ApprovalLedger + 'static,
         L: EffectLedger + 'static,
     {
-        Self { root, ledger }
+        Self::from_seams(root, policy, approval, ledger)
+    }
+
+    /// The same assembly over the seam trait objects a resolved slot
+    /// already carries (the stable-Rust limit [`RunTool::from_seams`]
+    /// documents applies here too).
+    pub(crate) fn from_seams(
+        root: WorkspaceRoot,
+        policy: Arc<dyn VerdictPolicy>,
+        approval: Arc<dyn ApprovalLedger>,
+        ledger: Arc<dyn EffectLedger>,
+    ) -> Self {
+        Self {
+            root,
+            guard: GuardChain::new(policy, approval),
+            ledger,
+        }
+    }
+
+    /// Set who answers `ask` verdicts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the decider lock is poisoned.
+    pub fn attach_decider(&self, decider: Arc<dyn ApprovalDecider>) {
+        self.guard.attach_decider(decider);
     }
 
     /// The session-aware entry: the read and ambiguity checks run first
@@ -332,6 +597,22 @@ impl EditTool {
         let Ok(resolved) = self.root.resolve(path) else {
             return escape();
         };
+
+        // 1–2. Permission — the guard chain `builtin/run` carries (see
+        //      [`GuardChain::authorize`]), asked OUTSIDE the workspace
+        //      write lock: a human thinking must not freeze every other
+        //      write.
+        let hash = operation_hash(&[path, old, new]);
+        let approval = match self.guard.authorize(
+            &ctx.session,
+            &Self::tool_name(),
+            &hash,
+            &format!("edit `{path}`"),
+        ) {
+            Ok(approval) => approval,
+            Err(outcome) => return *outcome,
+        };
+
         // Serialize against every other write/edit on this root from the
         // pre-effect read onward: two concurrent same-path edits would
         // otherwise both read, both replace, and the second rename would
@@ -360,13 +641,24 @@ impl EditTool {
                     self.ledger.as_ref(),
                     &ctx.session,
                     &ctx.agent,
-                    &operation_hash(&[path, old, new]),
+                    &hash,
                     "builtin/edit",
                     now,
                 ) {
                     Ok(transaction) => transaction,
                     Err(outcome) => return *outcome,
                 };
+
+                // 3. Dispatch-time approval recheck (contract §6): the
+                //    ledgered decision must be a terminal allow for the
+                //    payload being written, still unexpired, at the
+                //    moment of dispatch.
+                if let Some(approval) = &approval
+                    && let Err(text) = self.guard.recheck(&ctx.session, approval, &hash, now)
+                {
+                    return refused(&text);
+                }
+
                 if let Err(outcome) = transaction.mark_dispatched() {
                     return *outcome;
                 }
@@ -381,20 +673,7 @@ impl EditTool {
                         if let Err(outcome) = transaction.settle(status) {
                             return *outcome;
                         }
-                        // Feedback-agentic (SWE-agent): an edit that breaks the
-                        // syntax is reported with its location immediately, so
-                        // the model fixes it in the next call instead of three
-                        // tool calls later.
-                        let note = lint_note(&resolved, &updated);
-                        let text = match note {
-                            Some(note) => format!("edited {path}: one span replaced\n{note}"),
-                            None => format!("edited {path}: one span replaced"),
-                        };
-                        ToolOutcome::Succeeded {
-                            value: serde_json::json!({ "replaced": 1 }),
-                            content: vec![ContentBlock::Text { text }],
-                            provenance: settled_provenance("edit", transaction.permit()),
-                        }
+                        edited_outcome(path, &resolved, &updated, transaction.permit())
                     }
                     Err(reason) => {
                         let status = EffectStatus::Failed {
@@ -491,6 +770,13 @@ impl ToolImpl for WriteTool {
     ) -> Option<ToolOutcome> {
         Some(self.invoke_for(ctx, arguments))
     }
+
+    /// `write` carries its own guard chain (policy → `ask` ⇒ approval →
+    /// revalidation), so the executor's gate hands an `Ask` verdict to
+    /// IT instead of refusing the call closed.
+    fn self_gated(&self) -> bool {
+        true
+    }
 }
 
 impl ToolImpl for EditTool {
@@ -520,6 +806,13 @@ impl ToolImpl for EditTool {
         arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
         Some(self.invoke_for(ctx, arguments))
+    }
+
+    /// `edit` carries its own guard chain (policy → `ask` ⇒ approval →
+    /// revalidation), so the executor's gate hands an `Ask` verdict to
+    /// IT instead of refusing the call closed.
+    fn self_gated(&self) -> bool {
+        true
     }
 }
 
@@ -590,6 +883,28 @@ fn settled_provenance(action: &str, permit: &EffectPermit) -> Provenance {
     }
 }
 
+/// The settled edit presentation. Feedback-agentic (SWE-agent): an edit
+/// that breaks the syntax is reported with its location immediately, so
+/// the model fixes it in the next call instead of three tool calls
+/// later.
+fn edited_outcome(
+    path: &str,
+    resolved: &Path,
+    updated: &str,
+    permit: &EffectPermit,
+) -> ToolOutcome {
+    let note = lint_note(resolved, updated);
+    let text = match note {
+        Some(note) => format!("edited {path}: one span replaced\n{note}"),
+        None => format!("edited {path}: one span replaced"),
+    };
+    ToolOutcome::Succeeded {
+        value: serde_json::json!({ "replaced": 1 }),
+        content: vec![ContentBlock::Text { text }],
+        provenance: settled_provenance("edit", permit),
+    }
+}
+
 /// Digest of the exact mutation payload: FNV-1a over NUL-separated
 /// parts — a path cannot carry NUL on Unix, so the split is
 /// unambiguous — the same published algorithm as `builtin/run`.
@@ -655,23 +970,24 @@ fn io_failed(path: &Path, reason: &str) -> ToolOutcome {
 
 /// Register read/write/edit into a registry under one workspace root,
 /// with write/edit settling through any implementation of the `ledger`
-/// seam. The registry is the CONTRACT seam
+/// seam and guarding their mutations through the `policy` + `approval`
+/// seams (an `ask` rounds to `decider`; `None`, a rejection, or no
+/// answer refuses closed). The registry is the CONTRACT seam
 /// (`prax_contract::tool::ToolRegistry`): the built-ins register into
 /// whatever implementation the host mounted.
 ///
 /// # Errors
 ///
 /// The registry's conflict error when a name is taken.
-pub fn register_all<L>(
+pub fn register_all(
     registry: &dyn prax_contract::tool::ToolRegistry,
     root: WorkspaceRoot,
-    ledger: Arc<L>,
-) -> Result<(), Error>
-where
-    L: EffectLedger + 'static,
-{
-    let ledger: Arc<dyn EffectLedger> = ledger;
-    register_seams(registry, root, ledger)
+    policy: Arc<dyn VerdictPolicy>,
+    approval: Arc<dyn ApprovalLedger>,
+    ledger: Arc<dyn EffectLedger>,
+    decider: Option<Arc<dyn ApprovalDecider>>,
+) -> Result<(), Error> {
+    register_seams(registry, root, policy, approval, ledger, decider)
 }
 
 /// The same registration over the seam trait object a resolved slot
@@ -680,13 +996,24 @@ where
 pub(crate) fn register_seams(
     registry: &dyn prax_contract::tool::ToolRegistry,
     root: WorkspaceRoot,
+    policy: Arc<dyn VerdictPolicy>,
+    approval: Arc<dyn ApprovalLedger>,
     ledger: Arc<dyn EffectLedger>,
+    decider: Option<Arc<dyn ApprovalDecider>>,
 ) -> Result<(), Error> {
-    registry.register(Arc::new(ReadTool { root: root.clone() }))?;
-    registry.register(Arc::new(WriteTool {
-        root: root.clone(),
-        ledger: Arc::clone(&ledger),
-    }))?;
-    registry.register(Arc::new(EditTool { root, ledger }))?;
+    let write = WriteTool::from_seams(
+        root.clone(),
+        Arc::clone(&policy),
+        Arc::clone(&approval),
+        Arc::clone(&ledger),
+    );
+    let edit = EditTool::from_seams(root.clone(), policy, approval, ledger);
+    if let Some(decider) = decider {
+        write.attach_decider(Arc::clone(&decider));
+        edit.attach_decider(decider);
+    }
+    registry.register(Arc::new(ReadTool { root }))?;
+    registry.register(Arc::new(write))?;
+    registry.register(Arc::new(edit))?;
     Ok(())
 }
