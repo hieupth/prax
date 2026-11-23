@@ -53,7 +53,7 @@ impl ChatBackend for FakeBackend {
         &self,
         _session: &prax_contract::session::SessionId,
         text: &str,
-        sink: &mut dyn FnMut(prax_tui::blocks::Block),
+        sink: &mut (dyn FnMut(prax_tui::blocks::Block) + Send),
     ) -> Result<prax_tui::backend::TurnOutcome, String> {
         let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         sink(prax_tui::blocks::Block::ToolCall {

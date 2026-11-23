@@ -215,7 +215,12 @@ fn worker_loop(
         };
         let updates_for_sink = updates.clone();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            backend.run_turn(&session, &request.text, &mut |block| {
+            // The streaming form: backends with a live stream (the
+            // in-process driver) deliver tool calls and assistant text
+            // AS THEY LAND; the default backend delegates to plain
+            // `run_turn` with the same sink and behaves exactly as
+            // before.
+            backend.run_turn_streaming(&session, &request.text, &mut |block| {
                 let _ = updates_for_sink.send(TurnUpdate::Block(block));
             })
         }))
@@ -270,6 +275,10 @@ pub struct App {
     /// The link to the turn worker, when one is attached. Turns run
     /// off the UI thread; events drain their updates.
     pub turns: Option<TurnLink>,
+    /// The final text already streamed in as its own Assistant block
+    /// this turn (`run_turn_streaming`): `Done` then finalizes without
+    /// appending the same text a second time.
+    streamed_final: Option<String>,
     /// Per-block rendered-line cache, maintained by the renderer.
     pub render_cache: crate::render::RenderCache,
 }
@@ -306,6 +315,7 @@ impl App {
             quit: false,
             session: None,
             turns: None,
+            streamed_final: None,
             render_cache: crate::render::RenderCache::new(),
         }
     }
@@ -350,6 +360,7 @@ impl App {
                         crate::blocks::Block::User(text) => self.transcript.user(text.clone()),
                         crate::blocks::Block::Assistant(text) => {
                             self.transcript.assistant(text.clone());
+                            self.streamed_final = Some(text.clone());
                         }
                         crate::blocks::Block::Thinking(text) => {
                             self.transcript.thinking(text.clone());
@@ -368,13 +379,23 @@ impl App {
                     produced.push(block);
                 }
                 TurnUpdate::Done(Ok(settled)) => {
-                    self.transcript.assistant(settled.final_text);
+                    // The final text may have already streamed in as its
+                    // own Assistant block mid-turn; `Done` still
+                    // finalizes (counters, mode) but must not repeat it.
+                    let already_streamed = self.streamed_final.as_deref()
+                        == Some(settled.final_text.as_str())
+                        && !settled.final_text.is_empty();
+                    if !already_streamed {
+                        self.transcript.assistant(settled.final_text);
+                    }
+                    self.streamed_final = None;
                     let next = self.status.last_turn.map_or(1, |(t, _)| t + 1);
                     self.status.last_turn = Some((next, settled.steps));
                     self.mode = Mode::Input;
                 }
                 TurnUpdate::Done(Err(error)) => {
                     self.transcript.note(format!("turn lỗi: {error}"));
+                    self.streamed_final = None;
                     self.mode = Mode::Input;
                 }
             }

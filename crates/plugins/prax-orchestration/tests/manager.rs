@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use prax_contract::orchestration::{ActivationId, SubagentStop};
+use prax_contract::orchestration::{ActivationId, InterruptRefused, SubagentStop};
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::session::{SessionEventData, SubagentEvent};
 use prax_orchestration::manager::{
@@ -528,10 +528,7 @@ fn foreign_interrupt_denies_identically_to_unknown() {
     let unknown_to_owner = manager
         .interrupt(&ActivationId(uuid::Uuid::new_v4()), &parent)
         .expect_err("an unknown id denies its owner too");
-    assert!(
-        matches!(foreign, SubagentError::UnknownActivation),
-        "got {foreign:?}"
-    );
+    assert!(matches!(foreign, InterruptRefused), "got {foreign:?}");
     assert_eq!(
         foreign, unknown,
         "foreign and unknown deny identically — no existence leak"

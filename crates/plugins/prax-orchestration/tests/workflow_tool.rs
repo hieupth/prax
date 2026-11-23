@@ -3,9 +3,12 @@
 use std::sync::Arc;
 
 use prax_contract::orchestration::{SubagentStop, WorkflowStop};
-use prax_contract::session::{AgentId, SessionEventData, SessionId, WorkflowEvent};
+use prax_contract::session::{
+    AgentId, SessionEventData, SessionId, WorkflowEvent, WorkflowNodeOutcome,
+};
 use prax_contract::tool::ToolImpl;
 use prax_contract::tool::{ToolContext, ToolOutcome};
+use prax_orchestration::dag::WorkflowSpec;
 use prax_orchestration::engine::{EngineConfig, WorkflowEngine};
 use prax_orchestration::manager::{ChildOutcome, SubagentManagerService};
 use prax_orchestration::run::WorkflowService;
@@ -26,14 +29,25 @@ impl ChildExecutor for OkChild {
 }
 
 /// One rig = one shared session store: the tool's engine and the
-/// invoked session must be the same store.
-fn tool_with_session() -> (WorkflowTool, Arc<SessionCore>, SessionId) {
+/// invoked session must be the same store. The run registry comes back
+/// too, so tests can craft interrupted runs for the resume surface.
+fn tool_with_session() -> (
+    WorkflowTool,
+    Arc<SessionCore>,
+    SessionId,
+    Arc<WorkflowService>,
+) {
     let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let runs = Arc::new(WorkflowService::new(Arc::clone(&sessions)));
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
-    let engine = WorkflowEngine::new(runs, manager, Arc::new(OkChild), EngineConfig { width: 2 });
-    (WorkflowTool::new(Arc::new(engine)), sessions, session)
+    let engine = WorkflowEngine::new(
+        Arc::clone(&runs),
+        manager,
+        Arc::new(OkChild),
+        EngineConfig { width: 2 },
+    );
+    (WorkflowTool::new(Arc::new(engine)), sessions, session, runs)
 }
 
 /// The executor's per-call context for a direct tool call in these
@@ -48,7 +62,7 @@ fn ctx_for(session: &SessionId, agent: &AgentId) -> ToolContext {
 
 #[test]
 fn valid_dag_returns_the_completed_terminal() {
-    let (tool, _sessions, session) = tool_with_session();
+    let (tool, _sessions, session, _runs) = tool_with_session();
     let outcome = tool
         .invoke_with_session(
             &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
@@ -72,7 +86,7 @@ fn valid_dag_returns_the_completed_terminal() {
 
 #[test]
 fn broken_spec_fails_without_running_anything() {
-    let (tool, _sessions, session) = tool_with_session();
+    let (tool, _sessions, session, _runs) = tool_with_session();
     let outcome = tool
         .invoke_with_session(
             &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
@@ -98,7 +112,7 @@ fn broken_spec_fails_without_running_anything() {
 /// fabricated parent id.
 #[test]
 fn workflow_run_records_the_real_parent_agent() {
-    let (tool, sessions, session) = tool_with_session();
+    let (tool, sessions, session, _runs) = tool_with_session();
     let parent = AgentId(uuid::Uuid::new_v4());
     let outcome = tool
         .invoke_with_session(
@@ -123,5 +137,114 @@ fn workflow_run_records_the_real_parent_agent() {
         started,
         Some(parent),
         "the run's Started event carries the real parent, got {started:?}"
+    );
+}
+
+/// The production resume surface: the tool's `resume` argument drives
+/// the engine's resume end to end. An interrupted run (settled `a`,
+/// crashed before its terminal) is CONTINUED — one `workflow/started`
+/// total, `a` never re-executes, `b` runs, exactly one terminal lands.
+#[test]
+fn workflow_tool_resume_argument_drives_resume_end_to_end() {
+    let (tool, sessions, session, runs) = tool_with_session();
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let spec_json = serde_json::json!({
+        "nodes": [
+            { "id": "a", "task": "first" },
+            { "id": "b", "task": "second", "depends_on": ["a"] },
+        ]
+    });
+    // The interruption: a run that settled `a` and died before any
+    // terminal — what a crash between node settlements leaves behind.
+    let spec = WorkflowSpec::from_value(&spec_json).expect("valid spec");
+    let handle = runs.open(&parent, &session, &spec).expect("opens");
+    runs.settle_node(
+        &handle,
+        "a",
+        WorkflowNodeOutcome::Completed,
+        None,
+        now_millis(),
+    )
+    .expect("a settles");
+    let run_id = handle.run.0.to_string();
+
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session, &parent),
+            &serde_json::json!({
+                "resume": run_id,
+                "spec": spec_json,
+            }),
+        )
+        .expect("settles");
+    let ToolOutcome::Succeeded { content, .. } = &outcome else {
+        panic!("the resumed run completes, got {outcome:?}");
+    };
+    assert!(
+        format!("{content:?}").contains("completed"),
+        "terminal text: {content:?}"
+    );
+
+    let events = sessions.open(&session).expect("opens").events(None);
+    let mut started_runs: Vec<uuid::Uuid> = Vec::new();
+    let mut a_settled = 0;
+    let mut b_settled = 0;
+    let mut terminals = Vec::new();
+    for event in &events {
+        match &event.data {
+            SessionEventData::Workflow(WorkflowEvent::Started { run, .. }) => {
+                started_runs.push(run.0);
+            }
+            SessionEventData::Workflow(WorkflowEvent::NodeSettled { node, .. }) => {
+                match node.0.as_str() {
+                    "a" => a_settled += 1,
+                    "b" => b_settled += 1,
+                    _ => {}
+                }
+            }
+            SessionEventData::Workflow(WorkflowEvent::Settled { stop, .. }) => {
+                terminals.push(*stop);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        started_runs,
+        vec![handle.run.0],
+        "no fresh run starts; the interrupted run id continues: {started_runs:?}"
+    );
+    assert_eq!(
+        (a_settled, b_settled),
+        (1, 1),
+        "`a` is reused, not re-run; `b` executes once"
+    );
+    assert_eq!(
+        terminals,
+        vec![WorkflowStop::Completed],
+        "exactly one terminal lands: {terminals:?}"
+    );
+}
+
+/// The schema is honest: `resume` needs a workflow run id — a garbled
+/// one is refused at the tool boundary, never silently run as a fresh
+/// workflow.
+#[test]
+fn resume_with_a_garbled_run_id_is_refused_not_run_fresh() {
+    let (tool, _sessions, session, _runs) = tool_with_session();
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
+            &serde_json::json!({
+                "resume": "not-a-run-id",
+                "spec": { "nodes": [{ "id": "a", "task": "first" }] },
+            }),
+        )
+        .expect("settles with a refusal");
+    let ToolOutcome::Failed { content, .. } = &outcome else {
+        panic!("a garbled run id must refuse, got {outcome:?}");
+    };
+    assert!(
+        format!("{content:?}").contains("resume"),
+        "the refusal names the `resume` argument: {content:?}"
     );
 }

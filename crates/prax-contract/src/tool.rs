@@ -366,6 +366,20 @@ impl cordis_core::Service for PolicyGateService {
     const NAME: &'static str = <crate::service::PolicyGateBridge as cordis_core::Service>::NAME;
 }
 
+/// The child ceiling over the coarse gate vocabulary (contract §6): a
+/// delegated agent's effective decision is the MORE RESTRICTIVE of the
+/// parent's and the child's own — a child never gets more than its
+/// parent. Contract-owned so the delegation tools never depend on the
+/// policy plugin (same routing as [`PolicyGate`]); the permission
+/// plugin implements it over its sealed policy.
+pub trait ChildCeiling: Send + Sync {
+    /// The effective ceiling verdict for admitting a child delegation
+    /// at `tool`: the parent's and the child's own decisions
+    /// intersected by the policy behind this seam. A `Deny` refuses the
+    /// delegation itself.
+    fn ceiling(&self, tool: &NamespacedName) -> GateVerdict;
+}
+
 /// A resolved tool: its definition plus the live implementation behind
 /// the registry's current generation.
 #[derive(Clone)]

@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use prax_contract::orchestration::{ActivationId, SubagentStop};
+use prax_contract::orchestration::{
+    ActivationId, InterruptRefused, SubagentInterrupt, SubagentStop,
+};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent, Timestamp};
 use prax_contract::tool::CancellationToken;
 use prax_sessions::core::{SessionCore, SessionError, now_millis};
@@ -107,16 +109,11 @@ pub enum SubagentError {
 }
 
 /// What an interrupt request reported. Interrupting is idempotent: an
-/// already-settled activation reports so instead of erroring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum InterruptReport {
-    /// The token flipped; the activation's single terminal settles
-    /// [`SubagentStop::Aborted`].
-    Delivered,
-    /// The activation had already settled; nothing was left to interrupt.
-    AlreadySettled,
-}
+/// already-settled activation reports so instead of erroring. The
+/// vocabulary lives in the CONTRACT (the control tools consume it
+/// through the [`SubagentInterrupt`] seam); re-exported here so the
+/// manager's own callers keep one import path.
+pub use prax_contract::orchestration::InterruptReport;
 
 /// The maximum delegation depth, period.
 #[must_use]
@@ -295,18 +292,17 @@ impl SubagentManagerService {
     ///
     /// Ownership follows the parent binding: only the agent that opened
     /// the activation may interrupt it. Unknown and foreign ids deny
-    /// identically — the same [`SubagentError::UnknownActivation`] — so
-    /// probing ids confirms neither existence nor settledness. On
-    /// success the activation's cancellation token flips; its single
-    /// terminal then settles [`SubagentStop::Aborted`] instead of the
-    /// child's natural stop. Interrupting an activation that already
-    /// settled is an honest idempotent no-op
-    /// ([`InterruptReport::AlreadySettled`]).
+    /// identically — the same [`InterruptRefused`] — so probing ids
+    /// confirms neither existence nor settledness. On success the
+    /// activation's cancellation token flips; its single terminal then
+    /// settles [`SubagentStop::Aborted`] instead of the child's natural
+    /// stop. Interrupting an activation that already settled is an
+    /// honest idempotent no-op ([`InterruptReport::AlreadySettled`]).
     ///
     /// # Errors
     ///
-    /// [`SubagentError::UnknownActivation`] for unknown and foreign ids
-    /// (identically — no existence leak).
+    /// [`InterruptRefused`] for unknown and foreign ids (identically —
+    /// no existence leak).
     ///
     /// # Panics
     ///
@@ -315,13 +311,13 @@ impl SubagentManagerService {
         &self,
         activation: &ActivationId,
         by: &AgentId,
-    ) -> Result<InterruptReport, SubagentError> {
+    ) -> Result<InterruptReport, InterruptRefused> {
         let mut inner = self.inner.lock().expect("subagent lock poisoned");
         let Some(live) = inner.get_mut(&activation.0.to_string()) else {
-            return Err(SubagentError::UnknownActivation);
+            return Err(InterruptRefused);
         };
         if live.parent != *by {
-            return Err(SubagentError::UnknownActivation);
+            return Err(InterruptRefused);
         }
         if live.settled {
             return Ok(InterruptReport::AlreadySettled);
@@ -363,5 +359,18 @@ impl SubagentManagerService {
 impl LiveActivation {
     fn settled_flag(live: &Self) -> bool {
         live.settled
+    }
+}
+
+/// The CONTRACT binding: the control tools drive the manager through
+/// the [`SubagentInterrupt`] seam, so ownership denials come from here
+/// — the single source of truth — and are never re-derived in a tool.
+impl SubagentInterrupt for SubagentManagerService {
+    fn interrupt(
+        &self,
+        activation: &ActivationId,
+        by: &AgentId,
+    ) -> Result<prax_contract::orchestration::InterruptReport, InterruptRefused> {
+        Self::interrupt(self, activation, by)
     }
 }

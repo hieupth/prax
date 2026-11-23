@@ -79,7 +79,7 @@ impl ChatBackend for ScriptedBackend {
         &self,
         session: &prax_contract::session::SessionId,
         text: &str,
-        sink: &mut dyn FnMut(Block),
+        sink: &mut (dyn FnMut(Block) + Send),
     ) -> Result<TurnOutcome, String> {
         self.seen_sessions
             .lock()
@@ -487,7 +487,7 @@ fn panicking_turn_settles_as_an_error_note() {
             &self,
             _session: &prax_contract::session::SessionId,
             _text: &str,
-            _sink: &mut dyn FnMut(Block),
+            _sink: &mut (dyn FnMut(Block) + Send),
         ) -> Result<TurnOutcome, String> {
             explode();
         }
@@ -514,6 +514,203 @@ fn panicking_turn_settles_as_an_error_note() {
     );
     drop(app);
     join.join();
+}
+
+// ---------- streaming: run_turn_streaming ----------
+
+/// A backend that streams ONLY through `run_turn_streaming`: its plain
+/// `run_turn` streams nothing (and counts calls, proving the worker
+/// routes through the streaming path).
+struct StreamingBackend {
+    delay: std::time::Duration,
+    run_turn_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl StreamingBackend {
+    fn new(delay: std::time::Duration) -> Self {
+        Self {
+            delay,
+            run_turn_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn run_turn_calls(&self) -> usize {
+        self.run_turn_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl ChatBackend for StreamingBackend {
+    fn new_session(&self) -> Result<prax_contract::session::SessionId, String> {
+        Ok(prax_contract::session::SessionId(uuid::Uuid::from_u128(
+            0x57EA3,
+        )))
+    }
+
+    fn run_turn(
+        &self,
+        _session: &prax_contract::session::SessionId,
+        _text: &str,
+        _sink: &mut (dyn FnMut(Block) + Send),
+    ) -> Result<TurnOutcome, String> {
+        self.run_turn_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(TurnOutcome {
+            final_text: "Đã stream xong".to_owned(),
+            steps: 2,
+        })
+    }
+
+    fn run_turn_streaming(
+        &self,
+        _session: &prax_contract::session::SessionId,
+        _text: &str,
+        sink: &mut (dyn FnMut(Block) + Send),
+    ) -> Result<TurnOutcome, String> {
+        // Both blocks land MID-TURN — before this function returns,
+        // so the app can observe them while still `Working`.
+        sink(Block::ToolCall {
+            name: "builtin/run".to_owned(),
+            summary: "pwd".to_owned(),
+            body: String::new(),
+            expanded: false,
+        });
+        sink(Block::Assistant("Đã stream xong".to_owned()));
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        Ok(TurnOutcome {
+            final_text: "Đã stream xong".to_owned(),
+            steps: 2,
+        })
+    }
+
+    fn cancel(&self) {}
+    fn label(&self) -> String {
+        "streaming".to_owned()
+    }
+}
+
+/// The tool block is visible in the transcript WHILE the app is still
+/// `Working` — before `Done` finalizes — and the final text the
+/// backend streamed arrives exactly once (no `Done` duplicate). Red
+/// on old code: no backend could stream mid-turn.
+#[test]
+fn scripted_turn_streams_tool_block_before_settlement() {
+    let backend = std::sync::Arc::new(StreamingBackend::new(std::time::Duration::from_millis(200)));
+    let worker = TurnWorker::spawn(worker_view(std::sync::Arc::clone(&backend)));
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    let (link, mut join) = worker.split();
+    app.attach_turns(link);
+
+    submit_text(&mut app, "stream");
+    assert_eq!(app.mode, Mode::Working, "turn running");
+
+    // Ticks drain the updates channel: the tool block must arrive
+    // while the turn is still in flight.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut saw_tool_block_mid_turn = false;
+    while std::time::Instant::now() < deadline && app.mode == Mode::Working {
+        let produced = app.on_event(TermEvent::Tick);
+        if produced
+            .iter()
+            .any(|b| matches!(b, Block::ToolCall { name, .. } if name == "builtin/run"))
+        {
+            saw_tool_block_mid_turn = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        saw_tool_block_mid_turn,
+        "the tool block streamed before settlement"
+    );
+    assert_eq!(app.mode, Mode::Working, "the turn had NOT settled yet");
+    assert!(
+        app.transcript.blocks.iter().any(|b| matches!(b,
+        Block::ToolCall { name, .. } if name == "builtin/run")),
+        "the block is in the transcript mid-turn"
+    );
+
+    // `Done` finalizes the turn: mode, counters, and the final text —
+    // exactly once, despite the backend having streamed it too.
+    settle(&mut app);
+    assert_eq!(app.mode, Mode::Input, "Done returns to Input");
+    assert_eq!(app.status.last_turn, Some((1, 2)), "turn counter settled");
+    let final_texts = app
+        .transcript
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, Block::Assistant(t) if t == "Đã stream xong"))
+        .count();
+    assert_eq!(final_texts, 1, "streamed text not repeated by Done");
+    assert_eq!(
+        backend.run_turn_calls(),
+        0,
+        "the worker routed through run_turn_streaming, not run_turn"
+    );
+    drop(app);
+    join.join();
+}
+
+/// The DEFAULT `run_turn_streaming` delegates to `run_turn` — with the
+/// sink forwarded, not dropped — so ScriptedBackend-style backends
+/// keep compiling AND streaming unchanged.
+#[test]
+fn default_run_turn_streaming_delegates_to_run_turn() {
+    struct RunTurnOnlyBackend {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl ChatBackend for RunTurnOnlyBackend {
+        fn new_session(&self) -> Result<prax_contract::session::SessionId, String> {
+            Ok(prax_contract::session::SessionId(uuid::Uuid::nil()))
+        }
+        fn run_turn(
+            &self,
+            _session: &prax_contract::session::SessionId,
+            _text: &str,
+            sink: &mut (dyn FnMut(Block) + Send),
+        ) -> Result<TurnOutcome, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            sink(Block::Note("from run_turn".to_owned()));
+            Ok(TurnOutcome {
+                final_text: "delegate".to_owned(),
+                steps: 1,
+            })
+        }
+        fn cancel(&self) {}
+        fn label(&self) -> String {
+            "run-turn-only".to_owned()
+        }
+    }
+
+    let backend = std::sync::Arc::new(RunTurnOnlyBackend {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    // Move-and-coerce: `Arc::clone(&backend)` would infer T before the
+    // unsizing coercion and fail to typecheck (the workspace's known
+    // trap).
+    let concrete = std::sync::Arc::<RunTurnOnlyBackend>::clone(&backend);
+    let view: std::sync::Arc<dyn ChatBackend> = concrete;
+    let received: std::sync::Mutex<Vec<Block>> = std::sync::Mutex::new(Vec::new());
+    let session = prax_contract::session::SessionId(uuid::Uuid::nil());
+    let outcome = view
+        .run_turn_streaming(&session, "xin chào", &mut |block| {
+            received.lock().expect("sink lock").push(block);
+        })
+        .expect("delegation settles");
+    assert_eq!(outcome.final_text, "delegate", "the outcome is run_turn's");
+    assert_eq!(outcome.steps, 1);
+    assert_eq!(
+        backend.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "run_turn ran exactly once"
+    );
+    assert_eq!(
+        received.into_inner().expect("sink lock"),
+        vec![Block::Note("from run_turn".to_owned())],
+        "the sink is forwarded to run_turn, not dropped"
+    );
 }
 
 // ---------- wrapping: visual-row selection ----------

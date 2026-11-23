@@ -1,10 +1,29 @@
 //! Boot-contract regression tests for the composition root: the
 //! refused gateway+permissive pairing, the full readiness-probe set
-//! (green on the real stack), and the gateway bind error path.
+//! (green on the real stack), and the gateway bind error path — plus
+//! the builder override points: a caller-supplied model seam, a
+//! single-plugin swap, and the wrapper's equivalence to the defaults.
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
+use prax::BootStackBuilder;
 use prax::StackConfig;
+use prax::contract::auth::{PrincipalId, WorkspaceId};
+use prax::contract::llm::{
+    AssembledAttempt, ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelClient,
+    ModelClientService,
+};
+use prax::contract::prompt::{PromptRequest, SystemPromptSlot};
+use prax::contract::session::AgentId;
+use prax::contract::tool::{Generation, ToolSnapshot};
+use prax_agent_registry::registry::AgentRegistryService;
+use prax_durable_react_agent_loop::ReactDriverService;
+use prax_sessions::core::now_millis;
+use prax_system_prompt::SystemPromptPlugin;
 
 fn boot_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("prax-boot-{tag}-{}", std::process::id()));
@@ -69,6 +88,71 @@ async fn headless_stack_boots_green_under_the_full_probe_set() {
 }
 
 #[tokio::test]
+async fn booted_registry_advertises_the_delegation_tools() {
+    // The orchestration plugin applies through the lifecycle inside the
+    // fail-closed boot transaction: after a real boot, the registry
+    // snapshot must advertise both delegation tools.
+    let dir = boot_dir("delegation");
+    let stack = prax::boot_stack(&config(&dir, Posture::Headless, 0))
+        .await
+        .expect("headless boot");
+    let slot = stack
+        .ctx
+        .try_service::<prax::contract::tool::ToolRegistrySlot>()
+        .expect("registry slot resolves after boot");
+    let names: Vec<String> = slot
+        .registry
+        .snapshot()
+        .schemas
+        .iter()
+        .map(|schema| schema.name.to_string())
+        .collect();
+    assert!(
+        names.contains(&"tool-subagent/task".to_owned()),
+        "booted registry advertises `task`: {names:?}"
+    );
+    assert!(
+        names.contains(&"tool-workflow/workflow".to_owned()),
+        "booted registry advertises `workflow`: {names:?}"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+/// The delegation and control tools must be advertised by the frozen
+/// registry snapshot of a REAL boot — mounted through the same
+/// composition root the CLI and the TUI use, not only in tests.
+#[tokio::test]
+async fn mounted_tools_appear_in_the_registry_snapshot_after_boot() {
+    let dir = boot_dir("mounts");
+    let stack = prax::boot_stack(&config(&dir, Posture::Headless, 0))
+        .await
+        .expect("headless boot");
+    let registry = stack
+        .ctx
+        .try_service::<prax::contract::tool::ToolRegistrySlot>()
+        .expect("the tool registry is probed at boot");
+    let snapshot = registry.registry.snapshot();
+    let names: Vec<String> = snapshot
+        .schemas
+        .iter()
+        .map(|schema| schema.name.to_string())
+        .collect();
+    assert!(
+        names.contains(&"tool-subagent/task".to_owned()),
+        "delegation is mounted: {names:?}"
+    );
+    assert!(
+        names.contains(&"tool-subagent/list".to_owned()),
+        "`subagent.list` is mounted: {names:?}"
+    );
+    assert!(
+        names.contains(&"tool-subagent/interrupt".to_owned()),
+        "`subagent.interrupt` is mounted: {names:?}"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+#[tokio::test]
 async fn serve_stack_boots_green_and_binds_the_gateway() {
     let dir = boot_dir("serve");
     let stack = prax::boot_stack(&config(&dir, Posture::Serve, 0))
@@ -92,4 +176,203 @@ async fn a_blocked_gateway_bind_fails_with_a_clear_error() {
         "the error names the bind failure: {error}"
     );
     drop(squatter);
+}
+
+/// A scripted model: replies in PUSH ORDER; when the script runs dry it
+/// answers "done" (a miscounted script fails the flow loudly, not by
+/// hanging). This is exactly what booting a test used to require
+/// forking boot internals for.
+struct ScriptedModel {
+    /// The queued replies in play order.
+    replies: Mutex<VecDeque<String>>,
+}
+
+impl ScriptedModel {
+    fn with_replies(replies: &[&str]) -> Self {
+        Self {
+            replies: Mutex::new(replies.iter().map(|reply| (*reply).to_owned()).collect()),
+        }
+    }
+}
+
+impl ModelClient for ScriptedModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            let reply = self
+                .replies
+                .lock()
+                .expect("script lock")
+                .pop_front()
+                .unwrap_or_else(|| "done".to_owned());
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::Text { text: reply }],
+                finish: FinishReason::Stop,
+                usage: None,
+                chunks: Vec::new(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn builder_with_custom_model_client_boots_and_serves_a_turn() {
+    // The red-team rig need: script the model through the REAL boot —
+    // full plugin set, readiness probes, fail-closed transaction — and
+    // serve one turn off the scripted seam. This used to require
+    // forking ~120 lines of boot internals; now it is one override.
+    let dir = boot_dir("scripted");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .model_client(Arc::new(ScriptedModel::with_replies(&["scripted reply"])))
+        .build()
+        .await
+        .expect("scripted boot");
+    let agents = stack
+        .ctx
+        .try_service::<AgentRegistryService>()
+        .expect("agent registry resolves after boot");
+    let driver = stack
+        .ctx
+        .try_service::<ReactDriverService>()
+        .expect("driver resolves after boot");
+    let agent = agents
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    let report = driver
+        .driver
+        .run_turn(agent.id, &agent.session, "ping")
+        .await
+        .expect("one scripted turn");
+    assert_eq!(
+        report.final_text, "scripted reply",
+        "the turn rode the scripted seam, not the OpenAI provider"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+#[tokio::test]
+async fn builder_plugin_override_swaps_one_plugin() {
+    // Swap ONE registered plugin (the default system-prompt assembler
+    // for one with a different identity) and prove the swap is in force
+    // after a real boot — same registry key, same spawn order, only the
+    // published service differs.
+    let dir = boot_dir("override");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .plugin_override("system-prompt", SystemPromptPlugin::new("OverridePrompt"))
+        .build()
+        .await
+        .expect("overridden boot");
+    let slot = stack
+        .ctx
+        .try_service::<SystemPromptSlot>()
+        .expect("the prompt slot resolves after boot");
+    let snapshot = ToolSnapshot {
+        generation: Generation(1),
+        version: 1,
+        schemas: Vec::new(),
+    };
+    let request = PromptRequest {
+        principal: PrincipalId("operator".to_owned()),
+        workspace: WorkspaceId("workspace".to_owned()),
+        agent: AgentId(agent_id_for_test()),
+        extra_instructions: Vec::new(),
+    };
+    let prompt = slot.prompt.assemble(&request, &snapshot);
+    assert!(
+        prompt.text.contains("You are OverridePrompt"),
+        "the override assembler is in force: {}",
+        prompt.text
+    );
+    assert!(
+        !prompt.text.contains("You are Prax"),
+        "the default assembler is gone: {}",
+        prompt.text
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+#[tokio::test]
+async fn boot_stack_wrapper_behaves_identically() {
+    // `boot_stack` is a thin wrapper over the builder's defaults: the
+    // same plugins in the same spawn order, the same seam resolvable.
+    // (The wrapper-path tests above stay unchanged and green.)
+    let stack_dir = boot_dir("wrapper-stack");
+    let built_dir = boot_dir("wrapper-builder");
+    let stack = prax::boot_stack(&config(&stack_dir, Posture::Headless, 0))
+        .await
+        .expect("wrapper boot");
+    let built = BootStackBuilder::new(config(&built_dir, Posture::Headless, 0))
+        .build()
+        .await
+        .expect("builder boot");
+    let wrapper_keys: Vec<&str> = stack
+        .host
+        .roster()
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let builder_keys: Vec<&str> = built
+        .host
+        .roster()
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(wrapper_keys, builder_keys, "identical plugins, same order");
+    assert!(
+        stack.ctx.try_service::<ModelClientService>().is_ok(),
+        "the wrapper path still publishes the model seam"
+    );
+    assert!(
+        built.ctx.try_service::<ModelClientService>().is_ok(),
+        "the builder path publishes the model seam too"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+    built.host.shutdown().await.expect("clean teardown");
+}
+
+#[tokio::test]
+async fn builder_refuses_the_gateway_permissive_pairing() {
+    // The SAME invariant through the builder path: an override (or any
+    // override combination) never relaxes the refused posture.
+    let dir = boot_dir("builder-pairing");
+    let Err(error) = BootStackBuilder::new(StackConfig {
+        gateway: true,
+        permissive: true,
+        selector: false,
+        workspace: dir.clone(),
+        data_dir: dir.join("data"),
+        port: 0,
+    })
+    .build()
+    .await
+    else {
+        panic!("gateway + permissive must refuse to boot through the builder");
+    };
+    assert!(error.contains("permissive"), "names the refusal: {error}");
+}
+
+#[tokio::test]
+async fn builder_refuses_an_unknown_plugin_override() {
+    // Overrides replace one registered plugin; a key the defaults do
+    // not register is a refused boot (fail-closed, before anything
+    // spawns) — never a silently ignored override.
+    let dir = boot_dir("builder-unknown-override");
+    let Err(error) = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .plugin_override("no-such-plugin", SystemPromptPlugin::new("X"))
+        .build()
+        .await
+    else {
+        panic!("an override naming an unregistered plugin must refuse the boot");
+    };
+    assert!(
+        error.contains("no-such-plugin"),
+        "names the unknown key: {error}"
+    );
+}
+
+/// A throwaway agent id for prompt-assembly fixtures (never booted).
+fn agent_id_for_test() -> uuid::Uuid {
+    uuid::Uuid::new_v4()
 }

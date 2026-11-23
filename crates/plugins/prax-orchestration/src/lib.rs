@@ -13,6 +13,8 @@
 //! - `run` / `dag`: the workflow run ledger and spec validation
 //! - `workflow_tool`: the `tool-workflow/workflow` tool
 //! - `engine`: the bounded wave engine that executes a DAG
+//! - `plugin`: the Cordis plugin registering both delegation tools
+//!   through the lifecycle
 //!
 //! # How to check this crate
 //!
@@ -25,10 +27,12 @@ pub mod dag;
 pub mod engine;
 pub mod in_process;
 pub mod manager;
+pub mod plugin;
 pub mod run;
 pub mod subagents;
 pub mod task_tool;
 pub mod workflow_tool;
 
+pub use plugin::{OrchestrationInput, OrchestrationPlugin, OrchestrationPluginError};
 /// The delegation seam hosts implement (re-exported for callers).
 pub use subagents::ChildExecutor;

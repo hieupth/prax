@@ -1,6 +1,6 @@
 //! The run registry: spec-digest binding, restart-safe node records.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use prax_contract::orchestration::{WorkflowNodeId, WorkflowRunId, WorkflowStop};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, Timestamp, WorkflowEvent};
@@ -15,13 +15,6 @@ pub enum RunError {
     /// The session store refused.
     #[error("session store: {0}")]
     Session(#[from] SessionError),
-    /// The run id exists with a DIFFERENT digest — never silently mean
-    /// two workflows.
-    #[error("run {run} already exists with a different spec digest")]
-    DigestConflict {
-        /// The conflicting run id.
-        run: String,
-    },
     /// Unknown run.
     #[error("unknown workflow run")]
     UnknownRun,
@@ -41,8 +34,6 @@ pub struct RunHandle {
 /// The `prax/workflow` service: the run registry over the ledger.
 pub struct WorkflowService {
     sessions: std::sync::Arc<SessionCore>,
-    /// run-id -> digest (in-memory index; the ledger remains the truth).
-    index: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 impl std::fmt::Debug for WorkflowService {
@@ -60,24 +51,18 @@ impl WorkflowService {
     /// Build over the session store.
     #[must_use]
     pub fn new(sessions: std::sync::Arc<SessionCore>) -> Self {
-        Self {
-            sessions,
-            index: std::sync::Mutex::new(BTreeMap::new()),
-        }
+        Self { sessions }
     }
 
     /// Open a run: validate the spec whole, bind the run id to its
-    /// digest, ledger `workflow/started`. A run id may be reopened only
-    /// with the SAME digest (a resume); a different digest is a
+    /// digest, ledger `workflow/started`. A resume binds the SAME
+    /// digest against the ledger's `workflow/started`
+    /// ([`WorkflowService::resume_state`]); a different digest is a
     /// conflict, refused before anything runs.
     ///
     /// # Errors
     ///
-    /// [`RunError::DigestConflict`] or the ledger append.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the index lock is poisoned.
+    /// The ledger append.
     pub fn open(
         &self,
         parent: &AgentId,
@@ -86,10 +71,6 @@ impl WorkflowService {
     ) -> Result<RunHandle, RunError> {
         let digest = spec.digest();
         let run = WorkflowRunId(uuid::Uuid::new_v4());
-        {
-            let mut index = self.index.lock().expect("workflow index poisoned");
-            index.insert(run.0.to_string(), digest.clone());
-        }
         self.sessions.open(session)?.append(
             vec![SessionEventData::Workflow(WorkflowEvent::Started {
                 run: WorkflowRunId(run.0),
@@ -163,40 +144,66 @@ impl WorkflowService {
         Ok(())
     }
 
-    /// How many node settlements the durable ledger records for this
-    /// run. The engine pairs the count with its own node→settlement map:
-    /// the ledger is the audit trail proving HOW MANY nodes settled;
-    /// WHICH nodes they were is deterministic from the engine's
-    /// execution order (validated DAGs run in dependency order).
+    /// What the durable ledger records about one run, read for a
+    /// resume: the spec digest the run started with, the node ids whose
+    /// settlements the ledger proves `Completed`, and the recorded
+    /// terminal, if `workflow/settled` already landed. These real node
+    /// ids — not a settlement count, not a schedule replay — are the
+    /// resume input, and they survive the crash that interrupted the
+    /// run.
     ///
     /// # Errors
     ///
-    /// The session store's read.
-    pub fn settled_node_count(&self, handle: &RunHandle) -> Result<usize, RunError> {
+    /// [`RunError::UnknownRun`] when the ledger has no `workflow/started`
+    /// for this run id, or the session store's read fails.
+    pub fn resume_state(&self, handle: &RunHandle) -> Result<ResumeState, RunError> {
         let events = self.sessions.open(&handle.session)?.events(None);
-        Ok(events
-            .iter()
-            .filter(|event| {
-                matches!(
-                    &event.data,
-                    SessionEventData::Workflow(WorkflowEvent::NodeSettled { run, .. })
-                        if run.0 == handle.run.0
-                )
-            })
-            .count())
+        let mut state = ResumeState {
+            spec_hash: String::new(),
+            settled: BTreeSet::new(),
+            terminal: None,
+        };
+        let mut started = false;
+        for event in &events {
+            match &event.data {
+                SessionEventData::Workflow(WorkflowEvent::Started { run, spec_hash, .. })
+                    if run.0 == handle.run.0 =>
+                {
+                    state.spec_hash.clone_from(spec_hash);
+                    started = true;
+                }
+                SessionEventData::Workflow(WorkflowEvent::NodeSettled {
+                    run,
+                    node,
+                    outcome: prax_contract::session::WorkflowNodeOutcome::Completed,
+                    ..
+                }) if run.0 == handle.run.0 => {
+                    state.settled.insert(node.0.clone());
+                }
+                SessionEventData::Workflow(WorkflowEvent::Settled { run, stop })
+                    if run.0 == handle.run.0 =>
+                {
+                    state.terminal = Some(*stop);
+                }
+                _ => {}
+            }
+        }
+        if !started {
+            return Err(RunError::UnknownRun);
+        }
+        Ok(state)
     }
+}
 
-    /// Whether a run id is bound to this digest.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the index lock is poisoned.
-    #[must_use]
-    pub fn digest_matches(&self, run: &WorkflowRunId, digest: &str) -> bool {
-        self.index
-            .lock()
-            .expect("workflow index poisoned")
-            .get(&run.0.to_string())
-            .is_some_and(|bound| bound == digest)
-    }
+/// The ledger's durable picture of one run, as [`WorkflowService::resume_state`]
+/// reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumeState {
+    /// The spec digest the run started with (from `workflow/started`).
+    pub spec_hash: String,
+    /// DAG node ids the ledger proves settled `Completed`. Failed or
+    /// cancelled settlements are not reusable — their nodes re-run.
+    pub settled: BTreeSet<String>,
+    /// The recorded terminal, if the run already settled.
+    pub terminal: Option<WorkflowStop>,
 }

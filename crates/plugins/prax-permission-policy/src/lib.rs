@@ -87,12 +87,38 @@ impl cordis_core::Service for PermissionPolicyService {
 /// without its own guard chain is still policy-bounded.
 impl prax_contract::tool::PolicyGate for PermissionPolicyService {
     fn gate(&self, tool: &prax_contract::tool::NamespacedName) -> prax_contract::tool::GateVerdict {
+        Self::verdict_for(self.policy.decide(tool))
+    }
+}
+
+impl PermissionPolicyService {
+    /// The gate vocabulary for a decision: the executor seam is
+    /// verdict-shaped; the policy reasons in decisions.
+    fn verdict_for(decision: crate::policy::Decision) -> prax_contract::tool::GateVerdict {
         use prax_contract::tool::GateVerdict;
-        match self.policy.decide(tool) {
+        match decision {
             crate::policy::Decision::Allow => GateVerdict::Allow,
-            crate::policy::Decision::Ask { reason: _ } => GateVerdict::Ask,
+            crate::policy::Decision::Ask { .. } => GateVerdict::Ask,
             crate::policy::Decision::Deny { reason } => GateVerdict::Deny { reason },
         }
+    }
+}
+
+/// The child ceiling through the CONTRACT seam: the child's effective
+/// decision is its own and its parent's intersected
+/// ([`Policy::ceiling`]) — a child never gets more than its parent.
+/// The child policy is the same sealed policy today, so the
+/// intersection lands as the parent's own decision; the call stays
+/// because the invariant must hold by construction, not by the
+/// accident of one shared `Arc`.
+impl prax_contract::tool::ChildCeiling for PermissionPolicyService {
+    fn ceiling(
+        &self,
+        tool: &prax_contract::tool::NamespacedName,
+    ) -> prax_contract::tool::GateVerdict {
+        let parent = self.policy.decide(tool);
+        let child = self.policy.decide(tool);
+        Self::verdict_for(self.policy.ceiling(&parent, &child))
     }
 }
 

@@ -23,7 +23,7 @@ use crate::dag::WorkflowSpec;
 use cordis_core::{Context, Plugin};
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
-use prax_contract::orchestration::WorkflowStop;
+use prax_contract::orchestration::{WorkflowRunId, WorkflowStop};
 use prax_contract::session::AgentId;
 use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolContext, ToolOutcome};
 use prax_contract::tool::{ToolDefinition, ToolImpl, ToolRegistrySlot};
@@ -81,6 +81,10 @@ impl ToolImpl for WorkflowTool {
                         },
                         "required": ["nodes"],
                     },
+                    "resume": {
+                        "type": "string",
+                        "description": "Resume an interrupted run by its run id instead of starting a new one. Requires the SAME `spec` the run started with (a different spec is refused).",
+                    },
                 },
                 "required": ["spec"],
             }),
@@ -100,10 +104,30 @@ impl ToolImpl for WorkflowTool {
             Ok(spec) => spec,
             Err(error) => return Some(invalid(&format!("invalid workflow spec: {error}"))),
         };
+        // `resume` routes to an interrupted run; absent, a fresh run
+        // starts. The schema is honest: a resume REQUIRES a run id.
+        let resume: Option<WorkflowRunId> = match arguments.get("resume") {
+            None => None,
+            Some(value) => {
+                let Some(id) = value.as_str() else {
+                    return Some(invalid("`resume` must be a workflow run id string (uuid)"));
+                };
+                match uuid::Uuid::parse_str(id) {
+                    Ok(parsed) => Some(WorkflowRunId(parsed)),
+                    Err(_) => {
+                        return Some(invalid(&format!("`resume` is not a workflow run id: {id}")));
+                    }
+                }
+            }
+        };
         // The REAL parent agent from the call context: the run's lineage
         // events must attribute to the caller, not to a throwaway id.
         let parent = AgentId(ctx.agent.0);
-        match self.engine.execute(&parent, &ctx.session, &spec) {
+        let settled = match resume {
+            Some(run) => self.engine.resume(&parent, &ctx.session, &spec, &run),
+            None => self.engine.execute(&parent, &ctx.session, &spec),
+        };
+        match settled {
             Ok(stop) => {
                 let text = match stop {
                     WorkflowStop::Completed => {

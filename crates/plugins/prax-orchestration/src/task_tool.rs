@@ -24,7 +24,9 @@ use cordis_core::{Context, Plugin};
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId};
-use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolContext, ToolOutcome};
+use prax_contract::tool::{
+    ChildCeiling, GateVerdict, NamespacedName, Provenance, Scheduling, ToolContext, ToolOutcome,
+};
 use prax_contract::tool::{ToolDefinition, ToolImpl, ToolRegistrySlot};
 
 /// Failure while publishing the service.
@@ -38,11 +40,24 @@ pub struct TaskTool {
     executor: Arc<dyn ChildExecutor>,
     depth: u32,
     budget: Budget,
+    /// The child ceiling bound by the host that composed the policy.
+    /// Without it the tool admits no per-delegation ceiling; the
+    /// executor's global gate still bounds every dispatched call.
+    ceiling: Option<Arc<dyn ChildCeiling>>,
 }
 
 impl std::fmt::Debug for TaskTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskTool").finish_non_exhaustive()
+    }
+}
+
+/// The tool's own namespaced name (the delegation the ceiling verdicts
+/// are computed for).
+fn task_name() -> NamespacedName {
+    NamespacedName {
+        namespace: "tool-subagent".to_owned(),
+        name: "task".to_owned(),
     }
 }
 
@@ -60,17 +75,24 @@ impl TaskTool {
             executor,
             depth,
             budget,
+            ceiling: None,
         }
+    }
+
+    /// Bind the child ceiling: the delegation is admitted only under
+    /// the policy's intersected ceiling (children never get more than
+    /// their parent).
+    #[must_use]
+    pub fn with_ceiling(mut self, ceiling: Arc<dyn ChildCeiling>) -> Self {
+        self.ceiling = Some(ceiling);
+        self
     }
 }
 
 impl ToolImpl for TaskTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(
-            NamespacedName {
-                namespace: "tool-subagent".to_owned(),
-                name: "task".to_owned(),
-            },
+            task_name(),
             "Delegate a self-contained task to a fresh child agent and get its final answer",
             serde_json::json!({
                 "type": "object",
@@ -91,6 +113,21 @@ impl ToolImpl for TaskTool {
         let Some(prompt) = arguments.get("prompt").and_then(|value| value.as_str()) else {
             return Some(invalid("the `task` tool requires a `prompt` string"));
         };
+        // Children never get more than their parent (contract §6): the
+        // child turn is admitted only under the ceiling the policy
+        // intersects from the parent's and the child's own decisions.
+        if let Some(ceiling) = self.ceiling.as_ref()
+            && let GateVerdict::Deny { reason } = ceiling.ceiling(&task_name())
+        {
+            return Some(ToolOutcome::Failed {
+                error: Error::Forbidden {
+                    scope: prax_contract::error::Scope(reason.clone()),
+                },
+                content: vec![ContentBlock::Text {
+                    text: format!("forbidden: {reason}"),
+                }],
+            });
+        }
         let request = ActivationRequest {
             // The REAL parent agent from the call context: a fresh random
             // id here orphaned every durable delegation event from its

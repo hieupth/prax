@@ -14,5 +14,10 @@ prax-sessions = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 
+[dev-dependencies]
+# The concrete manager is a test fixture only — production resolves the
+# contract `SubagentInterrupt` seam.
+prax-orchestration = { workspace = true }
+
 [lints]
 workspace = true

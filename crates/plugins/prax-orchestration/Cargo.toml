@@ -16,5 +16,13 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 
+[dev-dependencies]
+# The concrete registry type is a test fixture only — production
+# registers through the contract seam.
+prax-tools = { workspace = true }
+# The real host transaction, for the fail-closed rollback test.
+prax-core = { workspace = true }
+tokio = { workspace = true }
+
 [lints]
 workspace = true

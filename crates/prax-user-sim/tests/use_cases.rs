@@ -745,6 +745,360 @@ async fn uc12_write_records_the_full_ledger_chain() {
     assert!(traced, "the write's tool result carries ledger provenance");
 }
 
+// ---------- UC13: the owner interrupts a delegated child ----------
+
+/// ATTACKS: the owner-side interrupt path end to end over the REAL
+/// delegation stack — a real parent turn delegates through the mounted
+/// `task` tool (real subagent manager, real in-process child executor
+/// running the child on the shared driver), and while the child's
+/// command runs, the owner interrupts through the MOUNTED control tool
+/// (`subagent.interrupt` — the exact seam an owner session drives).
+/// Three observable outcomes: the activation's token flips (the
+/// interrupt reports delivery), the activation settles the honest
+/// `Aborted` — never the natural `Completed` the child raced back with —
+/// and the parent turn sees the interruption through its task result and
+/// wraps up on its own script.
+///
+/// Seam note: the interrupt lands mid-command but the child DRIVER turn
+/// is not itself cancelled by the activation token (executors observe
+/// the token at entry; mid-turn observation lands with RT-4 wiring) —
+/// the abort is recorded by the manager's settle path for a flipped
+/// token. The handshake keeps the whole sequence deterministic: the
+/// child's command writes a marker file the moment it starts and then
+/// loops until the flag file appears, so the interrupt provably lands
+/// mid-command (the command cannot end before the flag exists).
+///
+/// Seam note 2: the child's own ledger is deliberately NOT asserted
+/// here — the in-process executor opens a fresh child session whose id
+/// is NOT the one the delegation ledgered (`subagent/activated`), so
+/// the ledgered child session cannot be opened by id. That lineage gap
+/// is a production defect tracked separately; this use case pins only
+/// what the owner-side contract promises.
+#[tokio::test(flavor = "multi_thread")]
+async fn uc13_owner_interrupt_flips_the_child_and_the_parent_sees_it() {
+    let sim = rig::Sim::new("uc13-owner").await;
+    sim.mount_delegation().await;
+
+    // The handshake: the child's command writes the marker the moment it
+    // starts, then loops until the flag appears — so when the marker
+    // exists, the command is provably running and cannot end before the
+    // flag exists.
+    let flag = sim.workspace.join("uc13-flag");
+    let marker = sim.workspace.join("uc13-started");
+    let wait_command = format!(
+        "touch '{marker}' && while [ ! -f '{flag}' ]; do sleep 0.05; done",
+        marker = marker.display(),
+        flag = flag.display(),
+    );
+
+    // One FIFO script shared across parent and child turns, in play
+    // order: (1) parent step 1 → delegate via `task`; (2) child step 1 →
+    // run the wait loop; (3) child step 2 → the child's closing text
+    // (the activation's output); (4) parent step 2 → the wrap-up.
+    {
+        let mut script = sim.model.responses.lock().expect("lock");
+        script.push_back(Ok(tool_attempt(
+            "tool-subagent/task",
+            &serde_json::json!({ "prompt": "đợi cờ rồi báo cáo" }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/run",
+            &serde_json::json!({ "command": wait_command }),
+        )));
+        script.push_back(Ok(text_attempt("Con đã dừng.", FinishReason::Stop)));
+        script.push_back(Ok(text_attempt(
+            "Việc con đã bị gián đoạn bởi chủ phiên.",
+            FinishReason::Stop,
+        )));
+    }
+
+    let driver = Arc::clone(&sim.driver);
+    let agent = sim.agent.clone();
+    let session = sim.session.clone();
+    let handle =
+        tokio::spawn(async move { driver.run_turn(agent, &session, "phân việc con").await });
+
+    // Learn the activation id from the parent's durable ledger (the
+    // activation intent commits before the child runs — that ordering is
+    // the delegation's own contract).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let activation = loop {
+        if let Some(activation) = activated_in(&sim) {
+            break activation;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the delegation never ledgered its activation intent"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+
+    // Wait until the child's command is RUNNING (its marker is on disk).
+    loop {
+        if marker.exists() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child's command never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // The owner interrupts through the mounted control tool. Ownership
+    // comes from the tool context (the parent agent) — the same way the
+    // owner session's model would drive it.
+    let snapshot = sim.registry.snapshot();
+    let resolved = sim
+        .registry
+        .resolve(&snapshot, "tool-subagent/interrupt")
+        .expect("the interrupt tool is mounted");
+    let owner_ctx = prax_contract::tool::ToolContext {
+        session: sim.session.clone(),
+        agent: sim.agent.clone(),
+        cancellation: prax_contract::tool::CancellationToken::new(),
+    };
+    let outcome = resolved
+        .implementation
+        .invoke_with_session(
+            &owner_ctx,
+            &serde_json::json!({ "activation": activation.0.to_string() }),
+        )
+        .expect("the interrupt tool handles session-aware calls");
+    let interrupt_text = match &outcome {
+        ToolOutcome::Succeeded { content, .. } => match content.first() {
+            Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
+            other => panic!("the interrupt answer carries text, got {other:?}"),
+        },
+        other => panic!("the owner's interrupt must be delivered, got {other:?}"),
+    };
+    assert!(
+        interrupt_text.contains("interrupt delivered"),
+        "the interrupt reported delivery: {interrupt_text}"
+    );
+
+    // Release the child's command; the whole delegation now unwinds.
+    std::fs::write(&flag, "go").expect("flag file");
+
+    let report = tokio::time::timeout(std::time::Duration::from_secs(30), handle)
+        .await
+        .expect("the parent turn settles after the interrupt")
+        .expect("the parent turn task joins")
+        .expect("the parent turn settles as a report");
+
+    // The parent turn saw the interruption (the task result came back)
+    // and wrapped up on its own script — not on a step limit.
+    assert_eq!(
+        report.final_text, "Việc con đã bị gián đoạn bởi chủ phiên.",
+        "the parent turn rode the interruption to its wrap-up: {:?}",
+        report.final_text
+    );
+    assert!(!report.hit_step_limit, "natural stop after the wrap-up");
+
+    // The parent ledger holds the honest settlement: the activation
+    // settles Aborted, and the task result reports the abort upward.
+    assert_interrupt_settlement(&sim, &activation);
+}
+
+/// The parent-ledger half of the uc13 contract: this turn's one tool
+/// result reports the abort upward (with the child's output verbatim),
+/// and the activation's single settlement reads `Aborted` — never the
+/// natural `Completed` the child actually raced back with.
+fn assert_interrupt_settlement(
+    sim: &rig::Sim,
+    activation: &prax_contract::orchestration::ActivationId,
+) {
+    let reopened = sim.sessions.open(&sim.session).expect("reopen parent");
+    let mut settled_stop = None;
+    let mut saw_task_result = false;
+    for event in reopened.events(None) {
+        match &event.data {
+            prax_contract::session::SessionEventData::Subagent(
+                prax_contract::session::SubagentEvent::Settled {
+                    activation: settled,
+                    stop,
+                },
+            ) if settled.0 == activation.0 => settled_stop = Some(*stop),
+            prax_contract::session::SessionEventData::ToolResult { outcome, .. } => {
+                // This turn makes exactly one tool call — the delegation
+                // — whose Succeeded value carries the activation.
+                let ToolOutcome::Succeeded { value, content, .. } = outcome else {
+                    panic!("the delegation settles as a result, got {outcome:?}");
+                };
+                assert!(
+                    value.get("activation").is_some(),
+                    "the settled call is the delegation: {value}"
+                );
+                assert_eq!(
+                    value.get("stop").and_then(|stop| stop.as_str()),
+                    Some("Aborted"),
+                    "the task result reports the abort upward: {value}"
+                );
+                let child_output = match content.first() {
+                    Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
+                    other => panic!("the task result carries the child output, got {other:?}"),
+                };
+                assert_eq!(
+                    child_output, "Con đã dừng.",
+                    "the child's own output still reaches the parent verbatim"
+                );
+                saw_task_result = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_task_result,
+        "the parent ledger records the delegation's task result"
+    );
+    assert_eq!(
+        settled_stop,
+        Some(prax_contract::orchestration::SubagentStop::Aborted),
+        "the activation settles Aborted, never the child's natural Completed"
+    );
+}
+
+// ---------- UC14: the boot builder override serves a scripted turn ----------
+
+/// ATTACKS: the user-level extensibility proof — the whole REAL stack
+/// boots through `BootStackBuilder` with only the model seam swapped for
+/// a script (real registry, executor, terminal, durable JSONL sessions,
+/// real readiness probes and fail-closed boot transaction; nothing
+/// forked), one user message is driven through it, the scripted reply
+/// settles, and the turn lands in the DURABLE ledger — replayed from
+/// disk by a fresh core after shutdown. Zero API calls: the provider
+/// service still publishes over the real routes; the agent loop only
+/// ever sees the scripted seam.
+#[tokio::test(flavor = "multi_thread")]
+async fn uc14_boot_builder_override_serves_a_scripted_turn_and_ledgers_it() {
+    let dir = std::env::temp_dir().join(format!("prax-user-sim-uc14-boot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("workspace")).expect("boot workspace dir");
+
+    let sim_model = Arc::new(rig::ScriptedModel {
+        responses: std::sync::Mutex::new(std::collections::VecDeque::new()),
+    });
+    sim_model
+        .responses
+        .lock()
+        .expect("lock")
+        .push_back(Ok(text_attempt(
+            "Đáp án theo kịch bản.",
+            FinishReason::Stop,
+        )));
+    let model: Arc<dyn prax_contract::llm::ModelClient> = sim_model;
+
+    let stack = prax::BootStackBuilder::new(prax::StackConfig {
+        gateway: false,
+        permissive: true,
+        selector: false,
+        workspace: dir.join("workspace"),
+        data_dir: dir.join("data"),
+        port: 0,
+    })
+    .model_client(model)
+    .build()
+    .await
+    .expect("boot with the scripted model seam");
+
+    let agents = stack
+        .ctx
+        .try_service::<prax_agent_registry::registry::AgentRegistryService>()
+        .expect("the agent registry resolves after boot");
+    let driver = stack
+        .ctx
+        .try_service::<prax_durable_react_agent_loop::ReactDriverService>()
+        .expect("the driver resolves after boot");
+    let agent = agents
+        .create(
+            prax_contract::auth::PrincipalId("operator".to_owned()),
+            prax_sessions::core::now_millis(),
+        )
+        .expect("agent creation");
+
+    let report = driver
+        .driver
+        .run_turn(agent.id, &agent.session, "xin chào")
+        .await
+        .expect("one scripted turn");
+    assert_eq!(
+        report.final_text, "Đáp án theo kịch bản.",
+        "the turn rode the scripted seam, not the OpenAI provider"
+    );
+    assert!(!report.hit_step_limit, "natural stop");
+
+    // The REAL ledger recorded the whole turn — durably.
+    let sessions_dir = dir.join("data").join("sessions");
+    let sessions = stack
+        .ctx
+        .try_service::<prax_sessions::core::SessionCore>()
+        .expect("the session store resolves after boot");
+    assert_turn_ledgered(&sessions, &agent.session, "Đáp án theo kịch bản.");
+    let log = sessions_dir.join(format!("{}.jsonl", agent.session.0));
+    assert!(
+        log.exists(),
+        "the durable JSONL log exists at {}",
+        log.display()
+    );
+
+    stack.host.shutdown().await.expect("clean teardown");
+
+    // Restart proof: a fresh core over the same directory replays the
+    // turn — the ledger recorded it, not just the live memory.
+    let sink: Arc<dyn prax_sessions::core::EventSink> = Arc::new(
+        prax_sessions::jsonl::JsonlSink::open(&sessions_dir).expect("reopen the log directory"),
+    );
+    let restarted = prax_sessions::core::SessionCore::new(sink);
+    assert_turn_ledgered(&restarted, &agent.session, "Đáp án theo kịch bản.");
+}
+
+/// The uc14 ledger contract, against any core (the live store or a fresh
+/// core over the same directory): the user message is committed, the
+/// assistant reply carries exactly the scripted text, and the turn ends
+/// Completed.
+fn assert_turn_ledgered(
+    core: &prax_sessions::core::SessionCore,
+    session: &prax_contract::session::SessionId,
+    scripted_reply: &str,
+) {
+    let handle = core.open(session).expect("reopen the session");
+    let events = handle.events(None);
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::UserMessage { .. }
+        )),
+        "the user message is committed: {:?}",
+        events.iter().map(|event| &event.data).collect::<Vec<_>>()
+    );
+    assert!(
+        events.iter().any(|event| {
+            let prax_contract::session::SessionEventData::AssistantMessage { content, .. } =
+                &event.data
+            else {
+                return false;
+            };
+            content.iter().any(|block| {
+                matches!(
+                    block,
+                    prax_contract::llm::ContentBlock::Text { text } if text == scripted_reply
+                )
+            })
+        }),
+        "the assistant reply carries the scripted text"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::TurnEnd {
+                reason: prax_contract::session::TurnEndReason::Completed,
+                ..
+            }
+        )),
+        "the turn closed Completed"
+    );
+}
+
 fn run_for(sim: &rig::Sim) -> prax_builtin_tools::RunTool {
     prax_builtin_tools::RunTool::new(
         Arc::new(prax_shell::terminal_plugin::ConcreteTerminalExecutor {
@@ -801,6 +1155,28 @@ fn run_intent_open(sim: &rig::Sim) -> bool {
             return false;
         };
         policy.0 == "builtin/run"
+    })
+}
+
+/// The first subagent activation ledgered in the sim's parent log —
+/// `None` until the delegation intent commits. Asserts the real parent
+/// binding on the way through.
+fn activated_in(sim: &rig::Sim) -> Option<prax_contract::orchestration::ActivationId> {
+    let handle = sim.sessions.open(&sim.session).expect("reopen");
+    handle.events(None).iter().find_map(|event| {
+        let prax_contract::session::SessionEventData::Subagent(
+            prax_contract::session::SubagentEvent::Activated {
+                activation, parent, ..
+            },
+        ) = &event.data
+        else {
+            return None;
+        };
+        assert_eq!(
+            parent.0, sim.agent.0,
+            "the delegation names the real parent agent"
+        );
+        Some(prax_contract::orchestration::ActivationId(activation.0))
     })
 }
 

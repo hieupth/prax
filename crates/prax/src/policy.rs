@@ -1,0 +1,91 @@
+//! The two shipped permission postures: what the stack's tools may do
+//! in serve mode (a human decides `builtin/run`) and headless mode
+//! (everything the stack ships is allowed).
+
+use prax_permission_policy::policy::{Effect, Policy, Rule};
+
+/// The serve posture: reads and delegation allowed, `builtin/run` asks
+/// the human behind the gateway, everything else denied.
+pub(crate) fn serve_policy() -> Policy {
+    Policy::from_rules(
+        vec![
+            Rule::exact("builtin/read", Effect::Allow),
+            Rule::exact("builtin/write", Effect::Allow),
+            Rule::exact("builtin/edit", Effect::Allow),
+            Rule::exact("builtin/view", Effect::Allow),
+            Rule::exact("builtin/find", Effect::Allow),
+            Rule::exact("builtin/search", Effect::Allow),
+            Rule::exact("skill/*", Effect::Allow),
+            Rule::exact("tool-subagent/*", Effect::Allow),
+            Rule::exact("builtin/run", Effect::Ask),
+        ],
+        Effect::Deny,
+    )
+}
+
+/// The headless posture: everything the stack ships is allowed — used
+/// by `--turn`, the TUI, and the scenario harness (no human present).
+pub(crate) fn permissive_policy() -> Policy {
+    Policy::from_rules(
+        vec![
+            Rule::exact("builtin/*", Effect::Allow),
+            Rule::exact("skill/*", Effect::Allow),
+            Rule::exact("tool-subagent/*", Effect::Allow),
+        ],
+        Effect::Deny,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prax_contract::tool::NamespacedName;
+    use prax_permission_policy::policy::Decision;
+
+    /// Parse a `"namespace/name"` target into the contract type.
+    fn tool(target: &str) -> NamespacedName {
+        let (namespace, name) = target.split_once('/').expect("namespace/name target");
+        NamespacedName {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn serve_policy_allows_reads_asks_run_and_denies_the_rest() {
+        let policy = serve_policy();
+        assert!(
+            matches!(policy.decide(&tool("builtin/read")), Decision::Allow),
+            "serve mode lets file reads through"
+        );
+        assert!(
+            matches!(policy.decide(&tool("builtin/run")), Decision::Ask { .. }),
+            "serve mode routes builtin/run to a human"
+        );
+        assert!(
+            matches!(
+                policy.decide(&tool("mcp-server/exec")),
+                Decision::Deny { .. }
+            ),
+            "unmatched tools fall to the default deny"
+        );
+    }
+
+    #[test]
+    fn permissive_policy_allows_the_shipped_namespaces_and_denies_the_rest() {
+        let policy = permissive_policy();
+        for target in ["builtin/run", "skill/docs", "tool-subagent/spawn"] {
+            assert!(
+                matches!(policy.decide(&tool(target)), Decision::Allow),
+                "headless mode allows {target}"
+            );
+        }
+        assert!(
+            matches!(
+                policy.decide(&tool("mcp-server/exec")),
+                Decision::Deny { .. }
+            ),
+            "unmatched tools still fall to the default deny"
+        );
+    }
+}

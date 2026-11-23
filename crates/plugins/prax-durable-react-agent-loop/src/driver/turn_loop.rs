@@ -1,0 +1,559 @@
+//! The turn loop: admission → the step loop → settlement, plus the
+//! cancel plumbing and the run-keeper that paces model retries.
+
+use std::time::Duration;
+
+use prax_contract::llm::{
+    AssembledAttempt, FailureKind, FinishReason, LlmRequest, ProviderRequestId, RequestMessage,
+};
+use prax_contract::prompt::PromptRequest;
+use prax_contract::session::{AgentId, SessionEventData, SessionId, StepId, TurnEndReason, TurnId};
+use prax_contract::tool::CancellationToken;
+use prax_sessions::core::{SessionError, SessionHandle, now_millis};
+
+use super::{DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink};
+
+/// How the run-keeper paces retries: exponential from `base`, capped at
+/// `ceiling`, always respecting a server `retry_after` that is larger.
+#[derive(Debug, Clone)]
+pub struct BackoffPolicy {
+    /// First wait.
+    pub base: Duration,
+    /// Largest wait.
+    pub ceiling: Duration,
+    /// Give up after this many attempts of one step (surfaces the error).
+    pub max_attempts: u32,
+}
+
+impl Default for BackoffPolicy {
+    fn default() -> Self {
+        Self {
+            base: Duration::from_millis(500),
+            ceiling: Duration::from_secs(60),
+            max_attempts: 8,
+        }
+    }
+}
+
+/// A hard stop so one runaway turn cannot loop the model forever.
+pub const MAX_STEPS_PER_TURN: usize = 32;
+
+/// How one model step can fail: a real model outcome, or the turn's
+/// cancellation token firing mid-flight. Private vocabulary — the
+/// public [`DriverError`] stays about the model; a cancel is not an
+/// error, it is a settle reason (CC-B-13).
+enum StepFailure {
+    Model(DriverError),
+    Cancelled,
+}
+
+/// Removes this turn's cancellation token from the registry when the
+/// turn ends — every exit path, panic included. Without it the registry
+/// would keep a stale "cancellable" and [`ReactDriver::cancel_turn`]
+/// would answer `true` for a turn that no longer runs.
+struct CancelRegistration<'a> {
+    registry: &'a std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, Vec<CancellationToken>>>,
+    agent: AgentId,
+    token: CancellationToken,
+}
+
+impl Drop for CancelRegistration<'_> {
+    fn drop(&mut self) {
+        // Remove exactly THIS turn's token — a queued sibling turn for
+        // the same agent keeps its own entry cancellable.
+        if let Some(tokens) = self
+            .registry
+            .lock()
+            .expect("cancel registry lock poisoned")
+            .get_mut(&self.agent.0)
+        {
+            tokens.retain(|token| token != &self.token);
+        }
+    }
+}
+
+impl ReactDriver {
+    /// Cancel the agent's in-flight turn(s): `true` when at least one
+    /// turn was running and every one of its tokens now reads cancelled
+    /// (a queued sibling turn stops with the running one — the intent
+    /// is to stop the agent). The turn is settled BY ITS OWN DRIVE LOOP
+    /// — it commits `turn/end{reason:interrupted}` (brackets closed,
+    /// any pending approval denied through the asker's normal path);
+    /// this method never writes the log (the one-writer rule stays
+    /// intact). Between admission and the turn's first step there is an
+    /// unavoidable registration window: a cancel landing inside it
+    /// returns `false` — the caller retries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cancellation registry lock is poisoned.
+    pub fn cancel_turn(&self, agent: &AgentId) -> bool {
+        let tokens = self
+            .cancellations
+            .lock()
+            .expect("cancel registry lock poisoned")
+            .remove(&agent.0);
+        match tokens {
+            Some(tokens) if !tokens.is_empty() => {
+                for token in tokens {
+                    token.cancel();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Run one full turn for a user message: admit → steps → settle.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::Session`] for a refused append; model failures as
+    /// noted on [`DriverError`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the turn lock is poisoned.
+    pub async fn run_turn(
+        &self,
+        agent: AgentId,
+        session: &SessionId,
+        user_text: &str,
+    ) -> Result<TurnReport, DriverError> {
+        let mut no_sink: TurnSink<'_> = None;
+        self.run_turn_inner(agent, session, user_text, &mut no_sink)
+            .await
+    }
+
+    /// Run one full turn for a user message, telling a live observer
+    /// about every tool call and assistant text AS IT LANDS through
+    /// `sink` (see [`TurnEvent`]). The drive path is
+    /// [`run_turn`](Self::run_turn)'s own — same admission, same
+    /// steps, same ledger; only the observations are added. The turn
+    /// ends with a [`TurnEvent::Settled`] when it settles successfully;
+    /// a turn that dies on a model failure ends on that error instead.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run_turn`](Self::run_turn).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the turn lock is poisoned.
+    pub async fn run_turn_with_sink(
+        &self,
+        agent: AgentId,
+        session: &SessionId,
+        user_text: &str,
+        sink: &mut (dyn FnMut(TurnEvent) + Send),
+    ) -> Result<TurnReport, DriverError> {
+        let mut sink = Some(sink);
+        let outcome = self
+            .run_turn_inner(agent, session, user_text, &mut sink)
+            .await;
+        if outcome.is_ok()
+            && let Some(sink) = sink
+        {
+            sink(TurnEvent::Settled);
+        }
+        outcome
+    }
+
+    /// The shared admission-and-drive path under `run_turn` /
+    /// `run_turn_with_sink`: a `None` sink behaves exactly like the
+    /// plain turn (emissions compile to nothing).
+    async fn run_turn_inner(
+        &self,
+        agent: AgentId,
+        session: &SessionId,
+        user_text: &str,
+        sink: &mut TurnSink<'_>,
+    ) -> Result<TurnReport, DriverError> {
+        let token = self.register_cancel(&agent);
+        let _registration = CancelRegistration {
+            registry: &self.cancellations,
+            agent: agent.clone(),
+            token: token.clone(),
+        };
+        let session_lock = self.lock_for(session);
+        let _one_writer_per_session = session_lock.lock().await;
+        let handle = self.sessions.open(session)?;
+        Self::admit_user_message(&handle, user_text)?;
+        let turn = Self::next_turn(&handle);
+        handle.append(vec![SessionEventData::TurnStart { turn }], now_millis())?;
+        self.drive_turn(agent, &handle, turn, &token, sink).await
+    }
+
+    /// The blocking bridge for synchronous executors (subagent children,
+    /// workflow nodes): runs [`run_turn`](Self::run_turn) on a fresh
+    /// single-threaded runtime. Never call this from inside an async
+    /// context — use `run_turn` there.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run_turn`](Self::run_turn). Calling from inside a
+    /// CURRENT-THREAD runtime is refused with a clear error instead of
+    /// panicking in `block_in_place` (RED-TEAM: `block_in_place` only
+    /// works on the multi-threaded flavor — from a current-thread
+    /// runtime this panicked the caller's worker outright).
+    pub fn run_turn_blocking(
+        &self,
+        agent: AgentId,
+        session: &SessionId,
+        user_text: &str,
+    ) -> Result<TurnReport, DriverError> {
+        let ambient = tokio::runtime::Handle::try_current();
+        match ambient {
+            // No ambient runtime: a fresh single-threaded runtime is safe.
+            Err(_) => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| {
+                        DriverError::Session(SessionError::Persistence {
+                            detail: format!("bridge runtime: {error}"),
+                        })
+                    })?;
+                runtime.block_on(self.run_turn(agent, session, user_text))
+            }
+            // Multi-threaded runtime: `block_in_place` parks this worker
+            // while a fresh runtime drives the turn.
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| {
+                            DriverError::Session(SessionError::Persistence {
+                                detail: format!("bridge runtime: {error}"),
+                            })
+                        })?;
+                    runtime.block_on(self.run_turn(agent, session, user_text))
+                })
+            }
+            // Current-thread runtime: blocking here deadlocks the only
+            // worker; refuse instead of panicking it.
+            Ok(_) => Err(DriverError::Session(SessionError::Persistence {
+                detail: "run_turn_blocking was called from inside a \
+                         current-thread runtime, where it would deadlock — \
+                         call the async run_turn instead"
+                    .to_owned(),
+            })),
+        }
+    }
+
+    /// Resume an open turn after a crash: close any dangling brackets
+    /// deterministically, then keep stepping.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run_turn`](Self::run_turn).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the turn lock is poisoned.
+    pub async fn resume(
+        &self,
+        agent: AgentId,
+        session: &SessionId,
+    ) -> Result<Option<TurnReport>, DriverError> {
+        let token = self.register_cancel(&agent);
+        let _registration = CancelRegistration {
+            registry: &self.cancellations,
+            agent: agent.clone(),
+            token: token.clone(),
+        };
+        let session_lock = self.lock_for(session);
+        let _one_writer_per_session = session_lock.lock().await;
+        let handle = self.sessions.open(session)?;
+        let Some(turn) = Self::open_turn(&handle) else {
+            return Ok(None);
+        };
+        // Deterministic bracket repair: a StepStart without StepEnd is a
+        // step that died mid-flight — close it, then continue.
+        if Self::step_is_open(&handle, turn) {
+            handle.append(
+                vec![SessionEventData::StepEnd {
+                    turn,
+                    step: Self::last_step(&handle, turn),
+                }],
+                now_millis(),
+            )?;
+        }
+        let mut no_sink: TurnSink<'_> = None;
+        self.drive_turn(agent, &handle, turn, &token, &mut no_sink)
+            .await
+            .map(Some)
+    }
+
+    /// Mint the turn's cancellation token and file it under the agent so
+    /// [`cancel_turn`](Self::cancel_turn) can find it. Called BEFORE any
+    /// log write so a cancel that wins the race still sees the turn.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cancellation registry lock is poisoned.
+    fn register_cancel(&self, agent: &AgentId) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.cancellations
+            .lock()
+            .expect("cancel registry lock poisoned")
+            .entry(agent.0)
+            .or_default()
+            .push(token.clone());
+        token
+    }
+
+    async fn drive_turn(
+        &self,
+        agent: AgentId,
+        handle: &SessionHandle,
+        turn: TurnId,
+        token: &CancellationToken,
+        sink: &mut TurnSink<'_>,
+    ) -> Result<TurnReport, DriverError> {
+        let final_text = String::new();
+        let mut steps = 0_usize;
+        loop {
+            // STEP BOUNDARY: the one place a cancel converts into an
+            // honest settle without an open step to repair — the loop
+            // never starts a new step for a cancelled turn.
+            if token.is_cancelled() {
+                return Self::close_interrupted(handle, turn, None, steps);
+            }
+            steps += 1;
+            if steps > MAX_STEPS_PER_TURN {
+                handle.append(
+                    vec![SessionEventData::TurnEnd {
+                        turn,
+                        reason: TurnEndReason::MaxTokens,
+                    }],
+                    now_millis(),
+                )?;
+                return Ok(TurnReport {
+                    turn,
+                    steps: steps - 1,
+                    final_text,
+                    hit_step_limit: true,
+                });
+            }
+            let step = StepId(u64::try_from(steps).expect("step fits u64"));
+            handle.append(
+                vec![SessionEventData::StepStart { turn, step }],
+                now_millis(),
+            )?;
+
+            let (snapshot, request) = self.step_request(AgentId(agent.0), handle, turn, step);
+
+            // Live token forwarding: every streamed text fragment is
+            // published on the session's TRANSIENT feed (never the
+            // ledger) so frontends can render as tokens land. The
+            // committed assistant/message stays the authoritative
+            // settle.
+            let on_chunk = {
+                let handle_delta = DeltaPublisher { handle, turn, step };
+                move |chunk: &prax_contract::llm::LlmChunk| handle_delta.publish(chunk)
+            };
+
+            // A fatal/exhausted model is a TURN outcome, not a harness
+            // panic: the log must close its brackets (a dangling
+            // turn/start would read as busy forever). A cancel that
+            // landed mid-stream is the same discipline with the honest
+            // `interrupted` reason instead of an error.
+            let attempt = match self.run_keeper(&request, &on_chunk, token).await {
+                Ok(attempt) => attempt,
+                Err(StepFailure::Cancelled) => {
+                    return Self::close_interrupted(handle, turn, Some(step), steps);
+                }
+                Err(StepFailure::Model(error)) => {
+                    return Self::close_turn_on_model_death(handle, turn, step, error);
+                }
+            };
+
+            match attempt.finish.clone() {
+                FinishReason::ToolCalls => {
+                    let batch_calls = super::settle::speak_and_ledger_calls(
+                        handle,
+                        (turn, step),
+                        &attempt,
+                        sink,
+                    )?;
+                    self.run_tool_batch(
+                        AgentId(agent.0),
+                        handle,
+                        (turn, step),
+                        &snapshot,
+                        batch_calls,
+                        token,
+                    )
+                    .await?;
+                    handle.append(vec![SessionEventData::StepEnd { turn, step }], now_millis())?;
+                }
+                FinishReason::Stop => {
+                    return Self::finish_stop(handle, turn, step, steps, &attempt, sink);
+                }
+                fatal => {
+                    return Self::finish_on_unsupported_finish(handle, turn, step, steps, &fatal);
+                }
+            }
+        }
+    }
+
+    /// This session's writer lock (created on first use).
+    fn lock_for(&self, session: &SessionId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.turn_locks.lock().expect("turn lock map poisoned");
+        std::sync::Arc::clone(
+            locks
+                .entry(session.0)
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// The run-keeper: rate/quota failures wait (backoff or the server's
+    /// `retry_after`, whichever is longer) and retry the SAME step;
+    /// context overflow and fatal kinds surface immediately — compacting
+    /// is a later plugin's job, never blind retry. The token rides the
+    /// chunk loop: firing mid-stream drops the model future (stop
+    /// consuming — the fragments were lossy by design) and the backoff
+    /// sleep never outlives a cancel.
+    async fn run_keeper(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(&prax_contract::llm::LlmChunk) + Send + Sync),
+        token: &CancellationToken,
+    ) -> Result<AssembledAttempt, StepFailure> {
+        let mut wait = self.backoff.base;
+        let mut attempt = 1_u32;
+        loop {
+            if token.is_cancelled() {
+                return Err(StepFailure::Cancelled);
+            }
+            let call = self.model.complete_with(request, on_chunk);
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return Err(StepFailure::Cancelled),
+                outcome = call => match outcome {
+                    Ok(assembled) => return Ok(assembled),
+                    Err(failure) => {
+                        let retryable = matches!(
+                            failure.kind,
+                            FailureKind::RateLimited | FailureKind::Quota | FailureKind::Timeout
+                        );
+                        if !retryable {
+                            return Err(StepFailure::Model(DriverError::ModelFatal(failure)));
+                        }
+                        if attempt >= self.backoff.max_attempts {
+                            return Err(StepFailure::Model(DriverError::ModelExhausted {
+                                attempts: attempt,
+                                last: failure,
+                            }));
+                        }
+                        let pause = failure
+                            .retry_after
+                            .filter(|hint| *hint > wait)
+                            .unwrap_or(wait);
+                        tokio::select! {
+                            biased;
+                            () = token.cancelled() => return Err(StepFailure::Cancelled),
+                            () = tokio_sleep(pause) => {}
+                        }
+                        wait = std::cmp::min(wait.saturating_mul(2), self.backoff.ceiling);
+                        attempt += 1;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Build one step's model request: frozen snapshot, assembled
+    /// prompt, and history taken from the committed projection only.
+    /// When a step selector is mounted, BOTH the prompt's tool list and
+    /// the request's schemas show the selected subset — filtering only
+    /// one side would still leak the other to the model.
+    fn step_request(
+        &self,
+        agent: AgentId,
+        handle: &SessionHandle,
+        turn: TurnId,
+        step: StepId,
+    ) -> (prax_contract::tool::ToolSnapshot, LlmRequest) {
+        let snapshot = self.registry.snapshot();
+        let query = super::projection::last_user_query(handle);
+        let advertised = match &self.step_selector {
+            None => snapshot.clone(),
+            Some(selector) => match selector.advertise(&query, &snapshot) {
+                Ok(schemas) if schemas.is_empty() => {
+                    degrade_note("the selector returned nothing");
+                    snapshot.clone()
+                }
+                Ok(schemas) => prax_contract::tool::ToolSnapshot {
+                    schemas,
+                    ..snapshot.clone()
+                },
+                Err(reason) => {
+                    degrade_note(&reason);
+                    snapshot.clone()
+                }
+            },
+        };
+        let prompt = self.prompt.assemble(
+            &PromptRequest {
+                principal: prax_contract::auth::PrincipalId("agent".to_owned()),
+                workspace: prax_contract::auth::WorkspaceId("workspace".to_owned()),
+                agent,
+                extra_instructions: Vec::new(),
+            },
+            &advertised,
+        );
+        let mut messages = vec![RequestMessage::System { text: prompt.text }];
+        messages.extend(handle.projection().messages);
+        let request = LlmRequest {
+            model_route: self.route.clone(),
+            messages,
+            tool_schemas: advertised.schemas.clone(),
+            generation: advertised.generation,
+            timeout: prax_contract::llm::DEFAULT_TIMEOUT,
+            request_id: ProviderRequestId(format!("turn-{turn:?}-step-{step:?}")),
+        };
+        (snapshot, request)
+    }
+}
+
+/// Publishes a model stream's text fragments onto a session handle's
+/// transient feed. Thin by design: the feed is lossy, lock-free, and
+/// never touches the ledger.
+struct DeltaPublisher<'h> {
+    handle: &'h SessionHandle,
+    turn: TurnId,
+    step: StepId,
+}
+
+impl DeltaPublisher<'_> {
+    fn publish(&self, chunk: &prax_contract::llm::LlmChunk) {
+        if let prax_contract::llm::LlmChunk::TextDelta { fragment, .. } = chunk {
+            self.handle
+                .publish_transient(prax_contract::session::AssistantDelta {
+                    turn: self.turn,
+                    step: self.step,
+                    fragment: fragment.clone(),
+                });
+        }
+    }
+}
+
+/// Sleep seam so tests do not actually wait through backoffs.
+async fn tokio_sleep(duration: Duration) {
+    tokio::time::sleep(duration).await;
+}
+
+/// Operator-facing degrade note — the contract is degrade-to-full WITH
+/// a visible warning, never silent. Stderr is the driver's only
+/// operator-facing channel; the workspace's CLI crates own their
+/// stdout faces.
+#[expect(
+    clippy::print_stderr,
+    reason = "degrade-to-full must warn, never be silent"
+)]
+fn degrade_note(reason: &str) {
+    eprintln!("step-selector degraded ({reason}); advertising the full set");
+}

@@ -2,10 +2,13 @@
 //! exact, resume reuses proven settlements.
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use prax_contract::orchestration::{SubagentStop, WorkflowStop};
-use prax_contract::session::{AgentId, SessionId};
+use prax_contract::session::{
+    AgentId, SessionEventData, SessionId, WorkflowEvent, WorkflowNodeOutcome,
+};
 use prax_orchestration::dag::WorkflowSpec;
 use prax_orchestration::engine::{EngineConfig, WorkflowEngine};
 use prax_orchestration::manager::{ChildOutcome, SubagentManagerService};
@@ -49,19 +52,54 @@ impl ChildExecutor for FailsNode {
     }
 }
 
+/// Counts activations and logs the task each child ran, so resume tests
+/// can assert WHICH nodes executed, not just how many.
+#[derive(Default)]
+struct RecordingExecutor {
+    runs: AtomicUsize,
+    tasks: Mutex<Vec<String>>,
+}
+
+impl ChildExecutor for RecordingExecutor {
+    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> ChildOutcome {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        self.tasks
+            .lock()
+            .expect("task log poisoned")
+            .push(job.request.task.clone());
+        ChildOutcome {
+            activation: job.activation,
+            stop: SubagentStop::Completed,
+            output: "ok".to_owned(),
+        }
+    }
+}
+
 fn dag(nodes: serde_json::Value) -> WorkflowSpec {
     let mut object = serde_json::Map::new();
     object.insert("nodes".to_owned(), nodes);
     WorkflowSpec::from_value(&serde_json::Value::Object(object)).expect("valid spec")
 }
 
-fn engine_with(executor: Arc<dyn ChildExecutor>) -> (WorkflowEngine, Arc<SessionCore>, SessionId) {
+fn engine_with(
+    executor: Arc<dyn ChildExecutor>,
+) -> (
+    WorkflowEngine,
+    Arc<SessionCore>,
+    SessionId,
+    Arc<WorkflowService>,
+) {
     let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let runs = Arc::new(WorkflowService::new(Arc::clone(&sessions)));
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
-    let engine = WorkflowEngine::new(runs, manager, executor, EngineConfig { width: 2 });
-    (engine, sessions, session)
+    let engine = WorkflowEngine::new(
+        Arc::clone(&runs),
+        manager,
+        executor,
+        EngineConfig { width: 2 },
+    );
+    (engine, sessions, session, runs)
 }
 
 #[test]
@@ -71,7 +109,7 @@ fn parallel_then_join_completes_every_node_once() {
     });
     let shared: Arc<AlwaysOk> = Arc::clone(&counter);
     let executor: Arc<dyn ChildExecutor> = shared;
-    let (engine, sessions, session) = engine_with(executor);
+    let (engine, sessions, session, _runs) = engine_with(executor);
     let spec = dag(serde_json::json!([
         { "id": "a", "task": "analyze" },
         { "id": "b", "task": "build", "depends_on": ["a"] },
@@ -110,7 +148,7 @@ fn failing_node_settles_the_run_failed() {
     let executor: Arc<dyn ChildExecutor> = Arc::new(FailsNode {
         fail_on: "poison".to_owned(),
     });
-    let (engine, _sessions, session) = engine_with(executor);
+    let (engine, _sessions, session, _runs) = engine_with(executor);
     let spec = dag(serde_json::json!([
         { "id": "a", "task": "analyze" },
         { "id": "b", "task": "poison the well", "depends_on": ["a"] },
@@ -126,14 +164,14 @@ fn resume_refuses_a_different_spec_digest() {
     let executor: Arc<dyn ChildExecutor> = Arc::new(AlwaysOk {
         runs: AtomicUsize::new(0),
     });
-    let (engine, sessions, session) = engine_with(executor);
+    let (engine, sessions, session, _runs) = engine_with(executor);
     let parent = AgentId(uuid::Uuid::new_v4());
     let spec = dag(serde_json::json!([{ "id": "a", "task": "one" }]));
     let handle = engine
         .runs_open_for_test(&parent, &session, &spec)
         .expect("opens");
     let other = dag(serde_json::json!([{ "id": "a", "task": "DIFFERENT" }]));
-    let result = engine.resume(&parent, &session, &other, &handle);
+    let result = engine.resume(&parent, &session, &other, &handle.run);
     assert!(result.is_err(), "digest conflict must refuse");
     let _ = sessions;
 }
@@ -148,7 +186,7 @@ fn a_node_settlement_carries_the_dag_node_id_and_only_the_reason() {
     let executor: Arc<dyn ChildExecutor> = Arc::new(FailsNode {
         fail_on: "poison".to_owned(),
     });
-    let (engine, sessions, session) = engine_with(executor);
+    let (engine, sessions, session, _runs) = engine_with(executor);
     let spec = dag(serde_json::json!([
         { "id": "a", "task": "analyze" },
         { "id": "poison", "task": "poison the well", "depends_on": ["a"] },
@@ -193,5 +231,249 @@ fn a_node_settlement_carries_the_dag_node_id_and_only_the_reason() {
     assert!(
         !detail.contains("node `"),
         "the node id is not duplicated into detail: {detail}"
+    );
+}
+
+/// RED-TEAM (finding #54 residue): resume used to COUNT node settlements
+/// and replay the deterministic wave schedule — "the first `n`
+/// settlements were the schedule's first `n` nodes". This ledger lies to
+/// a counter: two settlements recorded, but their REAL node ids (`b`,
+/// `c`) are not the schedule's first two (`a`, `b`), and one is a gap
+/// (`a` never settled). A count-based resume would re-execute the
+/// already-settled `c` and silently skip the never-run `a`. The
+/// event-based resume reads the real ids and runs exactly the unsettled
+/// nodes.
+#[test]
+fn resume_rebuilds_the_settled_set_from_real_node_ids() {
+    let counter = Arc::new(RecordingExecutor::default());
+    let shared: Arc<RecordingExecutor> = Arc::clone(&counter);
+    let executor: Arc<dyn ChildExecutor> = shared;
+    let (engine, sessions, session, runs) = engine_with(executor);
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let spec = dag(serde_json::json!([
+        { "id": "a", "task": "analyze" },
+        { "id": "b", "task": "build", "depends_on": ["a"] },
+        { "id": "c", "task": "test", "depends_on": ["a"] },
+        { "id": "d", "task": "summarize", "depends_on": ["b", "c"] },
+    ]));
+    let handle = engine
+        .runs_open_for_test(&parent, &session, &spec)
+        .expect("opens");
+    // The crash artifact: `b` and `c` settled, out of schedule order,
+    // with a gap at `a`. The count says 2; the real ids say {b, c}.
+    for id in ["b", "c"] {
+        runs.settle_node(
+            &handle,
+            id,
+            WorkflowNodeOutcome::Completed,
+            None,
+            now_millis(),
+        )
+        .expect("node settles");
+    }
+
+    let stop = engine
+        .resume(&parent, &session, &spec, &handle.run)
+        .expect("resumes");
+    assert_eq!(stop, WorkflowStop::Completed);
+    let tasks = counter.tasks.lock().expect("task log poisoned");
+    assert_eq!(
+        *tasks,
+        vec!["analyze".to_owned(), "summarize".to_owned()],
+        "resume runs exactly the unsettled nodes — never the settled b/c, never count-replayed guesses"
+    );
+    drop(tasks);
+    assert_eq!(
+        counter.runs.load(Ordering::SeqCst),
+        2,
+        "two children, not a replay"
+    );
+
+    // The ledger tells one complete story: b, c from the crash, then a
+    // and d from the resume — each node settled exactly once.
+    let events = sessions.open(&session).expect("opens").events(None);
+    let settled_ids: Vec<String> = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::Workflow(WorkflowEvent::NodeSettled { node, .. }) => {
+                Some(node.0.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        settled_ids,
+        vec![
+            "b".to_owned(),
+            "c".to_owned(),
+            "a".to_owned(),
+            "d".to_owned()
+        ],
+        "the resumed run settles only the nodes that had not settled: {settled_ids:?}"
+    );
+}
+
+/// A run that already recorded its terminal is resume-idempotent: the
+/// recorded terminal comes back untouched — no child runs, no second
+/// `workflow/settled` appended. A count-based resume cannot tell
+/// "already settled" from "interrupted": it re-derives the schedule and
+/// re-appends the terminal.
+#[test]
+fn fully_settled_run_resumes_to_the_recorded_terminal_without_executing() {
+    let counter = Arc::new(RecordingExecutor::default());
+    let shared: Arc<RecordingExecutor> = Arc::clone(&counter);
+    let executor: Arc<dyn ChildExecutor> = shared;
+    let (engine, sessions, session, runs) = engine_with(executor);
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let spec = dag(serde_json::json!([
+        { "id": "a", "task": "analyze" },
+        { "id": "b", "task": "summarize", "depends_on": ["a"] },
+    ]));
+    let handle = engine
+        .runs_open_for_test(&parent, &session, &spec)
+        .expect("opens");
+    runs.settle_node(
+        &handle,
+        "a",
+        WorkflowNodeOutcome::Completed,
+        None,
+        now_millis(),
+    )
+    .expect("a settles");
+    runs.settle_node(
+        &handle,
+        "b",
+        WorkflowNodeOutcome::Completed,
+        None,
+        now_millis(),
+    )
+    .expect("b settles");
+    runs.settle_run(&handle, WorkflowStop::Completed, now_millis())
+        .expect("run settles");
+
+    let stop = engine
+        .resume(&parent, &session, &spec, &handle.run)
+        .expect("resumes");
+    assert_eq!(stop, WorkflowStop::Completed, "the recorded terminal");
+    assert_eq!(
+        counter.runs.load(Ordering::SeqCst),
+        0,
+        "nothing re-executes"
+    );
+    let events = sessions.open(&session).expect("opens").events(None);
+    let terminals = events
+        .iter()
+        .filter(|event| prax_contract::wire::tag_of(&event.data) == "workflow/settled")
+        .count();
+    assert_eq!(
+        terminals, 1,
+        "the recorded terminal is returned, not re-appended"
+    );
+}
+
+/// A settlement recorded `Failed` is NOT a proven-settled node — a
+/// count-based resume reused it and silently skipped the failed node;
+/// the event-based resume re-runs it.
+#[test]
+fn resume_reruns_a_node_whose_settlement_failed() {
+    let counter = Arc::new(RecordingExecutor::default());
+    let shared: Arc<RecordingExecutor> = Arc::clone(&counter);
+    let executor: Arc<dyn ChildExecutor> = shared;
+    let (engine, sessions, session, runs) = engine_with(executor);
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let spec = dag(serde_json::json!([
+        { "id": "a", "task": "analyze" },
+        { "id": "b", "task": "build", "depends_on": ["a"] },
+        { "id": "c", "task": "test", "depends_on": ["a"] },
+    ]));
+    let handle = engine
+        .runs_open_for_test(&parent, &session, &spec)
+        .expect("opens");
+    // The crash artifact: `a` completed, `b` failed, and the run died
+    // before any terminal landed — two settlements, one of them a
+    // failure.
+    runs.settle_node(
+        &handle,
+        "a",
+        WorkflowNodeOutcome::Completed,
+        None,
+        now_millis(),
+    )
+    .expect("a settles");
+    runs.settle_node(
+        &handle,
+        "b",
+        WorkflowNodeOutcome::Failed,
+        Some("child stopped".to_owned()),
+        now_millis(),
+    )
+    .expect("b settles");
+
+    let stop = engine
+        .resume(&parent, &session, &spec, &handle.run)
+        .expect("resumes");
+    assert_eq!(stop, WorkflowStop::Completed, "the re-run b completes");
+    let tasks = counter.tasks.lock().expect("task log poisoned");
+    assert_eq!(
+        *tasks,
+        vec!["build".to_owned(), "test".to_owned()],
+        "the failed b re-runs, the settled a does not, c runs once: {tasks:?}"
+    );
+    drop(tasks);
+    let events = sessions.open(&session).expect("opens").events(None);
+    let b_outcomes: Vec<WorkflowNodeOutcome> =
+        events
+            .iter()
+            .filter_map(|event| match &event.data {
+                SessionEventData::Workflow(WorkflowEvent::NodeSettled {
+                    node, outcome, ..
+                }) if node.0 == "b" => Some(*outcome),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        b_outcomes,
+        vec![WorkflowNodeOutcome::Failed, WorkflowNodeOutcome::Completed],
+        "the ledger records the failure, then the retry completing: {b_outcomes:?}"
+    );
+}
+
+/// A run that recorded a terminal while nodes remain unsettled refuses
+/// to resume: its story ended — continuing would contradict the ledger.
+#[test]
+fn a_settled_run_with_unsettled_nodes_refuses_resume() {
+    let counter = Arc::new(RecordingExecutor::default());
+    let shared: Arc<RecordingExecutor> = Arc::clone(&counter);
+    let executor: Arc<dyn ChildExecutor> = shared;
+    let (engine, _sessions, session, runs) = engine_with(executor);
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let spec = dag(serde_json::json!([
+        { "id": "a", "task": "analyze" },
+        { "id": "b", "task": "summarize", "depends_on": ["a"] },
+    ]));
+    let handle = engine
+        .runs_open_for_test(&parent, &session, &spec)
+        .expect("opens");
+    runs.settle_node(
+        &handle,
+        "a",
+        WorkflowNodeOutcome::Completed,
+        None,
+        now_millis(),
+    )
+    .expect("a settles");
+    runs.settle_run(&handle, WorkflowStop::Cancelled, now_millis())
+        .expect("run settles");
+
+    let result = engine.resume(&parent, &session, &spec, &handle.run);
+    let error = result.expect_err("a settled run refuses re-resume");
+    assert!(
+        error.to_string().contains("already settled"),
+        "the refusal names the recorded terminal: {error}"
+    );
+    assert_eq!(
+        counter.runs.load(Ordering::SeqCst),
+        0,
+        "the refusal executes nothing"
     );
 }

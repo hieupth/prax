@@ -14,6 +14,18 @@
 //! and realm remain active; stale consumers fail with
 //! [`StaleGeneration`](crate::error::Error::StaleGeneration) instead of
 //! acting through a replacement.
+//!
+//! # The catalogue
+//!
+//! [`CATALOGUE`] is the single source of truth for the §2 core service
+//! names. A name is written exactly once — in its marker's `Service::NAME`
+//! impl — and every derived list projects from the table: [`KNOWN_SERVICES`]
+//! (what profile validation accepts), [`required_for_posture`] (what the
+//! boot transaction requires per posture), and, in the composition root,
+//! the readiness-probe and provider-selection lists. Hand-maintained
+//! parallel lists drifted before (a readiness-probe gap booted green and
+//! surfaced later as a tool-mount failure); the table plus its drift tests
+//! are the guard.
 
 use cordis_core::Service;
 
@@ -244,34 +256,286 @@ impl Service for WorkflowEngine {
     const NAME: &'static str = "prax/workflow-engine";
 }
 
-/// Service names of the §2 core catalogue, for host-side profile validation.
-/// Extension plugins may declare their own names; this list is the required
-/// core set the Host must be able to resolve providers for.
-pub const KNOWN_SERVICES: &[&str] = &[
-    AgentRegistry::NAME,
-    AgentDriverFactory::NAME,
-    SessionStore::NAME,
-    SystemPrompt::NAME,
-    ToolRegistry::NAME,
-    ToolExecutor::NAME,
-    Llm::NAME,
-    ModelClient::NAME,
-    ApprovalDeciderBridge::NAME,
-    PolicyGateBridge::NAME,
-    Terminal::NAME,
-    TerminalExecutorBridge::NAME,
-    Filesystem::NAME,
-    Sandbox::NAME,
-    PermissionPolicy::NAME,
-    Approval::NAME,
-    SessionPersistence::NAME,
-    CheckpointPolicy::NAME,
-    FrontendGateway::NAME,
-    McpManager::NAME,
-    McpResources::NAME,
-    SubagentManager::NAME,
-    WorkflowEngine::NAME,
+// ---------------------------------------------------------------------------
+// The catalogue — one table, every derived list (contract §2)
+//
+// The markers above are the typed API; this table is their data projection.
+// One row per §2 service: the rendezvous name, the kind it names, and what
+// the boot transaction requires. Every boot-side list — `KNOWN_SERVICES`,
+// `required_for_posture`, and the composition root's probe and selection
+// lists — derives from this table, never re-lists a name.
+// ---------------------------------------------------------------------------
+
+/// The data projection of a §2 service kind: which typed marker a
+/// catalogue name belongs to. One variant per marker;
+/// [`ServiceName::name`] carries the marker's rendezvous name as data, so
+/// a const table can be keyed by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ServiceName {
+    /// The [`AgentRegistry`] marker.
+    AgentRegistry,
+    /// The [`AgentDriverFactory`] marker.
+    AgentDriverFactory,
+    /// The [`SessionStore`] marker.
+    SessionStore,
+    /// The [`SystemPrompt`] marker.
+    SystemPrompt,
+    /// The [`ToolRegistry`] marker.
+    ToolRegistry,
+    /// The [`ToolExecutor`] marker.
+    ToolExecutor,
+    /// The [`Llm`] marker.
+    Llm,
+    /// The [`ModelClient`] marker.
+    ModelClient,
+    /// The [`ApprovalDeciderBridge`] marker.
+    ApprovalDeciderBridge,
+    /// The [`PolicyGateBridge`] marker.
+    PolicyGateBridge,
+    /// The [`Terminal`] marker.
+    Terminal,
+    /// The [`TerminalExecutorBridge`] marker.
+    TerminalExecutorBridge,
+    /// The [`Filesystem`] marker.
+    Filesystem,
+    /// The [`Sandbox`] marker.
+    Sandbox,
+    /// The [`PermissionPolicy`] marker.
+    PermissionPolicy,
+    /// The [`Approval`] marker.
+    Approval,
+    /// The [`SessionPersistence`] marker.
+    SessionPersistence,
+    /// The [`CheckpointPolicy`] marker.
+    CheckpointPolicy,
+    /// The [`FrontendGateway`] marker.
+    FrontendGateway,
+    /// The [`McpManager`] marker.
+    McpManager,
+    /// The [`McpResources`] marker.
+    McpResources,
+    /// The [`SubagentManager`] marker.
+    SubagentManager,
+    /// The [`WorkflowEngine`] marker.
+    WorkflowEngine,
+}
+
+impl ServiceName {
+    /// The kind's rendezvous name, read from its marker — the one place
+    /// each name is written.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AgentRegistry => AgentRegistry::NAME,
+            Self::AgentDriverFactory => AgentDriverFactory::NAME,
+            Self::SessionStore => SessionStore::NAME,
+            Self::SystemPrompt => SystemPrompt::NAME,
+            Self::ToolRegistry => ToolRegistry::NAME,
+            Self::ToolExecutor => ToolExecutor::NAME,
+            Self::Llm => Llm::NAME,
+            Self::ModelClient => ModelClient::NAME,
+            Self::ApprovalDeciderBridge => ApprovalDeciderBridge::NAME,
+            Self::PolicyGateBridge => PolicyGateBridge::NAME,
+            Self::Terminal => Terminal::NAME,
+            Self::TerminalExecutorBridge => TerminalExecutorBridge::NAME,
+            Self::Filesystem => Filesystem::NAME,
+            Self::Sandbox => Sandbox::NAME,
+            Self::PermissionPolicy => PermissionPolicy::NAME,
+            Self::Approval => Approval::NAME,
+            Self::SessionPersistence => SessionPersistence::NAME,
+            Self::CheckpointPolicy => CheckpointPolicy::NAME,
+            Self::FrontendGateway => FrontendGateway::NAME,
+            Self::McpManager => McpManager::NAME,
+            Self::McpResources => McpResources::NAME,
+            Self::SubagentManager => SubagentManager::NAME,
+            Self::WorkflowEngine => WorkflowEngine::NAME,
+        }
+    }
+}
+
+/// What the boot transaction requires of a catalogue service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BootStage {
+    /// The boot fails unless a provider resolves — in every posture.
+    Always,
+    /// The boot fails unless a provider resolves — serve posture only:
+    /// the gateway pair, for which no headless boot registers a provider.
+    ServeOnly,
+    /// Not required by the boot transaction: published by post-boot
+    /// mounting or resolved by name on demand. Part of the validated
+    /// catalogue, never of the boot requirement.
+    PostBoot,
+}
+
+/// One row of the §2 catalogue: the rendezvous name, the kind it names,
+/// and what the boot transaction requires of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatalogueEntry {
+    /// Cordis rendezvous name (`prax/…`) — the kind's marker `NAME`.
+    pub name: &'static str,
+    /// The service kind this name is the rendezvous for.
+    pub kind: ServiceName,
+    /// What the boot transaction requires of the service.
+    pub stage: BootStage,
+}
+
+impl CatalogueEntry {
+    /// A row whose name derives from the kind: a name is never written
+    /// twice.
+    const fn new(kind: ServiceName, stage: BootStage) -> Self {
+        Self {
+            name: kind.name(),
+            kind,
+            stage,
+        }
+    }
+}
+
+/// Row count of the catalogue, pinned to the table type.
+const CATALOGUE_LEN: usize = CATALOGUE.len();
+
+/// The §2 core catalogue: the single source of truth for Prax service
+/// names. [`KNOWN_SERVICES`], [`required_for_posture`], and every
+/// boot-side list in the composition root project from this table.
+/// Extension plugins may declare their own names; the catalogue is the
+/// required core set the Host's profile validation accepts.
+pub const CATALOGUE: [CatalogueEntry; 23] = [
+    CatalogueEntry::new(ServiceName::AgentRegistry, BootStage::Always),
+    CatalogueEntry::new(ServiceName::AgentDriverFactory, BootStage::Always),
+    CatalogueEntry::new(ServiceName::SessionStore, BootStage::Always),
+    CatalogueEntry::new(ServiceName::SystemPrompt, BootStage::Always),
+    CatalogueEntry::new(ServiceName::ToolRegistry, BootStage::Always),
+    CatalogueEntry::new(ServiceName::ToolExecutor, BootStage::Always),
+    CatalogueEntry::new(ServiceName::Llm, BootStage::Always),
+    CatalogueEntry::new(ServiceName::ModelClient, BootStage::Always),
+    CatalogueEntry::new(ServiceName::ApprovalDeciderBridge, BootStage::ServeOnly),
+    CatalogueEntry::new(ServiceName::PolicyGateBridge, BootStage::PostBoot),
+    CatalogueEntry::new(ServiceName::Terminal, BootStage::Always),
+    CatalogueEntry::new(ServiceName::TerminalExecutorBridge, BootStage::Always),
+    CatalogueEntry::new(ServiceName::Filesystem, BootStage::PostBoot),
+    CatalogueEntry::new(ServiceName::Sandbox, BootStage::Always),
+    CatalogueEntry::new(ServiceName::PermissionPolicy, BootStage::Always),
+    CatalogueEntry::new(ServiceName::Approval, BootStage::Always),
+    CatalogueEntry::new(ServiceName::SessionPersistence, BootStage::Always),
+    CatalogueEntry::new(ServiceName::CheckpointPolicy, BootStage::Always),
+    CatalogueEntry::new(ServiceName::FrontendGateway, BootStage::ServeOnly),
+    CatalogueEntry::new(ServiceName::McpManager, BootStage::Always),
+    CatalogueEntry::new(ServiceName::McpResources, BootStage::PostBoot),
+    CatalogueEntry::new(ServiceName::SubagentManager, BootStage::PostBoot),
+    CatalogueEntry::new(ServiceName::WorkflowEngine, BootStage::PostBoot),
 ];
+
+/// All catalogue names, in catalogue order.
+const fn catalogue_names() -> [&'static str; CATALOGUE_LEN] {
+    let mut names = [""; CATALOGUE_LEN];
+    let mut index = 0;
+    while index < CATALOGUE_LEN {
+        names[index] = CATALOGUE[index].name;
+        index += 1;
+    }
+    names
+}
+
+/// Count of rows required at boot in the headless posture: every
+/// `Always` row.
+const fn headless_required_len() -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < CATALOGUE_LEN {
+        if matches!(CATALOGUE[index].stage, BootStage::Always) {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
+/// The boot-required names in the headless posture, in catalogue order.
+const fn headless_required_names() -> [&'static str; headless_required_len()] {
+    let mut names = [""; headless_required_len()];
+    let mut index = 0;
+    let mut filled = 0;
+    while index < CATALOGUE_LEN {
+        let entry = &CATALOGUE[index];
+        if matches!(entry.stage, BootStage::Always) {
+            names[filled] = entry.name;
+            filled += 1;
+        }
+        index += 1;
+    }
+    assert!(
+        filled == names.len(),
+        "headless projection out of step with its count"
+    );
+    names
+}
+
+/// Count of rows required at boot in the serve posture: every `Always`
+/// row plus the gateway pair.
+const fn serve_required_len() -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < CATALOGUE_LEN {
+        if !matches!(CATALOGUE[index].stage, BootStage::PostBoot) {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
+/// The boot-required names in the serve posture, in catalogue order.
+const fn serve_required_names() -> [&'static str; serve_required_len()] {
+    let mut names = [""; serve_required_len()];
+    let mut index = 0;
+    let mut filled = 0;
+    while index < CATALOGUE_LEN {
+        let entry = &CATALOGUE[index];
+        if !matches!(entry.stage, BootStage::PostBoot) {
+            names[filled] = entry.name;
+            filled += 1;
+        }
+        index += 1;
+    }
+    assert!(
+        filled == names.len(),
+        "serve projection out of step with its count"
+    );
+    names
+}
+
+/// Boot-required names in the headless posture (no gateway).
+static HEADLESS_REQUIRED: [&str; headless_required_len()] = headless_required_names();
+
+/// Boot-required names in the serve posture (gateway up): the headless
+/// set plus the gateway pair.
+static SERVE_REQUIRED: [&str; serve_required_len()] = serve_required_names();
+
+/// The projected catalogue names, in catalogue order — the set of §2 core
+/// names the Host's profile validation accepts for a selection.
+/// Boot-required is a subset of this; see [`required_for_posture`].
+pub const KNOWN_SERVICES: &[&str] = &catalogue_names();
+
+/// The services the Host's boot transaction must resolve providers for,
+/// per posture: `permissive` is the headless posture; the serve posture
+/// adds the gateway pair (`frontend-gateway`, `approval-decider`). The
+/// readiness probe set is the same projection — the composition root
+/// probes exactly what this returns, and its drift test pins that.
+/// Catalogue-ordered.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the approved catalogue helper takes the posture flag directly"
+)]
+#[must_use]
+pub const fn required_for_posture(permissive: bool) -> &'static [&'static str] {
+    if permissive {
+        &HEADLESS_REQUIRED
+    } else {
+        &SERVE_REQUIRED
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -294,5 +558,99 @@ mod tests {
             KNOWN_SERVICES.len(),
             "duplicate service names"
         );
+    }
+
+    #[test]
+    fn catalogue_rows_cover_every_kind_exactly_once() {
+        // Kind→row bijection: each catalogue row carries its kind's
+        // marker name (a name is never written twice), and each kind has
+        // exactly one row — a marker added to the vocabulary without a
+        // row would have no projection carrying it.
+        for kind in [
+            ServiceName::AgentRegistry,
+            ServiceName::AgentDriverFactory,
+            ServiceName::SessionStore,
+            ServiceName::SystemPrompt,
+            ServiceName::ToolRegistry,
+            ServiceName::ToolExecutor,
+            ServiceName::Llm,
+            ServiceName::ModelClient,
+            ServiceName::ApprovalDeciderBridge,
+            ServiceName::PolicyGateBridge,
+            ServiceName::Terminal,
+            ServiceName::TerminalExecutorBridge,
+            ServiceName::Filesystem,
+            ServiceName::Sandbox,
+            ServiceName::PermissionPolicy,
+            ServiceName::Approval,
+            ServiceName::SessionPersistence,
+            ServiceName::CheckpointPolicy,
+            ServiceName::FrontendGateway,
+            ServiceName::McpManager,
+            ServiceName::McpResources,
+            ServiceName::SubagentManager,
+            ServiceName::WorkflowEngine,
+        ] {
+            let rows: Vec<_> = CATALOGUE
+                .iter()
+                .filter(|entry| entry.kind == kind)
+                .collect();
+            assert_eq!(
+                rows.len(),
+                1,
+                "kind {kind:?} must have exactly one catalogue row"
+            );
+            assert_eq!(
+                rows[0].name,
+                kind.name(),
+                "row name must be the kind's marker name"
+            );
+        }
+    }
+
+    #[test]
+    fn required_postures_project_the_boot_stages() {
+        let headless = required_for_posture(true);
+        let serve = required_for_posture(false);
+
+        // Serve adds exactly the gateway pair; headless never requires
+        // it — no headless boot registers a provider for it.
+        assert!(
+            !headless.contains(&FrontendGateway::NAME),
+            "headless boots do not require the gateway"
+        );
+        assert!(
+            !headless.contains(&ApprovalDeciderBridge::NAME),
+            "headless boots do not require the ask decider"
+        );
+        assert!(
+            serve.contains(&FrontendGateway::NAME) && serve.contains(&ApprovalDeciderBridge::NAME),
+            "serve boots require the gateway pair"
+        );
+        assert_eq!(
+            serve.len(),
+            headless.len() + 2,
+            "serve adds exactly the gateway pair"
+        );
+
+        // Post-boot services never gate a boot.
+        for name in [
+            PolicyGateBridge::NAME,
+            Filesystem::NAME,
+            McpResources::NAME,
+            SubagentManager::NAME,
+            WorkflowEngine::NAME,
+        ] {
+            assert!(!headless.contains(&name), "{name} is not boot-required");
+            assert!(!serve.contains(&name), "{name} is not boot-required");
+        }
+
+        // Both projections stay inside the catalogue.
+        for name in headless.iter().chain(serve.iter()) {
+            assert!(
+                CATALOGUE.iter().any(|entry| entry.name == *name),
+                "required name {name} is not a catalogue row"
+            );
+        }
     }
 }

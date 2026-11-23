@@ -149,6 +149,68 @@ pub struct ActivationId(
     pub Uuid,
 );
 
+/// What an interrupt request reported. Interrupting is idempotent: an
+/// already-settled activation reports so instead of erroring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InterruptReport {
+    /// The token flipped; the activation's single terminal settles
+    /// [`SubagentStop::Aborted`].
+    Delivered,
+    /// The activation had already settled; nothing was left to interrupt.
+    AlreadySettled,
+}
+
+/// Why an interrupt refused: the activation is unknown OR the caller is
+/// not its owner — ONE refusal, so probing ids confirms neither
+/// existence nor ownership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("unknown or foreign activation")]
+pub struct InterruptRefused;
+
+/// Interrupt one activation on the caller's behalf. Ownership and
+/// delivery live in the subagent manager — the SINGLE source of truth;
+/// a tool derives the caller from its context and never re-derives
+/// ownership. Contract-owned so the control tools never depend on the
+/// orchestration plugin (same routing as [`ChildTurnRunner`], audit
+/// V-09).
+pub trait SubagentInterrupt: Send + Sync {
+    /// Flip the activation's token if `by` owns it. Unknown and foreign
+    /// ids deny identically; an already-settled activation is an honest
+    /// idempotent no-op.
+    ///
+    /// # Errors
+    ///
+    /// [`InterruptRefused`] for unknown and foreign ids (identically —
+    /// no existence leak).
+    fn interrupt(
+        &self,
+        activation: &ActivationId,
+        by: &crate::session::AgentId,
+    ) -> Result<InterruptReport, InterruptRefused>;
+}
+
+/// The publishable manager slot under `prax/subagent-manager` (a trait
+/// object cannot carry the cordis `Service::NAME`; this newtype does).
+/// The orchestration plugin publishes it over its live manager; the
+/// control tools resolve the interrupt seam from it, so neither plugin
+/// names the other.
+pub struct SubagentManagerSlot {
+    /// The manager's interrupt seam.
+    pub interrupt: std::sync::Arc<dyn SubagentInterrupt>,
+}
+
+impl std::fmt::Debug for SubagentManagerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubagentManagerSlot")
+            .finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for SubagentManagerSlot {
+    const NAME: &'static str = <crate::service::SubagentManager as cordis_core::Service>::NAME;
+}
+
 /// Identity of one workflow run, stable across restart (contract §7).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowRunId(

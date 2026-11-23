@@ -4,12 +4,24 @@
 //!
 //! The control tools for delegated work. The rules that make them safe:
 //!
-//! - **wrong owner sees `Forbidden` without existence confirmation** —
-//!   probing another principal's activation ids leaks nothing;
-//! - **interrupt is idempotent across restart** — interrupting a
-//!   settled or unknown activation is a no-op, never an error;
+//! - **ownership denials come from the manager** — the interrupt tool
+//!   drives the CONTRACT [`SubagentInterrupt`] seam: it derives the
+//!   caller from its own call context and never re-derives ownership,
+//!   so unknown and foreign ids deny identically (probing leaks
+//!   nothing);
+//! - **interrupt is idempotent across restart** — a settled activation
+//!   the restarted manager no longer tracks reads the caller's OWN
+//!   ledger for the honest no-op; a live-but-untracked activation still
+//!   denies, because its token is gone and nothing can be delivered;
 //! - **status reads the durable ledger** (subagent/activated +
-//!   subagent/settled), so a restarted process answers from truth.
+//!   subagent/settled), so a restarted process answers from truth;
+//! - **the tools ride the `tool-subagent` namespace** — the same policy
+//!   family that governs `task`, so a policy that carries delegation
+//!   carries its control tools.
+//!
+//! The manager is resolved at apply time through the contract
+//! `SubagentManagerSlot` (`prax/subagent-manager`), published by the
+//! orchestration plugin — no plugin imports another plugin here.
 //!
 //! # How to check this crate
 //!
@@ -18,13 +30,14 @@
 //! cargo clippy -p prax-tool-subagent-control --all-targets -- -D warnings
 //! ```
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use prax_contract::orchestration::ActivationId;
+use cordis_core::{Context, Plugin};
+use prax_contract::orchestration::{ActivationId, InterruptReport, SubagentInterrupt};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent};
 use prax_contract::tool::ToolContext;
 use prax_contract::tool::{ToolDefinition, ToolImpl};
+use prax_contract::tool::{ToolOutcome, ToolRegistrySlot};
 use prax_sessions::core::SessionCore;
 
 /// One activation's visible status.
@@ -39,10 +52,10 @@ pub struct ActivationStatus {
 }
 
 /// The control state: activations rebuilt from the parent's durable
-/// ledger, plus owner bindings.
+/// ledger. Ownership is NOT kept here — the manager is the single
+/// source of truth for it; the board only answers ledger questions.
 pub struct ControlBoard {
     sessions: Arc<SessionCore>,
-    owners: Mutex<BTreeMap<String, AgentId>>,
 }
 
 impl std::fmt::Debug for ControlBoard {
@@ -55,37 +68,7 @@ impl ControlBoard {
     /// Build over the session store; statuses read the durable ledger.
     #[must_use]
     pub fn new(sessions: Arc<SessionCore>) -> Self {
-        Self {
-            sessions,
-            owners: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// Bind an activation to its owner (called at activation time).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the owners lock is poisoned.
-    pub fn bind(&self, activation: &ActivationId, owner: &AgentId) {
-        self.owners
-            .lock()
-            .expect("control board lock poisoned")
-            .insert(activation.0.to_string(), AgentId(owner.0));
-    }
-
-    /// Whether `owner` may act on `activation`: the owner match must be
-    /// exact; unknown ids deny without confirming existence.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the owners lock is poisoned.
-    #[must_use]
-    pub fn owned_by(&self, activation: &ActivationId, owner: &AgentId) -> bool {
-        self.owners
-            .lock()
-            .expect("control board lock poisoned")
-            .get(&activation.0.to_string())
-            .is_some_and(|bound| bound == owner)
+        Self { sessions }
     }
 
     /// The activation's status as seen from `parent_session`'s durable
@@ -146,9 +129,11 @@ pub struct ListTool {
     board: Arc<ControlBoard>,
 }
 
-/// The `subagent.interrupt` tool (idempotent, owner-checked).
+/// The `subagent.interrupt` tool (idempotent, ownership decided by the
+/// manager through the contract seam).
 pub struct InterruptTool {
     board: Arc<ControlBoard>,
+    manager: Arc<dyn SubagentInterrupt>,
 }
 
 impl ListTool {
@@ -160,10 +145,12 @@ impl ListTool {
 }
 
 impl InterruptTool {
-    /// The interrupt tool over a control board.
+    /// The interrupt tool over a control board and the manager seam.
+    /// Ownership and delivery live in the MANAGER (single source of
+    /// truth); the board only answers the restart-idempotency lookup.
     #[must_use]
-    pub fn new(board: Arc<ControlBoard>) -> Self {
-        Self { board }
+    pub fn new(board: Arc<ControlBoard>, manager: Arc<dyn SubagentInterrupt>) -> Self {
+        Self { board, manager }
     }
 }
 
@@ -188,7 +175,7 @@ impl ToolImpl for ListTool {
         &self,
         ctx: &ToolContext,
         _arguments: &serde_json::Value,
-    ) -> Option<prax_contract::tool::ToolOutcome> {
+    ) -> Option<ToolOutcome> {
         match self.board.list(&ctx.session) {
             Ok(statuses) => {
                 let lines: Vec<String> = statuses
@@ -208,7 +195,7 @@ impl ToolImpl for ListTool {
         }
     }
 
-    fn invoke(&self, _arguments: serde_json::Value) -> prax_contract::tool::ToolOutcome {
+    fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
         invalid("`subagent.list` runs with a session context")
     }
 }
@@ -222,44 +209,62 @@ impl ToolImpl for InterruptTool {
         &self,
         ctx: &ToolContext,
         arguments: &serde_json::Value,
-    ) -> Option<prax_contract::tool::ToolOutcome> {
+    ) -> Option<ToolOutcome> {
         let Some(id) = arguments.get("activation").and_then(|value| value.as_str()) else {
             return Some(invalid("interrupt requires an `activation` id"));
         };
         let Ok(activation) = uuid::Uuid::parse_str(id).map(ActivationId) else {
             return Some(invalid("activation must be a uuid"));
         };
-        // Ownership reads the caller's real session: an activation belongs
-        // to the session whose durable ledger records it. Unknown and
-        // foreign ids deny identically — no existence leak either way.
-        // (The context also carries the real agent id; the owner check
-        // widens to it when the manager's interrupt API lands.)
-        let status = match self.board.status_for(&activation, &ctx.session) {
-            Ok(status) => status,
-            Err(error) => return Some(invalid(&error.to_string())),
-        };
-        let Some(status) = status else {
-            // Covers both unknown and wrong-owner: identical refusal.
-            return Some(forbidden());
-        };
-        if status.settled {
-            // Idempotent across restart: interrupting a settled activation
-            // is a no-op, never an error.
-            return Some(ok(format!(
-                "activation {id} already settled; nothing to interrupt"
-            )));
+        // Ownership and delivery come from the MANAGER, keyed by the
+        // REAL caller agent from the context — never re-derived here.
+        match self.manager.interrupt(&activation, &ctx.agent) {
+            Ok(report) => {
+                // The contract's report set is open (`#[non_exhaustive]`)
+                // and every variant is a SUCCESS — refusals travel
+                // through `Err`. Wording stays variant-honest and
+                // neutral for future ones (never claiming a delivery
+                // that did not happen).
+                let text = match report {
+                    InterruptReport::Delivered => format!("interrupt delivered for {id}"),
+                    InterruptReport::AlreadySettled => {
+                        format!("activation {id} already settled; nothing to interrupt")
+                    }
+                    _ => format!("interrupt for {id} reported {report:?}"),
+                };
+                Some(ok(text))
+            }
+            Err(_) => {
+                // The manager refused. Idempotent across restart: a
+                // settled activation the restarted manager no longer
+                // tracks is still the caller's own settled child — its
+                // ledger says so, in the caller's OWN session (a foreign
+                // session's ledger never records it, so this fallback
+                // cannot soften a denial). Everything else stays the one
+                // refusal: unknown, foreign, and live-but-untracked
+                // (its token is gone) deny identically.
+                match self.board.status_for(&activation, &ctx.session) {
+                    Ok(Some(status)) if status.settled => Some(ok(format!(
+                        "activation {id} already settled; nothing to interrupt"
+                    ))),
+                    Ok(_) => Some(forbidden()),
+                    Err(error) => Some(invalid(&error.to_string())),
+                }
+            }
         }
-        Some(ok(format!("interrupt requested for {id}")))
     }
 
-    fn invoke(&self, _arguments: serde_json::Value) -> prax_contract::tool::ToolOutcome {
+    fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
         invalid("`subagent.interrupt` runs with a session context")
     }
 }
 
 fn control_name(name: &str) -> prax_contract::tool::NamespacedName {
     prax_contract::tool::NamespacedName {
-        namespace: "subagent-control".to_owned(),
+        // The shipped policies allow the `tool-subagent/*` family: the
+        // control tools ride the same namespace as `task`, so a policy
+        // that carries delegation carries its control tools.
+        namespace: "tool-subagent".to_owned(),
         name: name.to_owned(),
     }
 }
@@ -289,8 +294,8 @@ fn interrupt_definition() -> ToolDefinition {
     )
 }
 
-fn ok(text: String) -> prax_contract::tool::ToolOutcome {
-    prax_contract::tool::ToolOutcome::Succeeded {
+fn ok(text: String) -> ToolOutcome {
+    ToolOutcome::Succeeded {
         value: serde_json::json!({}),
         content: vec![prax_contract::llm::ContentBlock::Text { text }],
         provenance: prax_contract::tool::Provenance {
@@ -301,8 +306,8 @@ fn ok(text: String) -> prax_contract::tool::ToolOutcome {
     }
 }
 
-fn invalid(reason: &str) -> prax_contract::tool::ToolOutcome {
-    prax_contract::tool::ToolOutcome::Failed {
+fn invalid(reason: &str) -> ToolOutcome {
+    ToolOutcome::Failed {
         error: prax_contract::error::Error::InvalidInput {
             detail: prax_contract::error::SafeString(reason.to_owned()),
         },
@@ -312,13 +317,81 @@ fn invalid(reason: &str) -> prax_contract::tool::ToolOutcome {
     }
 }
 
-fn forbidden() -> prax_contract::tool::ToolOutcome {
-    prax_contract::tool::ToolOutcome::Failed {
+fn forbidden() -> ToolOutcome {
+    ToolOutcome::Failed {
         error: prax_contract::error::Error::Forbidden {
-            scope: prax_contract::error::Scope("not your activation".to_owned()),
+            scope: prax_contract::error::Scope("interrupt refused".to_owned()),
         },
         content: vec![prax_contract::llm::ContentBlock::Text {
-            text: "forbidden: not your activation".to_owned(),
+            text: "forbidden: interrupt refused for this activation".to_owned(),
         }],
+    }
+}
+
+/// Failure while registering the control tools.
+#[derive(Debug, thiserror::Error)]
+#[error("subagent control plugin failed: {0}")]
+pub struct ControlToolsError(pub String);
+
+/// Cordis plugin registering the control tools (`tool-subagent/list`,
+/// `tool-subagent/interrupt`). Apply after the orchestration plugin:
+/// the manager arrives through the CONTRACT `SubagentManagerSlot` it
+/// publishes, so this crate never names the orchestration plugin's
+/// concrete types.
+#[derive(Debug, Clone, Default)]
+pub struct ControlToolsPlugin;
+
+/// Prepared input: nothing to seal (services resolve live).
+#[derive(Debug, Default)]
+pub struct ControlToolsInput;
+
+impl Plugin for ControlToolsPlugin {
+    type Config = ();
+    type Input = ControlToolsInput;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = ControlToolsError;
+
+    fn prepare(&self, (): ()) -> Result<ControlToolsInput, std::convert::Infallible> {
+        Ok(ControlToolsInput)
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; registration is synchronous"
+    )]
+    async fn apply(
+        &self,
+        ctx: Context,
+        _input: &ControlToolsInput,
+    ) -> Result<(), Self::ApplyError> {
+        let missing = |what: &str| {
+            ControlToolsError(format!(
+                "subagent control needs {what}; apply its plugin first"
+            ))
+        };
+        let registry = ctx
+            .try_service::<ToolRegistrySlot>()
+            .map_err(|_| missing("a tool registry"))?;
+        let manager = ctx
+            .try_service::<prax_contract::orchestration::SubagentManagerSlot>()
+            .map_err(|_| missing("the subagent manager (prax/subagent-manager)"))?;
+        let sessions = ctx
+            .try_service::<SessionCore>()
+            .map_err(|_| missing("a session store"))?;
+        // The registry seam is the CONTRACT trait: whatever
+        // implementation the host mounted under `prax/tool-registry`
+        // receives the tools.
+        let registry = Arc::clone(&registry.registry);
+        let board = Arc::new(ControlBoard::new(sessions));
+        registry
+            .register(Arc::new(ListTool::new(Arc::clone(&board))))
+            .map_err(|error| ControlToolsError(error.to_string()))?;
+        registry
+            .register(Arc::new(InterruptTool::new(
+                board,
+                Arc::clone(&manager.interrupt),
+            )))
+            .map_err(|error| ControlToolsError(error.to_string()))?;
+        Ok(())
     }
 }

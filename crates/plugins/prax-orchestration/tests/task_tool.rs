@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use prax_contract::error::Error;
 use prax_contract::orchestration::SubagentStop;
 use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent};
 use prax_contract::tool::ToolImpl;
@@ -140,4 +141,130 @@ fn task_delegation_ledger_records_the_real_parent_agent() {
         parents.iter().all(|recorded| recorded == &parent),
         "every ledger event records the REAL parent {parent:?}, got {parents:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The child ceiling (contract §6): children never get more than their
+// parent — the child turn is admitted only under the ceiling the policy
+// intersects from the parent's and the child's own decisions.
+// ---------------------------------------------------------------------------
+
+/// A ceiling seam that refuses every delegation at the seam itself.
+struct DenyCeiling;
+
+impl prax_contract::tool::ChildCeiling for DenyCeiling {
+    fn ceiling(
+        &self,
+        _tool: &prax_contract::tool::NamespacedName,
+    ) -> prax_contract::tool::GateVerdict {
+        prax_contract::tool::GateVerdict::Deny {
+            reason: "the ceiling refuses".to_owned(),
+        }
+    }
+}
+
+/// A ceiling seam that allows every delegation (the positive control).
+struct AllowCeiling;
+
+impl prax_contract::tool::ChildCeiling for AllowCeiling {
+    fn ceiling(
+        &self,
+        _tool: &prax_contract::tool::NamespacedName,
+    ) -> prax_contract::tool::GateVerdict {
+        prax_contract::tool::GateVerdict::Allow
+    }
+}
+
+/// A child executor that must NEVER run: the ceiling refusal has to
+/// happen before the manager admits anything.
+struct NeverRuns;
+
+impl ChildExecutor for NeverRuns {
+    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> ChildOutcome {
+        unreachable!(
+            "a denied delegation must never admit a child: {:?}",
+            job.activation
+        )
+    }
+}
+
+/// The delegation goes THROUGH the ceiling: a denying seam refuses the
+/// admission (no ledger event, no child run), an allowing seam admits
+/// the child normally.
+#[test]
+fn child_delegation_goes_through_policy_ceiling() {
+    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let session = sessions.create(None, now_millis()).expect("session").id();
+    let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
+    let denied = prax_orchestration::task_tool::TaskTool::new(
+        Arc::clone(&manager),
+        Arc::new(NeverRuns),
+        0,
+        Budget::default(),
+    )
+    .with_ceiling(Arc::new(DenyCeiling));
+    let outcome = denied
+        .invoke_with_session(
+            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
+            &serde_json::json!({ "prompt": "go" }),
+        )
+        .expect("tool settles");
+    assert!(
+        matches!(
+            outcome,
+            ToolOutcome::Failed {
+                error: Error::Forbidden { .. },
+                ..
+            }
+        ),
+        "a denied ceiling refuses the delegation: {outcome:?}"
+    );
+    assert!(
+        model_text_of(&outcome).contains("the ceiling refuses"),
+        "the policy's reason reaches the model: {outcome:?}"
+    );
+    assert!(
+        sessions
+            .open(&session)
+            .expect("opens")
+            .events(None)
+            .is_empty(),
+        "the refused delegation ledgered nothing"
+    );
+
+    // Positive control: the same rig under an allowing ceiling admits
+    // the child and settles normally.
+    let allowed = prax_orchestration::task_tool::TaskTool::new(
+        Arc::clone(&manager),
+        Arc::new(ScriptedChild {
+            output: "child work",
+        }),
+        0,
+        Budget::default(),
+    )
+    .with_ceiling(Arc::new(AllowCeiling));
+    let outcome = allowed
+        .invoke_with_session(
+            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
+            &serde_json::json!({ "prompt": "go" }),
+        )
+        .expect("tool settles");
+    assert!(
+        matches!(outcome, ToolOutcome::Succeeded { .. }),
+        "an allowing ceiling admits the child: {outcome:?}"
+    );
+}
+
+fn model_text_of(outcome: &ToolOutcome) -> String {
+    let content = match outcome {
+        ToolOutcome::Succeeded { content, .. } | ToolOutcome::Failed { content, .. } => content,
+        other => panic!("expected a settled outcome, got {other:?}"),
+    };
+    content
+        .iter()
+        .filter_map(|block| match block {
+            prax_contract::llm::ContentBlock::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
 }

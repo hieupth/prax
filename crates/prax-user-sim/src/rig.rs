@@ -9,6 +9,7 @@ use prax_builtin_tools::BuiltinToolsPlugin;
 use prax_contract::llm::{
     ContentBlock, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelClient, ModelRoute,
 };
+use prax_contract::orchestration::ChildTurnRunner;
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::SessionId;
 use prax_contract::tool::{ToolExecutor, ToolRegistry, ToolRegistrySlot};
@@ -243,5 +244,47 @@ impl Sim {
             .run_turn(self.agent.clone(), &self.session, text)
             .await
             .map_err(|error| format!("turn failed: {error:?}"))
+    }
+
+    /// Mount the real delegation stack exactly the way the boot's
+    /// composition root does: the orchestration plugin registers the
+    /// `task` tool over the REAL subagent manager (its in-process child
+    /// executor runs children on THIS sim's driver) and publishes the
+    /// manager's interrupt seam; the control plugin registers the owner
+    /// tools (`subagent.interrupt`) that resolve that seam. Delegation
+    /// use cases call this once after [`Sim::new`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if a plugin's apply refuses — a mount failure here is a
+    /// rig wiring bug, not a scenario outcome.
+    pub async fn mount_delegation(&self) {
+        let ctx = cordis_core::Context::new();
+        let registry = Arc::clone(&self.registry);
+        let registry: Arc<dyn ToolRegistry> = registry;
+        let _seat_registry = ctx
+            .provide(Arc::new(ToolRegistrySlot { registry }))
+            .expect("provide registry for delegation");
+        let _seat_sessions = ctx
+            .provide(Arc::clone(&self.sessions))
+            .expect("provide session store for delegation");
+
+        let runner = Arc::clone(&self.driver);
+        let runner: Arc<dyn ChildTurnRunner> = runner;
+        let orchestration = prax_orchestration::OrchestrationPlugin::new(runner);
+        let orchestration_input = orchestration
+            .prepare(())
+            .expect("infallible orchestration prepare");
+        orchestration
+            .apply(ctx.clone(), &orchestration_input)
+            .await
+            .expect("orchestration mount");
+
+        let control = prax_tool_subagent_control::ControlToolsPlugin;
+        let control_input = control.prepare(()).expect("infallible control prepare");
+        control
+            .apply(ctx, &control_input)
+            .await
+            .expect("subagent control tools mount");
     }
 }

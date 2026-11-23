@@ -19,8 +19,14 @@ prax-permission-policy = { workspace = true }
 prax-shell = { workspace = true }
 prax-llm-openai-provider = { workspace = true }
 prax-durable-react-agent-loop = { workspace = true }
+prax-orchestration = { workspace = true }
+prax-tool-subagent-control = { workspace = true }
 uuid = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+prax-agent-registry = { workspace = true }
+prax = { workspace = true }
 
 [lints]
 workspace = true

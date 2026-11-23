@@ -13,7 +13,7 @@ use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::{AgentId, SessionEventData, SessionId};
 use prax_contract::tool::{ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{
-    BackoffPolicy, DriverError, ModelClient, ReactDriver, TurnReport,
+    BackoffPolicy, DriverError, ModelClient, ReactDriver, TurnEvent, TurnReport,
 };
 use prax_llm_openai_provider::client::AssembledAttempt;
 use prax_permission_policy::PermissionPolicyService;
@@ -332,5 +332,150 @@ fn run_turn_blocking_inside_a_current_thread_runtime_is_refused_not_fatal() {
     assert!(
         error.to_string().contains("current-thread runtime"),
         "names the real problem: {error}"
+    );
+}
+
+// ---------- live streaming: run_turn_with_sink ----------
+
+/// An assistant step that speaks AND calls a tool.
+fn text_and_tool_attempt(text: &str, command: &str) -> AssembledAttempt {
+    AssembledAttempt {
+        content: vec![
+            ContentBlock::Text {
+                text: text.to_owned(),
+            },
+            ContentBlock::ToolCall {
+                id: prax_contract::tool::ToolCallId("call-1".to_owned()),
+                name: "builtin/run".to_owned(),
+                arguments: serde_json::json!({ "command": command }).to_string(),
+            },
+        ],
+        finish: FinishReason::ToolCalls,
+        usage: None,
+        chunks: Vec::new(),
+    }
+}
+
+/// The live sink sees every tool call and assistant text AS IT LANDS,
+/// in landing order, and the ledger is byte-identical to the plain
+/// turn's — observations never perturb the durable path. Red on old
+/// code: `run_turn_with_sink` did not exist.
+#[tokio::test]
+async fn run_turn_with_sink_streams_events_in_landing_order() {
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![
+            Ok(text_attempt(
+                "the shell said: prax-live",
+                FinishReason::Stop,
+            )),
+            Ok(text_and_tool_attempt("chạy trước", "echo prax-live")),
+        ]),
+    });
+    let (driver, sessions, session) = rig(model);
+    let agent = AgentId(uuid::Uuid::new_v4());
+
+    let events = Mutex::new(Vec::new());
+    let report = driver
+        .run_turn_with_sink(agent, &session, "run echo", &mut |event| {
+            events.lock().expect("sink lock").push(event);
+        })
+        .await
+        .expect("turn completes");
+
+    assert_eq!(report.steps, 2, "one tool step, one final step");
+    assert_eq!(report.final_text, "the shell said: prax-live");
+
+    // Landing order: mid-turn text, the tool call, the final text,
+    // settled. The tool call arrives BEFORE the turn is over.
+    let events = events.into_inner().expect("sink lock");
+    assert_eq!(events.len(), 4, "every landing observed once: {events:?}");
+    assert!(
+        matches!(&events[0], TurnEvent::AssistantText { text } if text.as_str() == "chạy trước"),
+        "the text spoken alongside the call streams first: {events:?}"
+    );
+    assert!(
+        matches!(&events[1], TurnEvent::ToolCall { name, summary }
+            if name.as_str() == "builtin/run" && summary.contains("echo")),
+        "the tool call lands with an argument summary: {events:?}"
+    );
+    assert!(
+        matches!(&events[2], TurnEvent::AssistantText { text }
+            if text.as_str() == "the shell said: prax-live"),
+        "the final answer streams when its message lands: {events:?}"
+    );
+    assert!(
+        matches!(events[3], TurnEvent::Settled),
+        "settled last: {events:?}"
+    );
+
+    // The ledger is unchanged: the same bracketed story the plain
+    // `run_turn` writes (chat parity holds under streaming).
+    let tags: Vec<String> = sessions
+        .open(&session)
+        .expect("opens")
+        .events(None)
+        .iter()
+        .map(|event| prax_contract::wire::tag_of(&event.data))
+        .collect();
+    assert_eq!(tags.first().map(String::as_str), Some("user/message"));
+    assert_eq!(tags.last().map(String::as_str), Some("turn/end"));
+    assert_eq!(
+        tags.iter()
+            .filter(|tag| tag.as_str() == "assistant/message")
+            .count(),
+        2,
+        "both assistant messages committed exactly as before: {tags:?}"
+    );
+    assert_eq!(
+        tags.iter()
+            .filter(|tag| tag.as_str() == "tool/call")
+            .count(),
+        1,
+        "the tool call ledgered once: {tags:?}"
+    );
+    assert_eq!(
+        tags.iter()
+            .filter(|tag| tag.as_str() == "tool/result")
+            .count(),
+        1,
+        "the tool settled once: {tags:?}"
+    );
+}
+
+/// A turn that dies on a fatal model error ends on that error — the
+/// sink never sees a `Settled` (and nothing else: nothing landed).
+#[tokio::test]
+async fn sink_gets_no_settled_event_when_the_model_dies() {
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![Err(LlmFailure {
+            message: prax_contract::error::SafeString("no key".to_owned()),
+            code: prax_contract::error::ProviderFailureCode("401".to_owned()),
+            kind: FailureKind::Unauthorized,
+            status: Some(401),
+            provider_request_id: None,
+            retry_after: None,
+        })]),
+    });
+    let (driver, _sessions, session) = rig(model);
+    let events = Mutex::new(Vec::new());
+    let error = driver
+        .run_turn_with_sink(
+            AgentId(uuid::Uuid::new_v4()),
+            &session,
+            "hi",
+            &mut |event| {
+                events.lock().expect("sink lock").push(event);
+            },
+        )
+        .await
+        .expect_err("401 must not be retried");
+    assert!(
+        matches!(error, DriverError::ModelFatal { .. }),
+        "got {error:?}"
+    );
+    let events = events.into_inner().expect("sink lock");
+    assert!(
+        events.is_empty(),
+        "a failed turn emits nothing, Settled included: {events:?}"
     );
 }

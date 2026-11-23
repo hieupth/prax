@@ -22,6 +22,10 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Concrete fixtures for the LocalBackend streaming test rig —
+# production resolves the contract seams.
+prax-system-prompt = { workspace = true }
+prax-tools = { workspace = true }
 
 [lints]
 workspace = true

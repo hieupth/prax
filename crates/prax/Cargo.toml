@@ -18,6 +18,7 @@ prax-builtin-tools = { workspace = true }
 prax-compaction = { workspace = true }
 prax-mcp-manager = { workspace = true }
 prax-orchestration = { workspace = true }
+prax-tool-subagent-control = { workspace = true }
 prax-skill = { workspace = true }
 prax-sandbox-linux = { workspace = true }
 prax-tool-selector-cactus = { workspace = true }
@@ -31,6 +32,7 @@ prax-shell = { workspace = true }
 prax-llm-openai-provider = { workspace = true }
 prax-durable-react-agent-loop = { workspace = true }
 prax-agent-registry = { workspace = true }
+serde = { workspace = true }
 
 [lints]
 workspace = true
