@@ -27,12 +27,17 @@ fn report_path(only: Option<u8>) -> PathBuf {
     )
 }
 
-fn write_report(results: &[ScenarioResult], only: Option<u8>) {
+fn write_report(results: &[ScenarioResult], only: Option<u8>, registered: usize) {
     let scope = only.map_or_else(
         || "all scenarios".to_owned(),
         |n| format!("scenario {n} only"),
     );
-    let html = prax_scenarios::html::render(results, "just now", &scope);
+    // The full-suite path carries the registered count, so a snapshot
+    // written by an interrupt says the run is partial instead of
+    // reading as a complete pass over the suite. A subset run compares
+    // against nothing.
+    let expected = only.is_none().then_some(registered);
+    let html = prax_scenarios::html::render(results, "just now", &scope, expected);
     let report = report_path(only);
     std::fs::write(&report, html).expect("write report");
 }
@@ -47,6 +52,7 @@ fn main() {
         .build()
         .expect("runtime");
     let mut results = Vec::new();
+    let registered = prax_scenarios::scenarios::all().len();
     for scenario in prax_scenarios::scenarios::all() {
         if let Some(n) = only
             && scenario.number != n
@@ -96,9 +102,9 @@ fn main() {
         }
         // Rewrite the report after every scenario: an outer kill then
         // keeps every completed row.
-        write_report(&results, only);
+        write_report(&results, only, registered);
     }
-    write_report(&results, only);
+    write_report(&results, only, registered);
     let report = report_path(only);
     println!(
         "done: {}/{} pass in {}s — report at {}",

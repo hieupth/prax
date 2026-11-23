@@ -5,10 +5,10 @@
 //! The model-facing workflow tool. Calling `workflow` with a JSON DAG
 //! executes it through the selected engine and returns the terminal +
 //! per-node outcomes. When no engine is mounted the tool is **omitted
-//! from the snapshot** (registry-level: this plugin simply fails to
-//! register, and the loop's frozen snapshot never advertises it) —
-//! `Unavailable` is for runtime engine absence, not for silent absence
-//! of the capability.
+//! from the snapshot** (registry-level: the orchestration plugin fails
+//! to register it, and the loop's frozen snapshot never advertises it)
+//! — `Unavailable` is for runtime engine absence, not for silent
+//! absence of the capability.
 //!
 //! # How to check this crate
 //!
@@ -20,18 +20,12 @@
 use std::sync::Arc;
 
 use crate::dag::WorkflowSpec;
-use cordis_core::{Context, Plugin};
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::orchestration::{WorkflowRunId, WorkflowStop};
 use prax_contract::session::AgentId;
 use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolContext, ToolOutcome};
-use prax_contract::tool::{ToolDefinition, ToolImpl, ToolRegistrySlot};
-
-/// Failure while publishing the service.
-#[derive(Debug, thiserror::Error)]
-#[error("tool-workflow plugin failed: {0}")]
-pub struct ToolWorkflowPluginError(pub String);
+use prax_contract::tool::{ToolDefinition, ToolImpl};
 
 /// The `workflow` tool.
 pub struct WorkflowTool {
@@ -129,22 +123,27 @@ impl ToolImpl for WorkflowTool {
         };
         match settled {
             Ok(stop) => {
+                // One honest label per terminal. `WorkflowStop` is
+                // `#[non_exhaustive]`, so a future variant must reach
+                // the model as what it IS — never flattened into a
+                // generic "workflow settled" that hides a
+                // NeedsReconciliation from the caller who must
+                // reconcile before any replay.
                 let text = match stop {
                     WorkflowStop::Completed => {
-                        "workflow completed: every node settled successfully"
+                        "workflow completed: every node settled successfully".to_owned()
                     }
-                    WorkflowStop::Failed => "workflow failed: a node settled failed",
-                    WorkflowStop::Cancelled => "workflow cancelled",
+                    WorkflowStop::Failed => "workflow failed: a node settled failed".to_owned(),
+                    WorkflowStop::Cancelled => "workflow cancelled".to_owned(),
                     WorkflowStop::NeedsReconciliation => {
                         "workflow stopped with uncertain node effects; reconcile before retry"
+                            .to_owned()
                     }
-                    _ => "workflow settled",
+                    other => format!("workflow stopped: {other:?}"),
                 };
                 Some(ToolOutcome::Succeeded {
                     value: serde_json::json!({ "stop": format!("{stop:?}") }),
-                    content: vec![ContentBlock::Text {
-                        text: text.to_owned(),
-                    }],
+                    content: vec![ContentBlock::Text { text }],
                     provenance: Provenance {
                         provider: "tool-workflow".to_owned(),
                         operation: None,
@@ -192,63 +191,5 @@ fn invalid(reason: &str) -> ToolOutcome {
         content: vec![ContentBlock::Text {
             text: reason.to_owned(),
         }],
-    }
-}
-
-/// Cordis plugin registering the `workflow` tool over the selected
-/// engine. Resolve after `tools` and the engine stack.
-#[derive(Debug, Clone)]
-pub struct ToolWorkflowPlugin {
-    engine: Arc<crate::engine::WorkflowEngine>,
-}
-
-/// Prepared input: the sealed tool.
-pub struct ToolWorkflowInput {
-    tool: Arc<WorkflowTool>,
-}
-
-impl std::fmt::Debug for ToolWorkflowInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolWorkflowInput").finish_non_exhaustive()
-    }
-}
-
-impl ToolWorkflowPlugin {
-    /// Register the tool over `engine`.
-    #[must_use]
-    pub fn new(engine: Arc<crate::engine::WorkflowEngine>) -> Self {
-        Self { engine }
-    }
-}
-
-impl Plugin for ToolWorkflowPlugin {
-    type Config = ();
-    type Input = ToolWorkflowInput;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = ToolWorkflowPluginError;
-
-    fn prepare(&self, (): ()) -> Result<ToolWorkflowInput, std::convert::Infallible> {
-        Ok(ToolWorkflowInput {
-            tool: Arc::new(WorkflowTool::new(Arc::clone(&self.engine))),
-        })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; registration is synchronous"
-    )]
-    async fn apply(&self, ctx: Context, input: &ToolWorkflowInput) -> Result<(), Self::ApplyError> {
-        let registry = ctx.try_service::<ToolRegistrySlot>().map_err(|error| {
-            ToolWorkflowPluginError(format!(
-                "workflow registers into the tool registry; spawn `tools` first: {error}"
-            ))
-        })?;
-        let concrete: Arc<WorkflowTool> = Arc::clone(&input.tool);
-        let tool: Arc<dyn ToolImpl> = concrete;
-        registry
-            .registry
-            .register(tool)
-            .map_err(|error| ToolWorkflowPluginError(error.to_string()))?;
-        Ok(())
     }
 }

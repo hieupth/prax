@@ -55,8 +55,6 @@ pub enum SubagentStop {
     Error,
     /// The child hit its token budget.
     MaxTokens,
-    /// The model refused the task.
-    Refusal,
 }
 
 /// How a workflow run stopped. Closed set; `NeedsReconciliation` is the
@@ -70,8 +68,11 @@ pub enum WorkflowStop {
     Cancelled,
     /// The run failed terminally.
     Failed,
-    /// The run stopped with uncertain node effects; recovery must reconcile
-    /// before any replay (§4: never invent success or repeat side effects).
+    /// A node's settlement append was refused after its child ran: the
+    /// effect cannot be un-run and no outcome may be invented, so no
+    /// settlement is recorded for that node and the terminal names the
+    /// uncertainty. Recovery must reconcile what actually ran before any
+    /// replay (§4: never invent success or repeat side effects).
     NeedsReconciliation,
 }
 

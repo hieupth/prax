@@ -4,13 +4,13 @@
 use std::sync::Arc;
 
 use prax_compaction::compact::{CompactionPolicy, CompactionService};
-use prax_compaction::project;
 use prax_contract::llm::{ContentBlock, RequestMessage, TokenUsage};
 use prax_contract::session::Summarizer;
 use prax_contract::session::{AssistantSurface, DerivedSurface, SessionEventData, SurfaceOp};
-use prax_contract::session::{SessionSeq, StepId, TurnId};
+use prax_contract::session::{StepId, TurnId};
 use prax_contract::tool::ToolCallId;
 use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
+use prax_sessions::projection;
 
 struct ScriptedSummary;
 
@@ -151,7 +151,7 @@ async fn projection_shrinks_after_compaction() {
         user_event_data("old question 2"),
         assistant_event_with_usage(TurnId(1), StepId(2), 60),
     ]);
-    let before = project::fold(&handle.events(None));
+    let before = projection::fold(&handle.events(None));
     assert_eq!(before.messages.len(), 4, "full log visible before");
 
     let service = service(100, 2);
@@ -160,15 +160,27 @@ async fn projection_shrinks_after_compaction() {
         .append(vec![user_event_data("new question")], now_millis())
         .expect("appends");
 
-    let after = project::fold(&handle.events(None));
-    assert!(after.summary.contains("structured summary"));
+    // The one fold (prax-sessions): the summarized prefix is replaced
+    // by the summary, then the post-cutoff tail.
+    let after = projection::fold(&handle.events(None));
     assert_eq!(
         after.messages.len(),
-        1,
-        "only the post-cutoff message is visible"
+        2,
+        "summary + the post-cutoff message, nothing else"
     );
-    assert!(format!("{:?}", after.messages[0]).contains("new question"));
-    assert_eq!(after.cutoff, Some(3));
+    assert!(
+        matches!(
+            &after.messages[0],
+            RequestMessage::System { text } if text.contains("structured summary")
+        ),
+        "the summary is the model-visible marker"
+    );
+    let rendered = format!("{:?}", after.messages);
+    assert!(rendered.contains("new question"));
+    assert!(
+        !rendered.contains("old question"),
+        "the summarized prefix must not reappear"
+    );
 }
 
 #[tokio::test]
@@ -183,9 +195,25 @@ async fn replay_through_marker_is_deterministic() {
         .append(vec![user_event_data("q2")], now_millis())
         .expect("appends");
 
-    let first = project::fold(&handle.events(None));
-    let second = project::fold(&handle.events(None));
+    let first = projection::fold(&handle.events(None));
+    let second = projection::fold(&handle.events(None));
     assert_eq!(first, second, "replay determinism");
-    assert_eq!(first.messages.len(), 1);
-    assert_eq!(first.cutoff, Some(SessionSeq(1).0));
+    assert_eq!(first.messages.len(), 2, "summary + the post-cutoff ask");
+    assert!(
+        matches!(&first.messages[0], RequestMessage::System { .. }),
+        "the marker's summary opens the surface"
+    );
+}
+
+/// The duplicate fold is gone: `prax-sessions::projection::fold` is the
+/// one compaction-aware fold, so `src/project.rs` must not exist — a
+/// second copy had zero production callers and drifted in wording.
+#[test]
+fn compaction_duplicate_fold_is_gone() {
+    let duplicate = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/project.rs");
+    assert!(
+        !duplicate.exists(),
+        "{duplicate:?} must not exist: the compaction-aware fold lives in \
+         prax-sessions::projection, not in a drifting duplicate"
+    );
 }

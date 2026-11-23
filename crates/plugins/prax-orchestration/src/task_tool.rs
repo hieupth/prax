@@ -20,19 +20,13 @@ use std::sync::Arc;
 
 use crate::manager::{ActivationRequest, Budget, SubagentManagerService};
 use crate::subagents::ChildExecutor;
-use cordis_core::{Context, Plugin};
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::tool::{
     ChildCeiling, GateVerdict, NamespacedName, Provenance, Scheduling, ToolContext, ToolOutcome,
 };
-use prax_contract::tool::{ToolDefinition, ToolImpl, ToolRegistrySlot};
-
-/// Failure while publishing the service.
-#[derive(Debug, thiserror::Error)]
-#[error("tool-subagent plugin failed: {0}")]
-pub struct ToolSubagentPluginError(pub String);
+use prax_contract::tool::{ToolDefinition, ToolImpl};
 
 /// The `task` tool.
 pub struct TaskTool {
@@ -195,88 +189,5 @@ fn invalid(reason: &str) -> ToolOutcome {
         content: vec![ContentBlock::Text {
             text: reason.to_owned(),
         }],
-    }
-}
-
-/// Cordis plugin registering the `task` tool. Resolve after `tools` and
-/// the subagents manager (with its executor installed).
-impl std::fmt::Debug for ToolSubagentPlugin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolSubagentPlugin")
-            .field("depth", &self.depth)
-            .field("budget", &self.budget)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Cordis plugin registering the `task` tool over the manager.
-pub struct ToolSubagentPlugin {
-    manager: Arc<SubagentManagerService>,
-    executor: Arc<dyn ChildExecutor>,
-    depth: u32,
-    budget: Budget,
-}
-
-impl Clone for ToolSubagentPlugin {
-    fn clone(&self) -> Self {
-        Self {
-            manager: Arc::clone(&self.manager),
-            executor: Arc::clone(&self.executor),
-            depth: self.depth,
-            budget: self.budget,
-        }
-    }
-}
-
-impl ToolSubagentPlugin {
-    /// Register `task` at the given delegation depth and budget.
-    #[must_use]
-    pub fn new(
-        manager: Arc<SubagentManagerService>,
-        executor: Arc<dyn ChildExecutor>,
-        depth: u32,
-        budget: Budget,
-    ) -> Self {
-        Self {
-            manager,
-            executor,
-            depth,
-            budget,
-        }
-    }
-}
-
-impl Plugin for ToolSubagentPlugin {
-    type Config = ();
-    type Input = Arc<TaskTool>;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = ToolSubagentPluginError;
-
-    fn prepare(&self, (): ()) -> Result<Arc<TaskTool>, std::convert::Infallible> {
-        Ok(Arc::new(TaskTool::new(
-            Arc::clone(&self.manager),
-            Arc::clone(&self.executor),
-            self.depth,
-            self.budget,
-        )))
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; registration is synchronous"
-    )]
-    async fn apply(&self, ctx: Context, input: &Arc<TaskTool>) -> Result<(), Self::ApplyError> {
-        let registry = ctx.try_service::<ToolRegistrySlot>().map_err(|error| {
-            ToolSubagentPluginError(format!(
-                "task registers into the tool registry; spawn `tools` first: {error}"
-            ))
-        })?;
-        let concrete: Arc<TaskTool> = Arc::clone(input);
-        let tool: Arc<dyn ToolImpl> = concrete;
-        registry
-            .registry
-            .register(tool)
-            .map_err(|error| ToolSubagentPluginError(error.to_string()))?;
-        Ok(())
     }
 }

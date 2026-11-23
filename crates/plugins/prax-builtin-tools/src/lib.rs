@@ -308,6 +308,23 @@ pub(crate) fn ok(text: String) -> ToolOutcome {
     }
 }
 
+/// A walk the batch cancellation cut short. What the walk had found so
+/// far is only a prefix of the answer, so it is NOT returned as if it
+/// were the whole result — the call settles cancelled and says so.
+pub(crate) fn cancelled(tool: &str) -> ToolOutcome {
+    ToolOutcome::Failed {
+        error: Error::Cancelled {
+            cause: prax_contract::error::CancelCause::Requested,
+        },
+        content: vec![ContentBlock::Text {
+            text: format!(
+                "{tool} was cancelled before it finished; no partial \
+                 results are reported — re-issue the call, or narrow it"
+            ),
+        }],
+    }
+}
+
 /// An invalid-argument failure with actionable feedback.
 pub(crate) fn invalid(reason: &str) -> ToolOutcome {
     ToolOutcome::Failed {

@@ -3,9 +3,10 @@
 //! Durability rules (ported intent from DSH
 //! `packages/session/session-persistence-jsonl`):
 //!
-//! - **cross-process write lease**: a `<id>.jsonl.lock` file (created with
-//!   `O_EXCL`, holding the owner pid) keeps a second server process out;
-//!   a stale lock (dead pid) is taken over, a live foreign pid is refused;
+//! - **cross-process write lease**: a `<id>.jsonl.lock` file, opened with
+//!   `O_NOFOLLOW` (a symlink planted at the lock path is refused, never
+//!   followed) and held by an exclusive flock, keeps a second server
+//!   process out; the kernel releases the flock when the holder dies;
 //! - **batch-atomic append**: a batch goes out as one buffer and is
 //!   fsync'd before the session commits it in memory; on a write failure
 //!   the file is truncated back to its pre-batch length, so a refused
@@ -13,13 +14,16 @@
 //! - **torn tail recovery**: a crash mid-write leaves a last line without
 //!   its newline (possibly with partial UTF-8 bytes); on load the file is
 //!   read as bytes, the tail after the final newline is discarded, and —
-//!   when the write lease is held — truncated away. Corruption in the
-//!   middle of the log (a broken line that *was* newline-terminated) is a
-//!   hard stop, never silently skipped.
+//!   when the write lease is held — truncated away, with the truncation
+//!   point taken from bytes read under the lease (never from a pre-lease
+//!   snapshot, which could destroy lines a writer fsync'd in the
+//!   meantime). Corruption in the middle of the log (a broken line that
+//!   *was* newline-terminated) is a hard stop, never silently skipped.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -37,6 +41,17 @@ pub enum JsonlError {
         session: SessionId,
         /// The live process holding the lease.
         pid: u32,
+    },
+    /// The lock path holds a symlink. The lease refuses to follow it:
+    /// following one would point the write lease — and every append and
+    /// truncation it performs — at an arbitrary, attacker-chosen file.
+    #[error(
+        "refusing symlinked lock file {}: the write lease must live on a real file, not a symlink",
+        path.display()
+    )]
+    SymlinkedLock {
+        /// The lock path that was refused because it is a symlink.
+        path: PathBuf,
     },
     /// An I/O failure.
     #[error("io error: {0}")]
@@ -105,31 +120,54 @@ impl JsonlSink {
             return file.try_clone().map_err(JsonlError::Io);
         }
         let lock_path = self.lock_path(&SessionId(session_value));
+        // O_NOFOLLOW is load-bearing: opened with plain flags, a symlink
+        // planted at the lock path would point the whole lease — and the
+        // log appends/truncations it guards — at an arbitrary file, and
+        // two holders could bypass the lease through different resolved
+        // files (Round-2 confirmed). With O_NOFOLLOW the kernel refuses
+        // the open (ELOOP) instead, so the flock applies to the real,
+        // un-symlinkable file. (Same syscall the nix open would issue,
+        // through std's safe wrapper.)
         let lock = OpenOptions::new()
-            .create(true)
-            .append(true)
             .read(true)
-            .open(&lock_path)?;
-        let lock = match nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
-        {
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .open(&lock_path);
+        let lock = match lock {
             Ok(lock) => lock,
-            Err((_, nix::errno::Errno::EWOULDBLOCK)) => {
-                // A LIVE holder exists (kernel-held lock). The pid in the
-                // file is best-effort diagnostics only.
-                let pid = std::fs::read_to_string(&lock_path)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok())
-                    .unwrap_or(0);
-                return Err(JsonlError::LeaseHeld {
-                    session: SessionId(session_value),
-                    pid,
-                });
+            Err(error)
+                if error.raw_os_error().map(nix::errno::Errno::from_raw)
+                    == Some(nix::errno::Errno::ELOOP) =>
+            {
+                return Err(JsonlError::SymlinkedLock { path: lock_path });
             }
-            Err((_, error)) => return Err(JsonlError::Io(std::io::Error::from(error))),
+            Err(error) => return Err(JsonlError::Io(error)),
         };
+        let mut lock =
+            match nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+                Ok(lock) => lock,
+                Err((_, nix::errno::Errno::EWOULDBLOCK)) => {
+                    // A LIVE holder exists (kernel-held lock). The pid in the
+                    // file is best-effort diagnostics only.
+                    let pid = std::fs::read_to_string(&lock_path)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    return Err(JsonlError::LeaseHeld {
+                        session: SessionId(session_value),
+                        pid,
+                    });
+                }
+                Err((_, error)) => return Err(JsonlError::Io(std::io::Error::from(error))),
+            };
         // Best-effort diagnostics for a live holder's error message; the
-        // lock itself is the ownership proof, not this content.
-        let _ = std::fs::write(&lock_path, format!("{}", std::process::id()));
+        // lock itself is the ownership proof, not this content. Written
+        // through the held descriptor — never re-opened by path, which
+        // would follow a lock file swapped in after the O_NOFOLLOW open.
+        let _ = lock.set_len(0);
+        let _ = lock.write_all(std::process::id().to_string().as_bytes());
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -211,32 +249,19 @@ impl EventSink for JsonlSink {
     }
 
     fn load_lines(&self, session: SessionId) -> Result<Vec<String>, SessionError> {
-        let path = self.log_path(&session);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(io_failure(&error)),
-        };
-
-        // Our writer only ever writes newline-terminated lines, so bytes
-        // after the final newline are a torn tail from a crash mid-write —
-        // read BYTES, not text: the tail may hold partial UTF-8 that must
-        // not fail the whole load. Without the write lease we must NOT
-        // truncate: the tail may belong to a live writer in another
-        // process. Truncation happens on the next append by the lease
-        // holder (or on load by the lease holder).
-        let complete_len = bytes
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map_or(0, |position| position + 1);
-        let truncate = match self.lease(&session) {
-            Ok(_) => true,
-            Err(JsonlError::LeaseHeld { .. }) => false,
+        // The lease is decided FIRST and the bytes are read under it: the
+        // truncation point must come from a read made while the lease is
+        // held, never from a pre-lease snapshot — a writer whose fsync'd
+        // line lands between a stale read and the truncate would lose it
+        // (Round-2 confirmed).
+        let lease = match self.lease(&session) {
+            Ok(_) => LeaseHold::Held,
+            Err(JsonlError::LeaseHeld { .. }) => LeaseHold::Foreign,
             Err(error) => return Err(jsonl_failure(&error)),
         };
-        if truncate && complete_len < bytes.len() {
-            truncate_to(&path, complete_len).map_err(|error| io_failure(&error))?;
-        }
+        let path = self.log_path(&session);
+        let bytes = read_back_torn_tail(&path, lease).map_err(|error| io_failure(&error))?;
+        let complete_len = complete_prefix_len(&bytes);
         // The complete prefix must be valid UTF-8: bad bytes inside it are
         // mid-log corruption, a hard stop, never a silent skip.
         let complete = std::str::from_utf8(&bytes[..complete_len]).map_err(|error| {
@@ -255,6 +280,72 @@ impl EventSink for JsonlSink {
         }
         Ok(lines)
     }
+}
+
+/// The byte length of the newline-terminated prefix of `bytes`. Our writer
+/// only ever writes newline-terminated lines, so bytes after the final
+/// newline are a torn tail from a crash mid-write; read BYTES, not text —
+/// the tail may hold partial UTF-8 that must not fail the read.
+fn complete_prefix_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |position| position + 1)
+}
+
+/// How often a torn-tail recovery revalidates its snapshot before
+/// refusing: only a writer ignoring the lease we hold could keep growing
+/// the file, and that is corruption just as a broken middle line is.
+const TAIL_RECOVERY_RETRIES: usize = 8;
+
+/// Whether this sink holds the session's write lease during a load: only
+/// a lease-holding load may truncate a torn tail away.
+#[derive(Clone, Copy)]
+enum LeaseHold {
+    /// Our sink holds the lease; torn-tail truncation is allowed.
+    Held,
+    /// A live foreign process holds it; never truncate.
+    Foreign,
+}
+
+/// Read the log and truncate a torn tail away when the [`LeaseHold`] is
+/// ours.
+///
+/// Without the lease the tail is excluded from the returned bytes but
+/// never truncated: it may belong to a live writer in another process.
+///
+/// With the lease, the truncation point comes from the bytes just read,
+/// and the truncate only fires when the file is still exactly those
+/// bytes' length — growth between the read and the truncate invalidates
+/// the snapshot (it may hold a writer's fsync'd lines), so the read is
+/// redone. Truncating a stale length would destroy those lines.
+fn read_back_torn_tail(path: &Path, lease: LeaseHold) -> std::io::Result<Vec<u8>> {
+    for _ in 0..TAIL_RECOVERY_RETRIES {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let complete_len = complete_prefix_len(&bytes);
+        let may_truncate = match lease {
+            LeaseHold::Held => true,
+            LeaseHold::Foreign => false,
+        };
+        if !may_truncate || complete_len == bytes.len() {
+            return Ok(bytes); // nothing to truncate — or not ours to truncate
+        }
+        let unchanged =
+            std::fs::metadata(path)?.len() == u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if !unchanged {
+            continue; // grew (or shrank) under us: stale snapshot, re-read
+        }
+        truncate_to(path, complete_len)?;
+        return Ok(bytes);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "log kept growing while recovering its torn tail; truncation refused",
+    ))
 }
 
 fn truncate_to(path: &Path, keep: usize) -> std::io::Result<()> {

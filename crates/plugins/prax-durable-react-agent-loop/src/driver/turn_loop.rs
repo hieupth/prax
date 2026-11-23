@@ -292,10 +292,12 @@ impl ReactDriver {
             )?;
         }
         // Bracket repair alone is not enough: a crash can land AFTER a
-        // ToolCall was ledgered but BEFORE its ToolResult — the assistant
-        // message already carries tool_use, so every later model request
-        // would carry an orphan tool_call (provider-illegal, forever).
-        // Settle the orphans honestly before driving on.
+        // ToolCall was ledgered but BEFORE its ToolResult, or between the
+        // assistant message and its call ledgerings — either way the
+        // history carries `tool_use` with no answer, so every later model
+        // request would carry an orphan tool_call (provider-illegal,
+        // forever). Settle the orphans honestly — case-honest by dispatch
+        // evidence — before driving on.
         Self::settle_orphan_tool_calls(&handle, turn)?;
         let mut no_sink: TurnSink<'_> = None;
         self.drive_turn(agent, &handle, turn, &token, &mut no_sink)

@@ -314,3 +314,124 @@ fn lease_error_type_is_public_and_descriptive() {
     };
     assert!(error.to_string().contains("pid 42"));
 }
+
+/// RED-TEAM (Round 2): the lock file used to be opened with plain
+/// `OpenOptions`, which follows symlinks — a planted symlink at the lock
+/// path pointed the whole write lease (and its pid write) at an arbitrary
+/// victim file, and let two holders bypass the lease through different
+/// resolved files. The lease must refuse a symlinked lock path outright,
+/// leave the symlink target untouched, and name the refusal.
+#[test]
+fn planted_symlink_lock_path_is_refused_not_followed() {
+    let dir = temp_dir("symlink-lock");
+    let store = sink(&dir);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+    let victim = dir.join("victim.txt");
+    let victim_bytes = b"precious bytes\n";
+    std::fs::write(&victim, victim_bytes).expect("writes the victim file");
+    std::os::unix::fs::symlink(&victim, dir.join(format!("{}.jsonl.lock", session_id.0)))
+        .expect("plants the symlink at the lock path");
+
+    let error = store
+        .append_lines(SessionId(session_id.0), &["{}".to_owned()])
+        .expect_err("a symlinked lock path must be refused, not followed");
+    assert!(
+        matches!(error, SessionError::Persistence { ref detail } if detail.contains("symlink")),
+        "the error must name the refusal: {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&victim).expect("reads the victim back"),
+        &victim_bytes[..],
+        "the symlink target must be untouched"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Append one complete, fsync'd line to the log from a thread that holds
+/// no lease, starting the moment the lease's pid diagnostic lands in the
+/// lock file — that write happens inside the load's read-to-truncate
+/// window, so the append deterministically races it. The log fd is opened
+/// up front so the append itself is a single write once the trigger fires.
+fn append_when_lease_pid_appears(
+    log_path: &std::path::Path,
+    lock_path: &std::path::Path,
+    line: &'static [u8],
+) -> std::thread::JoinHandle<()> {
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(log_path)
+        .expect("appender opens the log");
+    let lock_path = lock_path.to_path_buf();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let pid = std::fs::read_to_string(&lock_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            if pid == Some(std::process::id()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lease never published its pid; the race trigger never fired"
+            );
+            std::thread::yield_now();
+        }
+        log.write_all(line).expect("appender writes its line");
+        log.sync_all().expect("appender fsyncs its line");
+    })
+}
+
+/// RED-TEAM (Round 2): `load_lines` used to read the log BEFORE taking the
+/// lease, then truncate to that stale snapshot's complete-prefix length
+/// once the lease was held — a writer whose fsync'd line landed between
+/// the read and the truncate lost it. The truncation point must come from
+/// bytes read under the lease and revalidated against the file's current
+/// size; the appended line must survive every round.
+///
+/// The log is seeded with ~16 MB of complete lines so the load's read
+/// spans milliseconds: the appended line then lands (via the pid trigger
+/// fired inside the lease) far ahead of the fixed code's truncate, on any
+/// scheduler — while the old code truncated to its pre-lease snapshot
+/// length the moment the trigger fired.
+#[test]
+fn concurrent_append_is_never_truncated_by_load_lines() {
+    for round in 0..3 {
+        let dir = temp_dir("append-vs-truncate");
+        let session_id = SessionId(uuid::Uuid::new_v4());
+        let log_path = dir.join(format!("{}.jsonl", session_id.0));
+        let lock_path = dir.join(format!("{}.jsonl.lock", session_id.0));
+        // A committed prefix plus a torn tail, written before any sink
+        // touches the session: the torn tail is what makes a lease-holding
+        // load recover by truncating.
+        let mut seed = String::with_capacity(16 << 20);
+        let pad = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(8160));
+        for _ in 0..2048 {
+            seed.push_str(&pad);
+        }
+        seed.push_str("{\"seed\":1}\n\"torn");
+        std::fs::create_dir_all(&dir).expect("creates the data dir");
+        std::fs::write(&log_path, seed.as_bytes()).expect("seeds the log");
+        let appender = append_when_lease_pid_appears(&log_path, &lock_path, b"{\"late\":42}\n");
+
+        let store = sink(&dir);
+        // The load may hard-stop on the spliced layout (torn tail glued
+        // to the appended line) — that parse verdict is out of scope
+        // here; the contract under test is that the appended line's
+        // bytes survive on disk.
+        let _ = store.load_lines(session_id);
+        appender
+            .join()
+            .expect("the racing appender thread must complete");
+        let disk = std::fs::read(&log_path).expect("reads the log back");
+        assert!(
+            disk.windows(b"{\"late\":42}\n".len())
+                .any(|window| window == b"{\"late\":42}\n"),
+            "round {round}: the concurrent writer's fsync'd line was truncated away \
+             (disk holds {} bytes, ends with: {:?})",
+            disk.len(),
+            String::from_utf8_lossy(&disk[disk.len().saturating_sub(120)..]),
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

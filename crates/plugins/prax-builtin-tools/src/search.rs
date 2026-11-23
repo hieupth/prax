@@ -3,7 +3,9 @@
 use glob::Pattern;
 use regex::Regex;
 
-use prax_contract::tool::{Scheduling, ToolDefinition, ToolImpl, ToolOutcome};
+use prax_contract::tool::{
+    CancellationToken, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
+};
 
 use crate::files::WorkspaceRoot;
 use crate::find::walk;
@@ -37,6 +39,32 @@ impl ToolImpl for SearchTool {
     }
 
     fn invoke(&self, arguments: serde_json::Value) -> ToolOutcome {
+        self.search(&arguments, None)
+    }
+
+    /// The executor's path: the walk polls the batch token, so a cancel
+    /// stops a long search instead of letting it run to completion.
+    fn invoke_with_session(
+        &self,
+        ctx: &ToolContext,
+        arguments: &serde_json::Value,
+    ) -> Option<ToolOutcome> {
+        Some(self.search(arguments, Some(&ctx.cancellation)))
+    }
+}
+
+impl SearchTool {
+    /// Run the search, stopping at the first file after `cancellation`
+    /// (when there is one) flips.
+    fn search(
+        &self,
+        arguments: &serde_json::Value,
+        cancellation: Option<&CancellationToken>,
+    ) -> ToolOutcome {
+        let cut = || cancellation.is_some_and(CancellationToken::is_cancelled);
+        if cut() {
+            return crate::cancelled("search");
+        }
         let Some(pattern) = arguments.get("pattern").and_then(|v| v.as_str()) else {
             return invalid("search requires a `pattern` regex string");
         };
@@ -60,6 +88,9 @@ impl ToolImpl for SearchTool {
         let mut lines: Vec<String> = Vec::new();
         let mut total = 0_usize;
         for entry in walk(&root) {
+            if cut() {
+                return crate::cancelled("search");
+            }
             let Ok(entry) = entry else { continue };
             let Some(file_type) = entry.file_type() else {
                 continue;

@@ -335,7 +335,9 @@ impl SessionHandle {
         let _ = self.transient.send(delta);
     }
 
-    /// The model-visible projection of the committed log.
+    /// The model-visible projection of the committed log. Compaction
+    /// markers replace the summarized prefix with the summary here —
+    /// the log itself is never rewritten.
     ///
     /// # Panics
     ///

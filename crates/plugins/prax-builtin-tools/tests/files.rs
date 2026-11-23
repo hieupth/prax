@@ -759,3 +759,45 @@ fn register_all_installs_three_tools() {
         "sorted namespace order: {names:?}"
     );
 }
+
+// ---------- the model-facing descriptions stay honest ----------
+//
+// The write/edit definitions used to promise "runs exclusively so
+// workspace file mutations never overlap" — an overclaim: the
+// Exclusive scheduling serializes write/edit against EACH OTHER, but
+// a shell command (`builtin/run`) can still mutate the same files
+// concurrently. The schema text is the model's only view of the
+// concurrency contract, so it must never promise more than the
+// executor delivers.
+
+#[test]
+fn write_edit_descriptions_do_not_overclaim_serialization() {
+    let rig = rig();
+    let root = temp_root("schema-docs");
+    let write = write_of(&root, &rig).definition();
+    let edit = edit_of(&root, &rig).definition();
+    for (name, definition) in [("write", write), ("edit", edit)] {
+        assert!(
+            !definition.description.contains("never overlap"),
+            "builtin/{name} must not promise that workspace mutations \
+             NEVER overlap — shell commands stay concurrent: {}",
+            definition.description
+        );
+        assert!(
+            definition
+                .description
+                .contains("Serialized against other builtin write/edit calls"),
+            "builtin/{name} must state what the serialization DOES \
+             cover — its sibling file tools: {}",
+            definition.description
+        );
+        assert!(
+            definition
+                .description
+                .contains("shell commands can still mutate workspace files concurrently"),
+            "builtin/{name} must state what the serialization does NOT \
+             cover — concurrent shell mutation: {}",
+            definition.description
+        );
+    }
+}

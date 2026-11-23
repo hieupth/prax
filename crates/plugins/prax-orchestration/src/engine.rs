@@ -19,9 +19,11 @@
 //!   resume reads that set (never a settlement count, never a schedule
 //!   replay);
 //! - **terminal is exactly one of** `Completed | Cancelled | Failed |
-//!   NeedsReconciliation`, and a node whose effect settled but whose
-//!   record did not land surfaces as `NeedsReconciliation`, never a
-//!   silent success.
+//!   NeedsReconciliation`; `NeedsReconciliation` fires when a node's
+//!   `workflow/node-settled` append is refused after its wave ran — the
+//!   child's effect cannot be un-run and no outcome may be invented, so
+//!   the terminal names the uncertainty instead of leaving the run
+//!   terminal-less or lying.
 //!
 //! # How to check this crate
 //!
@@ -33,7 +35,9 @@
 use std::collections::BTreeSet;
 
 use crate::dag::WorkflowSpec;
-use crate::manager::{ActivationRequest, Budget, SubagentManagerService};
+use crate::manager::{
+    ActivationRequest, Budget, ChildOutcome, SubagentError, SubagentManagerService,
+};
 use crate::run::{RunError, RunHandle, WorkflowService};
 use crate::subagents::ChildExecutor;
 use prax_contract::orchestration::{WorkflowRunId, WorkflowStop};
@@ -104,16 +108,20 @@ impl WorkflowEngine {
         }
     }
 
-    /// Execute one workflow: open the run, drive ready nodes in waves
-    /// (bounded width, dependencies respected), settle each node as its
-    /// child completes, and settle the run with exactly one terminal.
-    /// A failing node settles the run `Failed` (bounded: siblings in
-    /// flight finish their current activation, no new ones start).
+    /// Execute one workflow: open the run, drive ready nodes in waves —
+    /// each wave runs up to `width` children concurrently and joins
+    /// before its nodes settle in wave order — and settle the run with
+    /// exactly one terminal. A failing node settles the run `Failed`
+    /// after its wave joins: siblings settled before it in wave order
+    /// stay settled, and no new wave starts. A refused node-settlement
+    /// append settles the run `NeedsReconciliation` — the child's
+    /// effect already ran, and the terminal must say so.
     ///
     /// # Errors
     ///
-    /// [`EngineError::Run`] for ledger failures — a failed NODE is a
-    /// workflow terminal, not an engine error.
+    /// [`EngineError::Run`] for ledger failures on the run open and the
+    /// terminal append — a failed NODE is a workflow terminal, not an
+    /// engine error.
     pub fn execute(
         &self,
         parent: &AgentId,
@@ -202,15 +210,24 @@ impl WorkflowEngine {
         self.drive(parent, session, spec, &handle, &mut settled)
     }
 
-    /// Drive ready nodes in bounded waves (at most `width` in flight,
-    /// dependencies respected) until a terminal: each node's child runs
-    /// through the manager and settles as it finishes, a failed node
-    /// settles the run `Failed`, and an exhausted DAG settles
-    /// `Completed`. The settled set grows as proven settlements land.
+    /// Drive ready nodes in bounded waves — each wave runs up to
+    /// `width` children CONCURRENTLY (one thread per child) and joins
+    /// before any node settles — until a terminal: settlements land in
+    /// deterministic wave order, a failed node settles the run `Failed`
+    /// (siblings settled before it stay settled; no new wave starts),
+    /// and an exhausted DAG settles `Completed`. The settled set grows
+    /// as proven settlements land.
+    ///
+    /// A refused `workflow/node-settled` append settles the run
+    /// [`WorkflowStop::NeedsReconciliation`]: the wave had already
+    /// joined, so the child's effect ran and no outcome may be
+    /// invented.
     ///
     /// # Errors
     ///
-    /// [`EngineError::Run`] for ledger failures.
+    /// [`EngineError::Run`] for ledger failures on the run open and the
+    /// terminal append; a refused node settlement's text rides along if
+    /// the terminal append fails too.
     fn drive(
         &self,
         parent: &AgentId,
@@ -219,27 +236,40 @@ impl WorkflowEngine {
         handle: &RunHandle,
         settled: &mut BTreeSet<String>,
     ) -> Result<WorkflowStop, EngineError> {
-        let mut terminal: Option<WorkflowStop> = None;
-        while terminal.is_none() {
+        loop {
             let ready = spec.ready_nodes(settled);
             if ready.is_empty() {
-                terminal = Some(WorkflowStop::Completed);
-                break;
+                // An exhausted DAG: every node settled `Completed`.
+                return self.settle_run_terminal(handle, WorkflowStop::Completed, None);
             }
             // Bounded wave: at most `width` nodes in flight.
             let wave: Vec<_> = ready
                 .into_iter()
                 .take(usize::try_from(self.config.width).unwrap_or(1))
                 .collect();
-            for node in wave {
-                let request = ActivationRequest {
+            // The wave starts up to `width` children against ONE
+            // parent, so the per-parent cap the manager enforces
+            // atomically with the slot reservation must admit the whole
+            // wave — otherwise the cap, not the configured width, would
+            // bound the run, and a cap refusal would settle a healthy
+            // node `Failed`.
+            let default_budget = Budget::default();
+            let budget = Budget {
+                max_concurrent: default_budget.max_concurrent.max(self.config.width),
+                ..default_budget
+            };
+            let requests: Vec<ActivationRequest> = wave
+                .iter()
+                .map(|node| ActivationRequest {
                     parent: AgentId(parent.0),
                     parent_session: prax_contract::session::SessionId(session.0),
                     task: node.task.clone(),
                     depth: 1,
-                    budget: Budget::default(),
-                };
-                let outcome = self.manager.start(&request, self.executor.as_ref());
+                    budget,
+                })
+                .collect();
+            let outcomes = self.run_wave(&requests);
+            for (node, outcome) in wave.iter().zip(outcomes) {
                 // RED-TEAM: a child failure used to collapse to a bare
                 // `Failed` — the error text died with the match, so the
                 // model/resume path never learned WHY the node died.
@@ -255,26 +285,80 @@ impl WorkflowEngine {
                     ),
                     Err(error) => (WorkflowNodeOutcome::Failed, Some(error.to_string())),
                 };
-                self.runs
-                    .settle_node(
+                let recorded = self.runs.settle_node(
+                    handle,
+                    &node.id,
+                    node_outcome,
+                    detail,
+                    prax_sessions::core::now_millis(),
+                );
+                if let Err(error) = recorded {
+                    // The wave joined before any settle, so this node's
+                    // effect already ran — only its record was refused.
+                    // The honest terminal is NeedsReconciliation: never
+                    // a silent success, never a terminal-less run.
+                    return self.settle_run_terminal(
                         handle,
-                        &node.id,
-                        node_outcome,
-                        detail,
-                        prax_sessions::core::now_millis(),
-                    )
-                    .map_err(|error| EngineError::Run(error.to_string()))?;
+                        WorkflowStop::NeedsReconciliation,
+                        Some(error.to_string()),
+                    );
+                }
                 if node_outcome == WorkflowNodeOutcome::Failed {
-                    terminal = Some(WorkflowStop::Failed);
-                    break;
+                    return self.settle_run_terminal(handle, WorkflowStop::Failed, None);
                 }
                 settled.insert(node.id.clone());
             }
         }
-        let stop = terminal.unwrap_or(WorkflowStop::NeedsReconciliation);
+    }
+
+    /// Run one wave's children concurrently — one thread per child,
+    /// joined before any node settles. `manager.start` is `&self` with
+    /// its cap-check-plus-reservation in one lock scope (concurrent
+    /// starts cannot both pass the same slot) and its settle path
+    /// locked and audit-before-mutation; the shipped child bridge
+    /// builds its own runtime on a thread with no ambient one (the W1
+    /// guard), so fresh threads are safe.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a child thread panicked — the same profile as the
+    /// sequential engine: the panicked child's activation stays open in
+    /// the manager and the panic surfaces to the caller.
+    fn run_wave(&self, requests: &[ActivationRequest]) -> Vec<Result<ChildOutcome, SubagentError>> {
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = requests
+                .iter()
+                .map(|request| {
+                    scope.spawn(move || self.manager.start(request, self.executor.as_ref()))
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().expect("a workflow child thread panicked"))
+                .collect()
+        })
+    }
+
+    /// Append the run's single terminal and return it. `refused_record`
+    /// is a node settlement the ledger refused after its child ran;
+    /// its text survives into the engine error if the terminal append
+    /// fails too — the ledger is never left terminal-less with no trace
+    /// of why.
+    fn settle_run_terminal(
+        &self,
+        handle: &RunHandle,
+        stop: WorkflowStop,
+        refused_record: Option<String>,
+    ) -> Result<WorkflowStop, EngineError> {
         self.runs
             .settle_run(handle, stop, prax_sessions::core::now_millis())
-            .map_err(|error| EngineError::Run(error.to_string()))?;
+            .map_err(|error| match refused_record {
+                Some(record) => EngineError::Run(format!(
+                    "a node settlement was refused after its child ran ({record}); \
+                     the terminal append also failed: {error}"
+                )),
+                None => EngineError::Run(error.to_string()),
+            })?;
         Ok(stop)
     }
 }

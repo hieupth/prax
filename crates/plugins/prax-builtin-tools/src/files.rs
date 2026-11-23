@@ -451,8 +451,9 @@ impl ToolImpl for WriteTool {
     fn definition(&self) -> ToolDefinition {
         file_definition(
             "write",
-            "Write one text file (atomic replace; runs exclusively so \
-             workspace file mutations never overlap)",
+            "Write one text file (atomic replace). Serialized against \
+             other builtin write/edit calls only — shell commands can \
+             still mutate workspace files concurrently",
             &["path", "content"],
         )
         .with_scheduling(Scheduling::Exclusive)
@@ -482,9 +483,10 @@ impl ToolImpl for EditTool {
     fn definition(&self) -> ToolDefinition {
         file_definition(
             "edit",
-            "Replace one unique text span in a file (refuses ambiguous matches; \
-             lints Rust after the edit; runs exclusively so workspace file \
-             mutations never overlap)",
+            "Replace one unique text span in a file (refuses ambiguous \
+             matches; lints Rust after the edit). Serialized against \
+             other builtin write/edit calls only — shell commands can \
+             still mutate workspace files concurrently",
             &["path", "old", "new"],
         )
         .with_scheduling(Scheduling::Exclusive)

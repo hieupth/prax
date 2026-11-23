@@ -9,6 +9,8 @@
 //!   transient delta feed), `EventSink`
 //! - `wire`: the DSH wire-tag codec (`to_line`/`from_line`)
 //! - `projection`: the model-visible fold of committed history
+//!   (compaction-aware: a marker swaps the summarized prefix for the
+//!   summary)
 //! - `jsonl`: the JSONL persistence sink with cross-process write
 //!   lease and torn-tail tolerance
 //! - `checkpoint`: the effect transaction ledger

@@ -1066,3 +1066,147 @@ fn cancel_mid_command_interrupts_the_run_and_settles_cancelled() {
     });
     assert!(settled, "the ledger holds the Cancelled settlement");
 }
+
+// ---------- red-team leftovers: dispatch marker, cancellation reach ----------
+
+/// A sink that refuses exactly one append (the `fail_call`-th, counting
+/// from 1) and behaves normally otherwise.
+struct FailingSink {
+    inner: InMemorySink,
+    fail_call: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl FailingSink {
+    fn failing_call(fail_call: usize) -> Self {
+        Self {
+            inner: InMemorySink::new(),
+            fail_call,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl EventSink for FailingSink {
+    fn append_lines(
+        &self,
+        session: SessionId,
+        lines: &[String],
+    ) -> Result<(), prax_sessions::core::SessionError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if call == self.fail_call {
+            return Err(prax_sessions::core::SessionError::Persistence {
+                detail: "injected transient append failure".to_owned(),
+            });
+        }
+        self.inner.append_lines(session, lines)
+    }
+
+    fn load_lines(
+        &self,
+        session: SessionId,
+    ) -> Result<Vec<String>, prax_sessions::core::SessionError> {
+        self.inner.load_lines(session)
+    }
+}
+
+/// RED-TEAM: a refused dispatch marker settled as `UnknownEffect` —
+/// "dispatch may have happened, never retry" — although `run` dispatches
+/// strictly AFTER the marker. Nothing ran; the ledger records a failed
+/// settlement that says so, and the command never reaches the shell.
+#[test]
+fn run_dispatch_marker_failure_settles_failed_and_runs_nothing() {
+    // Appends: 1 = session header, 2 = intent, 3 = DISPATCHED (refused),
+    // 4 = the failed settlement (a transient backend, so it lands).
+    let sink: Arc<dyn EventSink> = Arc::new(FailingSink::failing_call(3));
+    let sessions = Arc::new(SessionCore::new(sink));
+    let session = sessions
+        .create(None, prax_sessions::core::now_millis())
+        .expect("session")
+        .id();
+    let executor = stub(0, "ran");
+    let tool = RunTool::new(
+        Arc::<StubExecutor>::clone(&executor),
+        policy_service(Effect::Allow),
+        Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+        Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions))),
+    );
+    let outcome = tool
+        .invoke_with_session(
+            &run_ctx(&session),
+            &serde_json::json!({ "command": "echo hi" }),
+        )
+        .expect("run handles sessions");
+    match &outcome {
+        ToolOutcome::UnknownEffect { .. } => panic!(
+            "the marker was refused BEFORE dispatch — UnknownEffect contradicts the \
+             contract, got {outcome:?}"
+        ),
+        ToolOutcome::Failed {
+            error: Error::Internal { .. },
+            ..
+        } => {
+            let text = failed_text(&outcome);
+            assert!(
+                text.contains("nothing was executed"),
+                "states that nothing ran: {text}"
+            );
+        }
+        other => panic!("expected a failed settlement, got {other:?}"),
+    }
+    assert!(
+        executor
+            .calls
+            .lock()
+            .expect("stub lock poisoned")
+            .is_empty(),
+        "the command never reached the shell"
+    );
+}
+
+/// RED-TEAM: the batch token never reached tools that only implement
+/// `invoke` — a cancel mid-batch could not stop a long find/search walk,
+/// which ran to completion. The executor's path is now session-aware for
+/// both walks, and a flipped token ends the walk with a cancelled
+/// settlement instead of a prefix of the answer.
+#[test]
+fn a_cancelled_token_ends_the_find_and_search_walks() {
+    let root = fixture("cancel-walk");
+    let find = FindTool::new(WorkspaceRoot::new(root.clone()));
+    let search = SearchTool::new(WorkspaceRoot::new(root));
+    let cancellation = prax_contract::tool::CancellationToken::new();
+    cancellation.cancel();
+    let ctx = prax_contract::tool::ToolContext {
+        session: SessionId(uuid::Uuid::new_v4()),
+        agent: prax_contract::session::AgentId(uuid::Uuid::new_v4()),
+        cancellation,
+    };
+    let outcomes = [
+        find.invoke_with_session(&ctx, &serde_json::json!({ "pattern": "**/*.rs" })),
+        search.invoke_with_session(&ctx, &serde_json::json!({ "pattern": "fn main" })),
+    ];
+    for outcome in outcomes {
+        let outcome = outcome.expect("the executor path is session-aware for walks");
+        assert!(
+            matches!(
+                &outcome,
+                ToolOutcome::Failed {
+                    error: Error::Cancelled { .. },
+                    ..
+                }
+            ),
+            "a flipped token settles the walk cancelled, got {outcome:?}"
+        );
+        let text = failed_text(&outcome);
+        assert!(text.contains("cancelled"), "{text}");
+    }
+
+    // The control: with no token (a direct call) the same walks answer.
+    let root = fixture("cancel-walk-control");
+    let find = FindTool::new(WorkspaceRoot::new(root.clone()));
+    let search = SearchTool::new(WorkspaceRoot::new(root));
+    let found = succeeded_text(find.invoke(serde_json::json!({ "pattern": "**/*.rs" })));
+    assert!(found.contains("src/main.rs"), "{found}");
+    let hits = succeeded_text(search.invoke(serde_json::json!({ "pattern": "fn main" })));
+    assert!(hits.contains("src/main.rs:1:"), "{hits}");
+}

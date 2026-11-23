@@ -12,16 +12,17 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use prax_approval::approval::{ApprovalRequest, ApprovalService};
-use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision};
+use prax_approval::approval::{ApprovalRequest, ApprovalService, Recheck};
+use prax_contract::approval::{
+    ApprovalAsk, ApprovalDecider, ApprovalId, Decision as ApprovalDecision,
+};
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::{CancelCause, EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId, Timestamp};
 use prax_contract::terminal::{TerminalExecutor, TerminalOutput};
 use prax_contract::tool::{
-    CancellationToken, NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition,
-    ToolImpl, ToolOutcome,
+    NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
 };
 use prax_permission_policy::PermissionPolicyService;
 use prax_permission_policy::policy::Decision as PolicyDecision;
@@ -57,6 +58,15 @@ impl ApprovalDecider for Always {
     }
 }
 
+/// The ledgered approval an `ask` verdict produced. Dispatch rechecks
+/// it against the exact payload and its expiry right before the effect
+/// begins: the decision that authorizes a command is the one in the
+/// ledger, never the decider's in-memory answer.
+struct ApprovalPermit {
+    approval: ApprovalId,
+    operation_hash: String,
+}
+
 /// The `builtin/run` tool.
 pub struct RunTool {
     executor: Arc<dyn TerminalExecutor>,
@@ -65,6 +75,10 @@ pub struct RunTool {
     checkpoint: Arc<CheckpointPolicyService>,
     decider: Mutex<Option<Arc<dyn ApprovalDecider>>>,
     sandbox: Mutex<Option<Arc<SandboxService>>>,
+    /// How long one approval request stays answerable. Production uses
+    /// [`APPROVAL_TTL_MS`]; this crate's own tests shorten it to prove
+    /// that an allow granted after the expiry never dispatches.
+    approval_ttl_ms: u64,
 }
 
 impl std::fmt::Debug for RunTool {
@@ -95,6 +109,7 @@ impl RunTool {
             checkpoint,
             decider: Mutex::new(None),
             sandbox: Mutex::new(None),
+            approval_ttl_ms: APPROVAL_TTL_MS,
         }
     }
 
@@ -148,33 +163,12 @@ impl RunTool {
         }
     }
 
-    /// LEGACY direct entry (out-of-tree callers): the full guard chain
-    /// for one call under a session id. NOT the production entry — the
-    /// executor-facing session-aware path
-    /// ([`ToolImpl::invoke_with_session`]) is, because it carries the
-    /// batch's cancellation token. This one builds a FRESH token, so a
-    /// command started here can never be cancelled mid-flight (RT-4's
-    /// kill switch does not reach it) and is bounded by its timeout
-    /// alone.
-    pub fn invoke_for(&self, session: &SessionId, arguments: &serde_json::Value) -> ToolOutcome {
-        // Direct entry without a batch: there is no token to honor, so
-        // the command is bounded by its timeout alone. The executor's
-        // session-aware path (invoke_with_session) carries the real
-        // batch token.
-        self.invoke_ctx(
-            &ToolContext {
-                session: SessionId(session.0),
-                agent: AgentId(session.0),
-                cancellation: CancellationToken::new(),
-            },
-            arguments,
-        )
-    }
-
     /// The guard chain for one session-aware call, honoring the batch's
-    /// cancellation token.
+    /// cancellation token. The only entry: an executor always supplies
+    /// the context, and a second entry minting its own token and a
+    /// fabricated agent used to exist here (it had no callers, and it
+    /// detached its commands from cancellation).
     fn invoke_ctx(&self, ctx: &ToolContext, arguments: &serde_json::Value) -> ToolOutcome {
-        let now = Timestamp(unix_millis());
         let Some(command) = arguments.get("command").and_then(|value| value.as_str()) else {
             return invalid("run requires a `command` string");
         };
@@ -207,22 +201,23 @@ impl RunTool {
             }
         };
 
-        // 1. Permission — the policy verdict decides the door.
+        // 1. Permission — the policy verdict decides the door. An `ask`
+        //    verdict yields the ledgered approval that dispatch rechecks;
+        //    an outright `allow` carries none.
         let name = Self::tool_name();
         let decision = self.policy.policy.decide(&name);
         let sealed = self.policy.policy.seal(decision.clone());
-        match &decision {
+        let approval = match &decision {
             PolicyDecision::Deny { reason } => return refused(reason),
             PolicyDecision::Ask { reason } => {
-                if self.ask_approval(&ctx.session, command, reason, now)
-                    != ApprovalDecision::AllowOnce
-                {
-                    return refused("run call was rejected by the approver");
+                match self.ask_approval(&ctx.session, command, reason) {
+                    Some(permit) => Some(permit),
+                    None => return refused("run call was rejected by the approver"),
                 }
             }
-            PolicyDecision::Allow => {}
+            PolicyDecision::Allow => None,
             _ => return refused("policy verdict of an unknown kind"),
-        }
+        };
 
         // 2. Dispatch-time revalidation: the policy may have swapped
         //    between the check and this spawn.
@@ -230,7 +225,7 @@ impl RunTool {
             return refused("the permission policy changed mid-flight; retry the call");
         }
 
-        self.dispatch_and_settle(ctx, command, timeout, now)
+        self.dispatch_and_settle(ctx, command, timeout, approval.as_ref())
     }
 
     /// Open the ledger transaction, run the command, settle it.
@@ -239,9 +234,33 @@ impl RunTool {
         ctx: &ToolContext,
         command: &str,
         timeout: Duration,
-        now: Timestamp,
+        approval: Option<&ApprovalPermit>,
     ) -> ToolOutcome {
-        // 3. Checkpoint transaction around the real effect.
+        // Ledger facts are stamped when they are written. The approval
+        // may have waited minutes for a human, so the transaction's
+        // clock starts here, not at the call's start.
+        let now = Timestamp(unix_millis());
+
+        // 3. Dispatch-time approval recheck (contract §6): the ledgered
+        //    decision must be a terminal allow for THIS exact payload,
+        //    still unexpired, at the moment of dispatch. The decider's
+        //    answer alone never authorizes anything.
+        if let Some(permit) = approval {
+            match self
+                .approval
+                .recheck(&ctx.session, &permit.approval, &permit.operation_hash, now)
+            {
+                Recheck::Allow => {}
+                verdict => {
+                    return refused(&format!(
+                        "the approval no longer permits this command at \
+                         dispatch ({verdict:?}); request it again"
+                    ));
+                }
+            }
+        }
+
+        // 4. Checkpoint transaction around the real effect.
         let permit = match self.checkpoint.begin_effect(
             &ctx.session,
             &arguments_hash(command),
@@ -269,7 +288,7 @@ impl RunTool {
                 };
             }
         };
-        // 3.5 Sandbox preflight, BEFORE the dispatch marker: with a
+        // 4.5 Sandbox preflight, BEFORE the dispatch marker: with a
         //    sandbox mounted, every command answers to it first. A
         //    refusal means nothing was ever dispatched — the ledger
         //    reads intent → settled-failed with the sandbox's reason
@@ -287,10 +306,10 @@ impl RunTool {
             },
         };
         if self.checkpoint.mark_dispatched(&permit, now).is_err() {
-            return unknown(&permit, "the dispatch marker could not be recorded");
+            return settle_marker_failure(&self.checkpoint, &permit, now);
         }
 
-        // 4. The effect itself. The shell context is keyed by the
+        // 5. The effect itself. The shell context is keyed by the
         //    SESSION: cwd and exports persist across this conversation's
         //    calls, and a fresh random key would throw that away. The
         //    batch token rides along: a mid-command flip kills the
@@ -319,31 +338,36 @@ impl RunTool {
     }
 
     /// Open the approval request and round it to the attached decider.
+    ///
+    /// `Some` is the ledgered approval every dispatch rechecks; `None`
+    /// means the approver rejected (or could not be asked). Each ledger
+    /// fact is stamped with the clock reading taken when it is written,
+    /// never one borrowed from the call's start: the gateway's decider
+    /// blocks until a human answers, so an allow that arrives after the
+    /// request's expiry is decided — and refused — against the time it
+    /// arrived.
     fn ask_approval(
         &self,
         session: &SessionId,
         command: &str,
         reason: &str,
-        now: Timestamp,
-    ) -> ApprovalDecision {
-        let Some(decider) = self
+    ) -> Option<ApprovalPermit> {
+        let decider = self
             .decider
             .lock()
             .expect("run decider lock poisoned")
-            .clone()
-        else {
-            // Deny-by-default: no human-routing bridge attached.
-            return ApprovalDecision::Reject;
-        };
+            .clone()?;
+        // No decider is deny-by-default: no human-routing bridge attached.
         let request = ApprovalRequest {
             principal: PrincipalId("agent".to_owned()),
             operation_hash: arguments_hash(command),
             summary: format!("{reason}: `{command}`"),
-            expires_after_ms: APPROVAL_TTL_MS,
+            expires_after_ms: self.approval_ttl_ms,
         };
-        let Ok(pending) = self.approval.request(session, request, now) else {
-            return ApprovalDecision::Reject;
-        };
+        let pending = self
+            .approval
+            .request(session, request, Timestamp(unix_millis()))
+            .ok()?;
         // The decider sees what the ledger recorded — session, exact
         // operation digest, summary, expiry — never more, never less.
         let asked = decider.decide(&ApprovalAsk {
@@ -358,13 +382,19 @@ impl RunTool {
             ApprovalDecision::AllowOnce => ApprovalDecision::AllowOnce,
             _ => ApprovalDecision::Reject,
         };
-        match self
-            .approval
-            .decide(session, &pending.approval, decision, now)
-        {
-            Ok(_) => decision,
-            Err(_) => ApprovalDecision::Reject,
+        let recorded = self.approval.decide(
+            session,
+            &pending.approval,
+            decision,
+            Timestamp(unix_millis()),
+        );
+        if recorded.is_err() || decision != ApprovalDecision::AllowOnce {
+            return None;
         }
+        Some(ApprovalPermit {
+            approval: pending.approval,
+            operation_hash: pending.operation_hash,
+        })
     }
 }
 
@@ -397,6 +427,45 @@ impl ToolImpl for RunTool {
     /// IT instead of refusing the call closed.
     fn self_gated(&self) -> bool {
         true
+    }
+}
+
+/// Settle a refused dispatch marker: the command dispatches strictly
+/// AFTER the marker, so nothing external ran. The honest settlement is
+/// a failure saying so — never `UnknownEffect` ("dispatch may have
+/// happened"), which would forbid a retry that is actually safe. Only a
+/// ledger that refuses even this settlement surfaces as the unknown.
+fn settle_marker_failure(
+    checkpoint: &CheckpointPolicyService,
+    permit: &EffectPermit,
+    now: Timestamp,
+) -> ToolOutcome {
+    let reason = "the dispatch marker could not be recorded";
+    let error = Error::Internal {
+        cause: Arc::new(std::io::Error::other(format!(
+            "{reason}; nothing was executed"
+        ))),
+    };
+    if checkpoint
+        .settle(
+            permit,
+            EffectStatus::Failed {
+                error: error.clone(),
+            },
+            now,
+        )
+        .is_err()
+    {
+        return unknown(permit, "the dispatch-marker failure could not be recorded");
+    }
+    ToolOutcome::Failed {
+        error,
+        content: vec![ContentBlock::Text {
+            text: format!(
+                "{reason}, so nothing was executed; the ledger \
+                 transaction is settled failed"
+            ),
+        }],
     }
 }
 
@@ -613,4 +682,132 @@ pub(crate) fn unix_millis() -> u64 {
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prax_contract::terminal::TerminalFailure;
+    use prax_contract::tool::CancellationToken;
+    use prax_permission_policy::policy::{Effect, Policy, Rule};
+    use prax_sessions::core::{InMemorySink, SessionCore};
+
+    /// A terminal seam that records every command it was asked to run.
+    struct RecordingExecutor(Mutex<Vec<String>>);
+
+    impl TerminalExecutor for RecordingExecutor {
+        fn run(
+            &self,
+            _agent: &AgentId,
+            command: &str,
+            _timeout: Duration,
+        ) -> Result<TerminalOutput, TerminalFailure> {
+            self.0
+                .lock()
+                .expect("recorder lock poisoned")
+                .push(command.to_owned());
+            Ok(TerminalOutput {
+                output: String::new(),
+                exit_code: Some(0),
+                timed_out: false,
+                truncated: false,
+                cancelled: false,
+            })
+        }
+    }
+
+    /// An approver that takes a moment to answer — the shape of the
+    /// gateway's human bridge, which blocks until a person replies.
+    struct SlowAllow;
+
+    impl ApprovalDecider for SlowAllow {
+        fn decide(&self, _ask: &ApprovalAsk) -> ApprovalDecision {
+            std::thread::sleep(Duration::from_millis(5));
+            ApprovalDecision::AllowOnce
+        }
+    }
+
+    /// A `run` tool over in-memory services, asked for approval, whose
+    /// requests expire after `ttl_ms`.
+    fn asking_tool(ttl_ms: u64, executor: Arc<dyn TerminalExecutor>) -> (RunTool, SessionId) {
+        let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+        let session = sessions
+            .create(None, prax_sessions::core::now_millis())
+            .expect("session")
+            .id();
+        let mut tool = RunTool::new(
+            executor,
+            Arc::new(PermissionPolicyService {
+                policy: Arc::new(Policy::from_rules(
+                    vec![Rule::exact("builtin/run", Effect::Ask)],
+                    Effect::Deny,
+                )),
+            }),
+            Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+            Arc::new(CheckpointPolicyService::new(sessions)),
+        );
+        tool.approval_ttl_ms = ttl_ms;
+        (tool, session)
+    }
+
+    /// RED-TEAM: the gateway's decider blocks until a human answers, but
+    /// the approval was decided against the clock reading taken when the
+    /// call STARTED — so an allow that arrived after the request's
+    /// expiry was recorded as allowed and the command dispatched, and
+    /// the promised dispatch-time recheck had no caller. Expiry is deny:
+    /// a late allow never reaches the shell.
+    #[test]
+    fn an_approval_granted_after_its_expiry_never_dispatches() {
+        let recorder = Arc::new(RecordingExecutor(Mutex::new(Vec::new())));
+        let executor: Arc<dyn TerminalExecutor> = Arc::<RecordingExecutor>::clone(&recorder);
+        let (tool, session) = asking_tool(0, executor);
+        tool.attach_decider(Arc::new(SlowAllow));
+        let outcome = tool.invoke_ctx(
+            &ToolContext {
+                session: SessionId(session.0),
+                agent: AgentId(session.0),
+                cancellation: CancellationToken::new(),
+            },
+            &serde_json::json!({ "command": "echo late" }),
+        );
+        assert!(
+            matches!(outcome, ToolOutcome::Failed { .. }),
+            "a late allow is refused: {outcome:?}"
+        );
+        assert!(
+            recorder
+                .0
+                .lock()
+                .expect("recorder lock poisoned")
+                .is_empty(),
+            "nothing was dispatched"
+        );
+    }
+
+    /// The control: an allow that arrives in time dispatches, so the
+    /// expiry gate refuses only what it should.
+    #[test]
+    fn an_approval_granted_in_time_dispatches() {
+        let recorder = Arc::new(RecordingExecutor(Mutex::new(Vec::new())));
+        let executor: Arc<dyn TerminalExecutor> = Arc::<RecordingExecutor>::clone(&recorder);
+        let (tool, session) = asking_tool(APPROVAL_TTL_MS, executor);
+        tool.attach_decider(Arc::new(SlowAllow));
+        let outcome = tool.invoke_ctx(
+            &ToolContext {
+                session: SessionId(session.0),
+                agent: AgentId(session.0),
+                cancellation: CancellationToken::new(),
+            },
+            &serde_json::json!({ "command": "echo in time" }),
+        );
+        assert!(
+            matches!(outcome, ToolOutcome::Succeeded { .. }),
+            "a timely allow dispatches: {outcome:?}"
+        );
+        assert_eq!(
+            *recorder.0.lock().expect("recorder lock poisoned"),
+            vec!["echo in time".to_owned()],
+            "the command ran exactly once"
+        );
+    }
 }

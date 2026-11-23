@@ -23,7 +23,11 @@
 //!
 //! 1. [`compact`] — `CompactionService`, thresholds, the marker,
 //!    the summary seam
-//! 2. [`project`] — the compacting projection fold
+//!
+//! The compaction-aware projection fold lives in ONE place:
+//! `prax_sessions::projection::fold` — on a marker it drops the
+//! summarized prefix and injects the summary as the model-visible
+//! system message. This crate has no fold of its own.
 //!
 //! # How to check this crate
 //!
@@ -33,4 +37,3 @@
 //! ```
 
 pub mod compact;
-pub mod project;

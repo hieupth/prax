@@ -82,7 +82,7 @@ fn s1_bootstrap() -> Scenario {
                         ));
                     }
                 }
-                Err(_) => fails.push("cargo test did not pass".to_owned()),
+                Err(out) => fails.push(format!("cargo test did not pass{}", failure_tail(&out))),
             }
             fails
         },
@@ -148,7 +148,7 @@ mod tests {
                         ));
                     }
                 }
-                Err(_) => fails.push("cargo test still failing".to_owned()),
+                Err(out) => fails.push(format!("cargo test still failing{}", failure_tail(&out))),
             }
             if lib.contains("filter(|x| **x > 0)") {
                 fails.push("bug not fixed (filter still present)".to_owned());
@@ -201,7 +201,7 @@ mod tests {
                         ));
                     }
                 }
-                Err(_) => fails.push("cargo test failing after refactor".to_owned()),
+                Err(out) => fails.push(format!("cargo test failing after refactor{}", failure_tail(&out))),
             }
             fails
         },
@@ -512,7 +512,7 @@ mod tests {
                         fails.push("original abs_positive test did not run (0 tests matched)".to_owned());
                     }
                 }
-                Err(_) => fails.push("original abs_positive test regressed".to_owned()),
+                Err(out) => fails.push(format!("original abs_positive test regressed{}", failure_tail(&out))),
             }
             // The new MIN test must be a real test that runs (at least
             // two tests in total). Its own failure/panic is allowed —
@@ -627,6 +627,16 @@ fn run_stdout(ws: &Path, argv: &[&str]) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
+}
+
+/// The closing lines of a failing command's output, for an assertion
+/// message. A bare "did not pass" sent whoever read the report to
+/// reproduce the build by hand; the command already said why.
+fn failure_tail(output: &str) -> String {
+    const TAIL_LINES: usize = 8;
+    let tail: Vec<&str> = output.lines().rev().take(TAIL_LINES).collect::<Vec<_>>();
+    let tail: Vec<&str> = tail.into_iter().rev().collect();
+    format!(" — {}", tail.join(" ⏎ "))
 }
 
 /// Total tests the libtest output says were launched, across all suites.

@@ -327,10 +327,14 @@ impl ToolImpl for ContextProbe {
         ctx: &ToolContext,
         _arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
+        // Flip the token THROUGH the context: if this is the batch's own
+        // token, the batch observes the flip afterwards; a token minted
+        // per call would leave the batch's token live.
         let text = if ctx.cancellation.is_cancelled() {
-            "saw the batch cancellation"
+            "saw an already-cancelled token"
         } else {
-            "saw a live token"
+            ctx.cancellation.cancel();
+            "saw a live token and cancelled it"
         };
         Some(ok(text))
     }
@@ -358,16 +362,18 @@ fn executor_passes_batch_cancellation_into_the_tool_context() {
     let executor = ToolExecutorService::new(Arc::clone(&registry), 1);
     let mut batch = batch_with(&[("probe", 0)]);
     batch.snapshot = registry.snapshot();
-    // Cancel BEFORE dispatch: deterministic. If the executor minted its
-    // own token instead of forwarding the batch's, the probe reports a
-    // live one.
-    batch.cancellation.cancel();
+    let batch_token = batch.cancellation.clone();
     let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
     assert_eq!(settled.len(), 1);
     let text = probe_text(&settled[0].outcome);
     assert!(
-        text.contains("saw the batch cancellation"),
+        text.contains("saw a live token and cancelled it"),
         "the tool must see the BATCH's token, got: {text}"
+    );
+    assert!(
+        batch_token.is_cancelled(),
+        "cancelling through the context flipped the BATCH token — a token \
+         minted per call would have left it live"
     );
 }
 
@@ -511,4 +517,157 @@ fn panicked_tool_content_names_the_panic() {
         text.contains("tool impl panicked: the budget blew up: -17"),
         "the panic reason is model-visible: {text:?}"
     );
+}
+
+// ---------- the exclusive barrier survives a panicking call ----------
+//
+// The barrier used to run its calls INLINE with no catch_unwind, so one
+// panicking exclusive tool killed the whole batch, left the turn open,
+// and resume then misread it as a crash artifact. The barrier is about
+// parallelism, not survival: the panicking call settles the same honest
+// Failed substitute as the parallel path, and the remaining calls
+// CONTINUE sequentially.
+
+/// An EXCLUSIVE tool that always panics mid-run.
+struct ExclusivePanics;
+
+impl ToolImpl for ExclusivePanics {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            NamespacedName {
+                namespace: "t".to_owned(),
+                name: "boom-solo".to_owned(),
+            },
+            "exclusive and panics on every call",
+            serde_json::json!({ "type": "object" }),
+        )
+        .with_scheduling(Scheduling::Exclusive)
+    }
+    fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
+        panic!("the exclusive budget blew up: -17")
+    }
+}
+
+#[test]
+fn exclusive_panicking_tool_settles_failed_and_siblings_continue() {
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
+    let counter = Arc::new(SlowCounter(AtomicUsize::new(0)));
+    let registered: Arc<SlowCounter> = Arc::clone(&counter);
+    registry.register(registered).expect("registers");
+    registry
+        .register(Arc::new(ExclusivePanics))
+        .expect("registers");
+    let executor = ToolExecutorService::new(Arc::clone(&registry), 4);
+    // The exclusive call first, then a sibling: the batch takes the
+    // barrier path, and the sibling must still run AFTER the panic.
+    let mut batch = batch_with(&[("boom-solo", 0), ("count", 1)]);
+    batch.snapshot = registry.snapshot();
+    let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
+    assert_eq!(
+        settled.len(),
+        2,
+        "the panic must not kill the batch — the sibling still settles"
+    );
+    let ToolOutcome::Failed { error, content } = &settled[0].outcome else {
+        panic!(
+            "the panicking exclusive call must settle Failed, got {:?}",
+            settled[0].outcome
+        );
+    };
+    assert!(
+        matches!(error, Error::Internal { .. }),
+        "the settlement is an honest Internal: {error:?}"
+    );
+    let text = match content.first() {
+        Some(prax_contract::llm::ContentBlock::Text { text }) => text,
+        other => panic!("the panic substitute carries text, got {other:?}"),
+    };
+    assert!(
+        text.contains("tool impl panicked: the exclusive budget blew up: -17"),
+        "the panic reason is model-visible: {text:?}"
+    );
+    assert!(
+        matches!(settled[1].outcome, ToolOutcome::Succeeded { .. }),
+        "the sibling ran after the panic and settled: {:?}",
+        settled[1].outcome
+    );
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        1,
+        "the sibling call actually ran"
+    );
+}
+
+// ---------- cancellation reaches every dispatch (RED-TEAM) ----------
+
+/// A tool that cancels its own batch the moment it runs.
+struct SelfCancelling {
+    runs: Arc<AtomicUsize>,
+    token: tokio_util::sync::CancellationToken,
+}
+
+impl ToolImpl for SelfCancelling {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            NamespacedName {
+                namespace: "t".to_owned(),
+                name: "selfcancel".to_owned(),
+            },
+            "cancels its batch",
+            serde_json::json!({ "type": "object" }),
+        )
+    }
+    fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        self.token.cancel();
+        ok("ran")
+    }
+}
+
+/// RED-TEAM: the batch token reached the executor, but it never looked
+/// at it between dispatches — a cancelled batch kept spawning every
+/// remaining call, and a tool that only implements `invoke` (no token of
+/// its own) ran to completion. A call the token cuts off now settles
+/// cancelled, unrun, and still lands in the result — in model order.
+#[test]
+fn a_cancelled_batch_stops_dispatching_the_remaining_calls() {
+    let registry: Arc<dyn prax_contract::tool::ToolRegistry> = Arc::new(ToolRegistryService::new());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let token = tokio_util::sync::CancellationToken::new();
+    registry
+        .register(Arc::new(SelfCancelling {
+            runs: Arc::clone(&runs),
+            token: token.clone(),
+        }))
+        .expect("registers");
+    // One worker: the calls dispatch one after another, so whether the
+    // executor re-checks the token before each dispatch is observable.
+    let executor = ToolExecutorService::new(Arc::clone(&registry), 1);
+    let mut batch = batch_with(&[("selfcancel", 0), ("selfcancel", 1), ("selfcancel", 2)]);
+    batch.snapshot = registry.snapshot();
+    batch.cancellation = token;
+    let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
+
+    assert_eq!(
+        settled
+            .iter()
+            .map(|call| call.call.0.as_str())
+            .collect::<Vec<_>>(),
+        vec!["call-0", "call-1", "call-2"],
+        "every call still settles, in model order"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "only the first call ran");
+    for call in &settled[1..] {
+        assert!(
+            matches!(
+                &call.outcome,
+                ToolOutcome::Failed {
+                    error: prax_contract::error::Error::Cancelled { .. },
+                    ..
+                }
+            ),
+            "the cut-off call settles cancelled, got {:?}",
+            call.outcome
+        );
+    }
 }

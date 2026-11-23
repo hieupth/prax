@@ -7,8 +7,8 @@ use std::sync::Arc;
 use prax_contract::error::{Error, SafeString};
 use prax_contract::llm::{AssembledAttempt, ContentBlock, LlmFailure};
 use prax_contract::session::{
-    AgentId, AssistantSurface, DerivedSurface, SessionEventData, StepId, SurfaceOp, TurnEndReason,
-    TurnId,
+    AgentId, AssistantSurface, DerivedSurface, OperationEvent, OperationId, SessionEventData,
+    SessionSeq, StepId, SurfaceOp, TurnEndReason, TurnId,
 };
 use prax_contract::tool::{
     CancellationToken, NamespacedName, SettledCall, ToolBatch, ToolCallId, ToolOutcome,
@@ -19,12 +19,25 @@ use super::{DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink, emit_turn
 
 impl ReactDriver {
     /// Repair a crash mid-tool-step: scan the open turn's ledger for
-    /// `ToolCall` events with no matching `ToolResult` and settle each
-    /// with an honest `Failed` outcome. The assistant message already
-    /// carries `tool_use` — without the synthesized results EVERY later
-    /// model request for this session would carry an orphan `tool_call`,
-    /// a provider protocol violation that no later turn can fix. Called
-    /// by [`resume`](super::ReactDriver::resume) after the dangling step
+    /// every `tool_use` the model never got an answer for, and settle
+    /// each with an honest `Failed` outcome. Two shapes are orphans
+    /// here: a ledgered `ToolCall` with no matching `ToolResult` (the
+    /// crash landed between dispatch and the result append), and — the
+    /// belt-and-braces diff — a `tool_use` in a committed assistant
+    /// message whose `ToolCall` event never landed at all (a crash or a
+    /// refused ledgering while the speak half was committing; the
+    /// atomic speak append removes that window by construction, the
+    /// diff keeps any partial state a non-atomic store could leave
+    /// impossible to survive). Without the synthesized
+    /// results EVERY later model request for this session would carry
+    /// an orphan `tool_call`, a provider protocol violation that no
+    /// later turn can fix. The settlement is CASE-HONEST by dispatch
+    /// evidence: a `operation/dispatched` marker committed after the
+    /// orphan was on the log means the effect may have landed, so the
+    /// text tells the model to treat it as landed and reconcile —
+    /// never the false "interrupted before execution" over a landed
+    /// effect, which would invite a double execution. Called by
+    /// [`resume`](super::ReactDriver::resume) after the dangling step
     /// bracket is closed; the results land as plain ledger events, so
     /// the very next step request projects the legal pair.
     ///
@@ -36,51 +49,76 @@ impl ReactDriver {
         handle: &SessionHandle,
         turn: TurnId,
     ) -> Result<(), DriverError> {
-        // Calls ledgered in THIS turn, oldest first, minus the ones that
-        // settled — what remains after a crash are the orphans. Matching
-        // is scoped to the turn: settlement always lands in the turn
-        // that ledgered the call.
-        let mut open: Vec<(StepId, prax_contract::tool::ToolCallId)> = Vec::new();
+        // One pass over the log, scoped to the open turn: the tool_use
+        // ids the assistant messages carry (with each message's seq as
+        // the evidence anchor), the calls ledgered as `ToolCall` (with
+        // their seqs), the calls that settled, and every dispatch
+        // marker with its seq. Settlement always lands in the turn that
+        // ledgered the call, so turn-scoped call matching is exact;
+        // dispatch markers are session-scoped, which is why evidence is
+        // anchored per orphan below rather than per turn.
+        let mut spoken_uses: Vec<(StepId, ToolCallId, SessionSeq)> = Vec::new();
+        let mut ledgered: Vec<(StepId, ToolCallId, SessionSeq)> = Vec::new();
+        let mut settled: Vec<ToolCallId> = Vec::new();
+        let mut dispatched: Vec<(SessionSeq, OperationId)> = Vec::new();
         for event in handle.events(None) {
             match &event.data {
+                SessionEventData::AssistantMessage {
+                    turn: at,
+                    step,
+                    content,
+                    ..
+                } if *at == turn => {
+                    for block in content {
+                        if let ContentBlock::ToolCall { id, .. } = block {
+                            spoken_uses.push((*step, ToolCallId(id.0.clone()), event.seq));
+                        }
+                    }
+                }
                 SessionEventData::ToolCall {
                     turn: at,
                     step,
                     call,
                     ..
                 } if *at == turn => {
-                    open.push((*step, call.clone()));
+                    ledgered.push((*step, call.clone(), event.seq));
                 }
                 SessionEventData::ToolResult { turn: at, call, .. } if *at == turn => {
-                    if let Some(position) = open.iter().position(|(_, open_call)| open_call == call)
-                    {
-                        open.remove(position);
-                    }
+                    settled.push(call.clone());
+                }
+                SessionEventData::Operation(OperationEvent::Dispatched { operation }) => {
+                    dispatched.push((event.seq, operation.clone()));
                 }
                 _ => {}
             }
         }
-        if open.is_empty() {
+        // The orphans, in landing order: ledgered calls with no
+        // settlement, plus never-ledgered tool_use ids from the
+        // messages.
+        let mut orphans: Vec<(StepId, ToolCallId, SessionSeq)> = ledgered
+            .iter()
+            .filter(|(_, call, _)| !settled.contains(call))
+            .cloned()
+            .collect();
+        for spoken in &spoken_uses {
+            let never_ledgered = !ledgered
+                .iter()
+                .any(|(_, ledgered_call, _)| ledgered_call == &spoken.1)
+                && !settled.contains(&spoken.1);
+            if never_ledgered {
+                orphans.push(spoken.clone());
+            }
+        }
+        if orphans.is_empty() {
             return Ok(());
         }
-        let results = open
+        let results = orphans
             .into_iter()
-            .map(|(step, call)| SessionEventData::ToolResult {
+            .map(|(step, call, anchor)| SessionEventData::ToolResult {
                 turn,
                 step,
                 call,
-                outcome: ToolOutcome::Failed {
-                    error: Error::InvalidInput {
-                        detail: SafeString(
-                            "interrupted by a crash before execution; re-issue the call".to_owned(),
-                        ),
-                    },
-                    content: vec![ContentBlock::Text {
-                        text: "the tool call was interrupted by a crash before it executed; \
-                               re-issue the call"
-                            .to_owned(),
-                    }],
-                },
+                outcome: orphan_settlement(&dispatched, anchor),
                 surface: DerivedSurface {
                     op: SurfaceOp::Append,
                     source_event_seqs: vec![],
@@ -119,12 +157,18 @@ impl ReactDriver {
     }
 
     /// Close the log's brackets when a tool settlement cannot be
-    /// ledgered, THEN surface the error. Continuing past a refused
-    /// settlement would drive the next model request with an orphan
-    /// `tool_use` (the `ToolCall` is already in the ledger — the RT-6
-    /// failure the failed-settlement fix exists to prevent), so the
-    /// turn ends here instead. Best-effort closure: if even the bracket
-    /// append is refused, the error still names that second refusal.
+    /// ledgered, THEN surface the error. Both settlement halves route
+    /// here: the SPEAK half's failed settlement of malformed arguments
+    /// and the EXECUTE half's result append after dispatch (there the
+    /// effects have landed — an open turn would make the resume self-heal
+    /// write a false "crash before it executed" over them). Continuing
+    /// past a refused settlement would drive the next model request with
+    /// an orphan `tool_use` (the `ToolCall` is already in the ledger —
+    /// the RT-6 failure the failed-settlement fix exists to prevent), so
+    /// the turn ends here instead. Best-effort closure: if even the
+    /// bracket append is refused, the error still names that second
+    /// refusal and the turn stays open for the evidence-aware resume
+    /// scan.
     pub(super) fn close_turn_on_settlement_death(
         handle: &SessionHandle,
         turn: TurnId,
@@ -327,7 +371,9 @@ impl ReactDriver {
                 })
             })?;
         let mut result_events = Vec::new();
+        let mut call_ids: Vec<String> = Vec::new();
         for SettledCall { call, outcome } in settled {
+            call_ids.push(call.0.clone());
             result_events.push(SessionEventData::ToolResult {
                 turn,
                 step,
@@ -339,17 +385,82 @@ impl ReactDriver {
                 },
             });
         }
-        if !result_events.is_empty() {
-            handle.append(result_events, now_millis())?;
+        if result_events.is_empty() {
+            return Ok(());
+        }
+        if let Err(failure) = handle.append(result_events, now_millis()) {
+            // EXECUTE-half settlement death: the executor already
+            // returned, so every effect dispatched — this is not a
+            // "crash before it executed" situation. Leaving the turn
+            // open would send the TurnOpen self-heal here, and the
+            // orphan scan would write exactly that false story over
+            // landed effects; a model that believes it re-issues and
+            // doubles the effect. Close the turn like the speak half
+            // does, then surface the refusal. If the closing append
+            // is refused too, the error names it and the turn stays
+            // open — the evidence-aware resume scan then settles the
+            // orphans honestly once the store recovers.
+            return Err(ReactDriver::close_turn_on_settlement_death(
+                handle,
+                turn,
+                step,
+                &call_ids.join(", "),
+                &failure,
+            ));
         }
         Ok(())
     }
 }
 
+/// The CASE-HONEST settlement for one orphan tool call: dispatch
+/// evidence committed after `anchor` (the seq the call landed at) means
+/// the effect MAY have landed — "interrupted before execution" would be
+/// false, and a re-issue could double the effect. Attribution is
+/// deliberately conservative: a parallel sibling's dispatch can sit
+/// after this call's ledgering, so evidence here reads "treat as landed
+/// and reconcile" (the safe direction), never proof this exact call
+/// ran.
+fn orphan_settlement(dispatched: &[(SessionSeq, OperationId)], anchor: SessionSeq) -> ToolOutcome {
+    let evidence = dispatched
+        .iter()
+        .find(|(at, _)| at > &anchor)
+        .map(|(_, operation)| operation.clone());
+    match evidence {
+        Some(operation) => ToolOutcome::Failed {
+            error: Error::UnknownEffect {
+                operation,
+                last_observed: None,
+            },
+            content: vec![ContentBlock::Text {
+                text: "the tool call was dispatched before the interruption; its effect may \
+                       have landed, but its settlement could not be recorded — treat the \
+                       effect as landed and reconcile before re-issuing"
+                    .to_owned(),
+            }],
+        },
+        None => ToolOutcome::Failed {
+            error: Error::InvalidInput {
+                detail: SafeString(
+                    "interrupted by a crash before execution; re-issue the call".to_owned(),
+                ),
+            },
+            content: vec![ContentBlock::Text {
+                text: "the tool call was interrupted by a crash before it executed; \
+                       re-issue the call"
+                    .to_owned(),
+            }],
+        },
+    }
+}
+
 /// The speak-and-ledger half of a tool step: commit the assistant
-/// message, tell the live sink what landed (the message's text first,
-/// then each tool call AS IT IS LEDGERED — before execution, so a UI
-/// shows the call mid-turn), and collect the executor batch in model
+/// message AND every `ToolCall` it carries in ONE atomic append (the
+/// store path is all-or-nothing: validate the whole batch, persist,
+/// then commit — a crash or a refusal can no longer land between the
+/// message and its call ledgerings and leave a `tool_use` with no
+/// `ToolCall` event), then tell the live sink what landed (the
+/// message's text first, then each tool call — before execution, so a
+/// UI shows the call mid-turn), and collect the executor batch in model
 /// order. Malformed arguments settle as their own failed result and
 /// never reach the batch (RT-6).
 pub(super) fn speak_and_ledger_calls(
@@ -358,27 +469,44 @@ pub(super) fn speak_and_ledger_calls(
     attempt: &AssembledAttempt,
     sink: &mut TurnSink<'_>,
 ) -> Result<Vec<prax_contract::tool::ToolCall>, DriverError> {
-    // The assistant message with its tool calls becomes history first…
-    handle.append(
-        vec![SessionEventData::AssistantMessage {
-            turn,
-            step,
-            attempt: prax_contract::session::AttemptId(1),
-            content: attempt.content.clone(),
-            usage: attempt.usage,
-            surface: AssistantSurface {
-                op: SurfaceOp::Append,
-            },
-        }],
-        now_millis(),
-    )?;
-    // Text spoken alongside the calls has landed — tell the live
-    // observer before the calls execute.
+    // The assistant message with its tool calls becomes history in one
+    // commit — no window between "message landed" and "calls ledgered".
+    let mut ledger = vec![SessionEventData::AssistantMessage {
+        turn,
+        step,
+        attempt: prax_contract::session::AttemptId(1),
+        content: attempt.content.clone(),
+        usage: attempt.usage,
+        surface: AssistantSurface {
+            op: SurfaceOp::Append,
+        },
+    }];
+    for block in &attempt.content {
+        if let ContentBlock::ToolCall {
+            id,
+            name,
+            arguments,
+        } = block
+        {
+            ledger.push(SessionEventData::ToolCall {
+                turn,
+                step,
+                call: ToolCallId(id.0.clone()),
+                name: name.clone(),
+                arguments: arguments.clone(),
+            });
+        }
+    }
+    handle.append(ledger, now_millis())?;
+    // Landed (committed) — tell the live observer in landing order: the
+    // spoken text first, then each call AS IT IS LEDGERED (before
+    // execution, so a UI shows the tool block mid-turn rather than
+    // after settlement).
     let spoken = text_of(&attempt.content);
     if !spoken.is_empty() {
         emit_turn_event(sink, TurnEvent::AssistantText { text: spoken });
     }
-    // …then each call is ledgered, executed, and settled in order.
+    // Each call is then executed and settled in order.
     let mut batch_calls = Vec::new();
     for block in &attempt.content {
         if let ContentBlock::ToolCall {
@@ -387,19 +515,6 @@ pub(super) fn speak_and_ledger_calls(
             arguments,
         } = block
         {
-            handle.append(
-                vec![SessionEventData::ToolCall {
-                    turn,
-                    step,
-                    call: ToolCallId(id.0.clone()),
-                    name: name.clone(),
-                    arguments: arguments.clone(),
-                }],
-                now_millis(),
-            )?;
-            // The call has landed (ledgered, not yet executed) —
-            // tell the live observer NOW, so a UI shows the tool
-            // block mid-turn rather than after settlement.
             emit_turn_event(
                 sink,
                 TurnEvent::ToolCall {

@@ -1,18 +1,23 @@
 //! Crash-recovery regressions: what `resume` must repair beyond the
 //! dangling step bracket, and what admission must refuse when a turn is
-//! still open. Every test here was red on the pre-fix driver.
+//! still open. Every test here was red on the pre-fix driver, except
+//! the explicit guard (`speak_half_still_says_interrupted_before_
+//! execution`), which pins wording that must NOT change.
 
 use std::sync::{Arc, Mutex};
 
 use prax_approval::approval::ApprovalService;
 use prax_builtin_tools::{Always, RunTool};
 use prax_contract::approval::Decision as ApprovalDecision;
+use prax_contract::auth::PrincipalId;
+use prax_contract::error::PolicyRef;
 use prax_contract::llm::{
     ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelRoute, RequestMessage,
 };
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::{
-    AgentId, AssistantSurface, DerivedSurface, SessionEventData, SessionId, SurfaceOp, TurnId,
+    AgentId, AssistantSurface, DerivedSurface, OperationEvent, OperationId, SessionEventData,
+    SessionId, StepId, SurfaceOp, TurnId,
 };
 use prax_contract::tool::{ToolCallId, ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
@@ -145,6 +150,39 @@ impl EventSink for RefusingSink {
     }
 }
 
+/// The transient store fault behind the execute-half death test: refuse
+/// the first `budget` appends carrying the refused event tag, then
+/// recover — the in-process death happens against the failing store,
+/// while the later crash-repair lands after it recovers.
+struct TransientRefusingSink {
+    refuse_event_tag: &'static str,
+    remaining: Mutex<usize>,
+}
+
+impl EventSink for TransientRefusingSink {
+    fn append_lines(&self, _session: SessionId, lines: &[String]) -> Result<(), SessionError> {
+        let needle = format!("\"event\":\"{}\"", self.refuse_event_tag);
+        if lines.iter().any(|line| line.contains(&needle)) {
+            let mut remaining = self.remaining.lock().expect("fault budget poisoned");
+            if *remaining > 0 {
+                *remaining -= 1;
+                drop(remaining);
+                return Err(SessionError::Persistence {
+                    detail: format!(
+                        "injected failure: refused an append carrying event {:?}",
+                        self.refuse_event_tag
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn load_lines(&self, _session: SessionId) -> Result<Vec<String>, SessionError> {
+        Ok(Vec::new())
+    }
+}
+
 /// A ledgered assistant step that died mid-tool-batch: the assistant
 /// message carries `tool_use`, the calls were ledgered, and NO result
 /// ever settled — the exact artifact a crash between the `ToolCall` and
@@ -195,6 +233,230 @@ fn crash_artifact_tool_step(handle: &prax_sessions::core::SessionHandle, turn: T
             now_millis(),
         )
         .expect("crash-shaped log");
+}
+
+/// HIGH (round-2): `speak_and_ledger_calls` used to commit the
+/// assistant message and each `ToolCall` in SEPARATE appends — a crash
+/// in between left a `tool_use` whose `ToolCall` event never landed.
+/// The turn-scoped ToolCall-vs-ToolResult scan cannot see such an
+/// orphan, so the history stayed permanently provider-illegal. Resume
+/// must diff the assistant messages' `tool_use` ids against the ledgered
+/// calls/results and synthesize the same honest settlement for the
+/// never-ledgered ids, so the very next request is provider-legal.
+#[tokio::test]
+async fn resume_synthesizes_settlements_for_never_ledgered_tool_uses() {
+    let requests_log = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(RecordingModel {
+        responses: Mutex::new(vec![Ok(text_attempt("resumed!", FinishReason::Stop))]),
+        requests: Arc::clone(&requests_log),
+    });
+    let (driver, sessions, session) = rig(model);
+    let handle = sessions.open(&session).expect("opens");
+    never_ledgered_artifact(&handle, TurnId(1));
+
+    let report = driver
+        .resume(AgentId(uuid::Uuid::new_v4()), &session)
+        .await
+        .expect("resume completes")
+        .expect("an open turn existed");
+    assert_eq!(report.final_text, "resumed!", "the resumed turn finished");
+
+    // The never-ledgered tool_use got an honest settlement even though
+    // no ToolCall event ever existed for it.
+    let events = sessions.open(&session).expect("opens").events(None);
+    let mut settled_calls: Vec<String> = Vec::new();
+    let mut never_ledgered_settlement: Option<String> = None;
+    for event in &events {
+        if let SessionEventData::ToolResult {
+            call,
+            outcome: prax_contract::tool::ToolOutcome::Failed { error, content },
+            ..
+        } = &event.data
+        {
+            settled_calls.push(call.0.clone());
+            if call.0 == "call-9" {
+                let prax_contract::error::Error::InvalidInput { detail } = error else {
+                    panic!(
+                        "no dispatch evidence, so the settlement stays interrupted-text: {error:?}"
+                    );
+                };
+                assert!(
+                    detail.0.contains("before execution") && detail.0.contains("re-issue"),
+                    "no dispatch evidence means interrupted-before-execution: {detail:?}"
+                );
+                assert!(
+                    !detail.0.contains("landed"),
+                    "the no-evidence case must not claim the effect landed: {detail:?}"
+                );
+                never_ledgered_settlement = Some(text_blocks(content));
+            }
+        }
+    }
+    assert_eq!(
+        settled_calls,
+        vec!["call-9".to_owned()],
+        "the never-ledgered tool_use settled exactly once: {settled_calls:?}"
+    );
+    assert!(
+        never_ledgered_settlement
+            .as_deref()
+            .is_some_and(|text| text.contains("before it executed")),
+        "the settlement tells the model the call never ran: {never_ledgered_settlement:?}"
+    );
+
+    // The very next model request is provider-legal: the orphan tool_use
+    // from the message is answered by the synthesized result.
+    let requests = requests_log.lock().expect("request log poisoned");
+    assert_eq!(
+        requests.len(),
+        1,
+        "one scripted step drove the resumed turn"
+    );
+    let (uses, results) = uses_and_results(&requests[0]);
+    assert_eq!(
+        uses,
+        vec!["call-9".to_owned()],
+        "the history carries the message's tool_use: {uses:?}"
+    );
+    assert_eq!(
+        uses, results,
+        "every tool_use is answered — no orphan reaches the provider: {results:?}"
+    );
+
+    // The repaired log is fully bracketed.
+    let tags: Vec<String> = events
+        .iter()
+        .map(|event| prax_contract::wire::tag_of(&event.data))
+        .collect();
+    assert_eq!(
+        tags.last().map(String::as_str),
+        Some("turn/end"),
+        "{tags:?}"
+    );
+}
+
+/// HIGH (round-2), phase A: an EXECUTE-half settlement refusal — the
+/// result append AFTER dispatch — used to propagate with `?` and leave
+/// the turn OPEN; the later `TurnOpen` self-heal then wrote a FALSE
+/// "crash before it executed" over tools whose effects HAD landed. The
+/// refusal must route through the same close-turn path as the speak
+/// half: brackets closed, turn ended on an error naming the refused
+/// settlement. Phase B proves the crash-shaped sibling of the same
+/// death (dispatch markers committed, process died before the result
+/// append) settles CASE-HONEST on resume: evidence of dispatch says
+/// "treat the effect as landed and reconcile", never "before
+/// execution".
+#[tokio::test]
+async fn execute_half_settlement_death_closes_the_turn_and_resume_says_effects_may_have_landed() {
+    // The store refuses exactly ONE result append — the injected fault
+    // behind the execute-half settlement death — then recovers, so the
+    // crash-repair in phase B can land.
+    let sink = Arc::new(TransientRefusingSink {
+        refuse_event_tag: "tool/result",
+        remaining: Mutex::new(1),
+    });
+    let model: Arc<dyn ModelClient> = Arc::new(RecordingModel {
+        responses: Mutex::new(vec![Ok(AssembledAttempt {
+            content: vec![ContentBlock::ToolCall {
+                id: ToolCallId("call-1".to_owned()),
+                name: "builtin/run".to_owned(),
+                arguments: serde_json::json!({ "command": "echo hi" }).to_string(),
+            }],
+            finish: FinishReason::ToolCalls,
+            usage: None,
+            chunks: Vec::new(),
+        })]),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    });
+    let (driver, sessions, session) = rig_over(sink, model);
+    let agent = AgentId(uuid::Uuid::new_v4());
+
+    // Phase A: the executor dispatched (the checkpoint ledger holds the
+    // intent and dispatch markers below) and the result append was
+    // refused — the death must CLOSE the turn, then surface.
+    let error = driver
+        .run_turn(agent.clone(), &session, "run echo through the executor")
+        .await
+        .expect_err("a refused execute-half settlement must close the turn, not continue");
+    assert!(
+        error.to_string().contains("could not be ledgered") && error.to_string().contains("call-1"),
+        "the surfaced failure names the refused settlement and the call: {error}"
+    );
+
+    let events = sessions.open(&session).expect("opens").events(None);
+    let tags: Vec<String> = events
+        .iter()
+        .map(|event| prax_contract::wire::tag_of(&event.data))
+        .collect();
+    assert!(
+        tags.contains(&"operation/dispatched".to_owned()),
+        "the effects really dispatched before the death: {tags:?}"
+    );
+    assert_eq!(
+        tags.last().map(String::as_str),
+        Some("turn/end"),
+        "the execute-half death closed the turn: {tags:?}"
+    );
+    let Some(SessionEventData::TurnEnd {
+        reason: prax_contract::session::TurnEndReason::Error { failure },
+        ..
+    }) = events.last().map(|event| &event.data)
+    else {
+        panic!("the turn must end on an error: {tags:?}");
+    };
+    assert!(
+        failure.message.0.contains("could not be ledgered"),
+        "the turn/end names the execute-half refusal: {failure:?}"
+    );
+
+    // Phase B: the crash-shaped sibling of the same death — the call was
+    // ledgered, the effect dispatched, and the process died before any
+    // result append, leaving the turn open. Resume must settle the
+    // orphan by its evidence: dispatched, so "may have landed".
+    let handle = sessions.open(&session).expect("opens");
+    ledgered_orphan_turn(&handle, TurnId(2), "the second ask", "call-x", "echo again");
+    let dispatched_operation = dispatch_operation(&handle);
+
+    driver
+        .resume(agent, &session)
+        .await
+        .expect("resume completes")
+        .expect("the open turn resumed");
+
+    let events = sessions.open(&session).expect("opens").events(None);
+    let settled = events.iter().find_map(|event| match &event.data {
+        SessionEventData::ToolResult {
+            call,
+            outcome: prax_contract::tool::ToolOutcome::Failed { error, content },
+            ..
+        } if call.0 == "call-x" => Some((error, content)),
+        _ => None,
+    });
+    let Some((error, content)) = settled else {
+        panic!(
+            "the dispatched orphan must settle on resume: {:?}",
+            events
+                .iter()
+                .map(|event| prax_contract::wire::tag_of(&event.data))
+                .collect::<Vec<_>>()
+        );
+    };
+    let prax_contract::error::Error::UnknownEffect { operation, .. } = error else {
+        panic!("dispatch evidence settles as effect-uncertain, not invalid-input: {error:?}");
+    };
+    assert_eq!(
+        operation, &dispatched_operation,
+        "the settlement points at the dispatched operation"
+    );
+    let text = text_blocks(content);
+    assert!(
+        text.contains("landed") && text.contains("reconcile"),
+        "the settlement says the effect may have landed and to reconcile: {text:?}"
+    );
+    assert!(
+        !text.contains("before it executed"),
+        "a dispatched orphan must never read as interrupted-before-execution: {text:?}"
+    );
 }
 
 /// The `tool_use` ids a request's assistant history carries, and the call
@@ -450,4 +712,272 @@ async fn failed_settlement_append_failure_closes_the_turn() {
         failure.message.0.contains("could not be ledgered"),
         "the turn/end names the settlement refusal: {failure:?}"
     );
+}
+
+/// A never-ledgered `tool_use`: the assistant message carrying
+/// `tool_use` call-9 committed, and the crash landed BEFORE its
+/// `ToolCall` event — the exact artifact the old per-call speak appends
+/// (message first, then each call separately) left behind when the
+/// process died between them.
+fn never_ledgered_artifact(handle: &prax_sessions::core::SessionHandle, turn: TurnId) {
+    let step = StepId(1);
+    handle
+        .append(
+            vec![
+                SessionEventData::UserMessage {
+                    message: RequestMessage::User {
+                        content: vec![ContentBlock::Text {
+                            text: "the crashed ask".to_owned(),
+                        }],
+                    },
+                    surface: DerivedSurface {
+                        op: SurfaceOp::Append,
+                        source_event_seqs: vec![],
+                    },
+                },
+                SessionEventData::TurnStart { turn },
+                SessionEventData::StepStart { turn, step },
+                SessionEventData::AssistantMessage {
+                    turn,
+                    step,
+                    attempt: prax_contract::session::AttemptId(1),
+                    content: vec![ContentBlock::ToolCall {
+                        id: ToolCallId("call-9".to_owned()),
+                        name: "builtin/run".to_owned(),
+                        arguments: serde_json::json!({ "command": "echo hi" }).to_string(),
+                    }],
+                    usage: None,
+                    surface: AssistantSurface {
+                        op: SurfaceOp::Append,
+                    },
+                },
+            ],
+            now_millis(),
+        )
+        .expect("never-ledgered crash-shaped log");
+}
+
+/// Guard (round-2): with dispatch evidence BELOW the orphan's anchor —
+/// an operation dispatched by an EARLIER, fully settled turn — the
+/// orphan must still settle as interrupted-before-execution. The
+/// evidence scan anchors per call; a stale marker from a previous turn
+/// must never flip the story into "the effect may have landed".
+#[tokio::test]
+async fn speak_half_still_says_interrupted_before_execution() {
+    let requests_log = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(RecordingModel {
+        responses: Mutex::new(vec![Ok(text_attempt("resumed!", FinishReason::Stop))]),
+        requests: Arc::clone(&requests_log),
+    });
+    let (driver, sessions, session) = rig(model);
+    let handle = sessions.open(&session).expect("opens");
+
+    // Turn 1 ran a dispatched effect and closed cleanly — its dispatch
+    // marker stays in the ledger forever, at a seq below turn 2's
+    // orphan.
+    settled_dispatched_turn(&handle, TurnId(1), "call-old", "echo old");
+    // Turn 2 is the speak-half crash shape: the call was LEDGERED (the
+    // assistant message and its ToolCall landed), the process died
+    // before any dispatch, no result — an open turn.
+    ledgered_orphan_turn(
+        &handle,
+        TurnId(2),
+        "the crashed ask",
+        "call-new",
+        "echo new",
+    );
+
+    driver
+        .resume(AgentId(uuid::Uuid::new_v4()), &session)
+        .await
+        .expect("resume completes")
+        .expect("the open turn resumed");
+
+    let events = sessions.open(&session).expect("opens").events(None);
+    let settled = events.iter().find_map(|event| match &event.data {
+        SessionEventData::ToolResult {
+            call,
+            outcome: prax_contract::tool::ToolOutcome::Failed { error, content },
+            ..
+        } if call.0 == "call-new" => Some((error, content)),
+        _ => None,
+    });
+    let Some((error, content)) = settled else {
+        panic!("the ledgered speak-half orphan must settle on resume");
+    };
+    let prax_contract::error::Error::InvalidInput { detail } = error else {
+        panic!(
+            "a stale earlier-turn dispatch marker must not change the settlement kind: {error:?}"
+        );
+    };
+    assert!(
+        detail.0.contains("before execution") && detail.0.contains("re-issue"),
+        "no evidence after the anchor keeps the interrupted text: {detail:?}"
+    );
+    let text = text_blocks(content);
+    assert!(
+        text.contains("before it executed"),
+        "the model is told the call never ran: {text:?}"
+    );
+    assert!(
+        !text.contains("landed") && !text.contains("reconcile"),
+        "the no-evidence case must not borrow the evidence wording: {text:?}"
+    );
+}
+
+/// An open turn whose assistant message and its `ToolCall` both landed
+/// with no result after them — the durable shape of a death between
+/// ledgering and settlement (in-flight execution, or the speak half's
+/// crash before dispatch ever started).
+fn ledgered_orphan_turn(
+    handle: &prax_sessions::core::SessionHandle,
+    turn: TurnId,
+    ask: &str,
+    call: &str,
+    command: &str,
+) {
+    let step = StepId(1);
+    let tool_block = || ContentBlock::ToolCall {
+        id: ToolCallId(call.to_owned()),
+        name: "builtin/run".to_owned(),
+        arguments: serde_json::json!({ "command": command }).to_string(),
+    };
+    handle
+        .append(
+            vec![
+                SessionEventData::UserMessage {
+                    message: RequestMessage::User {
+                        content: vec![ContentBlock::Text {
+                            text: ask.to_owned(),
+                        }],
+                    },
+                    surface: DerivedSurface {
+                        op: SurfaceOp::Append,
+                        source_event_seqs: vec![],
+                    },
+                },
+                SessionEventData::TurnStart { turn },
+                SessionEventData::StepStart { turn, step },
+                SessionEventData::AssistantMessage {
+                    turn,
+                    step,
+                    attempt: prax_contract::session::AttemptId(1),
+                    content: vec![tool_block()],
+                    usage: None,
+                    surface: AssistantSurface {
+                        op: SurfaceOp::Append,
+                    },
+                },
+                SessionEventData::ToolCall {
+                    turn,
+                    step,
+                    call: ToolCallId(call.to_owned()),
+                    name: "builtin/run".to_owned(),
+                    arguments: serde_json::json!({ "command": command }).to_string(),
+                },
+            ],
+            now_millis(),
+        )
+        .expect("ledgered-orphan crash-shaped log");
+}
+
+/// One dispatched effect with no settlement — the durable trace a crash
+/// mid-execution leaves in the checkpoint ledger.
+fn dispatch_operation(handle: &prax_sessions::core::SessionHandle) -> OperationId {
+    let operation = OperationId(uuid::Uuid::new_v4());
+    handle
+        .append(
+            vec![
+                SessionEventData::Operation(OperationEvent::Intent {
+                    operation: operation.clone(),
+                    input_hash: "fixture".to_owned(),
+                    actor: PrincipalId("agent".to_owned()),
+                    policy: PolicyRef("builtin/run".to_owned()),
+                    parent: (
+                        AgentId(uuid::Uuid::new_v4()),
+                        SessionId(uuid::Uuid::new_v4()),
+                    ),
+                }),
+                SessionEventData::Operation(OperationEvent::Dispatched {
+                    operation: operation.clone(),
+                }),
+            ],
+            now_millis(),
+        )
+        .expect("dispatched operation");
+    operation
+}
+
+/// A fully settled turn that dispatched one effect and closed cleanly —
+/// its dispatch marker stays in the ledger forever.
+fn settled_dispatched_turn(
+    handle: &prax_sessions::core::SessionHandle,
+    turn: TurnId,
+    call: &str,
+    command: &str,
+) {
+    let step = StepId(1);
+    let operation = OperationId(uuid::Uuid::new_v4());
+    handle
+        .append(
+            vec![
+                SessionEventData::TurnStart { turn },
+                SessionEventData::StepStart { turn, step },
+                SessionEventData::ToolCall {
+                    turn,
+                    step,
+                    call: ToolCallId(call.to_owned()),
+                    name: "builtin/run".to_owned(),
+                    arguments: serde_json::json!({ "command": command }).to_string(),
+                },
+                SessionEventData::Operation(OperationEvent::Intent {
+                    operation: operation.clone(),
+                    input_hash: "fixture".to_owned(),
+                    actor: PrincipalId("agent".to_owned()),
+                    policy: PolicyRef("builtin/run".to_owned()),
+                    parent: (
+                        AgentId(uuid::Uuid::new_v4()),
+                        SessionId(uuid::Uuid::new_v4()),
+                    ),
+                }),
+                SessionEventData::Operation(OperationEvent::Dispatched { operation }),
+                SessionEventData::ToolResult {
+                    turn,
+                    step,
+                    call: ToolCallId(call.to_owned()),
+                    outcome: prax_contract::tool::ToolOutcome::Failed {
+                        error: prax_contract::error::Error::InvalidInput {
+                            detail: prax_contract::error::SafeString("fixture".to_owned()),
+                        },
+                        content: vec![ContentBlock::Text {
+                            text: "fixture settlement".to_owned(),
+                        }],
+                    },
+                    surface: DerivedSurface {
+                        op: SurfaceOp::Append,
+                        source_event_seqs: vec![],
+                    },
+                },
+                SessionEventData::StepEnd { turn, step },
+                SessionEventData::TurnEnd {
+                    turn,
+                    reason: prax_contract::session::TurnEndReason::Completed,
+                },
+            ],
+            now_millis(),
+        )
+        .expect("settled turn with a dispatched effect");
+}
+
+/// The joined text of an outcome's content blocks — the model-facing
+/// story a settlement carries.
+fn text_blocks(content: &[ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use prax_contract::orchestration::{SubagentStop, WorkflowStop};
 use prax_contract::session::{
@@ -14,7 +15,7 @@ use prax_orchestration::engine::{EngineConfig, WorkflowEngine};
 use prax_orchestration::manager::{ChildOutcome, SubagentManagerService};
 use prax_orchestration::run::WorkflowService;
 use prax_orchestration::subagents::ChildExecutor;
-use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
+use prax_sessions::core::{EventSink, InMemorySink, SessionCore, SessionError, now_millis};
 
 struct AlwaysOk {
     runs: AtomicUsize,
@@ -276,13 +277,16 @@ fn resume_rebuilds_the_settled_set_from_real_node_ids() {
         .resume(&parent, &session, &spec, &handle.run)
         .expect("resumes");
     assert_eq!(stop, WorkflowStop::Completed);
-    let tasks = counter.tasks.lock().expect("task log poisoned");
+    // Wave children run concurrently, so the task log's ORDER belongs
+    // to the scheduler; the contract is the SET — exactly these nodes
+    // ran, none else.
+    let mut tasks = counter.tasks.lock().expect("task log poisoned").clone();
+    tasks.sort();
     assert_eq!(
-        *tasks,
+        tasks,
         vec!["analyze".to_owned(), "summarize".to_owned()],
         "resume runs exactly the unsettled nodes — never the settled b/c, never count-replayed guesses"
     );
-    drop(tasks);
     assert_eq!(
         counter.runs.load(Ordering::SeqCst),
         2,
@@ -413,13 +417,13 @@ fn resume_reruns_a_node_whose_settlement_failed() {
         .resume(&parent, &session, &spec, &handle.run)
         .expect("resumes");
     assert_eq!(stop, WorkflowStop::Completed, "the re-run b completes");
-    let tasks = counter.tasks.lock().expect("task log poisoned");
+    let mut tasks = counter.tasks.lock().expect("task log poisoned").clone();
+    tasks.sort();
     assert_eq!(
-        *tasks,
+        tasks,
         vec!["build".to_owned(), "test".to_owned()],
-        "the failed b re-runs, the settled a does not, c runs once: {tasks:?}"
+        "the failed b re-runs, the settled a does not, c runs once"
     );
-    drop(tasks);
     let events = sessions.open(&session).expect("opens").events(None);
     let b_outcomes: Vec<WorkflowNodeOutcome> =
         events
@@ -475,5 +479,230 @@ fn a_settled_run_with_unsettled_nodes_refuses_resume() {
         counter.runs.load(Ordering::SeqCst),
         0,
         "the refusal executes nothing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 (fix2-engine-truths): `width` must produce REAL overlap, and
+// a refused node settlement after the child ran must settle
+// `NeedsReconciliation`.
+// ---------------------------------------------------------------------------
+
+/// A child executor that holds every child at a rendezvous until
+/// `required` children are in flight at once, recording the maximum
+/// observed in-flight count. Two phases, so the proof is deterministic:
+/// phase 1 waits for the required in-flight count, phase 2 holds every
+/// child there until ALL of them have observed it — an early exit can
+/// never hide the overlap from a slower sibling (a plain barrier would:
+/// one child could decrement and finish before another re-reads the
+/// counter). A sequential engine therefore fails CLEANLY at the
+/// deadline instead of deadlocking, and a concurrent engine always
+/// records `max == required`.
+struct OverlapProbe {
+    required: usize,
+    in_flight: AtomicUsize,
+    observed: AtomicUsize,
+    max_in_flight: AtomicUsize,
+}
+
+impl OverlapProbe {
+    fn new(required: usize) -> Self {
+        Self {
+            required,
+            in_flight: AtomicUsize::new(0),
+            observed: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ChildExecutor for OverlapProbe {
+    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> ChildOutcome {
+        let entered = Instant::now();
+        let deadline = entered + Duration::from_secs(5);
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+        // Phase 1: wait for the required in-flight count.
+        while self.in_flight.load(Ordering::SeqCst) < self.required {
+            if Instant::now() >= deadline {
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                return ChildOutcome {
+                    activation: job.activation,
+                    stop: SubagentStop::Error,
+                    output: "rendezvous timed out: the children never overlapped".to_owned(),
+                };
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Phase 2: this child SAW the overlap; hold until every child
+        // has seen it too, then (and only then) leave the counter.
+        self.observed.fetch_add(1, Ordering::SeqCst);
+        while self.observed.load(Ordering::SeqCst) < self.required && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        ChildOutcome {
+            activation: job.activation,
+            stop: SubagentStop::Completed,
+            output: "overlapped".to_owned(),
+        }
+    }
+}
+
+/// `width = 2` with two independent nodes must run the two children AT
+/// THE SAME TIME. The engine used to collect a width-bounded wave and
+/// then run it in a sequential `for` loop, so `width = 1` and
+/// `width = N` were byte-identical. This test fails on that engine (the
+/// first child waits alone at the rendezvous until its deadline) and
+/// passes only when both children are genuinely in flight together.
+#[test]
+fn width_two_actually_overlaps_children() {
+    let probe = Arc::new(OverlapProbe::new(2));
+    let shared: Arc<OverlapProbe> = Arc::clone(&probe);
+    let executor: Arc<dyn ChildExecutor> = shared;
+    let (engine, sessions, session, _runs) = engine_with(executor);
+    let spec = dag(serde_json::json!([
+        { "id": "a", "task": "left" },
+        { "id": "b", "task": "right" },
+    ]));
+
+    let stop = engine
+        .execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec)
+        .expect("executes to a terminal");
+
+    assert_eq!(
+        stop,
+        WorkflowStop::Completed,
+        "both children met the two-way rendezvous"
+    );
+    assert_eq!(
+        probe.max_in_flight.load(Ordering::SeqCst),
+        2,
+        "two children were in flight simultaneously"
+    );
+    let events = sessions.open(&session).expect("opens").events(None);
+    let settled: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::Workflow(WorkflowEvent::NodeSettled {
+                node,
+                outcome: WorkflowNodeOutcome::Completed,
+                ..
+            }) => Some(node.0.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        settled,
+        vec!["a", "b"],
+        "both nodes settled completed, in wave order: {settled:?}"
+    );
+}
+
+/// Refuses exactly one append: the node settlement at `refuse_index`
+/// (counting ONLY node-settlement batches, so the injection stays
+/// deterministic against the subagent lineage events the manager
+/// appends around each settlement).
+struct RefuseNthNodeSettlement {
+    inner: InMemorySink,
+    node_settlements_seen: AtomicUsize,
+    refuse_index: usize,
+}
+
+impl EventSink for RefuseNthNodeSettlement {
+    fn append_lines(&self, session: SessionId, lines: &[String]) -> Result<(), SessionError> {
+        let is_node_settlement = lines
+            .iter()
+            .any(|line| line.contains("workflow/node-settled"));
+        if is_node_settlement {
+            let index = self.node_settlements_seen.fetch_add(1, Ordering::SeqCst);
+            if index == self.refuse_index {
+                return Err(SessionError::Persistence {
+                    detail: "forced refusal of a node settlement".to_owned(),
+                });
+            }
+        }
+        self.inner.append_lines(session, lines)
+    }
+
+    fn load_lines(&self, session: SessionId) -> Result<Vec<String>, SessionError> {
+        self.inner.load_lines(session)
+    }
+}
+
+/// A node whose child's EFFECT ran but whose `workflow/node-settled`
+/// append was refused must settle the run `NeedsReconciliation` — the
+/// effect cannot be un-run and no outcome may be invented. The engine
+/// used to return a bare engine error here, leaving the run with NO
+/// terminal at all; the ledger then claimed nothing, and
+/// `WorkflowStop::NeedsReconciliation` (which the docs promise as the
+/// recovery surface) was unreachable.
+#[test]
+fn settle_failure_after_effect_produces_needs_reconciliation() {
+    let sink = Arc::new(RefuseNthNodeSettlement {
+        inner: InMemorySink::new(),
+        node_settlements_seen: AtomicUsize::new(0),
+        // a settles (index 0 passes); b's child RUNS, then b's record
+        // (index 1) is refused; the run terminal must still land.
+        refuse_index: 1,
+    });
+    let store: Arc<SessionCore> = Arc::new(SessionCore::new(sink));
+    let session = store.create(None, now_millis()).expect("session").id();
+    let runs = Arc::new(WorkflowService::new(Arc::clone(&store)));
+    let manager = Arc::new(SubagentManagerService::new(Arc::clone(&store)));
+    let counter = Arc::new(RecordingExecutor::default());
+    let shared: Arc<RecordingExecutor> = Arc::clone(&counter);
+    let engine = WorkflowEngine::new(
+        Arc::clone(&runs),
+        manager,
+        shared,
+        EngineConfig { width: 2 },
+    );
+    let spec = dag(serde_json::json!([
+        { "id": "a", "task": "analyze" },
+        { "id": "b", "task": "publish", "depends_on": ["a"] },
+    ]));
+
+    let stop = engine
+        .execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec)
+        .expect("the run settles to a terminal even when a record append is refused");
+
+    assert_eq!(
+        stop,
+        WorkflowStop::NeedsReconciliation,
+        "b's effect ran; its refused record settles the run NeedsReconciliation"
+    );
+    assert_eq!(
+        counter.runs.load(Ordering::SeqCst),
+        2,
+        "both children ran — b's effect happened before its record was refused"
+    );
+
+    let events = store.open(&session).expect("opens").events(None);
+    let terminals: Vec<WorkflowStop> = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::Workflow(WorkflowEvent::Settled { stop, .. }) => Some(*stop),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        terminals,
+        vec![WorkflowStop::NeedsReconciliation],
+        "exactly one terminal lands in the ledger, and it is NeedsReconciliation: {terminals:?}"
+    );
+    let settled: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::Workflow(WorkflowEvent::NodeSettled { node, .. }) => {
+                Some(node.0.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        settled,
+        vec!["a"],
+        "a's record landed; b's refused record leaves no settlement — the terminal says reconcile: {settled:?}"
     );
 }

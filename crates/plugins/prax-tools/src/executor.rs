@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cordis_core::Context;
-use prax_contract::error::{Error, PolicyRef};
+use prax_contract::error::{CancelCause, Error, PolicyRef};
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId, Timestamp};
 use prax_contract::tool::{
@@ -200,9 +200,21 @@ impl ToolExecutorService {
         if mode == Scheduling::Exclusive {
             {
                 // A barrier: nothing else from this batch runs alongside.
+                // The barrier is about PARALLELISM, not survival: a
+                // panicking exclusive call settles the same honest Failed
+                // substitute the parallel path uses, and the remaining
+                // calls CONTINUE sequentially. Running the barrier inline
+                // with no catch let one panicking tool kill the whole
+                // batch and leave the turn open — for resume to misread
+                // as a crash artifact — which buys nothing the barrier
+                // contract asked for.
                 for (call, tool, arguments) in resolved {
                     let ctx = Self::context_for(batch);
-                    results.push((call, Self::run_one(tool, arguments, &ctx, now)));
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Self::run_one(tool, arguments, &ctx, now)
+                    }))
+                    .unwrap_or_else(|panic| panicked_settlement(&panic_message(&panic)));
+                    results.push((call, outcome));
                 }
             }
         } else {
@@ -238,35 +250,11 @@ impl ToolExecutorService {
                         // ATTACK (hunt): a panicked tool impl silently
                         // vanished from the settled list — the model saw
                         // nothing. Substitute an honest Failed outcome.
-                        let settled = match handle.join() {
-                            Ok(outcome) => vec![SettledCall { call, outcome }],
-                            Err(panic) => {
-                                // ATTACK (hunt): a panicked tool impl used to
-                                // VANISH — no result, nothing for the model.
-                                // Substitute an honest failed settlement.
-                                let message = panic
-                                    .downcast_ref::<&str>()
-                                    .map(|s| (*s).to_owned())
-                                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                                    .unwrap_or_else(|| "tool panicked".to_owned());
-                                // The panic reason must be model-visible TEXT:
-                                // serialization never carries the `Internal`
-                                // cause, so an empty content settled as
-                                // "error: " with nothing — same shape as the
-                                // registry-miss settlement below.
-                                let detail = format!("tool impl panicked: {message}");
-                                vec![SettledCall {
-                                    call,
-                                    outcome: ToolOutcome::Failed {
-                                        error: Error::Internal {
-                                            cause: Arc::new(std::io::Error::other(detail.clone())),
-                                        },
-                                        content: vec![ContentBlock::Text { text: detail }],
-                                    },
-                                }]
-                            }
+                        let outcome = match handle.join() {
+                            Ok(outcome) => outcome,
+                            Err(panic) => panicked_settlement(&panic_message(&panic)),
                         };
-                        results.extend(settled.into_iter().map(|sc| (sc.call, sc.outcome)));
+                        results.push((call, outcome));
                     }
                 }
             }
@@ -311,6 +299,14 @@ impl ToolExecutorService {
         ctx: &ToolContext,
         _now: Timestamp,
     ) -> ToolOutcome {
+        // RED-TEAM: the batch token reached the executor but it never
+        // looked at it between dispatches — a cancelled batch kept
+        // spawning every remaining call, and tools that only implement
+        // `invoke` (no token of their own) ran to completion. Checked
+        // here, on the one path every call takes.
+        if ctx.cancellation.is_cancelled() {
+            return cancelled_before_dispatch();
+        }
         let tool = match tool {
             Ok(tool) => tool,
             // RT-7 (red-team): an empty content made an unknown/failed
@@ -390,6 +386,20 @@ impl ToolExecutor for ToolExecutorService {
     }
 }
 
+/// A call the batch cancellation cut off before it dispatched: nothing
+/// ran, so this is an ordinary cancelled settlement — every call still
+/// settles exactly once, in model order.
+fn cancelled_before_dispatch() -> ToolOutcome {
+    ToolOutcome::Failed {
+        error: Error::Cancelled {
+            cause: CancelCause::Requested,
+        },
+        content: vec![ContentBlock::Text {
+            text: "cancelled before dispatch; nothing ran".to_owned(),
+        }],
+    }
+}
+
 /// The executor-level policy refusal: the call never reached its tool,
 /// and the reason is the policy's own client-safe wording.
 fn policy_refused(reason: &str) -> ToolOutcome {
@@ -400,5 +410,34 @@ fn policy_refused(reason: &str) -> ToolOutcome {
         content: vec![ContentBlock::Text {
             text: reason.to_owned(),
         }],
+    }
+}
+
+/// The panic payload's own message, whatever shape it arrived in. The
+/// parameter stays the `Box`: downcasting through a
+/// `&Box<dyn Any + Send>` → `&(dyn Any + Send)` coercion misbehaves on
+/// this toolchain (rustc 1.100 — the coerced vtable stops matching the
+/// payload, so every `downcast_ref` silently misses and the message
+/// collapses to the fallback), while the identical downcast on the Box
+/// itself works for every payload shape.
+fn panic_message(panic: &std::boxed::Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "tool panicked".to_owned())
+}
+
+/// The honest settlement for a panicking tool impl: an `Internal`
+/// failure whose reason is model-visible TEXT — serialization never
+/// carries the `Internal` cause, so an empty content would settle as
+/// "error: " with nothing (same shape as the registry-miss settlement).
+fn panicked_settlement(message: &str) -> ToolOutcome {
+    let detail = format!("tool impl panicked: {message}");
+    ToolOutcome::Failed {
+        error: Error::Internal {
+            cause: Arc::new(std::io::Error::other(detail.clone())),
+        },
+        content: vec![ContentBlock::Text { text: detail }],
     }
 }
