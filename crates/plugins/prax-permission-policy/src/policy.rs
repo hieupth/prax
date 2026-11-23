@@ -30,7 +30,10 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// A rule matching exactly one tool, written `"namespace/name"`.
+    /// A rule for one target string: `"namespace/name"` matches exactly
+    /// that tool, `"namespace/*"` the whole namespace, and `"*"`
+    /// everything. The target is stored verbatim — this is the
+    /// constructor for all three shapes.
     #[must_use]
     pub fn exact(tool: &str, effect: Effect) -> Self {
         Self {
@@ -74,30 +77,23 @@ impl Policy {
         }
     }
 
-    /// The classic read-only preset: file reads and searches allowed,
-    /// everything else denied.
-    #[must_use]
-    pub fn read_only() -> Self {
-        Self::from_rules(
-            vec![
-                Rule::exact("tool-files/read", Effect::Allow),
-                Rule::exact("tool-files/search", Effect::Allow),
-            ],
-            Effect::Deny,
-        )
-    }
-
-    /// The working preset: reads and writes inside the workspace allowed,
-    /// shell execution asks, everything else denied.
+    /// The working preset (the serve posture): shipped reads and writes,
+    /// skills, delegation, and workflows allowed; `builtin/run` asks the
+    /// human behind the gateway; everything else denied.
     #[must_use]
     pub fn workspace_write() -> Self {
         Self::from_rules(
             vec![
-                Rule::exact("tool-files/read", Effect::Allow),
-                Rule::exact("tool-files/search", Effect::Allow),
-                Rule::exact("tool-files/write", Effect::Allow),
-                Rule::exact("tool-files/edit", Effect::Allow),
-                Rule::exact("tool-shell/bash", Effect::Ask),
+                Rule::exact("builtin/read", Effect::Allow),
+                Rule::exact("builtin/write", Effect::Allow),
+                Rule::exact("builtin/edit", Effect::Allow),
+                Rule::exact("builtin/view", Effect::Allow),
+                Rule::exact("builtin/find", Effect::Allow),
+                Rule::exact("builtin/search", Effect::Allow),
+                Rule::exact("skill/*", Effect::Allow),
+                Rule::exact("tool-subagent/*", Effect::Allow),
+                Rule::exact("tool-workflow/*", Effect::Allow),
+                Rule::exact("builtin/run", Effect::Ask),
             ],
             Effect::Deny,
         )
@@ -114,12 +110,6 @@ impl Policy {
     #[must_use]
     pub fn rule_count(&self) -> usize {
         self.rules.len()
-    }
-
-    /// The policy revision; changes whenever a different policy is built.
-    #[must_use]
-    pub fn revision(&self) -> u64 {
-        self.revision
     }
 
     /// Decide for one tool call. First matching rule wins; no match falls
@@ -200,17 +190,17 @@ mod tests {
     fn first_match_wins_and_default_is_deny() {
         let policy = Policy::from_rules(
             vec![
-                Rule::exact("tool-shell/bash", Effect::Deny),
+                Rule::exact("builtin/run", Effect::Deny),
                 Rule::exact("*", Effect::Allow),
             ],
             Effect::Deny,
         );
         assert!(matches!(
-            policy.decide(&tool("tool-shell", "bash")),
+            policy.decide(&tool("builtin", "run")),
             Decision::Deny { .. }
         ));
         assert!(matches!(
-            policy.decide(&tool("tool-files", "read")),
+            policy.decide(&tool("builtin", "read")),
             Decision::Allow
         ));
     }
@@ -219,25 +209,71 @@ mod tests {
     fn namespace_wildcard_matches_only_that_namespace() {
         let policy = Policy::from_rules(
             vec![Rule {
-                target: "tool-files/*".to_owned(),
+                target: "builtin/*".to_owned(),
                 effect: Effect::Allow,
             }],
             Effect::Deny,
         );
         assert!(matches!(
-            policy.decide(&tool("tool-files", "edit")),
+            policy.decide(&tool("builtin", "edit")),
             Decision::Allow
         ));
         assert!(matches!(
-            policy.decide(&tool("tool-shell", "bash")),
+            policy.decide(&tool("mcp-server", "exec")),
             Decision::Deny { .. }
         ));
     }
 
     #[test]
+    fn shipped_presets_target_the_real_namespaces() {
+        // Round 3: the presets still targeted `tool-files/*` and
+        // `tool-shell/*` — namespaces the stack no longer ships — so
+        // every preset silently denied every tool. They must track the
+        // shipped namespaces (`builtin/*`, `skill/*`, `tool-subagent/*`,
+        // `tool-workflow/*`) exactly like the host's postures do.
+        let working = Policy::workspace_write();
+        for (namespace, name) in [
+            ("builtin", "read"),
+            ("builtin", "write"),
+            ("builtin", "edit"),
+            ("builtin", "view"),
+            ("builtin", "find"),
+            ("builtin", "search"),
+            ("skill", "docs"),
+            ("tool-subagent", "spawn"),
+            ("tool-workflow", "workflow"),
+        ] {
+            assert!(
+                matches!(working.decide(&tool(namespace, name)), Decision::Allow),
+                "the working preset must allow shipped {namespace}/{name}"
+            );
+        }
+        assert!(
+            matches!(
+                working.decide(&tool("builtin", "run")),
+                Decision::Ask { .. }
+            ),
+            "the working preset routes command execution to a human"
+        );
+        assert!(
+            matches!(
+                working.decide(&tool("mcp-server", "exec")),
+                Decision::Deny { .. }
+            ),
+            "the working preset still denies what it does not know"
+        );
+
+        let danger = Policy::danger_full_access();
+        assert!(
+            matches!(danger.decide(&tool("mcp-server", "exec")), Decision::Allow),
+            "the dangerous preset allows even unknown namespaces, by design"
+        );
+    }
+
+    #[test]
     fn child_ceiling_never_widens() {
         let policy = Policy::workspace_write();
-        let parent = policy.decide(&tool("tool-shell", "bash")); // Ask
+        let parent = policy.decide(&tool("builtin", "run")); // Ask
         let permissive_child = Decision::Allow;
         assert!(
             matches!(
@@ -261,7 +297,7 @@ mod tests {
     #[test]
     fn sealed_decision_detects_policy_swap() {
         let first = Policy::workspace_write();
-        let sealed = first.seal(first.decide(&tool("tool-files", "read")));
+        let sealed = first.seal(first.decide(&tool("builtin", "read")));
         assert!(first.still_current(&sealed));
         let second = Policy::danger_full_access();
         assert!(

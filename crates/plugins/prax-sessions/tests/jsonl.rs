@@ -9,6 +9,7 @@ use prax_sessions::core::{EventSink, SessionCore, SessionError, now_millis};
 use std::io::Write;
 
 use prax_sessions::jsonl::{JsonlError, JsonlSink};
+use std::os::unix::fs::PermissionsExt;
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("prax-jsonl-{name}-{}", std::process::id()));
@@ -434,4 +435,186 @@ fn concurrent_append_is_never_truncated_by_load_lines() {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+/// RED-TEAM (Round 3): a handle whose in-memory seq is behind the durable
+/// log (here: a second core's independent replay over the same store)
+/// used to append seqs the file already has — a duplicate seq fails the
+/// contiguity contract on every later replay, bricking the log. The sink
+/// now validates the caller's tail at write time, under the lease.
+#[test]
+fn stale_handle_append_is_refused_not_duplicated() {
+    let dir = temp_dir("stale-append");
+    let store = sink(&dir);
+    let core_a = SessionCore::new(as_dyn(Arc::clone(&store)));
+    let core_b = SessionCore::new(as_dyn(Arc::clone(&store)));
+    let uuid = uuid::Uuid::new_v4();
+    let live = core_a
+        .create_with_id(SessionId(uuid), None, now_millis())
+        .expect("the first core creates");
+    let stale = core_b
+        .open(&SessionId(uuid))
+        .expect("the second core replays");
+
+    live.append(
+        vec![SessionEventData::TurnStart { turn: TurnId(1) }],
+        Timestamp(2),
+    )
+    .expect("the live handle appends seq 0");
+    let error = stale
+        .append(
+            vec![SessionEventData::TurnStart { turn: TurnId(2) }],
+            Timestamp(3),
+        )
+        .expect_err("a stale-snapshot append must be refused, not duplicated");
+    assert!(
+        matches!(error, SessionError::Persistence { ref detail } if detail.contains("seq")),
+        "the refusal names both seqs: {error:?}"
+    );
+    let lines = store
+        .load_lines(SessionId(uuid))
+        .expect("reads the log back");
+    assert_eq!(
+        lines.len(),
+        2,
+        "header + the one real event; no duplicated seq: {lines:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// LEDGER (Round 3): an append after an un-recovered torn tail glued
+/// [torn][line] into one non-JSON line — a log bricked forever. The
+/// append path now truncates a non-newline-terminated tail first, under
+/// the held lease, instead of writing after it.
+#[test]
+fn append_after_a_torn_tail_truncates_it_instead_of_gluing() {
+    let dir = temp_dir("append-torn");
+    let store = sink(&dir);
+    let core = SessionCore::new(as_dyn(Arc::clone(&store)));
+    let session = core.create(None, now_millis()).expect("creates");
+    session
+        .append(
+            vec![SessionEventData::TurnStart { turn: TurnId(1) }],
+            Timestamp(1),
+        )
+        .expect("commits");
+
+    let log_path = dir.join(format!("{}.jsonl", session.id().0));
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .expect("opens log");
+        file.write_all(br#"{"seq":1,"torn"#)
+            .expect("writes a torn tail, as a crash mid-write would");
+    }
+    store
+        .append_lines(session.id(), &[r#"{"seq":2,"event":"ok"}"#.to_owned()])
+        .expect("an append repairs the torn tail and lands");
+
+    let lines = store
+        .load_lines(session.id())
+        .expect("the log is not bricked by a glued line");
+    assert_eq!(
+        lines.len(),
+        3,
+        "header + event + the new line, torn tail gone: {lines:?}"
+    );
+    assert!(
+        lines
+            .last()
+            .expect("a last line exists")
+            .contains("\"seq\":2"),
+        "the new line is intact: {lines:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// RED-TEAM (Round 3, three duplicate findings): the log path was opened
+/// WITHOUT `O_NOFOLLOW` — a planted `<id>.jsonl` symlink redirected
+/// appends and torn-tail truncation at an arbitrary victim file. Same
+/// discipline as the Round-2 lock-path fix: refuse, never follow.
+#[test]
+fn planted_symlink_log_path_is_refused_not_followed() {
+    let dir = temp_dir("symlink-log");
+    let store = sink(&dir);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+    let victim = dir.join("victim.txt");
+    let victim_bytes = b"precious bytes\n";
+    std::fs::write(&victim, victim_bytes).expect("writes the victim file");
+    std::os::unix::fs::symlink(&victim, dir.join(format!("{}.jsonl", session_id.0)))
+        .expect("plants the symlink at the log path");
+
+    let error = store
+        .append_lines(session_id, &["{}".to_owned()])
+        .expect_err("a symlinked log path must be refused, not followed");
+    assert!(
+        matches!(error, SessionError::Persistence { ref detail } if detail.contains("symlink")),
+        "the error must name the refusal: {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&victim).expect("reads the victim back"),
+        &victim_bytes[..],
+        "the symlink target must be untouched"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Round 3: transcripts were created without a mode under the default
+/// data dir — world-readable session logs. New log files are 0600 and
+/// the data directory 0700.
+#[test]
+fn transcripts_and_their_directory_are_owner_only() {
+    // Pin the umask so the assertion tests our mode, not the environment's.
+    let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
+    let dir = temp_dir("modes");
+    let store = sink(&dir);
+    let uuid = uuid::Uuid::new_v4();
+    store
+        .append_lines(SessionId(uuid), &["{}".to_owned()])
+        .expect("creates the log");
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("stats the path")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(
+        mode(&dir.join(format!("{uuid}.jsonl"))),
+        0o600,
+        "the transcript is owner-only"
+    );
+    assert_eq!(
+        mode(&dir.join(format!("{uuid}.jsonl.lock"))),
+        0o600,
+        "the lease file is owner-only"
+    );
+    assert_eq!(mode(&dir), 0o700, "the data directory is owner-only");
+    nix::sys::stat::umask(previous);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Round 3: the corrupt-line error sliced the bad line at byte 80 — a cut
+/// landing mid-character panicked the error path itself. The cut now
+/// floors to a char boundary.
+#[test]
+fn corrupt_line_error_survives_multibyte_at_the_cut() {
+    let dir = temp_dir("corrupt-multibyte");
+    let store = sink(&dir);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+    // 79 ASCII bytes, then a 2-byte character straddling byte 80, then
+    // more — the old `[..80]` cut lands mid-character and panics.
+    let bad_line = format!("{}é{}", "a".repeat(79), "b".repeat(40));
+    let log_path = dir.join(format!("{}.jsonl", session_id.0));
+    std::fs::write(&log_path, format!("{bad_line}\n")).expect("writes the corrupt log");
+
+    let error = store
+        .load_lines(session_id)
+        .expect_err("the corrupt line is refused");
+    assert!(
+        matches!(error, SessionError::Persistence { ref detail } if detail.contains("corrupt")),
+        "got {error:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }

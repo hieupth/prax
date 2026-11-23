@@ -398,8 +398,6 @@ impl ToolRegistry for FakeSeamRegistry {
         })
     }
 
-    fn retire(&self, _token: prax_contract::tool::Registration) {}
-
     fn snapshot(&self) -> prax_contract::tool::ToolSnapshot {
         prax_contract::tool::ToolSnapshot {
             generation: prax_contract::tool::Generation(1),

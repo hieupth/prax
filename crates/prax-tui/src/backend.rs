@@ -3,6 +3,18 @@
 
 use prax_contract::session::SessionId;
 
+/// One settled tool call, as the transcript fills it in. A streamed
+/// tool block carries only the call — the driver streams the call the
+/// moment it is ledgered, before any result exists — so the body
+/// lands with the settled report.
+#[derive(Debug, Clone)]
+pub struct SettledTool {
+    /// The tool name the call streamed under.
+    pub name: String,
+    /// The bounded result body (the tool's model-visible text).
+    pub body: String,
+}
+
 /// What a completed turn reports back to the UI.
 #[derive(Debug, Clone)]
 pub struct TurnOutcome {
@@ -10,6 +22,10 @@ pub struct TurnOutcome {
     pub final_text: String,
     /// How many steps the turn took.
     pub steps: usize,
+    /// The turn's settled tool calls (name + bounded body), in ledger
+    /// order. Streamed tool blocks fill their empty bodies from this
+    /// list when the turn settles.
+    pub tools: Vec<SettledTool>,
 }
 
 /// Where turns run. The in-process backend boots the full stack like
@@ -94,6 +110,9 @@ pub struct LocalBackend {
     conversation: std::sync::Mutex<Option<Conversation>>,
     driver: std::sync::Arc<prax_contract::turn::TurnDriverSlot>,
     agents: std::sync::Arc<dyn prax_contract::session::AgentRegistry>,
+    /// The session store behind the conversation — the seam the
+    /// settled tool bodies read back through (`SessionStore::open`).
+    sessions: std::sync::Arc<dyn prax_contract::session::SessionStore>,
     /// The booted host, when this backend booted one. Test assemblies
     /// that wire the services directly carry `None` — the services are
     /// `Arc`-held and need no host fibers to stay alive.
@@ -130,11 +149,16 @@ impl LocalBackend {
             .ctx
             .try_service::<prax_contract::session::AgentRegistrySlot>()
             .map_err(|error| format!("agent registry unavailable: {error}"))?;
+        let sessions = stack
+            .ctx
+            .try_service::<prax_contract::session::SessionStoreSlot>()
+            .map_err(|error| format!("session store unavailable: {error}"))?;
         Ok(Self {
             conversation: std::sync::Mutex::new(None),
             ctx: stack.ctx,
             driver,
             agents: std::sync::Arc::clone(&agents.registry),
+            sessions: std::sync::Arc::clone(&sessions.store),
             host: Some(stack.host),
             label: "glm".to_owned(),
         })
@@ -152,12 +176,14 @@ impl LocalBackend {
     fn for_test(
         driver: std::sync::Arc<prax_contract::turn::TurnDriverSlot>,
         agents: std::sync::Arc<dyn prax_contract::session::AgentRegistry>,
+        sessions: std::sync::Arc<dyn prax_contract::session::SessionStore>,
     ) -> Self {
         Self {
             conversation: std::sync::Mutex::new(None),
             ctx: cordis_core::Context::new(),
             driver,
             agents,
+            sessions,
             host: None,
             label: "scripted".to_owned(),
         }
@@ -177,13 +203,6 @@ impl std::fmt::Debug for LocalBackend {
         f.debug_struct("LocalBackend")
             .field("label", &self.label)
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for LocalBackend {
-    fn drop(&mut self) {
-        // Best-effort synchronous teardown; the caller may also call
-        // `shutdown()` explicitly on the async path.
     }
 }
 
@@ -241,6 +260,7 @@ impl ChatBackend for LocalBackend {
                     Ok(TurnOutcome {
                         final_text: report.final_text,
                         steps: report.steps,
+                        tools: Vec::new(),
                     })
                 })
                 .inspect(|_| {
@@ -270,6 +290,8 @@ impl ChatBackend for LocalBackend {
             return Err("no conversation: the backend has no minted session".to_owned());
         };
         let driver = std::sync::Arc::clone(&self.driver.driver);
+        let sessions = std::sync::Arc::clone(&self.sessions);
+        let session = session.clone();
         let agent = conversation.agent;
         // Same runtime bridge as `run_turn`: the driver is async, the
         // turn worker is a plain thread (`block_in_place` is a
@@ -283,20 +305,119 @@ impl ChatBackend for LocalBackend {
                 .map_err(|error| error.to_string())?;
             runtime.block_on(async move {
                 let report = driver
-                    .run_turn_with_sink(agent, session, text, &mut |event| {
+                    .run_turn_with_sink(agent, &session, text, &mut |event| {
                         if let Some(block) = block_of_event(event) {
                             sink(block);
                         }
                     })
                     .await
                     .map_err(|error| format!("turn failed: {error:?}"))?;
+                let tools = settled_tools(sessions.as_ref(), &session, report.turn);
                 Ok(TurnOutcome {
                     final_text: report.final_text,
                     steps: report.steps,
+                    tools,
                 })
             })
         })
     }
+}
+
+/// Longest transcript body a settled tool carries — the renderer shows
+/// 20 lines when a block expands, so anything past this is cut with a
+/// marker.
+const MAX_TOOL_BODY_CHARS: usize = 2_000;
+
+/// The turn's settled tool calls, read back from the session log
+/// (name + bounded body, in ledger order). The driver streams a tool
+/// call the moment it is ledgered — before any result exists — so the
+/// streamed transcript block carries an empty body until this fills
+/// it on the settled report. A call without a result (cancelled
+/// before executing) is skipped; a session that cannot be opened
+/// yields an empty list (the turn already settled successfully).
+fn settled_tools(
+    sessions: &dyn prax_contract::session::SessionStore,
+    session: &prax_contract::session::SessionId,
+    turn: prax_contract::session::TurnId,
+) -> Vec<SettledTool> {
+    use prax_contract::session::SessionEventData as Event;
+    let Ok(handle) = sessions.open(session) else {
+        return Vec::new();
+    };
+    let mut names: Vec<(prax_contract::tool::ToolCallId, String)> = Vec::new();
+    let mut bodies: Vec<(prax_contract::tool::ToolCallId, String)> = Vec::new();
+    for event in handle.events(None) {
+        match event.data {
+            Event::ToolCall {
+                turn: at,
+                call,
+                name,
+                ..
+            } if at == turn => {
+                names.push((call, name));
+            }
+            Event::ToolResult {
+                turn: at,
+                call,
+                outcome,
+                ..
+            } if at == turn => {
+                bodies.push((call, tool_body(outcome)));
+            }
+            _ => {}
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|(call, name)| {
+            bodies
+                .iter()
+                .find(|(settled, _)| *settled == call)
+                .map(|(_, body)| SettledTool {
+                    name,
+                    body: body.clone(),
+                })
+        })
+        .collect()
+}
+
+/// The transcript body for a settled tool outcome: the model-visible
+/// text (its Text blocks joined), with an honest line for outcomes
+/// that carry none. Bounded by [`MAX_TOOL_BODY_CHARS`].
+fn tool_body(outcome: prax_contract::tool::ToolOutcome) -> String {
+    let text = match outcome {
+        prax_contract::tool::ToolOutcome::Succeeded { content, .. }
+        | prax_contract::tool::ToolOutcome::Failed { content, .. } => content_text(&content),
+        prax_contract::tool::ToolOutcome::NotStarted => {
+            "(tool không chạy: bị chặn trước khi điều phối)".to_owned()
+        }
+        prax_contract::tool::ToolOutcome::UnknownEffect { .. } => {
+            "(hiệu ứng chưa xác nhận)".to_owned()
+        }
+        _ => String::new(),
+    };
+    let text = if text.is_empty() {
+        "(không có nội dung)".to_owned()
+    } else {
+        text
+    };
+    if text.chars().count() <= MAX_TOOL_BODY_CHARS {
+        return text;
+    }
+    let cut: String = text.chars().take(MAX_TOOL_BODY_CHARS).collect();
+    format!("{cut}\n… (cắt bớt)")
+}
+
+/// The Text blocks of a content list, joined by newlines.
+fn content_text(content: &[prax_contract::llm::ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            prax_contract::llm::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The transcript block one driver event lands as — `None` for an
@@ -338,6 +459,51 @@ mod tests {
 
     use super::{ChatBackend, LocalBackend};
 
+    /// The shared rig behind the driver-backed tests: an EMPTY tool
+    /// registry on purpose (a `ToolCall` event fires when the call is
+    /// LEDGERED, before any execution — whether or not the tool exists
+    /// must not change what the stream observes), a scripted model
+    /// popping `responses`, and the session store both the driver and
+    /// the registry read.
+    fn scripted_rig(
+        responses: Vec<Result<AssembledAttempt, prax_contract::llm::LlmFailure>>,
+    ) -> (
+        std::sync::Arc<prax_contract::turn::TurnDriverSlot>,
+        std::sync::Arc<dyn SessionStore>,
+    ) {
+        let sessions: std::sync::Arc<dyn SessionStore> =
+            std::sync::Arc::new(SessionCore::new(std::sync::Arc::new(InMemorySink::new())));
+        let registry: std::sync::Arc<dyn ToolRegistry> =
+            std::sync::Arc::new(ToolRegistryService::new());
+        let executor: std::sync::Arc<dyn ToolExecutor> = std::sync::Arc::new(
+            ToolExecutorService::new(std::sync::Arc::clone(&registry), 2),
+        );
+        let prompt: std::sync::Arc<dyn SystemPrompt> = std::sync::Arc::new(
+            prax_system_prompt::prompt::SystemPromptService::new("test".to_owned()),
+        );
+        let model: std::sync::Arc<dyn ModelClient> = std::sync::Arc::new(ScriptedModel {
+            responses: Mutex::new(responses),
+        });
+        let driver = std::sync::Arc::new(ReactDriver::new(
+            std::sync::Arc::clone(&sessions),
+            registry,
+            executor,
+            prompt,
+            model,
+            ModelRoute {
+                provider: "scripted".to_owned(),
+                model: "scripted".to_owned(),
+            },
+            BackoffPolicy::default(),
+        ));
+        let runner: std::sync::Arc<dyn ChildTurnRunner> =
+            std::sync::Arc::<ReactDriver>::clone(&driver);
+        (
+            std::sync::Arc::new(prax_contract::turn::TurnDriverSlot { driver, runner }),
+            sessions,
+        )
+    }
+
     /// A scripted model: pops one response per call (the driver crate's
     /// chat-rig shape) — the real network is never involved.
     struct ScriptedModel {
@@ -376,55 +542,30 @@ mod tests {
     /// streamed nothing (one synthetic note after settlement).
     #[test]
     fn local_backend_forwards_driver_events_to_the_sink() {
-        let sessions: Arc<dyn SessionStore> =
-            Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
-        // An EMPTY registry on purpose: the ToolCall event fires when
-        // the call is LEDGERED, before any execution — whether or not
-        // the tool exists must not change what the sink observes.
-        let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
-        let executor: Arc<dyn ToolExecutor> =
-            Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
-        let prompt: Arc<dyn SystemPrompt> = Arc::new(
-            prax_system_prompt::prompt::SystemPromptService::new("test".to_owned()),
-        );
-        let model: Arc<dyn ModelClient> = Arc::new(ScriptedModel {
-            responses: Mutex::new(vec![
-                Ok(AssembledAttempt {
-                    content: vec![ContentBlock::Text {
-                        text: "all done".to_owned(),
-                    }],
-                    finish: FinishReason::Stop,
-                    usage: None,
-                    chunks: Vec::new(),
-                }),
-                Ok(AssembledAttempt {
-                    content: vec![ContentBlock::ToolCall {
-                        id: prax_contract::tool::ToolCallId("call-1".to_owned()),
-                        name: "builtin/run".to_owned(),
-                        arguments: r#"{"command":"pwd"}"#.to_owned(),
-                    }],
-                    finish: FinishReason::ToolCalls,
-                    usage: None,
-                    chunks: Vec::new(),
-                }),
-            ]),
-        });
-        let driver = Arc::new(ReactDriver::new(
-            Arc::clone(&sessions),
-            registry,
-            executor,
-            prompt,
-            model,
-            ModelRoute {
-                provider: "scripted".to_owned(),
-                model: "scripted".to_owned(),
-            },
-            BackoffPolicy::default(),
-        ));
-        let runner: Arc<dyn ChildTurnRunner> = std::sync::Arc::<ReactDriver>::clone(&driver);
+        let (slot, sessions) = scripted_rig(vec![
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::Text {
+                    text: "all done".to_owned(),
+                }],
+                finish: FinishReason::Stop,
+                usage: None,
+                chunks: Vec::new(),
+            }),
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::ToolCall {
+                    id: prax_contract::tool::ToolCallId("call-1".to_owned()),
+                    name: "builtin/run".to_owned(),
+                    arguments: r#"{"command":"pwd"}"#.to_owned(),
+                }],
+                finish: FinishReason::ToolCalls,
+                usage: None,
+                chunks: Vec::new(),
+            }),
+        ]);
         let backend = LocalBackend::for_test(
-            Arc::new(prax_contract::turn::TurnDriverSlot { driver, runner }),
-            Arc::new(AgentRegistryService::new(Arc::clone(&sessions))),
+            slot,
+            Arc::new(AgentRegistryService::new(std::sync::Arc::clone(&sessions))),
+            std::sync::Arc::clone(&sessions),
         );
         let session = backend.new_session().expect("session mints");
 
@@ -452,6 +593,58 @@ mod tests {
         assert!(
             matches!(&blocks[2], crate::blocks::Block::Note(note) if note.contains("settled")),
             "the stream closes with the settle note: {blocks:?}"
+        );
+    }
+
+    /// LEDGER (round 3): streamed tool blocks keep `body = ""` forever
+    /// — the driver has no `ToolResult` stream event, so nothing ever
+    /// carried the body to the UI. The settled report now carries the
+    /// turn's tool bodies, read back from the session log: every
+    /// ledgered call pairs with its `ToolResult` outcome (here the
+    /// executor's unknown-tool failure text).
+    #[test]
+    fn settled_report_carries_the_turns_tool_bodies() {
+        let (slot, sessions) = scripted_rig(vec![
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::Text {
+                    text: "all done".to_owned(),
+                }],
+                finish: FinishReason::Stop,
+                usage: None,
+                chunks: Vec::new(),
+            }),
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::ToolCall {
+                    id: prax_contract::tool::ToolCallId("call-1".to_owned()),
+                    name: "builtin/run".to_owned(),
+                    arguments: r#"{"command":"pwd"}"#.to_owned(),
+                }],
+                finish: FinishReason::ToolCalls,
+                usage: None,
+                chunks: Vec::new(),
+            }),
+        ]);
+        let backend = LocalBackend::for_test(
+            slot,
+            Arc::new(AgentRegistryService::new(std::sync::Arc::clone(&sessions))),
+            std::sync::Arc::clone(&sessions),
+        );
+        let session = backend.new_session().expect("session mints");
+
+        let outcome = backend
+            .run_turn_streaming(&session, "run pwd", &mut |_: crate::blocks::Block| {})
+            .expect("turn settles");
+        assert_eq!(
+            outcome.tools.len(),
+            1,
+            "the ledgered call has its settled result: {:?}",
+            outcome.tools
+        );
+        assert_eq!(outcome.tools[0].name, "builtin/run", "the streamed name");
+        assert!(
+            outcome.tools[0].body.contains("tool unavailable"),
+            "the executor's model-visible text is the body: {:?}",
+            outcome.tools[0].body
         );
     }
 }

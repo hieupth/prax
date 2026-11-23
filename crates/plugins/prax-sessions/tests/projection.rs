@@ -21,7 +21,6 @@ fn user_message(text: &str) -> SessionEventData {
         },
         surface: DerivedSurface {
             op: SurfaceOp::Append,
-            source_event_seqs: vec![],
         },
     }
 }

@@ -128,20 +128,45 @@ impl WorkflowSpec {
     }
 
     /// The stable digest binding this spec: same digest ⇔ same spec.
+    /// FNV-1a (64-bit, a fixed published algorithm) over a canonical,
+    /// length-framed encoding — nodes sorted by id, every field
+    /// length-prefixed so field boundaries can never shift the bytes.
+    /// std's `DefaultHasher` is explicitly NOT stable across releases,
+    /// and this digest gates resume across processes and releases.
     #[must_use]
     pub fn digest(&self) -> String {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        fn mix(mut hash: u64, bytes: &[u8]) -> u64 {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(PRIME);
+            }
+            hash
+        }
+        fn field(hash: u64, value: &str) -> u64 {
+            // `len:value\n` — the length frame keeps `"ab" + "c"` from
+            // ever digesting as `"a" + "bc"`.
+            let mut hash = mix(hash, value.len().to_string().as_bytes());
+            hash = mix(hash, b":");
+            hash = mix(hash, value.as_bytes());
+            mix(hash, b"\n")
+        }
+        let mut hash = OFFSET_BASIS;
         let mut nodes = self.nodes.clone();
         nodes.sort_by(|a, b| a.id.cmp(&b.id));
         for node in &nodes {
-            node.id.hash(&mut hasher);
-            node.task.hash(&mut hasher);
+            hash = field(hash, &node.id);
+            hash = field(hash, &node.task);
             let mut deps = node.depends_on.clone();
             deps.sort();
-            deps.hash(&mut hasher);
+            hash = mix(hash, deps.len().to_string().as_bytes());
+            hash = mix(hash, b":");
+            for dep in &deps {
+                hash = field(hash, dep);
+            }
         }
-        format!("{:016x}", hasher.finish())
+        format!("{hash:016x}")
     }
 
     /// Nodes whose dependencies are all satisfied by `settled`.
@@ -164,6 +189,7 @@ impl WorkflowSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     fn spec_json(nodes: serde_json::Value) -> serde_json::Value {
         let mut object = serde_json::Map::new();
@@ -294,6 +320,52 @@ mod tests {
             .map(|node| node.id.as_str())
             .collect();
         assert_eq!(ready, vec!["d"], "the join unblocks");
+    }
+
+    /// The digest is the PUBLISHED FNV-1a over a canonical,
+    /// length-framed encoding — computed here independently of the
+    /// implementation, the way an out-of-tree reader (or a future
+    /// release) would. std's `DefaultHasher` explicitly does NOT
+    /// stabilize its algorithm across releases, and this digest gates
+    /// resume across processes, so an unnamed algorithm is a latent
+    /// resume break.
+    #[test]
+    fn digest_is_the_published_fnv1a_over_the_canonical_encoding() {
+        fn fnv1a64(bytes: &[u8]) -> String {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            format!("{hash:016x}")
+        }
+        let spec = WorkflowSpec::from_value(&spec_json(serde_json::json!([
+            { "id": "b", "task": "build", "depends_on": ["a"] },
+            { "id": "a", "task": "analyze" },
+        ])))
+        .expect("valid");
+        // The canonical encoding: nodes sorted by id; per node, the
+        // length-framed `id` and `task` lines, then the dependency
+        // count and each length-framed dependency. Length framing keeps
+        // field boundaries unambiguous ("ab"+"c" can never digest as
+        // "a"+"bc").
+        let mut canonical = String::new();
+        for (id, task, deps) in [
+            ("a", "analyze", Vec::<&str>::new()),
+            ("b", "build", vec!["a"]),
+        ] {
+            let _ = writeln!(canonical, "{}:{id}", id.len());
+            let _ = writeln!(canonical, "{}:{task}", task.len());
+            let _ = write!(canonical, "{}:", deps.len());
+            for dep in &deps {
+                let _ = writeln!(canonical, "{}:{dep}", dep.len());
+            }
+        }
+        assert_eq!(
+            spec.digest(),
+            fnv1a64(canonical.as_bytes()),
+            "the digest is the published FNV-1a of the canonical encoding"
+        );
     }
 
     #[test]

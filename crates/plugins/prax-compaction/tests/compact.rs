@@ -34,7 +34,6 @@ fn user_event_data(text: &str) -> SessionEventData {
         },
         surface: DerivedSurface {
             op: SurfaceOp::Append,
-            source_event_seqs: vec![],
         },
     }
 }

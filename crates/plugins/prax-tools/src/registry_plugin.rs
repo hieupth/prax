@@ -67,7 +67,7 @@
 //! let resolved = registry.resolve(&snapshot, "test/echo").expect("live generation resolves");
 //! assert!(resolved.definition.name.to_string().starts_with("test/"));
 //!
-//! registry.retire(token);
+//! registry.retire(&token);
 //! assert!(registry.snapshot().schemas.is_empty(), "retire removes exactly its registration");
 //! ```
 //!

@@ -265,13 +265,19 @@ impl Sim {
             .map_err(|error| format!("turn failed: {error:?}"))
     }
 
-    /// Mount the real delegation stack exactly the way the boot's
-    /// composition root does: the orchestration plugin registers the
-    /// `task` tool over the REAL subagent manager (its in-process child
-    /// executor runs children on THIS sim's driver) and publishes the
-    /// manager's interrupt seam; the control plugin registers the owner
-    /// tools (`subagent.interrupt`) that resolve that seam. Delegation
-    /// use cases call this once after [`Sim::new`].
+    /// Mount the real delegation stack the way the boot's composition
+    /// root does, with ONE deliberate divergence: the orchestration
+    /// plugin registers the `task` tool over the REAL subagent manager
+    /// (its in-process child executor runs children on THIS sim's
+    /// driver) and publishes the manager's interrupt seam; the control
+    /// plugin registers the owner tools (`subagent.interrupt`) that
+    /// resolve that seam. Unlike the boot (`crates/prax` boot.rs calls
+    /// `.with_ceiling(policy)`), this mount binds NO child ceiling:
+    /// binding the sim's own posture policy would refuse every
+    /// delegation (that policy allows only `builtin/*`), and these use
+    /// cases exercise delegation routing and interrupts, not permission
+    /// bounding. Delegation use cases call this once after
+    /// [`Sim::new`].
     ///
     /// # Panics
     ///

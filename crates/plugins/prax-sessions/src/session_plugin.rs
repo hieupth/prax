@@ -44,7 +44,7 @@
 //!                 message: RequestMessage::User {
 //!                     content: vec![ContentBlock::Text { text: "hi".to_owned() }],
 //!                 },
-//!                 surface: DerivedSurface { op: SurfaceOp::Append, source_event_seqs: vec![] },
+//!                 surface: DerivedSurface { op: SurfaceOp::Append },
 //!             },
 //!             SessionEventData::TurnStart { turn: TurnId(1) },
 //!         ],

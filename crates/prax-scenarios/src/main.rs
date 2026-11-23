@@ -18,6 +18,34 @@ use prax_scenarios::ScenarioResult;
 /// its own turns × per-turn timeout.
 const GLOBAL_BUDGET: Duration = Duration::from_secs(2400);
 
+/// Parse and validate the optional scenario-number argument: `None`
+/// runs the whole suite. An unparseable argument, or a number no
+/// registered scenario uses, is a CLI error — never a silent
+/// full-suite run or a zero-scenario green exit.
+fn parse_only(arg: Option<&str>, registered_numbers: &[u8]) -> Result<Option<u8>, String> {
+    let Some(raw) = arg else {
+        return Ok(None);
+    };
+    let Ok(n) = raw.parse::<u8>() else {
+        return Err(format!(
+            "unknown argument `{raw}` — pass a scenario number or nothing \
+             for the whole suite"
+        ));
+    };
+    if !registered_numbers.contains(&n) {
+        let known = registered_numbers
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "no scenario {n} is registered (registered numbers: {known}) — \
+             pass one of those, or nothing for the whole suite"
+        ));
+    }
+    Ok(Some(n))
+}
+
 fn report_path(only: Option<u8>) -> PathBuf {
     // A subset run writes a distinct file: it must never clobber the
     // last full-suite report.
@@ -43,7 +71,16 @@ fn write_report(results: &[ScenarioResult], only: Option<u8>, registered: usize)
 }
 
 fn main() {
-    let only: Option<u8> = std::env::args().nth(1).and_then(|a| a.parse().ok());
+    let all = prax_scenarios::scenarios::all();
+    let registered = all.len();
+    let numbers: Vec<u8> = all.iter().map(|scenario| scenario.number).collect();
+    let only = match parse_only(std::env::args().nth(1).as_deref(), &numbers) {
+        Ok(only) => only,
+        Err(message) => {
+            eprintln!("prax-scenarios: {message}");
+            std::process::exit(2);
+        }
+    };
     let base = std::env::var("PRAX_SCENARIOS_DIR")
         .map_or_else(|_| PathBuf::from("/tmp/prax-scenarios"), PathBuf::from);
     let started = Instant::now();
@@ -52,8 +89,7 @@ fn main() {
         .build()
         .expect("runtime");
     let mut results = Vec::new();
-    let registered = prax_scenarios::scenarios::all().len();
-    for scenario in prax_scenarios::scenarios::all() {
+    for scenario in all {
         if let Some(n) = only
             && scenario.number != n
         {
@@ -115,5 +151,62 @@ fn main() {
     );
     if results.iter().any(|r| !r.pass) {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registered() -> Vec<u8> {
+        prax_scenarios::scenarios::all()
+            .iter()
+            .map(|scenario| scenario.number)
+            .collect()
+    }
+
+    #[test]
+    fn no_argument_runs_the_whole_suite() {
+        assert_eq!(
+            parse_only(None, &registered()),
+            Ok(None),
+            "an absent argument selects the whole suite"
+        );
+    }
+
+    #[test]
+    fn a_registered_number_selects_that_scenario() {
+        let numbers = registered();
+        assert_eq!(
+            parse_only(Some("1"), &numbers),
+            Ok(Some(1)),
+            "the first registered number selects its scenario"
+        );
+        let last = numbers.last().copied().unwrap_or(1);
+        assert_eq!(
+            parse_only(Some(last.to_string().as_str()), &numbers),
+            Ok(Some(last)),
+            "the last registered number selects its scenario"
+        );
+    }
+
+    #[test]
+    fn a_typo_is_a_cli_error_not_a_silent_full_suite_run() {
+        let error = parse_only(Some("12x"), &registered())
+            .expect_err("an unparseable argument must be refused");
+        assert!(
+            error.contains("12x"),
+            "the error names the bad argument: {error}"
+        );
+    }
+
+    #[test]
+    fn an_unregistered_number_is_a_cli_error_not_a_zero_scenario_green() {
+        let error = parse_only(Some("99"), &registered())
+            .expect_err("a number no scenario uses must be refused");
+        assert!(
+            error.contains("99"),
+            "the error names the unknown number: {error}"
+        );
     }
 }

@@ -8,7 +8,7 @@ use prax_contract::error::{Error, SafeString};
 use prax_contract::llm::{AssembledAttempt, ContentBlock, LlmFailure};
 use prax_contract::session::{
     AgentId, AssistantSurface, DerivedSurface, OperationEvent, OperationId, SessionEventData,
-    SessionSeq, StepId, SurfaceOp, TurnEndReason, TurnId,
+    SessionSeq, StepId, SubagentEvent, SurfaceOp, TurnEndReason, TurnId, WorkflowEvent,
 };
 use prax_contract::session::{SessionError, SessionHandle, now_millis};
 use prax_contract::tool::{
@@ -20,7 +20,7 @@ use super::{
 };
 
 impl ReactDriver {
-    /// Repair a crash mid-tool-step: scan the open turn's ledger for
+    /// Repair a crashed settlement: scan the given turn's ledger for
     /// every `tool_use` the model never got an answer for, and settle
     /// each with an honest `Failed` outcome. Two shapes are orphans
     /// here: a ledgered `ToolCall` with no matching `ToolResult` (the
@@ -33,15 +33,17 @@ impl ReactDriver {
     /// impossible to survive). Without the synthesized
     /// results EVERY later model request for this session would carry
     /// an orphan `tool_call`, a provider protocol violation that no
-    /// later turn can fix. The settlement is CASE-HONEST by dispatch
-    /// evidence: a `operation/dispatched` marker committed after the
-    /// orphan was on the log means the effect may have landed, so the
-    /// text tells the model to treat it as landed and reconcile —
-    /// never the false "interrupted before execution" over a landed
-    /// effect, which would invite a double execution. Called by
-    /// [`resume`](super::ReactDriver::resume) after the dangling step
-    /// bracket is closed; the results land as plain ledger events, so
-    /// the very next step request projects the legal pair.
+    /// later turn can fix. The settlement is CASE-HONEST by execution
+    /// evidence: a `operation/dispatched` marker or a child lineage
+    /// record (`subagent/*`, `workflow/*`) committed after the orphan
+    /// was on the log means the effect may have landed, so the text
+    /// tells the model to treat it as landed and reconcile — never the
+    /// false "interrupted before execution" over a landed effect, which
+    /// would invite a double execution. Called by
+    /// [`resume`](super::ReactDriver::resume) and by turn admission
+    /// (the previous turn's stranded orphans) — the turn may be open OR
+    /// closed; the results land as plain ledger events, so the very
+    /// next step request projects the legal pair.
     ///
     /// # Errors
     ///
@@ -51,18 +53,23 @@ impl ReactDriver {
         handle: &SessionHandle,
         turn: TurnId,
     ) -> Result<(), DriverError> {
-        // One pass over the log, scoped to the open turn: the tool_use
+        // One pass over the log, scoped to the given turn: the tool_use
         // ids the assistant messages carry (with each message's seq as
         // the evidence anchor), the calls ledgered as `ToolCall` (with
-        // their seqs), the calls that settled, and every dispatch
-        // marker with its seq. Settlement always lands in the turn that
+        // their seqs), the calls that settled, and every execution
+        // evidence record with its seq — `operation/dispatched` markers
+        // for external effects, plus the CHILD lineage records
+        // (`subagent/*`, `workflow/*`): a delegation is not an
+        // external-effect dispatch, so a landed child shows up only as
+        // its lineage. Settlement always lands in the turn that
         // ledgered the call, so turn-scoped call matching is exact;
-        // dispatch markers are session-scoped, which is why evidence is
+        // evidence records are session-scoped, which is why evidence is
         // anchored per orphan below rather than per turn.
         let mut spoken_uses: Vec<(StepId, ToolCallId, SessionSeq)> = Vec::new();
         let mut ledgered: Vec<(StepId, ToolCallId, SessionSeq)> = Vec::new();
         let mut settled: Vec<ToolCallId> = Vec::new();
         let mut dispatched: Vec<(SessionSeq, OperationId)> = Vec::new();
+        let mut child_effect: Vec<(SessionSeq, &'static str)> = Vec::new();
         for event in handle.events(None) {
             match &event.data {
                 SessionEventData::AssistantMessage {
@@ -90,6 +97,18 @@ impl ReactDriver {
                 }
                 SessionEventData::Operation(OperationEvent::Dispatched { operation }) => {
                     dispatched.push((event.seq, operation.clone()));
+                }
+                SessionEventData::Subagent(
+                    SubagentEvent::Activated { .. } | SubagentEvent::Settled { .. },
+                ) => {
+                    child_effect.push((event.seq, "a subagent"));
+                }
+                SessionEventData::Workflow(
+                    WorkflowEvent::Started { .. }
+                    | WorkflowEvent::NodeSettled { .. }
+                    | WorkflowEvent::Settled { .. },
+                ) => {
+                    child_effect.push((event.seq, "a workflow"));
                 }
                 _ => {}
             }
@@ -120,10 +139,9 @@ impl ReactDriver {
                 turn,
                 step,
                 call,
-                outcome: orphan_settlement(&dispatched, anchor),
+                outcome: orphan_settlement(&dispatched, &child_effect, anchor),
                 surface: DerivedSurface {
                     op: SurfaceOp::Append,
-                    source_event_seqs: vec![],
                 },
             })
             .collect();
@@ -173,10 +191,12 @@ impl ReactDriver {
     /// past a refused settlement would drive the next model request with
     /// an orphan `tool_use` (the `ToolCall` is already in the ledger —
     /// the RT-6 failure the failed-settlement fix exists to prevent), so
-    /// the turn ends here instead. Best-effort closure: if even the
-    /// bracket append is refused, the error still names that second
-    /// refusal and the turn stays open for the evidence-aware resume
-    /// scan.
+    /// the turn ends here instead. The closure leaves the call
+    /// UNANSWERED until the evidence-aware repair runs — the next
+    /// `resume` or turn admission settles it — and the diagnostic says
+    /// exactly that. Best-effort closure: if even the bracket append is
+    /// refused, the error still names that second refusal and the turn
+    /// stays open for the same repair scan.
     pub(super) fn close_turn_on_settlement_death(
         handle: &SessionHandle,
         turn: TurnId,
@@ -205,7 +225,9 @@ impl ReactDriver {
             now_millis(),
         );
         let closure = match closed {
-            Ok(_) => "the turn was closed to avoid an orphan tool_use".to_owned(),
+            Ok(_) => "the turn was closed with that tool call unanswered — the next resume or \
+                      turn settles the stranded orphan from the ledger"
+                .to_owned(),
             Err(closure) => format!("the closing append was refused too ({closure})"),
         };
         session_failure(&SessionError::Persistence {
@@ -395,7 +417,6 @@ impl ReactDriver {
                 outcome,
                 surface: DerivedSurface {
                     op: SurfaceOp::Append,
-                    source_event_seqs: vec![],
                 },
             });
         }
@@ -426,44 +447,59 @@ impl ReactDriver {
     }
 }
 
-/// The CASE-HONEST settlement for one orphan tool call: dispatch
+/// The CASE-HONEST settlement for one orphan tool call: execution
 /// evidence committed after `anchor` (the seq the call landed at) means
 /// the effect MAY have landed — "interrupted before execution" would be
-/// false, and a re-issue could double the effect. Attribution is
-/// deliberately conservative: a parallel sibling's dispatch can sit
-/// after this call's ledgering, so evidence here reads "treat as landed
-/// and reconcile" (the safe direction), never proof this exact call
-/// ran.
-fn orphan_settlement(dispatched: &[(SessionSeq, OperationId)], anchor: SessionSeq) -> ToolOutcome {
-    let evidence = dispatched
-        .iter()
-        .find(|(at, _)| at > &anchor)
-        .map(|(_, operation)| operation.clone());
-    match evidence {
-        Some(operation) => ToolOutcome::Failed {
+/// false, and a re-issue could double the effect. Dispatch markers name
+/// an external-effect operation; child lineage records (`subagent/*`,
+/// `workflow/*`) name a delegation that went out — a landed child, whose
+/// settlement died parent-side. Attribution is deliberately
+/// conservative: a parallel sibling's evidence can sit after this call's
+/// ledgering, so evidence here reads "treat as landed and reconcile"
+/// (the safe direction), never proof this exact call ran.
+fn orphan_settlement(
+    dispatched: &[(SessionSeq, OperationId)],
+    child_effect: &[(SessionSeq, &'static str)],
+    anchor: SessionSeq,
+) -> ToolOutcome {
+    let landed_text = "the tool call was dispatched before the interruption; its effect may \
+                       have landed, but its settlement could not be recorded — treat the \
+                       effect as landed and reconcile before re-issuing";
+    if let Some((_, operation)) = dispatched.iter().find(|(at, _)| at > &anchor) {
+        return ToolOutcome::Failed {
             error: Error::UnknownEffect {
-                operation,
+                operation: operation.clone(),
                 last_observed: None,
             },
             content: vec![ContentBlock::Text {
-                text: "the tool call was dispatched before the interruption; its effect may \
-                       have landed, but its settlement could not be recorded — treat the \
-                       effect as landed and reconcile before re-issuing"
-                    .to_owned(),
+                text: landed_text.to_owned(),
             }],
-        },
-        None => ToolOutcome::Failed {
-            error: Error::InvalidInput {
-                detail: SafeString(
-                    "interrupted by a crash before execution; re-issue the call".to_owned(),
-                ),
+        };
+    }
+    if let Some((_, what)) = child_effect.iter().find(|(at, _)| at > &anchor) {
+        return ToolOutcome::Failed {
+            error: Error::Conflict {
+                reason: SafeString(format!(
+                    "{what} record committed after this call was ledgered, and its settlement \
+                     was lost to the crash"
+                )),
             },
             content: vec![ContentBlock::Text {
-                text: "the tool call was interrupted by a crash before it executed; \
-                       re-issue the call"
-                    .to_owned(),
+                text: landed_text.to_owned(),
             }],
+        };
+    }
+    ToolOutcome::Failed {
+        error: Error::InvalidInput {
+            detail: SafeString(
+                "interrupted by a crash before execution; re-issue the call".to_owned(),
+            ),
         },
+        content: vec![ContentBlock::Text {
+            text: "the tool call was interrupted by a crash before it executed; \
+                   re-issue the call"
+                .to_owned(),
+        }],
     }
 }
 
@@ -557,13 +593,13 @@ pub(super) fn speak_and_ledger_calls(
                             },
                             content: vec![ContentBlock::Text {
                                 text: format!(
-                                    "tool `{name}` was called with invalid JSON arguments;                                          re-issue the call with well-formed JSON"
+                                    "tool `{name}` was called with invalid JSON arguments; \
+                                     re-issue the call with well-formed JSON"
                                 ),
                             }],
                         },
                         surface: DerivedSurface {
                             op: SurfaceOp::Append,
-                            source_event_seqs: vec![],
                         },
                     }];
                     // The failed settlement is load-bearing: if the store

@@ -254,13 +254,20 @@ fn render_block(block: &Block, theme: crate::theme::Theme, width: u16) -> Vec<Li
             rows.extend(layout_line(prefix, &body, 2, width));
         }
         Block::Assistant(text) => {
+            // Fence state rides the line loop: diff coloring applies
+            // inside a fenced block only, so `- ` bullets outside one
+            // keep their bullet rendering.
+            let mut fence = Fence::Outside;
             for line in expand_tabs(text).lines() {
-                rows.extend(layout_line(
-                    Vec::new(),
-                    &styled_line(&render_markdown_line(line, theme)),
-                    0,
-                    width,
-                ));
+                let rendered = render_markdown_line(line, theme, fence);
+                if line.trim_start().starts_with("```") {
+                    fence = if fence == Fence::Inside {
+                        Fence::Outside
+                    } else {
+                        Fence::Inside
+                    };
+                }
+                rows.extend(layout_line(Vec::new(), &styled_line(&rendered), 0, width));
             }
         }
         Block::Thinking(text) => {
@@ -356,8 +363,20 @@ fn block_hash(block: &Block) -> u64 {
     }
 }
 
-/// One markdown-ish line: headers, bullets, code spans, diffs.
-fn render_markdown_line(line: &str, theme: crate::theme::Theme) -> Line<'static> {
+/// Whether a markdown line sits inside a fenced code block — diff
+/// coloring applies there, markdown bullets do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    /// Outside any fence: `- ` is a markdown bullet.
+    Outside,
+    /// Inside a fence: `- `/`+ ` color as diff removals/additions.
+    Inside,
+}
+
+/// One markdown-ish line: headers, bullets, code spans, diffs. Inside
+/// a fenced block, `- `/`+ ` lines color as diff removals/additions;
+/// outside one, `- ` stays a markdown bullet.
+fn render_markdown_line(line: &str, theme: crate::theme::Theme, fence: Fence) -> Line<'static> {
     let trimmed = line.trim();
     if trimmed.starts_with("### ") {
         return Line::from(Span::styled(
@@ -375,21 +394,25 @@ fn render_markdown_line(line: &str, theme: crate::theme::Theme) -> Line<'static>
                 .add_modifier(Modifier::BOLD),
         ));
     }
+    if fence == Fence::Inside {
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            return Line::from(Span::styled(
+                format!("- {rest}"),
+                Style::default().fg(theme.error),
+            ));
+        }
+        if let Some(rest) = trimmed.strip_prefix("+ ") {
+            return Line::from(Span::styled(
+                format!("+ {rest}"),
+                Style::default().fg(theme.success),
+            ));
+        }
+    }
     if let Some(rest) = trimmed.strip_prefix("- ") {
         return Line::from(vec![
             Span::styled("  • ", Style::default().fg(theme.tool)),
             Span::raw(rest.to_owned()),
         ]);
-    }
-    if let Some(rest) = trimmed.strip_prefix("+ ") {
-        return Line::from(Span::styled(
-            format!("+ {rest}"),
-            Style::default().fg(theme.success),
-        ));
-    }
-    if let Some(rest) = trimmed.strip_prefix("- ") {
-        // ambiguous with bullets — checked above, so this is a diff
-        let _ = rest;
     }
     if trimmed.starts_with("```") {
         return Line::from(Span::styled(
@@ -415,14 +438,36 @@ fn input_body_columns(area: Rect) -> usize {
     usize::from(area.width).saturating_sub(4).max(1)
 }
 
-/// First char of the input line's on-screen window. The line scrolls
-/// only once it overflows the body; then the window slides so the
-/// cursor char stays inside the box (typical terminal behavior).
-fn input_window_start(len: usize, cursor: usize, body_columns: usize) -> usize {
-    if len <= body_columns {
+/// Total column width of a char slice (wide chars count double;
+/// control characters zero — LEDGER: the window is columns, not
+/// chars, or CJK input misaligns the caret by one width).
+fn chars_width(chars: &[char]) -> usize {
+    chars.iter().map(|&ch| char_width(ch)).sum()
+}
+
+/// First char of the input line's on-screen window. Widths are
+/// terminal columns (unicode-width), not chars. The line scrolls only
+/// once it overflows the body; then the window slides back from the
+/// cursor while the window up to and including the cursor char still
+/// fits `body_columns` — the cursor char stays the rightmost visible
+/// glyph, as in a terminal.
+fn input_window_start(chars: &[char], cursor: usize, body_columns: usize) -> usize {
+    if chars_width(chars) <= body_columns {
         return 0;
     }
-    cursor.saturating_sub(body_columns - 1)
+    let mut start = cursor.min(chars.len());
+    // The cursor char itself when it exists; the caret may also sit
+    // at the end of the line (no char to show).
+    let mut width = chars.get(start).map_or(0, |&ch| char_width(ch));
+    while start > 0 {
+        let previous = char_width(chars[start - 1]);
+        if width + previous > body_columns {
+            break;
+        }
+        width += previous;
+        start -= 1;
+    }
+    start
 }
 
 /// The input row's line: `❯`, then the placeholder or the window of
@@ -445,10 +490,21 @@ fn input_line(app: &App, area: Rect) -> Line<'static> {
         ]);
     }
     let body_columns = input_body_columns(area);
-    let len = app.input.chars().count();
-    let cursor = app.cursor.min(len);
-    let start = input_window_start(len, cursor, body_columns);
-    let window: String = app.input.chars().skip(start).take(body_columns).collect();
+    let chars: Vec<char> = app.input.chars().collect();
+    let cursor = app.cursor.min(chars.len());
+    let start = input_window_start(&chars, cursor, body_columns);
+    // Render whole chars while they fit the body; a wide char that
+    // straddles the edge is dropped (a terminal clips it anyway).
+    let mut window = String::new();
+    let mut used = 0;
+    for &ch in &chars[start..] {
+        let w = char_width(ch);
+        if used + w > body_columns {
+            break;
+        }
+        used += w;
+        window.push(ch);
+    }
     Line::from(vec![
         prompt,
         Span::styled(window, Style::default().fg(theme.text)),
@@ -456,16 +512,16 @@ fn input_line(app: &App, area: Rect) -> Line<'static> {
 }
 
 /// Hardware-cursor column for the input line: the prompt offset plus
-/// the cursor's offset inside the rendered window. Every step is
-/// saturating and the column is clamped to the last inner column, so
-/// no input length or box size overflows u16 or walks the cursor past
-/// the border.
+/// the cursor's column offset inside the rendered window (wide chars
+/// count their full width). Every step is saturating and the column
+/// is clamped to the last inner column, so no input length or box
+/// size overflows u16 or walks the cursor past the border.
 fn input_cursor_column(app: &App, area: Rect) -> u16 {
-    let len = app.input.chars().count();
-    let cursor = app.cursor.min(len);
+    let chars: Vec<char> = app.input.chars().collect();
+    let cursor = app.cursor.min(chars.len());
     let body_columns = input_body_columns(area);
-    let start = input_window_start(len, cursor, body_columns);
-    let offset = u16::try_from(cursor.saturating_sub(start)).unwrap_or(u16::MAX);
+    let start = input_window_start(&chars, cursor, body_columns);
+    let offset = u16::try_from(chars_width(&chars[start..cursor])).unwrap_or(u16::MAX);
     let last_inner = area.x.saturating_add(area.width.saturating_sub(2));
     area.x
         .saturating_add(2)
@@ -573,7 +629,7 @@ prax-tui — trợ giúp
   /         menu lệnh (help · clear · theme)
   Ctrl+O    bung/thu gọn tool block cuối
   Esc       xoá input / huỷ turn
-  Cuộn      chuột hoặc k/j
+  Cuộn      chuột, k/j khi chạy
   Ctrl+C    thoát
 ";
     let h = 11;
@@ -860,6 +916,40 @@ mod tests {
         assert!(
             input_row.contains(tail),
             "the cursor-side tail is on screen: {input_row}"
+        );
+    }
+
+    /// LEDGER (round 3): the input window counted chars as columns, so
+    /// CJK/wide characters misaligned the caret by one width per wide
+    /// char. CJK typed past the box width: the window holds only whole
+    /// wide chars and the hardware caret sits exactly at the on-screen
+    /// column after the cursor char (the last inner column here).
+    #[test]
+    fn wide_input_windows_by_columns_and_the_caret_matches_the_screen() {
+        use crate::events::{KeyEvent as K, TermEvent};
+
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        for _ in 0..50 {
+            app.on_event(TermEvent::Key(K::Char('中')));
+        }
+        assert_eq!(app.cursor, 50, "the cursor counts chars");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        // 50 CJK chars are 100 columns; the 76-column body holds the
+        // last 38 whole chars, so the caret lands on prompt offset 2 +
+        // 76 = 78, the last inner column — not in the middle of the
+        // clipped line.
+        let pos = term.get_cursor_position().expect("cursor position");
+        assert_eq!(
+            pos.x, MAX_CURSOR_COLUMN,
+            "caret at the on-screen column after the cursor char: {pos:?}"
+        );
+        let input_row = buffer_row(&term, 21);
+        assert_eq!(
+            input_row.matches('中').count(),
+            38,
+            "the window holds whole wide chars only: {input_row}"
         );
     }
 }

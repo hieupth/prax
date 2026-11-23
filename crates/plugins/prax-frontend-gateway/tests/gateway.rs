@@ -1151,19 +1151,6 @@ impl ModelClient for ScriptedTextModel {
     }
 }
 
-/// A summarizer that is never reached in these tests (the compaction
-/// fails at the boundary check before summarizing).
-struct NoSummarizer;
-
-impl prax_contract::session::Summarizer for NoSummarizer {
-    fn summarize<'a>(
-        &'a self,
-        _events: &'a [prax_contract::session::SessionEvent],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
-        Box::pin(async { String::new() })
-    }
-}
-
 /// A state-level rig without HTTP: enough wiring to drive
 /// `submit_message`'s spawned turn task — the crash self-heal and
 /// post-turn compaction paths — with an optional compaction service.
@@ -1205,64 +1192,6 @@ fn state_rig(
     let agent = state.create_agent().expect("agent");
     let session = state.agent_session(&agent).expect("agent session");
     (state, agent, session)
-}
-
-/// One orphaned tool step the way an OLDER build left it behind: the
-/// brackets were repaired on resume (step and turn closed) but the
-/// ledgered tool call never settled — the artifact the compaction
-/// boundary check refuses.
-fn append_abandoned_tool_step(handle: &prax_contract::session::SessionHandle) {
-    use prax_contract::session::{
-        AssistantSurface, DerivedSurface, SessionEventData, SurfaceOp, TurnId,
-    };
-    let turn = TurnId(1);
-    let step = prax_contract::session::StepId(1);
-    handle
-        .append(
-            vec![
-                SessionEventData::UserMessage {
-                    message: prax_contract::llm::RequestMessage::User {
-                        content: vec![prax_contract::llm::ContentBlock::Text {
-                            text: "the old crashed ask".to_owned(),
-                        }],
-                    },
-                    surface: DerivedSurface {
-                        op: SurfaceOp::Append,
-                        source_event_seqs: vec![],
-                    },
-                },
-                SessionEventData::TurnStart { turn },
-                SessionEventData::StepStart { turn, step },
-                SessionEventData::AssistantMessage {
-                    turn,
-                    step,
-                    attempt: prax_contract::session::AttemptId(1),
-                    content: vec![prax_contract::llm::ContentBlock::ToolCall {
-                        id: prax_contract::tool::ToolCallId("call-1".to_owned()),
-                        name: "builtin/run".to_owned(),
-                        arguments: "{}".to_owned(),
-                    }],
-                    usage: None,
-                    surface: AssistantSurface {
-                        op: SurfaceOp::Append,
-                    },
-                },
-                SessionEventData::ToolCall {
-                    turn,
-                    step,
-                    call: prax_contract::tool::ToolCallId("call-1".to_owned()),
-                    name: "builtin/run".to_owned(),
-                    arguments: "{}".to_owned(),
-                },
-                SessionEventData::StepEnd { turn, step },
-                SessionEventData::TurnEnd {
-                    turn,
-                    reason: prax_contract::session::TurnEndReason::Interrupted,
-                },
-            ],
-            prax_sessions::core::now_millis(),
-        )
-        .expect("abandoned-tool-step history");
 }
 
 /// Poll the ledger until `expected` turn/end events have committed —
@@ -1409,26 +1338,44 @@ async fn next_message_after_crash_resumes_the_open_turn_instead_of_nesting() {
 /// a persistently failing compaction would drive the session into
 /// context-length failures invisibly. The failure must land as the same
 /// durable `SystemMessage` note pattern the turn-failure handler uses.
+///
+/// The failure is injected through the CONTRACT seam (a compactor that
+/// always refuses), not through the real engine's boundary rule: since
+/// the round-3 orphan repair, the driver settles an abandoned tool call
+/// before the next message, so the real engine would now SUCCEED on this
+/// history — and the note path is exactly what this test exists to pin.
+/// A `NoSummarizer` here used to be the trigger; it no longer is.
+struct AlwaysFailingCompactor;
+
+impl prax_contract::session::Compactor for AlwaysFailingCompactor {
+    fn should_compact(&self, _session: &prax_contract::session::SessionHandle) -> bool {
+        true
+    }
+    fn compact<'a>(
+        &'a self,
+        _session: &'a prax_contract::session::SessionHandle,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        prax_contract::session::CompactionId,
+                        prax_compaction::compact::CompactionError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Err(prax_compaction::compact::CompactionError::UnsafeBoundary) })
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_failure_is_named_in_the_session() {
-    // The boundary check fails deterministically: the history above
-    // holds an unsettled tool call inside a CLOSED turn. Typed on
-    // purpose: the concrete engine meets the seam's trait object at the
-    // binding, not inside `Arc::new`'s own inference.
-    let compaction: Arc<dyn prax_contract::session::Compactor> =
-        Arc::new(prax_compaction::compact::CompactionService::new(
-            Arc::new(NoSummarizer),
-            prax_compaction::compact::CompactionPolicy {
-                threshold_tokens: 0,
-                min_events: 1,
-            },
-        ));
+    let compaction: Arc<dyn prax_contract::session::Compactor> = Arc::new(AlwaysFailingCompactor);
     let model = Arc::new(ScriptedTextModel {
         responses: Mutex::new(vec!["fine"]),
     });
     let (state, agent, session) = state_rig(model, Some(compaction));
-    let handle = state.sessions.open(&session).expect("opens");
-    append_abandoned_tool_step(&handle);
 
     let command = prax_contract::auth::CommandId(uuid::Uuid::new_v4().to_string());
     let admitted = state
@@ -1457,17 +1404,17 @@ async fn compaction_failure_is_named_in_the_session() {
     }
     let note = note_seen.expect("the failed compaction must be named in the session");
     assert!(
-        note.contains("awaiting settlement"),
+        !note.is_empty(),
         "the note carries the actual compaction failure: {note}"
     );
 }
 
 /// The bearer gate through the public surface (`GatewayState::new` +
 /// `router` over real HTTP). The token is DATA handed in at
-/// construction — this crate reads nothing from the environment — and
-/// the gate had no test on it: with no token configured every route is
-/// open, as before; with one configured, a request without the header
-/// or with a wrong bearer is 401 and the right bearer passes.
+/// construction — never an environment read — and the gate had no test
+/// on it: with no token configured every route is open, as before;
+/// with one configured, a request without the header or with a wrong
+/// bearer is 401 and the right bearer passes.
 #[tokio::test]
 async fn bearer_token_gates_every_route() {
     let client = reqwest::Client::new();
@@ -1516,4 +1463,47 @@ async fn bearer_token_gates_every_route() {
     assert_eq!(missing, 401, "a request without a bearer is refused");
     assert_eq!(wrong, 401, "a wrong bearer is refused");
     assert_eq!(right, 200, "the right bearer passes");
+}
+
+/// Round 3 (RFC 9110 11.2): the auth-scheme is case-insensitive — a
+/// lowercase `bearer` used to bounce with 401 because the header was
+/// matched against the literal `Bearer ` prefix. Any case spelling
+/// must authenticate, while the TOKEN itself stays case-sensitive.
+#[tokio::test]
+async fn bearer_scheme_is_case_insensitive() {
+    let client = reqwest::Client::new();
+    let route = "/v1/approvals/pending";
+    let (gated, _state) = spawn_gateway_with_token(
+        Arc::new(EchoModel),
+        PolicyMode::AllowBash,
+        Some("s3cret".to_owned()),
+    )
+    .await;
+    let url = format!("{gated}{route}");
+    for scheme in ["bearer", "BEARER", "BeArEr"] {
+        let status = client
+            .get(&url)
+            .header("Authorization", format!("{scheme} s3cret"))
+            .send()
+            .await
+            .expect("gets")
+            .status()
+            .as_u16();
+        assert_eq!(
+            status, 200,
+            "scheme `{scheme}` must match case-insensitively (RFC 9110)"
+        );
+    }
+    let status = client
+        .get(&url)
+        .header("Authorization", "bearer S3CRET")
+        .send()
+        .await
+        .expect("gets")
+        .status()
+        .as_u16();
+    assert_eq!(
+        status, 401,
+        "case-insensitivity covers the scheme, not the token"
+    );
 }

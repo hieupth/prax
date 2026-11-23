@@ -24,7 +24,6 @@ impl ReactDriver {
                     },
                     surface: DerivedSurface {
                         op: SurfaceOp::Append,
-                        source_event_seqs: vec![],
                     },
                 }],
                 now_millis(),
@@ -56,6 +55,34 @@ impl ReactDriver {
             }
         }
         open
+    }
+
+    /// The most recent turn, open or closed — the repair target for the
+    /// evidence-aware orphan scan.
+    pub(super) fn last_turn(handle: &SessionHandle) -> Option<TurnId> {
+        handle
+            .events(None)
+            .iter()
+            .rev()
+            .find_map(|event| match event.data {
+                SessionEventData::TurnStart { turn } => Some(turn),
+                _ => None,
+            })
+    }
+
+    /// How many steps this turn already ledgered — the counter a resumed
+    /// drive continues from, so step numbering stays unique per turn.
+    pub(super) fn steps_ledgered(handle: &SessionHandle, turn: TurnId) -> u64 {
+        u64::try_from(
+            handle
+                .events(None)
+                .iter()
+                .filter(|event| {
+                    matches!(&event.data, SessionEventData::StepStart { turn: at, .. } if *at == turn)
+                })
+                .count(),
+        )
+        .expect("step count fits u64")
     }
 
     pub(super) fn step_is_open(handle: &SessionHandle, turn: TurnId) -> bool {

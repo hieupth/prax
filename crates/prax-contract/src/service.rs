@@ -67,7 +67,12 @@ pub struct ToolRegistry;
 pub struct ToolExecutor;
 
 /// Normalized streaming and assembled results from one provider route
-/// (§3). Published by `llm-openai-provider`; consumed by the loop.
+/// (§3). Published by `llm-openai-provider` beside
+/// [`ModelClient`]; no core consumer resolves it yet — the loop reads
+/// the model through the [`ModelClient`] seam. Kept as an
+/// informational publication: operators and diagnostics tools can
+/// resolve the provider service by name without a compile-time
+/// dependency on the provider plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Llm;
 
@@ -99,11 +104,6 @@ pub struct PolicyGateBridge;
 /// never the shell crate itself (audit V-12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalExecutorBridge;
-
-/// File read/write/edit/search with bounded payloads and explicit
-/// permissions (§6). Published by `tool-files` or an internal provider seam.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Filesystem;
 
 /// Mandatory preflight and typed OS enforcement proof (§6). Published by
 /// `sandbox-linux`; consumed by terminal and the workflow engine. Absent
@@ -142,22 +142,11 @@ pub struct FrontendGateway;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct McpManager;
 
-/// Scoped read/lookup tools over MCP resources with bounded instructions
-/// (§7). Published by `mcp-resources`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct McpResources;
-
 /// Stable child activations with cancellation and correlated terminal
 /// results (§7). Published by `subagents`; consumed by tool-subagent,
 /// subagent control, and workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubagentManager;
-
-/// One active selected engine per required realm, orchestrating child
-/// activations only (§7). Published by `workflow-engine-linux` through the
-/// `workflow` plugin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct WorkflowEngine;
 
 /// The verdict-policy seam (`prax/verdict-policy`): decide, seal, and
 /// recheck the decision a self-gated tool runs its own guard chain on.
@@ -239,10 +228,6 @@ impl Service for TerminalExecutorBridge {
     const NAME: &'static str = "prax/terminal-executor";
 }
 
-impl Service for Filesystem {
-    const NAME: &'static str = "prax/filesystem";
-}
-
 impl Service for Sandbox {
     const NAME: &'static str = "prax/sandbox";
 }
@@ -271,16 +256,8 @@ impl Service for McpManager {
     const NAME: &'static str = "prax/mcp-manager";
 }
 
-impl Service for McpResources {
-    const NAME: &'static str = "prax/mcp-resources";
-}
-
 impl Service for SubagentManager {
     const NAME: &'static str = "prax/subagent-manager";
-}
-
-impl Service for WorkflowEngine {
-    const NAME: &'static str = "prax/workflow-engine";
 }
 
 impl Service for VerdictPolicyBridge {
@@ -342,8 +319,6 @@ pub enum ServiceName {
     PolicyGateBridge,
     /// The [`TerminalExecutorBridge`] marker.
     TerminalExecutorBridge,
-    /// The [`Filesystem`] marker.
-    Filesystem,
     /// The [`Sandbox`] marker.
     Sandbox,
     /// The [`PermissionPolicy`] marker.
@@ -358,12 +333,8 @@ pub enum ServiceName {
     FrontendGateway,
     /// The [`McpManager`] marker.
     McpManager,
-    /// The [`McpResources`] marker.
-    McpResources,
     /// The [`SubagentManager`] marker.
     SubagentManager,
-    /// The [`WorkflowEngine`] marker.
-    WorkflowEngine,
     /// The [`VerdictPolicyBridge`] marker.
     VerdictPolicyBridge,
     /// The [`ApprovalLedgerBridge`] marker.
@@ -393,7 +364,6 @@ impl ServiceName {
             Self::ApprovalDeciderBridge => ApprovalDeciderBridge::NAME,
             Self::PolicyGateBridge => PolicyGateBridge::NAME,
             Self::TerminalExecutorBridge => TerminalExecutorBridge::NAME,
-            Self::Filesystem => Filesystem::NAME,
             Self::Sandbox => Sandbox::NAME,
             Self::PermissionPolicy => PermissionPolicy::NAME,
             Self::Approval => Approval::NAME,
@@ -401,9 +371,7 @@ impl ServiceName {
             Self::CheckpointPolicy => CheckpointPolicy::NAME,
             Self::FrontendGateway => FrontendGateway::NAME,
             Self::McpManager => McpManager::NAME,
-            Self::McpResources => McpResources::NAME,
             Self::SubagentManager => SubagentManager::NAME,
-            Self::WorkflowEngine => WorkflowEngine::NAME,
             Self::VerdictPolicyBridge => VerdictPolicyBridge::NAME,
             Self::ApprovalLedgerBridge => ApprovalLedgerBridge::NAME,
             Self::EffectLedgerBridge => EffectLedgerBridge::NAME,
@@ -460,19 +428,20 @@ const CATALOGUE_LEN: usize = CATALOGUE.len();
 /// boot-side list in the composition root project from this table.
 /// Extension plugins may declare their own names; the catalogue is the
 /// required core set the Host's profile validation accepts.
-pub const CATALOGUE: [CatalogueEntry; 27] = [
+pub const CATALOGUE: [CatalogueEntry; 24] = [
     CatalogueEntry::new(ServiceName::AgentRegistry, BootStage::Always),
     CatalogueEntry::new(ServiceName::AgentDriverFactory, BootStage::Always),
     CatalogueEntry::new(ServiceName::SessionStore, BootStage::Always),
     CatalogueEntry::new(ServiceName::SystemPrompt, BootStage::Always),
     CatalogueEntry::new(ServiceName::ToolRegistry, BootStage::Always),
     CatalogueEntry::new(ServiceName::ToolExecutor, BootStage::Always),
-    CatalogueEntry::new(ServiceName::Llm, BootStage::Always),
+    // `prax/llm` is published beside the model seam but resolved by
+    // nothing yet: informational, never boot-required.
+    CatalogueEntry::new(ServiceName::Llm, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::ModelClient, BootStage::Always),
     CatalogueEntry::new(ServiceName::ApprovalDeciderBridge, BootStage::ServeOnly),
     CatalogueEntry::new(ServiceName::PolicyGateBridge, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::TerminalExecutorBridge, BootStage::Always),
-    CatalogueEntry::new(ServiceName::Filesystem, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::Sandbox, BootStage::Always),
     CatalogueEntry::new(ServiceName::PermissionPolicy, BootStage::Always),
     CatalogueEntry::new(ServiceName::Approval, BootStage::Always),
@@ -480,9 +449,7 @@ pub const CATALOGUE: [CatalogueEntry; 27] = [
     CatalogueEntry::new(ServiceName::CheckpointPolicy, BootStage::Always),
     CatalogueEntry::new(ServiceName::FrontendGateway, BootStage::ServeOnly),
     CatalogueEntry::new(ServiceName::McpManager, BootStage::Always),
-    CatalogueEntry::new(ServiceName::McpResources, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::SubagentManager, BootStage::PostBoot),
-    CatalogueEntry::new(ServiceName::WorkflowEngine, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::VerdictPolicyBridge, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::ApprovalLedgerBridge, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::EffectLedgerBridge, BootStage::PostBoot),
@@ -606,7 +573,7 @@ mod tests {
 
     #[test]
     fn service_names_live_in_the_prax_namespace() {
-        assert_eq!(KNOWN_SERVICES.len(), 27, "catalogue drift vs docs §2");
+        assert_eq!(KNOWN_SERVICES.len(), 24, "catalogue drift vs docs §2");
         for name in KNOWN_SERVICES {
             assert!(
                 name.starts_with(PREFIX),
@@ -641,7 +608,6 @@ mod tests {
             ServiceName::ApprovalDeciderBridge,
             ServiceName::PolicyGateBridge,
             ServiceName::TerminalExecutorBridge,
-            ServiceName::Filesystem,
             ServiceName::Sandbox,
             ServiceName::PermissionPolicy,
             ServiceName::Approval,
@@ -649,9 +615,7 @@ mod tests {
             ServiceName::CheckpointPolicy,
             ServiceName::FrontendGateway,
             ServiceName::McpManager,
-            ServiceName::McpResources,
             ServiceName::SubagentManager,
-            ServiceName::WorkflowEngine,
             ServiceName::VerdictPolicyBridge,
             ServiceName::ApprovalLedgerBridge,
             ServiceName::EffectLedgerBridge,
@@ -703,13 +667,13 @@ mod tests {
         // Post-boot services never gate a boot: the built-in tools'
         // seams ride beside the concrete services their plugins already
         // publish, so the boot requires only those; the compactor is
-        // optional for its one consumer (the gateway) in every posture.
+        // optional for its one consumer (the gateway), and `prax/llm`
+        // is informational (published beside the model seam, resolved
+        // by nothing yet) in every posture.
         for name in [
+            Llm::NAME,
             PolicyGateBridge::NAME,
-            Filesystem::NAME,
-            McpResources::NAME,
             SubagentManager::NAME,
-            WorkflowEngine::NAME,
             VerdictPolicyBridge::NAME,
             ApprovalLedgerBridge::NAME,
             EffectLedgerBridge::NAME,
@@ -725,6 +689,138 @@ mod tests {
             assert!(
                 CATALOGUE.iter().any(|entry| entry.name == *name),
                 "required name {name} is not a catalogue row"
+            );
+        }
+    }
+
+    /// Evidence registry for the over-contracting verdict that is still
+    /// pending (round-3 ledger): for every catalogue row, either a real
+    /// publisher (the plugin key that publishes it, per the composition
+    /// root's profile) or a documented consumer that resolves it. A row
+    /// whose evidence is removed must re-justify itself here or leave
+    /// the catalogue — the next collapse is driven by this table.
+    const ROW_EVIDENCE: [(&str, &str); 24] = [
+        (
+            "prax/agent-registry",
+            "publisher: agent-registry plugin (boot selection); gateway + subagents resolve",
+        ),
+        (
+            "prax/agent-driver-factory",
+            "publisher: agent-loop plugin (boot selection); orchestration resolves",
+        ),
+        (
+            "prax/session-store",
+            "publisher: session plugin (boot selection); loop + persistence resolve",
+        ),
+        (
+            "prax/system-prompt",
+            "publisher: system-prompt plugin (boot selection); loop resolves",
+        ),
+        (
+            "prax/tool-registry",
+            "publisher: tools plugin (boot selection); executor + built-ins resolve",
+        ),
+        (
+            "prax/tool-executor",
+            "publisher: tool-executor plugin (boot selection); loop resolves",
+        ),
+        (
+            "prax/llm",
+            "publisher: llm plugin (boot selection); informational — no core resolver yet",
+        ),
+        (
+            "prax/model-client",
+            "publisher: llm plugin (boot selection); the loop's only provider seam",
+        ),
+        (
+            "prax/approval-decider",
+            "publisher: gateway plugin (serve posture); the bash tool resolves",
+        ),
+        (
+            "prax/policy-gate",
+            "publisher: permission plugin, beside its concrete service; executor resolves",
+        ),
+        (
+            "prax/terminal-executor",
+            "publisher: terminal plugin (boot selection); the run tool resolves",
+        ),
+        (
+            "prax/sandbox",
+            "publisher: sandbox plugin (boot selection); enforcement proof for consumers",
+        ),
+        (
+            "prax/permission-policy",
+            "publisher: permission-policy plugin (boot selection); tools + gateway resolve",
+        ),
+        (
+            "prax/approval",
+            "publisher: approval plugin (boot selection); tools + gateway resolve",
+        ),
+        (
+            "prax/session-persistence",
+            "publisher: persistence plugin (boot selection); flush barrier for consumers",
+        ),
+        (
+            "prax/checkpoint-policy",
+            "publisher: checkpoint-policy plugin (boot selection); resume decisions",
+        ),
+        (
+            "prax/frontend-gateway",
+            "publisher: gateway plugin (serve posture); external clients",
+        ),
+        (
+            "prax/mcp-manager",
+            "publisher: mcp-manager plugin (boot selection); MCP lifecycle",
+        ),
+        (
+            "prax/subagent-manager",
+            "publisher: orchestration plugin (post-boot); control tools resolve",
+        ),
+        (
+            "prax/verdict-policy",
+            "publisher: permission plugin, beside its concrete service; command tool resolves",
+        ),
+        (
+            "prax/approval-ledger",
+            "publisher: approval plugin, beside its concrete service; asking tool resolves",
+        ),
+        (
+            "prax/effect-ledger",
+            "publisher: checkpoint-policy plugin, beside its concrete service; effectful tools resolve",
+        ),
+        (
+            "prax/sandbox-preflight",
+            "publisher: sandbox plugin, beside its concrete service; command tool resolves",
+        ),
+        (
+            "prax/compactor",
+            "publisher: compaction plugin (gateway posture); gateway resolves optionally",
+        ),
+    ];
+
+    #[test]
+    fn every_catalogue_row_carries_publisher_or_consumer_evidence() {
+        for entry in CATALOGUE {
+            let evidence = ROW_EVIDENCE
+                .iter()
+                .find(|(name, _)| *name == entry.name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "catalogue row {} has no publisher/consumer evidence entry",
+                        entry.name
+                    )
+                });
+            assert!(
+                evidence.1.starts_with("publisher:") || evidence.1.starts_with("consumer:"),
+                "evidence for {} must name a publisher or a consumer",
+                entry.name
+            );
+        }
+        // No stale evidence: every entry names a live catalogue row.
+        for (name, _) in ROW_EVIDENCE {
+            assert!(
+                CATALOGUE.iter().any(|entry| entry.name == name),
+                "stale evidence for {name}: the row left the catalogue"
             );
         }
     }

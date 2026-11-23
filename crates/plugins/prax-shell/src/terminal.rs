@@ -268,7 +268,7 @@ impl TerminalService {
         // sentinel or truncate the file mid-write). Adoption is skipped
         // entirely on a kill; the previous state stands.
         let mut dropped_env = 0_usize;
-        let (cwd, captured_env) = if timed_out || cancelled {
+        let (cwd, captured_delta) = if timed_out || cancelled {
             (shell.cwd.clone(), None)
         } else {
             let raw = std::fs::read_to_string(&shell.state_file).unwrap_or_default();
@@ -277,12 +277,12 @@ impl TerminalService {
                 .next()
                 .filter(|s| !s.is_empty())
                 .map_or_else(|| shell.cwd.clone(), str::to_owned);
-            let env = lines.next().and_then(|line| {
-                let (env, dropped) = decode_env(line)?;
+            let delta = lines.next().and_then(|line| {
+                let (delta, dropped) = decode_env(line)?;
                 dropped_env = dropped;
-                Some(env)
+                Some(delta)
             });
-            (cwd, env)
+            (cwd, delta)
         };
         let _ = std::fs::remove_file(&shell.state_file);
         if timed_out {
@@ -295,7 +295,7 @@ impl TerminalService {
             let _ = write!(
                 output,
                 "\n[prax] note: {dropped_env} tracked variable(s) were \
-                 dropped at capture (key/value/count bounds)"
+                 dropped at capture (key/value/size bounds)"
             );
         }
 
@@ -303,8 +303,19 @@ impl TerminalService {
             let mut agents = self.agents.lock().expect("terminal lock poisoned");
             if let Some(shell_state) = agents.get_mut(&agent.0.to_string()) {
                 shell_state.cwd.clone_from(&cwd);
-                if let Some(env) = captured_env {
-                    shell_state.env = env;
+                // The captured environment is a DELTA over the tracked
+                // state, not a replacement (round-3 fix): merge it, so
+                // exports the command never touched — and the operator
+                // environment inherited at spawn — stand as they were.
+                if let Some(delta) = captured_delta {
+                    // Removals land first: a variable whose VALUE this
+                    // command changed also appears in the removal list
+                    // (its old declare line left the snapshot), and its
+                    // new value must win, not nothing.
+                    for key in delta.removes {
+                        shell_state.env.remove(&key);
+                    }
+                    shell_state.env.extend(delta.sets);
                 }
             }
         }
@@ -520,30 +531,74 @@ fn drain_available(
     }
 }
 
-/// Decode the captured environment (base64 of `KEY=VALUE` lines), with
-/// sane bounds so a chatty command cannot balloon agent state. Returns
-/// the kept map AND how many entries were dropped at the bounds — the
-/// caller names the drops, because silence would leave the model
-/// believing its exports survived.
-fn decode_env(encoded: &str) -> Option<(BTreeMap<String, String>, usize)> {
+/// What one command CHANGED in the tracked shell state: variables it
+/// set or re-exported (`sets`) and variables it removed (`removes`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EnvDelta {
+    sets: BTreeMap<String, String>,
+    removes: Vec<String>,
+}
+
+/// Bound on the decoded delta payload. The old 128-ENTRY cap sized a
+/// FULL-environment snapshot, which is exactly what pushed operator
+/// secrets into the state file and let ambient variables crowd model
+/// exports out at the cap (the drop-note then fired on noise). The
+/// file now carries only the delta, so the honest bound is the
+/// payload SIZE — the old worst case, 128 entries at 8 KiB values.
+/// Exporting more variables than the old cap persists; a chatty
+/// command still cannot balloon agent state.
+const DELTA_PAYLOAD_BOUND_BYTES: usize = 128 * 8192;
+
+/// A variable name bash can export: a C identifier (the export
+/// attribute only ever attaches to these, so delta keys and removal
+/// names are identifiers; anything else in the payload is junk from a
+/// multiline value's continuation and is skipped).
+fn is_valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|rest| rest == '_' || rest.is_ascii_alphanumeric())
+}
+
+/// Decode the captured delta (a `1` prefix, then base64 of `KEY=VALUE`
+/// lines for sets and bare-name lines for removals), under the
+/// per-entry key/value bounds and the payload-size budget. Returns the
+/// delta AND how many entries were dropped at the bounds — the caller
+/// names the drops, because silence would leave the model believing
+/// its exports survived. `None` refuses the payload outright: no
+/// prefix (a file written by a pre-delta binary, which held the whole
+/// operator environment and must never merge into tracked state) or
+/// undecodable bytes.
+fn decode_env(encoded: &str) -> Option<(EnvDelta, usize)> {
     use base64::Engine as _;
+    let payload = encoded.trim().strip_prefix('1')?;
     let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim().as_bytes())
+        .decode(payload.as_bytes())
         .ok()?;
     let text = String::from_utf8(decoded).ok()?;
-    let mut env = BTreeMap::new();
+    let mut delta = EnvDelta::default();
+    let mut used = 0_usize;
     let mut dropped = 0_usize;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
+            // A bare name: the command removed the variable (or left it
+            // exported but valueless — nothing tracked to keep).
+            if is_valid_env_key(line) {
+                delta.removes.push(line.to_owned());
+            }
             continue;
         };
-        if key.is_empty() || key.len() > 256 || value.len() > 8192 || env.len() >= 128 {
+        if !is_valid_env_key(key)
+            || key.len() > 256
+            || value.len() > 8192
+            || used + key.len() + value.len() + 2 > DELTA_PAYLOAD_BOUND_BYTES
+        {
             dropped += 1;
             continue;
         }
-        env.insert(key.to_owned(), value.to_owned());
+        used += key.len() + value.len() + 2;
+        delta.sets.insert(key.to_owned(), value.to_owned());
     }
-    Some((env, dropped))
+    Some((delta, dropped))
 }
 
 /// The private per-agent state file (RT-1 fix): tracked cwd/env/rc
@@ -558,11 +613,12 @@ fn state_file_for(agent: &prax_contract::session::AgentId) -> std::path::PathBuf
 /// Assemble one command's wrapper script.
 ///
 /// `exec 2>&1` merges stderr into stdout (the model sees one stream);
-/// prefix exports for tracked variables; run the command; then the
-/// state file carries the final directory, the whole exported
-/// environment (base64, single line), and the command's own exit code —
-/// which becomes the script's exit code, so the process status IS the
-/// command's status.
+/// prefix exports for tracked variables; an exported-key snapshot as
+/// the delta baseline; run the command; then the state file carries
+/// the final directory, ONLY what the command changed in the
+/// environment (version-prefixed base64, single line), and the
+/// command's own exit code — which becomes the script's exit code, so
+/// the process status IS the command's status.
 ///
 /// ATTACKS fixed here (hunt + red-team): (a) env values were re-injected
 /// with Rust Debug quoting, which leaves `$()` and backticks
@@ -572,7 +628,12 @@ fn state_file_for(agent: &prax_contract::session::AgentId) -> std::path::PathBuf
 /// newline so `&` terminates cleanly; (c) `env_clear` stripped
 /// bash's own default PATH — the parent's PATH is inherited
 /// unless the tracked env overrides it; (d) re-exporting a captured
-/// `PWD` poisons the next command (see the loop below).
+/// `PWD` poisons the next command (see the loop below, and the delta
+/// filter drops the shell's housekeeping keys entirely); (e) the old
+/// whole-`printenv` capture copied the inherited OPERATOR environment
+/// into the /tmp state file after every command — operator secrets
+/// landed there, and ambient keys crowded model exports out at the
+/// old entry cap.
 fn script_for(
     command: &str,
     env: &BTreeMap<String, String>,
@@ -601,15 +662,52 @@ fn script_for(
     // State travels through a private file (RT-1 fix): stdout is
     // 100% the command's/model's — a backgrounded child can no
     // longer interleave anything onto tracked state.
+    //
+    // The file carries ONLY what this command CHANGED (round-3 fix):
+    // the exported-key snapshot before the command is the baseline,
+    // and the delta — keys added or changed (first comm), keys removed
+    // (second comm), housekeeping PWD/OLDPWD/SHLVL/_ filtered out — is
+    // what gets written. The operator environment the wrapper
+    // inherited is NOT copied into the file: the old whole-`printenv`
+    // capture wrote operator secrets (API tokens) into /tmp after
+    // every command, and ambient keys crowded model exports out at the
+    // old entry cap. LC_ALL pins sort/comm to byte order so the two
+    // snapshots compare exactly regardless of locale. A `1` version
+    // prefix on the payload lets the reader refuse files written by a
+    // pre-delta binary (those held the whole operator environment and
+    // must never merge into tracked state).
     let state_q = single_quoted(&state_file.to_string_lossy());
+    script.push_str("__prax_b=$(declare -px | LC_ALL=C sort) || :; ");
     script.push_str("__prax_rc=0; { ");
     script.push_str(command);
     // A newline (not `;`) before the rc capture: `&`-terminated
     // commands stay syntactically valid.
     script.push_str("\n__prax_rc=$?; }; ");
+    script.push_str("__prax_a=$(declare -px | LC_ALL=C sort) || :; ");
+    let _ = write!(script, "printf '%s' \"$PWD\" > {state_q}; ");
+    // The delta payload: a `1` version prefix, then base64 of the
+    // changed keys (first comm: added or value-changed) and the removed
+    // keys (second comm), housekeeping filtered. Plain `push_str` —
+    // the bash braces would need escaping inside a format string.
+    script.push_str(
+        "printf '\\n1%s' \"$({ \
+         LC_ALL=C comm -13 <(printf '%s\\n' \"$__prax_b\") <(printf '%s\\n' \"$__prax_a\") 2>/dev/null \
+         | sed -e 's/^declare -x //' -e 's/=.*//' \
+         | grep -vE '^(PWD|OLDPWD|SHLVL|_)$' \
+         | while IFS= read -r __prax_k; do [ -n \"$__prax_k\" ] || continue; \
+         if [[ -n ${!__prax_k+x} ]]; then printf '%s=' \"$__prax_k\"; printenv \"$__prax_k\"; \
+         else printf '%s\\n' \"$__prax_k\"; fi; done; \
+         LC_ALL=C comm -23 <(printf '%s\\n' \"$__prax_b\") <(printf '%s\\n' \"$__prax_a\") 2>/dev/null \
+         | sed -e 's/^declare -x //' -e 's/=.*//' \
+         | grep -vE '^(PWD|OLDPWD|SHLVL|_)$' \
+         | while IFS= read -r __prax_k; do [ -n \"$__prax_k\" ] || continue; \
+         printf '%s\\n' \"$__prax_k\"; done; \
+         } | base64 -w0)\" >> ",
+    );
+    let _ = write!(script, "{state_q}; ");
     let _ = write!(
         script,
-        "printf '%s' \"$PWD\" > {state_q}; printf '\n%s' \"$(printenv | base64 -w0)\" >> {state_q}; printf '\n%s' \"$__prax_rc\" >> {state_q}; exit \"$__prax_rc\""
+        "printf '\\n%s' \"$__prax_rc\" >> {state_q}; exit \"$__prax_rc\""
     );
     script
 }
@@ -618,4 +716,97 @@ fn script_for(
 /// becomes `'"'"'` so `$()`, `${}` and backticks stay INERT.
 fn single_quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round 3 (i): the state file must carry ONLY what the command
+    /// changed. The old wrapper dumped the whole `printenv` — the
+    /// inherited OPERATOR environment, secrets included — into the
+    /// per-agent state file under /tmp after every command. A command
+    /// that exports nothing must leave a delta with no ambient keys in
+    /// it (HOME/PATH exist in this test process's inherited env).
+    #[test]
+    fn the_state_file_carries_only_the_delta_not_the_inherited_env() {
+        let env: BTreeMap<String, String> = BTreeMap::new();
+        let state_file = std::env::temp_dir().join(format!(
+            "prax-delta-probe-{}-{}.state",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let script = script_for("true", &env, &state_file);
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .output()
+            .expect("the wrapper runs");
+        assert!(
+            output.status.success(),
+            "the wrapper exits with the command's own rc: {output:?}"
+        );
+        let raw = std::fs::read_to_string(&state_file).expect("the state file is written");
+        let _ = std::fs::remove_file(&state_file);
+        let mut lines = raw.lines();
+        let cwd_line = lines.next().expect("the cwd line");
+        assert!(!cwd_line.is_empty(), "the cwd is adopted");
+        let env_line = lines.next().expect("the env line");
+        let (delta, dropped) = decode_env(env_line).expect("the delta decodes");
+        assert_eq!(dropped, 0, "a pure no-op command drops nothing");
+        assert!(
+            delta.sets.is_empty(),
+            "a command that exports nothing must leave no tracked delta; got {delta:?} \
+             (ambient operator variables leaked into the state file)"
+        );
+        assert!(
+            delta.removes.is_empty(),
+            "a no-op command removes nothing: {delta:?}"
+        );
+    }
+
+    /// The `1` version prefix: a state file written by a pre-delta
+    /// binary held the WHOLE operator environment; adopting it would
+    /// import operator secrets into tracked state. It must be refused,
+    /// and a v1 payload must decode into sets and removals.
+    #[test]
+    fn a_pre_delta_state_file_is_never_adopted() {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+
+        let legacy = engine.encode("HOME=/the/operator\nPATH=/operator/bin\n");
+        assert!(
+            decode_env(&legacy).is_none(),
+            "a payload without the version prefix predates the delta capture: refuse it"
+        );
+        assert!(decode_env("").is_none(), "an empty line carries no payload");
+        assert!(
+            decode_env("2not-a-payload").is_none(),
+            "an unknown version is refused"
+        );
+
+        let v1 = format!(
+            "1{}",
+            engine.encode("PRAX_NEW=1\nPRAX_GONE\nnot an identifier line")
+        );
+        let (delta, dropped) = decode_env(&v1).expect("a v1 payload decodes");
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            delta.sets.get("PRAX_NEW").map(String::as_str),
+            Some("1"),
+            "a set key lands in the delta"
+        );
+        assert_eq!(
+            delta.removes,
+            vec!["PRAX_GONE".to_owned()],
+            "a bare name is a removal"
+        );
+        assert!(
+            !delta.removes.contains(&"not an identifier line".to_owned()),
+            "a non-identifier bare line is junk (a multiline value's continuation), silently skipped"
+        );
+    }
 }

@@ -39,6 +39,7 @@ impl ChildTurnRunner for ScriptedRunner {
         _agent: prax_contract::session::AgentId,
         _session: &SessionId,
         _task: &str,
+        _limits: prax_contract::orchestration::ChildTurnLimits,
     ) -> Result<ChildTurnReport, String> {
         Ok(ChildTurnReport {
             final_text: "scripted".to_owned(),

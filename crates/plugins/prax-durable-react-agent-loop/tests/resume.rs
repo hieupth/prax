@@ -127,8 +127,11 @@ fn rig(model: Arc<dyn ModelClient>) -> (ReactDriver, Arc<dyn SessionStore>, Sess
 /// the refused one — the injected store fault behind the
 /// settlement-refusal test. Keyed on the tag field (not the whole line)
 /// so failure text quoting the tag inside other events still commits.
+/// Like a real backend, it DURABLY tracks every accepted line and serves
+/// them back — the store's tail check validates against the durable end.
 struct RefusingSink {
     refuse_event_tag: &'static str,
+    accepted: Mutex<Vec<String>>,
 }
 
 impl EventSink for RefusingSink {
@@ -142,21 +145,27 @@ impl EventSink for RefusingSink {
                 ),
             });
         }
+        self.accepted
+            .lock()
+            .expect("accepted log poisoned")
+            .extend(lines.iter().cloned());
         Ok(())
     }
 
     fn load_lines(&self, _session: SessionId) -> Result<Vec<String>, SessionError> {
-        Ok(Vec::new())
+        Ok(self.accepted.lock().expect("accepted log poisoned").clone())
     }
 }
 
 /// The transient store fault behind the execute-half death test: refuse
 /// the first `budget` appends carrying the refused event tag, then
 /// recover — the in-process death happens against the failing store,
-/// while the later crash-repair lands after it recovers.
+/// while the later crash-repair lands after it recovers. Accepted lines
+/// are durably tracked (see `RefusingSink`).
 struct TransientRefusingSink {
     refuse_event_tag: &'static str,
     remaining: Mutex<usize>,
+    accepted: Mutex<Vec<String>>,
 }
 
 impl EventSink for TransientRefusingSink {
@@ -175,11 +184,15 @@ impl EventSink for TransientRefusingSink {
                 });
             }
         }
+        self.accepted
+            .lock()
+            .expect("accepted log poisoned")
+            .extend(lines.iter().cloned());
         Ok(())
     }
 
     fn load_lines(&self, _session: SessionId) -> Result<Vec<String>, SessionError> {
-        Ok(Vec::new())
+        Ok(self.accepted.lock().expect("accepted log poisoned").clone())
     }
 }
 
@@ -212,7 +225,6 @@ fn crash_artifact_tool_step(handle: &prax_contract::session::SessionHandle, turn
                     },
                     surface: DerivedSurface {
                         op: SurfaceOp::Append,
-                        source_event_seqs: vec![],
                     },
                 },
                 SessionEventData::TurnStart { turn },
@@ -354,6 +366,7 @@ async fn execute_half_settlement_death_closes_the_turn_and_resume_says_effects_m
     let sink = Arc::new(TransientRefusingSink {
         refuse_event_tag: "tool/result",
         remaining: Mutex::new(1),
+        accepted: Mutex::new(Vec::new()),
     });
     let model: Arc<dyn ModelClient> = Arc::new(RecordingModel {
         responses: Mutex::new(vec![Ok(AssembledAttempt {
@@ -613,7 +626,6 @@ async fn run_turn_refuses_to_nest_over_an_open_turn() {
                     },
                     surface: DerivedSurface {
                         op: SurfaceOp::Append,
-                        source_event_seqs: vec![],
                     },
                 },
                 SessionEventData::TurnStart { turn: TurnId(1) },
@@ -670,6 +682,7 @@ async fn failed_settlement_append_failure_closes_the_turn() {
     // still land, mirroring a store that fails on this one commit.
     let sink = Arc::new(RefusingSink {
         refuse_event_tag: "tool/result",
+        accepted: Mutex::new(Vec::new()),
     });
     let model: Arc<dyn ModelClient> = Arc::new(RecordingModel {
         responses: Mutex::new(vec![Ok(AssembledAttempt {
@@ -732,7 +745,6 @@ fn never_ledgered_artifact(handle: &prax_contract::session::SessionHandle, turn:
                     },
                     surface: DerivedSurface {
                         op: SurfaceOp::Append,
-                        source_event_seqs: vec![],
                     },
                 },
                 SessionEventData::TurnStart { turn },
@@ -825,6 +837,267 @@ async fn speak_half_still_says_interrupted_before_execution() {
     );
 }
 
+/// HIGH (round-3, a1): a CHILD effect — a `task` delegation — landed
+/// while its parent-side settlement died. The durable trace is the
+/// `subagent/activated` (and `subagent/settled`) lineage records in the
+/// PARENT's log, committed after the orphaned call was ledgered; there
+/// is no `operation/dispatched` marker, because a delegation is not an
+/// external-effect dispatch. The orphan scan must consult that child
+/// evidence and settle the orphan as "treat as landed and reconcile" —
+/// the false "interrupted before it executed" story would invite the
+/// model to re-issue the delegation and run the child a second time.
+#[tokio::test]
+async fn resume_says_may_have_landed_over_child_effect_evidence() {
+    let requests_log = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(RecordingModel {
+        responses: Mutex::new(vec![Ok(text_attempt("resumed!", FinishReason::Stop))]),
+        requests: Arc::clone(&requests_log),
+    });
+    let (driver, sessions, session) = rig(model);
+    let handle = sessions.open(&session).expect("opens");
+
+    // The crash shape: the `task` call was ledgered, the child RAN and
+    // settled (its lineage records committed in the parent's log), and
+    // the parent died before the `task` result settled. The turn is
+    // still open.
+    let turn = TurnId(1);
+    let step = StepId(1);
+    handle
+        .append(
+            vec![
+                SessionEventData::UserMessage {
+                    message: RequestMessage::User {
+                        content: vec![ContentBlock::Text {
+                            text: "delegate the subtask".to_owned(),
+                        }],
+                    },
+                    surface: DerivedSurface {
+                        op: SurfaceOp::Append,
+                    },
+                },
+                SessionEventData::TurnStart { turn },
+                SessionEventData::StepStart { turn, step },
+                SessionEventData::AssistantMessage {
+                    turn,
+                    step,
+                    attempt: prax_contract::session::AttemptId(1),
+                    content: vec![ContentBlock::ToolCall {
+                        id: ToolCallId("call-task".to_owned()),
+                        name: "task".to_owned(),
+                        arguments: serde_json::json!({ "task": "the subtask" }).to_string(),
+                    }],
+                    usage: None,
+                    surface: AssistantSurface {
+                        op: SurfaceOp::Append,
+                    },
+                },
+                SessionEventData::ToolCall {
+                    turn,
+                    step,
+                    call: ToolCallId("call-task".to_owned()),
+                    name: "task".to_owned(),
+                    arguments: serde_json::json!({ "task": "the subtask" }).to_string(),
+                },
+                // The child actually ran: durable lineage in the parent's
+                // log, exactly what the subagent manager commits.
+                SessionEventData::Subagent(prax_contract::session::SubagentEvent::Activated {
+                    activation: prax_contract::orchestration::ActivationId(uuid::Uuid::new_v4()),
+                    parent: AgentId(uuid::Uuid::new_v4()),
+                    child: (
+                        AgentId(uuid::Uuid::new_v4()),
+                        SessionId(uuid::Uuid::new_v4()),
+                    ),
+                }),
+                SessionEventData::Subagent(prax_contract::session::SubagentEvent::Settled {
+                    activation: prax_contract::orchestration::ActivationId(uuid::Uuid::new_v4()),
+                    stop: prax_contract::orchestration::SubagentStop::Completed,
+                }),
+            ],
+            now_millis(),
+        )
+        .expect("child-effect crash-shaped log");
+
+    driver
+        .resume(AgentId(uuid::Uuid::new_v4()), &session)
+        .await
+        .expect("resume completes")
+        .expect("the open turn resumed");
+
+    let events = sessions.open(&session).expect("opens").events(None);
+    let settled = events.iter().find_map(|event| match &event.data {
+        SessionEventData::ToolResult {
+            call,
+            outcome: prax_contract::tool::ToolOutcome::Failed { error, content },
+            ..
+        } if call.0 == "call-task" => Some((error, content)),
+        _ => None,
+    });
+    let Some((error, content)) = settled else {
+        panic!("the child-effect orphan must settle on resume");
+    };
+    let text = text_blocks(content);
+    assert!(
+        text.contains("landed") && text.contains("reconcile"),
+        "child evidence must settle the landed-and-reconcile story: {text:?}"
+    );
+    assert!(
+        !text.contains("before it executed"),
+        "a landed child must never read as interrupted-before-execution: {text:?}"
+    );
+    assert!(
+        !matches!(
+            error,
+            prax_contract::error::Error::InvalidInput { detail: _ }
+        ),
+        "the no-evidence error kind must not be used over child evidence: {error:?}"
+    );
+}
+
+/// HIGH (round-3, a2): after an EXECUTE-half settlement death the turn is
+/// CLOSED with its `tool_use` unanswered. Old behavior stranded the
+/// orphan forever: `resume` is open-turn-gated and the next `run_turn`
+/// drove a provider-illegal request. The repair must settle the most
+/// recent turn's orphans regardless of open/closed — the next turn's
+/// first request then answers every `tool_use` — and the surfaced
+/// diagnostic must state what actually happened, not claim closing
+/// "avoids" the orphan.
+#[tokio::test]
+async fn a_closed_death_turns_orphan_settles_before_the_next_turn() {
+    // The store refuses exactly one result append — the execute-half
+    // settlement death — then recovers, so the next turn can repair.
+    let sink = Arc::new(TransientRefusingSink {
+        refuse_event_tag: "tool/result",
+        remaining: Mutex::new(1),
+        accepted: Mutex::new(Vec::new()),
+    });
+    let requests_log = Arc::new(Mutex::new(Vec::new()));
+    // `RecordingModel` pops from the END, so the follow-up answer sits
+    // first and the tool-call attempt second.
+    let model = Arc::new(RecordingModel {
+        responses: Mutex::new(vec![
+            Ok(text_attempt("follow-up done", FinishReason::Stop)),
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::ToolCall {
+                    id: ToolCallId("call-1".to_owned()),
+                    name: "builtin/run".to_owned(),
+                    arguments: serde_json::json!({ "command": "echo hi" }).to_string(),
+                }],
+                finish: FinishReason::ToolCalls,
+                usage: None,
+                chunks: Vec::new(),
+            }),
+        ]),
+        requests: Arc::clone(&requests_log),
+    });
+    let (driver, sessions, session) = rig_over(sink, model);
+    let agent = AgentId(uuid::Uuid::new_v4());
+
+    let error = driver
+        .run_turn(agent.clone(), &session, "the dying ask")
+        .await
+        .expect_err("a refused execute-half settlement must close the turn, not continue");
+    let told = error.to_string();
+    assert!(
+        told.contains("could not be ledgered") && told.contains("call-1"),
+        "the surfaced failure names the refused settlement: {told}"
+    );
+    assert!(
+        !told.contains("avoid an orphan"),
+        "the diagnostic must not claim closing avoids the orphan: {told}"
+    );
+    assert!(
+        told.contains("unanswered") || told.contains("stranded"),
+        "the diagnostic states that the tool call stays unanswered: {told}"
+    );
+
+    // The very next turn repairs the stranded orphan before driving: the
+    // call settles (by its evidence — it DID dispatch) and the first
+    // model request of the new turn is provider-legal.
+    let report = driver
+        .run_turn(agent, &session, "the follow-up ask")
+        .await
+        .expect("the follow-up turn settles");
+    assert_eq!(report.final_text, "follow-up done");
+
+    let events = sessions.open(&session).expect("opens").events(None);
+    let repaired = events.iter().any(|event| {
+        matches!(
+            &event.data,
+            SessionEventData::ToolResult {
+                call,
+                outcome: prax_contract::tool::ToolOutcome::Failed {
+                    error: prax_contract::error::Error::UnknownEffect { .. },
+                    ..
+                },
+                ..
+            } if call.0 == "call-1"
+        )
+    });
+    assert!(
+        repaired,
+        "the closed turn's stranded call settles with its evidence: {:?}",
+        events
+            .iter()
+            .map(|event| prax_contract::wire::tag_of(&event.data))
+            .collect::<Vec<_>>()
+    );
+
+    // Turn 2's FIRST request carried a legal tool pair: every tool_use
+    // answered. (Turn 1's request is requests[0]; the repair happened
+    // before turn 2's first call, so requests[1] is already legal.)
+    let requests = requests_log.lock().expect("request log poisoned");
+    assert!(
+        requests.len() >= 2,
+        "two turns were driven: {}",
+        requests.len()
+    );
+    let (uses, results) = uses_and_results(&requests[1]);
+    assert_eq!(
+        uses, results,
+        "the follow-up request answers every tool_use — no stranded orphan reaches the provider: \
+         uses {uses:?}, results {results:?}"
+    );
+}
+
+/// LOW (round-3, d): a resumed turn must CONTINUE the step counter from
+/// the ledger. Old behavior restarted at 1, ledgering a second
+/// `step/start{turn, step 1}` inside one turn — duplicated step identity.
+#[tokio::test]
+async fn resume_continues_the_step_counter_from_the_ledger() {
+    let requests_log = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(RecordingModel {
+        responses: Mutex::new(vec![Ok(text_attempt("resumed!", FinishReason::Stop))]),
+        requests: Arc::clone(&requests_log),
+    });
+    let (driver, sessions, session) = rig(model);
+    let handle = sessions.open(&session).expect("opens");
+    crash_artifact_tool_step(&handle, TurnId(1));
+
+    let report = driver
+        .resume(AgentId(uuid::Uuid::new_v4()), &session)
+        .await
+        .expect("resume completes")
+        .expect("an open turn existed");
+
+    let mut starts: Vec<u64> = Vec::new();
+    for event in sessions.open(&session).expect("opens").events(None) {
+        if let SessionEventData::StepStart { turn, step } = event.data {
+            assert_eq!(turn, TurnId(1), "one turn in this fixture");
+            starts.push(step.0);
+        }
+    }
+    assert_eq!(
+        starts,
+        vec![1, 2],
+        "the resumed step continues at 2 — no duplicated step/start: {starts:?}"
+    );
+    assert_eq!(
+        report.steps, 2,
+        "the report counts the whole turn's steps: {}",
+        report.steps
+    );
+}
+
 /// An open turn whose assistant message and its `ToolCall` both landed
 /// with no result after them — the durable shape of a death between
 /// ledgering and settlement (in-flight execution, or the speak half's
@@ -853,7 +1126,6 @@ fn ledgered_orphan_turn(
                     },
                     surface: DerivedSurface {
                         op: SurfaceOp::Append,
-                        source_event_seqs: vec![],
                     },
                 },
                 SessionEventData::TurnStart { turn },
@@ -955,7 +1227,6 @@ fn settled_dispatched_turn(
                     },
                     surface: DerivedSurface {
                         op: SurfaceOp::Append,
-                        source_event_seqs: vec![],
                     },
                 },
                 SessionEventData::StepEnd { turn, step },

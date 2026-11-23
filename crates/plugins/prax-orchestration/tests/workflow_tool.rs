@@ -310,8 +310,11 @@ fn resume_refusal_is_conflict_not_unavailable() {
         "an unknown run id is a Conflict, got {outcome:?}"
     );
 
-    // (3) Already-settled run: a recorded terminal plus unsettled nodes
-    // refuses re-resume (the terminal is final, the DAG unfinished).
+    // (3) Already-settled run: a recorded FINAL terminal plus unsettled
+    // nodes refuses re-resume (the terminal is final, the DAG
+    // unfinished). A `Failed` terminal is deliberately NOT final — a
+    // failed run with unsettled nodes resumes — so the finality here
+    // is pinned with `Cancelled`.
     let two_node = serde_json::json!({
         "nodes": [
             { "id": "a", "task": "first" },
@@ -322,7 +325,7 @@ fn resume_refusal_is_conflict_not_unavailable() {
     let settled_handle = runs.open(&parent, &session, &settled_spec).expect("opens");
     runs.settle_run(
         &settled_handle,
-        WorkflowStop::Failed,
+        WorkflowStop::Cancelled,
         prax_contract::session::now_millis(),
     )
     .expect("terminal lands");
@@ -343,6 +346,247 @@ fn resume_refusal_is_conflict_not_unavailable() {
                 ..
             }
         ),
-        "re-resuming a settled run is a Conflict, got {outcome:?}"
+        "re-resuming a finally-settled run is a Conflict, got {outcome:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 (fix3-orchestration): every result carries the run id, and
+// per-node outcomes reach the model.
+// ---------------------------------------------------------------------------
+
+/// A child executor whose every node fails, for runs that settle
+/// `Failed` through the tool.
+struct FailingChild;
+
+impl ChildExecutor for FailingChild {
+    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> ChildOutcome {
+        ChildOutcome {
+            activation: job.activation,
+            stop: SubagentStop::Error,
+            output: "node exploded".to_owned(),
+        }
+    }
+}
+
+/// Refuses exactly the run-terminal appends (`workflow/settled`), so a
+/// run that finished its nodes still fails at the terminal — the
+/// engine error path a crashed/dying ledger produces.
+struct RefuseRunTerminal {
+    inner: InMemorySink,
+}
+
+impl prax_sessions::core::EventSink for RefuseRunTerminal {
+    fn append_lines(
+        &self,
+        session: SessionId,
+        lines: &[String],
+    ) -> Result<(), prax_sessions::core::SessionError> {
+        if lines.iter().any(|line| line.contains("workflow/settled")) {
+            return Err(prax_sessions::core::SessionError::Persistence {
+                detail: "forced refusal of the run terminal".to_owned(),
+            });
+        }
+        self.inner.append_lines(session, lines)
+    }
+
+    fn load_lines(
+        &self,
+        session: SessionId,
+    ) -> Result<Vec<String>, prax_sessions::core::SessionError> {
+        self.inner.load_lines(session)
+    }
+}
+
+fn tool_with(
+    sink: Arc<dyn prax_sessions::core::EventSink>,
+    executor: Arc<dyn ChildExecutor>,
+) -> (WorkflowTool, Arc<dyn SessionStore>, SessionId) {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
+    let session = sessions.create(None, now_millis()).expect("session").id();
+    let runs = Arc::new(WorkflowService::new(Arc::clone(&sessions)));
+    let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
+    let engine = WorkflowEngine::new(runs, manager, executor, EngineConfig { width: 2 });
+    (WorkflowTool::new(Arc::new(engine)), sessions, session)
+}
+
+fn value_of(outcome: &ToolOutcome) -> &serde_json::Value {
+    let ToolOutcome::Succeeded { value, .. } = outcome else {
+        panic!("expected a settled success, got {outcome:?}");
+    };
+    value
+}
+
+fn model_text_of(outcome: &ToolOutcome) -> String {
+    match outcome {
+        ToolOutcome::Succeeded { content, .. } | ToolOutcome::Failed { content, .. } => content
+            .iter()
+            .map(|block| match block {
+                prax_contract::llm::ContentBlock::Text { text } => text.clone(),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The run id is the resume key, so EVERY tool result carries it: a
+/// successful run names it in the structured value; a run that settled
+/// `Failed` names it just the same. Without it the advertised
+/// interrupted-run recovery is unreachable from the model — no output
+/// ever surfaced the id a resume requires.
+#[test]
+fn every_settled_result_carries_the_run_id() {
+    let spec = serde_json::json!({
+        "spec": { "nodes": [{ "id": "a", "task": "first" }] }
+    });
+
+    let (tool, _sessions, session) = tool_with(Arc::new(InMemorySink::new()), Arc::new(OkChild));
+    let outcome = tool
+        .invoke_with_session(&ctx_for(&session, &AgentId(uuid::Uuid::new_v4())), &spec)
+        .expect("settles");
+    let value = value_of(&outcome);
+    let run_id = value["run"]
+        .as_str()
+        .expect("the success result carries the run id");
+    uuid::Uuid::parse_str(run_id).expect("the run id is a workflow run uuid");
+
+    let (tool, _sessions, session) =
+        tool_with(Arc::new(InMemorySink::new()), Arc::new(FailingChild));
+    let outcome = tool
+        .invoke_with_session(&ctx_for(&session, &AgentId(uuid::Uuid::new_v4())), &spec)
+        .expect("settles");
+    let value = value_of(&outcome);
+    assert_eq!(
+        value["stop"].as_str(),
+        Some("Failed"),
+        "the failing run settles the Failed terminal: {value}"
+    );
+    let failed_run_id = value["run"]
+        .as_str()
+        .expect("the failed result carries the run id too");
+    uuid::Uuid::parse_str(failed_run_id).expect("a workflow run uuid");
+    assert!(
+        model_text_of(&outcome).contains(failed_run_id),
+        "the model-visible text carries the run id as well"
+    );
+}
+
+/// A run whose terminal append was refused (the crash/dying-ledger
+/// shape) fails at the tool with the run id IN the failure — the model
+/// can pass it to `resume` once the ledger is healthy again. An error
+/// that hides the id leaves the crashed run unresumable forever.
+#[test]
+fn a_failed_run_result_names_the_run_id() {
+    let (tool, _sessions, session) = tool_with(
+        Arc::new(RefuseRunTerminal {
+            inner: InMemorySink::new(),
+        }),
+        Arc::new(OkChild),
+    );
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
+            &serde_json::json!({
+                "spec": { "nodes": [{ "id": "a", "task": "first" }] }
+            }),
+        )
+        .expect("settles with a failure");
+    let ToolOutcome::Failed { .. } = &outcome else {
+        panic!("a refused terminal is a failed result, got {outcome:?}");
+    };
+    let text = model_text_of(&outcome);
+    // The failure text carries a uuid-shaped run id the model could
+    // resume with.
+    let run_id = text
+        .split_whitespace()
+        .find(|word| uuid::Uuid::parse_str(word).is_ok())
+        .unwrap_or_else(|| panic!("the failure names the run id a resume needs: {text}"));
+    uuid::Uuid::parse_str(run_id).expect("parses");
+}
+
+/// A resume refusal (here: a digest conflict) carries the requested run
+/// id back in the failure text — the caller passed it in, so the
+/// refusal must name what it refused.
+#[test]
+fn a_resume_refusal_names_the_requested_run_id() {
+    let (tool, _sessions, session, runs) = tool_with_session();
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let original = serde_json::json!({
+        "nodes": [{ "id": "a", "task": "first" }]
+    });
+    let spec = WorkflowSpec::from_value(&original).expect("valid spec");
+    let handle = runs.open(&parent, &session, &spec).expect("opens");
+    let run_id = handle.run.0.to_string();
+
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session, &parent),
+            &serde_json::json!({
+                "resume": run_id,
+                "spec": { "nodes": [{ "id": "a", "task": "a DIFFERENT task" }] },
+            }),
+        )
+        .expect("settles with a refusal");
+    assert!(
+        matches!(outcome, ToolOutcome::Failed { .. }),
+        "a digest conflict refuses: {outcome:?}"
+    );
+    assert!(
+        model_text_of(&outcome).contains(&run_id),
+        "the refusal names the requested run id: {outcome:?}"
+    );
+}
+
+/// The crate doc promises per-node outcomes in the result — the model
+/// needs them to know what a failed run actually did. They exist in the
+/// ledger events; the result must surface them.
+#[test]
+fn the_result_lists_per_node_outcomes() {
+    let (tool, _sessions, session) = tool_with(Arc::new(InMemorySink::new()), Arc::new(OkChild));
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
+            &serde_json::json!({
+                "spec": { "nodes": [
+                    { "id": "a", "task": "first" },
+                    { "id": "b", "task": "second", "depends_on": ["a"] },
+                ]}
+            }),
+        )
+        .expect("settles");
+    let value = value_of(&outcome);
+    let nodes = value["nodes"].as_array().expect("per-node outcomes");
+    assert_eq!(nodes.len(), 2, "both nodes reported: {value}");
+    assert_eq!(nodes[0]["node"].as_str(), Some("a"));
+    assert_eq!(nodes[0]["outcome"].as_str(), Some("Completed"));
+    assert_eq!(nodes[1]["node"].as_str(), Some("b"));
+    assert_eq!(nodes[1]["outcome"].as_str(), Some("Completed"));
+
+    // A failed run names the failed node and why.
+    let (tool, _sessions, session) =
+        tool_with(Arc::new(InMemorySink::new()), Arc::new(FailingChild));
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
+            &serde_json::json!({
+                "spec": { "nodes": [{ "id": "a", "task": "first" }] }
+            }),
+        )
+        .expect("settles");
+    let value = value_of(&outcome);
+    let nodes = value["nodes"].as_array().expect("per-node outcomes");
+    assert_eq!(
+        nodes[0]["outcome"].as_str(),
+        Some("Failed"),
+        "the failed node's outcome is reported: {value}"
+    );
+    let detail = nodes[0]["detail"]
+        .as_str()
+        .expect("a failed node carries why");
+    assert!(
+        detail.contains("child stopped"),
+        "the stop reason reaches the model: {detail}"
     );
 }

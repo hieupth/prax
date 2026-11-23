@@ -19,15 +19,31 @@
 //!   snapshot, which could destroy lines a writer fsync'd in the
 //!   meantime). Corruption in the middle of the log (a broken line that
 //!   *was* newline-terminated) is a hard stop, never silently skipped.
+//! - **symlink discipline**: the lock path and the log path are BOTH
+//!   opened with `O_NOFOLLOW` — a planted symlink at either is refused,
+//!   never followed (following one would point the lease, every append,
+//!   and every torn-tail truncation at an arbitrary file); torn-tail
+//!   truncation operates on the already-open descriptor, never re-opened
+//!   by path. New log files are created 0600 and the data directory 0700
+//!   (a session log is the user's transcript), and a freshly created
+//!   log's directory entry is fsync'd once — a crash could otherwise
+//!   lose the whole file though every line was fsync'd.
+//! - **tail-checked appends**: every session append validates, under the
+//!   lease, that the durable log ends exactly at the caller's snapshot;
+//!   a handle whose in-memory seq is behind the durable log is refused
+//!   (naming both seqs) instead of writing duplicate seqs, and a
+//!   non-newline-terminated tail is truncated away first, so an append
+//!   after an un-recovered crash never glues [torn][line] into one
+//!   non-JSON line.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{Read, Seek, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::core::{EventSink, SessionError};
+use crate::core::{EventSink, SessionError, stale_snapshot};
 use prax_contract::session::SessionId;
 
 /// Failure of the JSONL backend.
@@ -53,15 +69,40 @@ pub enum JsonlError {
         /// The lock path that was refused because it is a symlink.
         path: PathBuf,
     },
+    /// The log path holds a symlink. The sink refuses to follow it:
+    /// following one would redirect every append and torn-tail
+    /// truncation at an arbitrary, attacker-chosen file.
+    #[error(
+        "refusing symlinked session log {}: the log must live on a real file, not a symlink",
+        path.display()
+    )]
+    SymlinkedLog {
+        /// The log path that was refused because it is a symlink.
+        path: PathBuf,
+    },
     /// An I/O failure.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
 
+/// One held write lease: the open log descriptor, the held flock, and
+/// the durable complete-line count (advanced by every batch this sink
+/// lands, so the append-time tail check never re-reads the file).
+type LeaseEntry = (File, nix::fcntl::Flock<File>, u64);
+
 /// One JSONL-backed sink for many sessions under one data directory.
 pub struct JsonlSink {
     dir: PathBuf,
-    leases: Mutex<BTreeMap<String, (File, nix::fcntl::Flock<File>)>>,
+    /// Per-session lease holder: the open log descriptor, the held
+    /// flock, and the durable complete-line count. The count is taken
+    /// from disk when the lease is acquired and advanced by every batch
+    /// this sink lands, so the append-time tail check never re-reads the
+    /// file per batch.
+    leases: Mutex<BTreeMap<String, LeaseEntry>>,
+    /// Directories fsync'd to bind a new log file's name — the probe
+    /// for the new-file durability rule; the real fsync runs beside it.
+    #[cfg(test)]
+    dirs_synced: Mutex<Vec<PathBuf>>,
 }
 
 impl std::fmt::Debug for JsonlSink {
@@ -73,17 +114,25 @@ impl std::fmt::Debug for JsonlSink {
 }
 
 impl JsonlSink {
-    /// Store sessions as JSONL files under `dir` (created if missing).
+    /// Store sessions as JSONL files under `dir` (created if missing,
+    /// mode 0700 — the logs under it are the user's transcripts).
     ///
     /// # Errors
     ///
     /// Returns [`JsonlError::Io`] when the directory cannot be created.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, JsonlError> {
         let dir = dir.into();
-        std::fs::create_dir_all(&dir)?;
+        // An existing directory keeps its mode; the mode applies to the
+        // directories this call creates.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
         Ok(Self {
             dir,
             leases: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            dirs_synced: Mutex::new(Vec::new()),
         })
     }
 
@@ -111,7 +160,7 @@ impl JsonlSink {
     fn lease(&self, session: &SessionId) -> Result<File, JsonlError> {
         let key = session.0.to_string();
         let session_value = session.0;
-        if let Some((file, _lock)) = self
+        if let Some((file, _lock, _lines)) = self
             .leases
             .lock()
             .expect("jsonl lease lock poisoned")
@@ -119,6 +168,7 @@ impl JsonlSink {
         {
             return file.try_clone().map_err(JsonlError::Io);
         }
+        let log_path = self.log_path(&SessionId(session_value));
         let lock_path = self.lock_path(&SessionId(session_value));
         // O_NOFOLLOW is load-bearing: opened with plain flags, a symlink
         // planted at the lock path would point the whole lease — and the
@@ -168,14 +218,106 @@ impl JsonlSink {
         // would follow a lock file swapped in after the O_NOFOLLOW open.
         let _ = lock.set_len(0);
         let _ = lock.write_all(std::process::id().to_string().as_bytes());
+        // The log gets the same discipline as the lock: O_NOFOLLOW (a
+        // planted <id>.jsonl symlink would redirect every append and
+        // torn-tail truncation at an arbitrary victim file — Round-3
+        // confirmed) and 0600 at creation (the log is a transcript).
+        let created = !log_path.exists();
         let log = OpenOptions::new()
-            .create(true)
-            .append(true)
             .read(true)
-            .open(self.log_path(&SessionId(session_value)))?;
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .open(&log_path);
+        let log = match log {
+            Ok(log) => log,
+            Err(error)
+                if error.raw_os_error().map(nix::errno::Errno::from_raw)
+                    == Some(nix::errno::Errno::ELOOP) =>
+            {
+                return Err(JsonlError::SymlinkedLog { path: log_path });
+            }
+            Err(error) => return Err(JsonlError::Io(error)),
+        };
+        // A freshly created log file's NAME is not yet durable: the
+        // per-line fsyncs cannot bind a directory entry, so a crash right
+        // after the first append could lose the whole file. One fsync of
+        // the parent directory binds it.
+        if created {
+            self.fsync_log_dir()?;
+        }
+        // The tail check compares against the durable complete-line
+        // count, taken from disk while the lease is held. A torn tail
+        // carries no newline, so counting newlines counts complete lines.
+        let durable_lines = complete_line_count(&std::fs::read(&log_path)?);
         let mut leases = self.leases.lock().expect("jsonl lease lock poisoned");
-        leases.insert(key, (log.try_clone()?, lock));
+        leases.insert(key, (log.try_clone()?, lock, durable_lines));
         Ok(log)
+    }
+
+    /// Fsync the data directory (every log lives directly in it).
+    fn fsync_log_dir(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        self.dirs_synced
+            .lock()
+            .expect("dirs-synced lock poisoned")
+            .push(self.dir.clone());
+        std::fs::File::open(&self.dir)?.sync_all()
+    }
+
+    /// The durable complete-line count for one session, acquiring the
+    /// lease (and taking the count from disk) when not held yet.
+    fn durable_lines(&self, session: &SessionId) -> Result<u64, JsonlError> {
+        let key = session.0.to_string();
+        if let Some((_, _, lines)) = self
+            .leases
+            .lock()
+            .expect("jsonl lease lock poisoned")
+            .get(&key)
+        {
+            return Ok(*lines);
+        }
+        self.lease(session)?;
+        Ok(self
+            .leases
+            .lock()
+            .expect("jsonl lease lock poisoned")
+            .get(&key)
+            .map_or(0, |(_, _, lines)| *lines))
+    }
+
+    /// Append `lines` through the held lease, serialized against every
+    /// other writer on this sink by the lease map, and advance the
+    /// durable line count. `expected_lines` is the tail check: `Some(n)`
+    /// refuses (naming both seqs) unless the durable log currently holds
+    /// exactly `n` lines; `None` appends unconditionally (the direct
+    /// sink surface). The check, the write, and the count advance share
+    /// one lock scope, so two stale handles cannot both pass.
+    fn write_batch(
+        &self,
+        session: &SessionId,
+        expected_lines: Option<u64>,
+        lines: &[String],
+    ) -> Result<(), SessionError> {
+        let mut log = self.lease(session).map_err(|error| jsonl_failure(&error))?;
+        let key = session.0.to_string();
+        let mut leases = self.leases.lock().expect("jsonl lease lock poisoned");
+        let (_, _, durable_lines) = leases
+            .get_mut(&key)
+            .expect("the lease acquired above is registered");
+        match expected_lines {
+            Some(expected) if *durable_lines != expected => {
+                return Err(stale_snapshot(
+                    expected.saturating_sub(1),
+                    durable_lines.saturating_sub(1),
+                ));
+            }
+            _ => {}
+        }
+        append_batch(&mut log, lines)?;
+        *durable_lines += u64::try_from(lines.len()).expect("batch length fits u64");
+        Ok(())
     }
 }
 
@@ -183,8 +325,6 @@ impl JsonlSink {
 /// so the batch-atomic write/rollback behavior is testable with a
 /// fault-injecting file.
 trait LogFile {
-    /// The current byte length of the file.
-    fn size(&self) -> std::io::Result<u64>;
     /// Append `bytes` at the end of the file (the log is opened in append
     /// mode, so the write always lands at the end).
     fn append(&mut self, bytes: &[u8]) -> std::io::Result<()>;
@@ -192,13 +332,15 @@ trait LogFile {
     fn roll_back_to(&mut self, len: u64) -> std::io::Result<()>;
     /// Flush the file to durable storage.
     fn durable_sync(&mut self) -> std::io::Result<()>;
+    /// Drop a torn tail: truncate back to the last newline-terminated
+    /// byte and return the kept length (an empty or clean file returns
+    /// unchanged). An append must never write after non-newline-
+    /// terminated bytes — [torn][line] would glue into one non-JSON line
+    /// and brick the log's replay forever.
+    fn repair_torn_tail(&mut self) -> std::io::Result<u64>;
 }
 
 impl LogFile for File {
-    fn size(&self) -> std::io::Result<u64> {
-        self.metadata().map(|metadata| metadata.len())
-    }
-
     fn append(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.write_all(bytes)
     }
@@ -210,6 +352,45 @@ impl LogFile for File {
     fn durable_sync(&mut self) -> std::io::Result<()> {
         self.sync_all()
     }
+
+    fn repair_torn_tail(&mut self) -> std::io::Result<u64> {
+        let size = self.metadata()?.len();
+        if size == 0 {
+            return Ok(0);
+        }
+        let mut last = [0u8; 1];
+        // The descriptor is in append mode, so this seek moves a read
+        // offset only: writes always land at the end regardless.
+        self.seek(std::io::SeekFrom::End(-1))?;
+        self.read_exact(&mut last)?;
+        if last[0] == b'\n' {
+            return Ok(size);
+        }
+        let keep = last_newline_offset(self, size)?.unwrap_or(0);
+        self.set_len(keep)?;
+        self.sync_all()?;
+        Ok(keep)
+    }
+}
+
+/// Byte offset just past the last `\n` in the file (0 when it has none),
+/// found by scanning backward in chunks.
+fn last_newline_offset(file: &mut File, size: u64) -> std::io::Result<Option<u64>> {
+    const CHUNK: u64 = 64 * 1024;
+    let mut end = size;
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        let len = usize::try_from(end - start).expect("chunk length fits usize");
+        let mut chunk = vec![0u8; len];
+        file.seek(std::io::SeekFrom::Start(start))?;
+        file.read_exact(&mut chunk)?;
+        if let Some(position) = chunk.iter().rposition(|&byte| byte == b'\n') {
+            let offset = start + u64::try_from(position).expect("chunk offset fits u64") + 1;
+            return Ok(Some(offset));
+        }
+        end = start;
+    }
+    Ok(None)
 }
 
 /// Write one batch durably: the whole batch goes out as a single buffer
@@ -218,7 +399,12 @@ impl LogFile for File {
 /// must leave no partial bytes behind, or the next append would splice a
 /// torn line into the middle of the log (a permanent hard stop on load).
 fn append_batch(log: &mut dyn LogFile, lines: &[String]) -> Result<(), SessionError> {
-    let start = log.size().map_err(|error| io_failure(&error))?;
+    // An append repairs a torn tail first, under the lease: writing
+    // after non-newline-terminated bytes glues [torn][line] into one
+    // non-JSON line and bricks the log (Round-3 ledger). The repair is a
+    // committed state change — it drops only crash garbage — so the
+    // rollback target is the post-repair length.
+    let start = log.repair_torn_tail().map_err(|error| io_failure(&error))?;
     let mut batch = Vec::new();
     for line in lines {
         batch.extend_from_slice(line.as_bytes());
@@ -242,10 +428,38 @@ fn append_batch(log: &mut dyn LogFile, lines: &[String]) -> Result<(), SessionEr
 
 impl EventSink for JsonlSink {
     fn append_lines(&self, session: SessionId, lines: &[String]) -> Result<(), SessionError> {
-        let mut log = self
-            .lease(&session)
+        self.write_batch(&session, None, lines)
+    }
+
+    fn append_lines_on_tail(
+        &self,
+        session: SessionId,
+        expected_events: u64,
+        lines: &[String],
+    ) -> Result<(), SessionError> {
+        let expected_lines = expected_events
+            .checked_add(1)
+            .expect("event count fits u64");
+        self.write_batch(&session, Some(expected_lines), lines)
+    }
+
+    fn create_session_log(
+        &self,
+        session: SessionId,
+        header_line: &str,
+    ) -> Result<(), SessionError> {
+        let existing = self
+            .durable_lines(&session)
             .map_err(|error| jsonl_failure(&error))?;
-        append_batch(&mut log, lines)
+        if existing != 0 {
+            return Err(SessionError::Persistence {
+                detail: format!(
+                    "session {} already has a durable log ({existing} lines)",
+                    session.0
+                ),
+            });
+        }
+        self.write_batch(&session, Some(0), &[header_line.to_owned()])
     }
 
     fn load_lines(&self, session: SessionId) -> Result<Vec<String>, SessionError> {
@@ -253,14 +467,17 @@ impl EventSink for JsonlSink {
         // truncation point must come from a read made while the lease is
         // held, never from a pre-lease snapshot — a writer whose fsync'd
         // line lands between a stale read and the truncate would lose it
-        // (Round-2 confirmed).
-        let lease = match self.lease(&session) {
-            Ok(_) => LeaseHold::Held,
-            Err(JsonlError::LeaseHeld { .. }) => LeaseHold::Foreign,
+        // (Round-2 confirmed). The truncation reuses the descriptor the
+        // lease opened — never re-opened by path, which would follow a
+        // symlink swapped in after the O_NOFOLLOW open.
+        let lease_file = match self.lease(&session) {
+            Ok(file) => Some(file),
+            Err(JsonlError::LeaseHeld { .. }) => None,
             Err(error) => return Err(jsonl_failure(&error)),
         };
         let path = self.log_path(&session);
-        let bytes = read_back_torn_tail(&path, lease).map_err(|error| io_failure(&error))?;
+        let bytes =
+            read_back_torn_tail(&path, lease_file.as_ref()).map_err(|error| io_failure(&error))?;
         let complete_len = complete_prefix_len(&bytes);
         // The complete prefix must be valid UTF-8: bad bytes inside it are
         // mid-log corruption, a hard stop, never a silent skip.
@@ -275,7 +492,10 @@ impl EventSink for JsonlSink {
         // never a silent skip.
         if let Some(bad) = lines.iter().find(|line| !line_is_json(line)) {
             return Err(SessionError::Persistence {
-                detail: format!("corrupt log line (not JSON): {}", &bad[..bad.len().min(80)]),
+                detail: format!(
+                    "corrupt log line (not JSON): {}",
+                    floor_boundary(bad, CORRUPT_LINE_SNIPPET_BYTES)
+                ),
             });
         }
         Ok(lines)
@@ -298,28 +518,45 @@ fn complete_prefix_len(bytes: &[u8]) -> usize {
 /// the file, and that is corruption just as a broken middle line is.
 const TAIL_RECOVERY_RETRIES: usize = 8;
 
-/// Whether this sink holds the session's write lease during a load: only
-/// a lease-holding load may truncate a torn tail away.
-#[derive(Clone, Copy)]
-enum LeaseHold {
-    /// Our sink holds the lease; torn-tail truncation is allowed.
-    Held,
-    /// A live foreign process holds it; never truncate.
-    Foreign,
+/// How much of a corrupt line an error message quotes, floored to a char
+/// boundary — the full line can be megabytes.
+const CORRUPT_LINE_SNIPPET_BYTES: usize = 80;
+
+/// Complete lines in `bytes`: the writer only ever writes
+/// newline-terminated lines and a torn tail carries no newline, so the
+/// newline count is the complete-line count.
+fn complete_line_count(bytes: &[u8]) -> u64 {
+    let mut count = 0u64;
+    for &byte in bytes {
+        count += u64::from(byte == b'\n');
+    }
+    count
 }
 
-/// Read the log and truncate a torn tail away when the [`LeaseHold`] is
-/// ours.
+/// The largest prefix of `text` within `max_bytes`, cut at a char
+/// boundary — a raw byte cut panics the error path itself whenever it
+/// lands mid-character (Round-3 confirmed).
+fn floor_boundary(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Read the log and truncate a torn tail away when we hold the write
+/// lease (`lease_file` is the already-open log descriptor).
 ///
 /// Without the lease the tail is excluded from the returned bytes but
 /// never truncated: it may belong to a live writer in another process.
 ///
 /// With the lease, the truncation point comes from the bytes just read,
-/// and the truncate only fires when the file is still exactly those
-/// bytes' length — growth between the read and the truncate invalidates
-/// the snapshot (it may hold a writer's fsync'd lines), so the read is
-/// redone. Truncating a stale length would destroy those lines.
-fn read_back_torn_tail(path: &Path, lease: LeaseHold) -> std::io::Result<Vec<u8>> {
+/// and the truncate only fires when the descriptor's file is still
+/// exactly those bytes' length — growth between the read and the
+/// truncate invalidates the snapshot (it may hold a writer's fsync'd
+/// lines), so the read is redone. Truncating a stale length would
+/// destroy those lines.
+fn read_back_torn_tail(path: &Path, lease_file: Option<&File>) -> std::io::Result<Vec<u8>> {
     for _ in 0..TAIL_RECOVERY_RETRIES {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -327,31 +564,27 @@ fn read_back_torn_tail(path: &Path, lease: LeaseHold) -> std::io::Result<Vec<u8>
             Err(error) => return Err(error),
         };
         let complete_len = complete_prefix_len(&bytes);
-        let may_truncate = match lease {
-            LeaseHold::Held => true,
-            LeaseHold::Foreign => false,
+        let Some(file) = lease_file else {
+            return Ok(bytes); // a foreign lease's tail is not ours to truncate
         };
-        if !may_truncate || complete_len == bytes.len() {
-            return Ok(bytes); // nothing to truncate — or not ours to truncate
+        if complete_len == bytes.len() {
+            return Ok(bytes); // nothing to truncate
         }
-        let unchanged =
-            std::fs::metadata(path)?.len() == u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        // fstat on the held descriptor — the same file a truncate would
+        // hit, never a path lookup that a swapped-in symlink could steer
+        // elsewhere.
+        let unchanged = file.metadata()?.len() == u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if !unchanged {
             continue; // grew (or shrank) under us: stale snapshot, re-read
         }
-        truncate_to(path, complete_len)?;
+        file.set_len(u64::try_from(complete_len).expect("prefix length fits u64"))?;
+        file.sync_all()?;
         return Ok(bytes);
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         "log kept growing while recovering its torn tail; truncation refused",
     ))
-}
-
-fn truncate_to(path: &Path, keep: usize) -> std::io::Result<()> {
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(u64::try_from(keep).expect("prefix length fits u64"))?;
-    file.sync_all()
 }
 
 fn line_is_json(line: &str) -> bool {
@@ -374,8 +607,9 @@ fn io_failure(error: &std::io::Error) -> SessionError {
 mod tests {
     use std::io;
 
-    use super::{LogFile, append_batch};
-    use crate::core::SessionError;
+    use super::{JsonlSink, LogFile, append_batch};
+    use crate::core::{EventSink, SessionError};
+    use prax_contract::session::SessionId;
 
     /// An in-memory log file that can simulate a disk filling up mid-batch
     /// and records what the batch writer did to it.
@@ -401,10 +635,6 @@ mod tests {
     }
 
     impl LogFile for FakeLog {
-        fn size(&self) -> io::Result<u64> {
-            Ok(u64::try_from(self.bytes.len()).unwrap_or(u64::MAX))
-        }
-
         fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
             self.write_calls += 1;
             match self.capacity {
@@ -434,6 +664,65 @@ mod tests {
             self.syncs += 1;
             Ok(())
         }
+
+        fn repair_torn_tail(&mut self) -> io::Result<u64> {
+            let keep = self
+                .bytes
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .map_or(0, |position| position + 1);
+            self.bytes.truncate(keep);
+            Ok(u64::try_from(keep).unwrap_or(u64::MAX))
+        }
+    }
+
+    #[test]
+    fn append_batch_repairs_a_torn_tail_before_appending() {
+        let mut log = FakeLog {
+            bytes: b"header\ntorn-partial".to_vec(),
+            ..FakeLog::default()
+        };
+        append_batch(&mut log, &["fresh".to_owned()]).expect("appends after the repair");
+        assert_eq!(
+            log.bytes, b"header\nfresh\n",
+            "the torn tail is truncated away first, never glued under the new line"
+        );
+    }
+
+    /// A freshly created log file's directory entry is fsync'd once (a
+    /// crash could otherwise lose the whole file though every line was
+    /// fsync'd); an existing log never re-fsyncs the directory.
+    #[test]
+    fn a_newly_created_log_fsyncs_its_directory_once() {
+        let dir = std::env::temp_dir().join(format!("prax-jsonl-dirsync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = JsonlSink::open(&dir).expect("opens");
+        let uuid = uuid::Uuid::new_v4();
+        store
+            .create_session_log(SessionId(uuid), "{}")
+            .expect("creates the log");
+        assert_eq!(
+            store
+                .dirs_synced
+                .lock()
+                .expect("dirs-synced lock poisoned")
+                .len(),
+            1,
+            "exactly one directory fsync binds the new log file's name"
+        );
+        store
+            .append_lines_on_tail(SessionId(uuid), 0, &[r#"{"seq":0}"#.to_owned()])
+            .expect("appends to the existing log");
+        assert_eq!(
+            store
+                .dirs_synced
+                .lock()
+                .expect("dirs-synced lock poisoned")
+                .len(),
+            1,
+            "an existing log never re-fsyncs the directory"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

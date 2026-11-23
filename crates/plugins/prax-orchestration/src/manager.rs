@@ -62,8 +62,8 @@ pub struct ActivationJob {
     pub child_session: SessionId,
     /// The activation's cancellation token, minted fresh per activation.
     /// [`SubagentManagerService::interrupt`] flips it; the settle path
-    /// records the abort for a flipped token (executors observe it at
-    /// entry today — mid-turn observation lands with RT-4).
+    /// records the interrupt for a flipped token (executors observe it
+    /// at entry today — mid-turn observation lands with RT-4).
     pub cancellation: CancellationToken,
 }
 
@@ -153,7 +153,8 @@ struct LiveActivation {
     /// retry can still ledger the terminal.
     settling: bool,
     /// Minted with the activation; [`SubagentManagerService::interrupt`]
-    /// flips it and the settle path honors the flip.
+    /// flips it and the settle path records
+    /// [`SubagentStop::Interrupted`] for the flip.
     cancellation: CancellationToken,
 }
 
@@ -181,7 +182,7 @@ impl SubagentManagerService {
     /// executor and settle its single terminal (subagent/settled). The
     /// job carries a fresh cancellation token (one per activation):
     /// [`SubagentManagerService::interrupt`] flips it and the settle
-    /// path then records the abort.
+    /// path then records the interrupt.
     ///
     /// The delegation depth is the manager's own lineage record, not the
     /// caller's claim: when the parent is itself a child this manager
@@ -311,10 +312,10 @@ impl SubagentManagerService {
             }
             live.settling = true;
             // A flipped token is a delivered interrupt: exactly one
-            // terminal, recorded as the abort it became — never the
+            // terminal, recorded as the interrupt it was — never the
             // natural stop the child raced back with.
             let stop = if live.cancellation.is_cancelled() {
-                SubagentStop::Aborted
+                SubagentStop::Interrupted
             } else {
                 outcome.stop
             };
@@ -366,9 +367,9 @@ impl SubagentManagerService {
     /// identically — the same [`InterruptRefused`] — so probing ids
     /// confirms neither existence nor settledness. On success the
     /// activation's cancellation token flips; its single terminal then
-    /// settles [`SubagentStop::Aborted`] instead of the child's natural
-    /// stop. Interrupting an activation that already settled is an
-    /// honest idempotent no-op ([`InterruptReport::AlreadySettled`]).
+    /// settles [`SubagentStop::Interrupted`] instead of the child's
+    /// natural stop. Interrupting an activation that already settled is
+    /// an honest idempotent no-op ([`InterruptReport::AlreadySettled`]).
     ///
     /// # Errors
     ///

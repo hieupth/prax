@@ -297,6 +297,7 @@ mod seam_tests {
             _agent: AgentId,
             _session: &SessionId,
             _task: &str,
+            _limits: crate::orchestration::ChildTurnLimits,
         ) -> Result<crate::orchestration::ChildTurnReport, String> {
             Err("no child turns in the seam rig".to_owned())
         }

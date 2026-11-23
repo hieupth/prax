@@ -22,7 +22,7 @@ pub trait ChildExecutor: Send + Sync {
     /// child-level failure — infrastructure faults only. The job's
     /// `cancellation` token is the interrupt seam: the manager flips it
     /// via `SubagentManagerService::interrupt`, and the settle path
-    /// records `SubagentStop::Aborted` for a flipped token whatever
+    /// records `SubagentStop::Interrupted` for a flipped token whatever
     /// this run reports (executors observe it at entry today; mid-turn
     /// observation lands with RT-4).
     fn run(&self, job: crate::manager::ActivationJob) -> crate::manager::ChildOutcome;

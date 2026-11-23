@@ -506,9 +506,8 @@ fn start_parked(
 
 /// The REAL INTERRUPT contract for owners: the interrupt flips the
 /// activation's token and the settle path honors the flip — the single
-/// terminal records the abort, not the natural stop the oblivious child
-/// raced back with. (`SubagentStop` has no `Interrupted` variant: the
-/// contract's terminal for an interrupted child is `Aborted`.)
+/// terminal records `Interrupted`, not the natural stop the oblivious
+/// child raced back with.
 #[test]
 fn owner_interrupt_flips_the_token_and_settles_interrupted() {
     let (sessions, manager, session) = rig();
@@ -552,7 +551,7 @@ fn owner_interrupt_flips_the_token_and_settles_interrupted() {
         .expect("the activation completes");
     assert_eq!(
         outcome.stop,
-        SubagentStop::Aborted,
+        SubagentStop::Interrupted,
         "the settle path honors the flipped token over the natural stop"
     );
     assert!(
@@ -561,12 +560,12 @@ fn owner_interrupt_flips_the_token_and_settles_interrupted() {
     );
     assert!(manager.is_settled(&activation));
 
-    // The durable ledger records the abort, not the natural stop.
+    // The durable ledger records the interrupt, not the natural stop.
     let settled = sessions.open(&session).expect("opens").events(None);
     assert!(matches!(
         &settled[1].data,
         SessionEventData::Subagent(SubagentEvent::Settled { stop, .. })
-            if *stop == SubagentStop::Aborted
+            if *stop == SubagentStop::Interrupted
     ));
 }
 
@@ -628,7 +627,11 @@ fn foreign_interrupt_denies_identically_to_unknown() {
         .recv_timeout(Duration::from_secs(5))
         .expect("the child settles")
         .expect("the activation completes");
-    assert_eq!(outcome.stop, SubagentStop::Aborted);
+    assert_eq!(
+        outcome.stop,
+        SubagentStop::Interrupted,
+        "the owner's late interrupt settles Interrupted"
+    );
 }
 
 /// Interrupting an already-settled activation is an honest idempotent
@@ -668,7 +671,8 @@ fn settled_interrupt_is_an_idempotent_noop() {
 
 /// The gated child executor OBSERVES the cancellation token: the job
 /// threads it, so an honoring executor sees the mid-run flip and aborts
-/// itself; its abort is the one settled terminal.
+/// itself — and the settle path still records the interrupt, because the
+/// flipped token decides the terminal.
 #[test]
 fn gated_child_executor_observes_the_cancellation_token() {
     let (sessions, manager, session) = rig();
@@ -717,17 +721,17 @@ fn gated_child_executor_observes_the_cancellation_token() {
     );
     assert_eq!(
         outcome.stop,
-        SubagentStop::Aborted,
-        "the honoring executor's own abort is the terminal"
+        SubagentStop::Interrupted,
+        "the flipped token decides the terminal — the interrupt, not the child's own abort"
     );
 
-    // Exactly one settled event, recorded as the abort.
+    // Exactly one settled event, recorded as the interrupt.
     let events = sessions.open(&session).expect("opens").events(None);
     assert_eq!(events.len(), 2, "activated, then settled — nothing else");
     assert!(matches!(
         &events[1].data,
         SessionEventData::Subagent(SubagentEvent::Settled { stop, .. })
-            if *stop == SubagentStop::Aborted
+            if *stop == SubagentStop::Interrupted
     ));
 }
 

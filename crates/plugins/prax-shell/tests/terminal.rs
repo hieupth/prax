@@ -293,18 +293,20 @@ fn process_with_marker_alive(marker: &str) -> bool {
     false
 }
 
-/// APPROVED: `decode_env` silently dropped captured variables past the
-/// key/value/count bounds while the model had SEEN its export succeed.
-/// The drop is now named in the output instead of silently shrinking the
-/// shell state.
+/// Round 3 (i): the old 128-ENTRY capture cap counted the WHOLE
+/// environment — ambient operator variables ate the budget, silently
+/// dropping model exports while the drop-note fired on ambient noise.
+/// The state file now carries only what the command CHANGED, bounded by
+/// payload SIZE, so exporting more variables than the old cap persists
+/// in full, across commands, with no drop note.
 #[test]
-fn oversized_env_capture_is_named_in_the_output() {
+fn exporting_more_than_the_old_cap_persists_in_full() {
     let terminal = Arc::new(TerminalService::default());
     let agent = agent();
     let outcome = terminal
         .run(
             &agent,
-            "for i in $(seq 1 130); do export PRAX_BATCH_$i=$i; done; echo batch exported",
+            "for i in $(seq 1 130); do export PRAX_BULK_$i=v$i; done; echo batch exported",
             Duration::from_secs(10),
         )
         .expect("the export batch runs");
@@ -314,11 +316,93 @@ fn oversized_env_capture_is_named_in_the_output() {
         outcome.output
     );
     assert!(
+        !outcome
+            .output
+            .contains("tracked variable(s) were dropped at capture"),
+        "a pure, small delta must not drop anything: {}",
+        outcome.output
+    );
+    let count = terminal
+        .run(
+            &agent,
+            "env | grep -c '^PRAX_BULK_' || true",
+            Duration::from_secs(10),
+        )
+        .expect("the count runs");
+    assert_eq!(
+        count.output.trim().lines().next(),
+        Some("130"),
+        "every export beyond the old cap must persist across commands: {}",
+        count.output
+    );
+}
+
+/// The bounds still bite where they should: a value past the per-entry
+/// cap is dropped at capture, and the drop is NAMED — silence would
+/// leave the model believing its export survived.
+#[test]
+fn an_oversized_value_is_still_dropped_and_named() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    let outcome = terminal
+        .run(
+            &agent,
+            "export PRAX_HUGE=$(printf 'x%.0s' $(seq 1 9000)); echo done",
+            Duration::from_secs(10),
+        )
+        .expect("the export runs");
+    assert!(
         outcome
             .output
             .contains("tracked variable(s) were dropped at capture"),
-        "the capture drop must be named in the output: {}",
+        "the bound violation must be named in the output: {}",
         outcome.output
+    );
+    let check = terminal
+        .run(&agent, "printenv PRAX_HUGE", Duration::from_secs(5))
+        .expect("the check runs");
+    assert!(
+        !check.output.contains("xxxxx"),
+        "an over-cap value must not silently persist: {}",
+        check.output
+    );
+}
+
+/// Regression guard for the delta capture: re-exporting a tracked
+/// variable (value-only change) and unsetting one must both persist
+/// across commands, exactly as the old whole-environment capture did.
+#[test]
+fn re_exporting_and_unsetting_persist_across_commands() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    terminal
+        .run(&agent, "export PRAX_MUTABLE=one", Duration::from_secs(5))
+        .expect("the first export runs");
+    terminal
+        .run(&agent, "export PRAX_MUTABLE=two", Duration::from_secs(5))
+        .expect("the re-export runs");
+    let seen = terminal
+        .run(&agent, "echo $PRAX_MUTABLE", Duration::from_secs(5))
+        .expect("the echo runs");
+    assert!(
+        seen.output.contains("two"),
+        "a re-export must win over the stale tracked value, got: {}",
+        seen.output
+    );
+    terminal
+        .run(&agent, "unset PRAX_MUTABLE", Duration::from_secs(5))
+        .expect("the unset runs");
+    let gone = terminal
+        .run(
+            &agent,
+            "echo \"[${PRAX_MUTABLE:-gone}]\"",
+            Duration::from_secs(5),
+        )
+        .expect("the echo runs");
+    assert!(
+        gone.output.contains("[gone]"),
+        "an unset must persist too, got: {}",
+        gone.output
     );
 }
 

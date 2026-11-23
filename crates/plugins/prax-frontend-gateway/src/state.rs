@@ -69,9 +69,6 @@ pub enum GatewayError {
     /// The session store refused.
     #[error("session store: {0}")]
     Session(#[from] SessionError),
-    /// The approval bridge timed out (already answered deny).
-    #[error("approval timed out; denied")]
-    ApprovalTimeout,
 }
 
 /// Everything the handlers share.
@@ -85,7 +82,9 @@ pub struct GatewayState {
     /// so any implementation can sit underneath the gateway.
     pub driver: Arc<dyn TurnDriver>,
     /// Static bearer token; `None` disables auth (tests, loopback).
-    pub token: Option<String>,
+    /// Gate detail, not API: the router reads it at assembly, nothing
+    /// outside this crate may.
+    pub(crate) token: Option<String>,
     /// The principal every authenticated caller maps to in M1.
     pub principal: PrincipalId,
     pending: Mutex<BTreeMap<String, PendingBridge>>,
@@ -149,16 +148,21 @@ impl GatewayState {
 
     /// The currently pending approvals, snapshot form. This is the
     /// reliable consumption contract (polling); the SSE feed is
-    /// best-effort live push on top.
+    /// best-effort live push on top. An ask past its expiry is
+    /// unanswerable — the bridge denies it — so it does not render here
+    /// as pending (round 3: a timed-out, durably denied approval must
+    /// not be advertised forever).
     ///
     /// # Panics
     ///
     /// Panics if the approval bridge lock is poisoned.
     pub fn pending_approvals(&self) -> Vec<ApprovalNotice> {
+        let now = now_millis().0;
         self.pending
             .lock()
             .expect("approval bridge lock poisoned")
             .values()
+            .filter(|bridge| bridge.notice.expires_at > now)
             .map(|bridge| bridge.notice.clone())
             .collect()
     }
@@ -419,12 +423,13 @@ impl ApprovalDecider for HumanDecider {
             expires_at: ask.expires_at.min(bridge_expires),
             operation_hash: ask.operation_hash.clone(),
         };
+        let approval_id = notice.approval.clone();
         self.gateway
             .pending
             .lock()
             .expect("approval bridge lock poisoned")
             .insert(
-                notice.approval.clone(),
+                approval_id.clone(),
                 PendingBridge {
                     reply: reply_tx,
                     notice: notice.clone(),
@@ -436,7 +441,21 @@ impl ApprovalDecider for HumanDecider {
         // cancel, or timed out; timeout is deny either way.
         match reply_rx.recv_timeout(ttl) {
             Ok(ApprovalAnswer::Allow) => ApprovalDecision::AllowOnce,
-            Ok(ApprovalAnswer::Reject) | Err(_) => ApprovalDecision::Reject,
+            Ok(ApprovalAnswer::Reject) => ApprovalDecision::Reject,
+            // The answer window closed with nobody answering — including
+            // the sender side being gone (a concurrent `respond` already
+            // removed the entry). The ask is durably denied, so the
+            // bridge must leave the pending view: only `respond` and the
+            // turn-cancel path removed entries before, so a timed-out
+            // approval was advertised as pending forever (round 3).
+            Err(_) => {
+                self.gateway
+                    .pending
+                    .lock()
+                    .expect("approval bridge lock poisoned")
+                    .remove(&approval_id);
+                ApprovalDecision::Reject
+            }
         }
     }
 }
@@ -469,7 +488,6 @@ fn ledger_session_note(
                 message: message.to_owned(),
                 surface: DerivedSurface {
                     op: SurfaceOp::Append,
-                    source_event_seqs: Vec::new(),
                 },
             };
             if let Err(failure) = handle.append(vec![note], now_millis()) {

@@ -1,38 +1,54 @@
-//! prax-subagent-in-process — children run on the shared `ReAct` driver.
+//! The in-process child executor — children run on the shared `ReAct`
+//! driver.
 //!
-//! # What this crate is
+//! # What this module is
 //!
-//! The `ChildExecutor` implementation that runs each child **in this
-//! process** on the same durable driver as the parent: the child gets
-//! its own session (fresh — a fork copies only a committed prefix, it
-//! never shares mutable state with the parent), its own turn, its own
-//! tool dispatch. When the child's turn settles, its final text becomes
-//! the activation outcome.
+//! Part of the `prax-orchestration` crate: the `ChildExecutor`
+//! implementation that runs each child **in this process** on the same
+//! durable driver as the parent. The child gets its own session (fresh
+//! — a fork copies only a committed prefix, it never shares mutable
+//! state with the parent), its own turn, its own tool dispatch. When
+//! the child's turn settles, its final text becomes the activation
+//! outcome.
 //!
 //! # How it runs
 //!
 //! `InProcessExecutor::run(job)` creates the child's session in the
-//! store, drives `ReactDriver::run_turn` on it to completion (the
-//! driver's own durability rules apply — crash-resume, run-keeper,
-//! single writer), and maps the report to a `ChildOutcome`. A driver
-//! error maps to `SubagentStop::Error` — an infrastructure fault would
-//! panic here, but a model/turn failure is an honest child-level
-//! terminal, never a rejected promise. A flipped activation token (the
-//! parent interrupted) settles `SubagentStop::Aborted` before any child
+//! store, drives the child turn through the `ChildTurnRunner` seam to
+//! completion (the driver's own durability rules apply — crash-resume,
+//! run-keeper, single writer), and settles the terminal from the
+//! child's DURABLE turn-end, never from the report alone: a turn the
+//! token budget cut off arrives as `Ok` with empty text and the
+//! step-limit flag down — the exact shape of a natural stop that said
+//! nothing — so only the ledgered turn-end reason separates "finished
+//! quietly" from "cut off mid-work". A driver error maps to
+//! `SubagentStop::Error` — an infrastructure fault would panic here,
+//! but a model/turn failure is an honest child-level terminal, never a
+//! rejected promise. A flipped activation token (the parent
+//! interrupted) settles `SubagentStop::Interrupted` before any child
 //! turn starts; observing the token mid-turn lands with RT-4.
+//!
+//! # Crash boundary
+//!
+//! The child's session id is materialized EXACTLY as the manager
+//! ledgered it, so the durable `subagent/activated` event never points
+//! at a session that does not exist. Nothing consumes that record
+//! after a crash TODAY — the recovery pass that would reconnect an
+//! orphaned child log to its activation is roadmap. The linkage is
+//! kept honest so that pass can exist without a migration.
 //!
 //! # How to check this crate
 //!
 //! ```text
-//! cargo test -p prax-subagent-in-process
-//! cargo clippy -p prax-subagent-in-process --all-targets -- -D warnings
+//! cargo test -p prax-orchestration
+//! cargo clippy -p prax-orchestration --all-targets -- -D warnings
 //! ```
 
 use crate::manager::{ActivationJob, ChildOutcome};
 use crate::subagents::ChildExecutor;
-use prax_contract::orchestration::SubagentStop;
-use prax_contract::session::SessionStore;
+use prax_contract::orchestration::{ChildTurnReport, SubagentStop};
 use prax_contract::session::{AgentId, now_millis};
+use prax_contract::session::{SessionEventData, SessionId, SessionStore, TurnEndReason};
 
 /// The in-process child executor over the shared driver — consumed as
 /// the CONTRACT `ChildTurnRunner` seam, never the agent-loop plugin's
@@ -59,24 +75,75 @@ impl InProcessExecutor {
     }
 }
 
+/// The honest child terminal and the reason text that accompanies it,
+/// read from the child's own durable `TurnEnd`.
+fn honest_child_stop(
+    sessions: &dyn SessionStore,
+    child_session: &SessionId,
+    report: &ChildTurnReport,
+) -> (SubagentStop, String) {
+    let turn_end = sessions
+        .open(child_session)
+        .ok()
+        .map(|handle| handle.events(None))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|event| match event.data {
+            SessionEventData::TurnEnd { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .next_back();
+    let Some(reason) = turn_end else {
+        // No readable turn end in the child log: the report's own
+        // step-limit flag is all the evidence there is.
+        return if report.hit_step_limit {
+            (
+                SubagentStop::MaxTokens,
+                "the child turn ended on its step budget".to_owned(),
+            )
+        } else {
+            (SubagentStop::Completed, String::new())
+        };
+    };
+    match reason {
+        TurnEndReason::Completed => (SubagentStop::Completed, String::new()),
+        TurnEndReason::MaxTokens => (
+            SubagentStop::MaxTokens,
+            "the child turn ended on its token/step budget".to_owned(),
+        ),
+        TurnEndReason::Interrupted => (
+            SubagentStop::Interrupted,
+            "the child turn was interrupted".to_owned(),
+        ),
+        TurnEndReason::Error { failure } => (
+            SubagentStop::Error,
+            format!("the child turn failed: {}", failure.message),
+        ),
+        other => (
+            SubagentStop::Error,
+            format!("the child turn ended without completing: {other:?}"),
+        ),
+    }
+}
+
 impl ChildExecutor for InProcessExecutor {
     fn run(&self, job: ActivationJob) -> ChildOutcome {
-        // A flipped token is a delivered interrupt: settle aborted
+        // A flipped token is a delivered interrupt: settle Interrupted
         // instead of driving a doomed turn. Mid-turn observation of the
         // token lands with RT-4.
         if job.cancellation.is_cancelled() {
             return ChildOutcome {
                 activation: job.activation,
-                stop: SubagentStop::Aborted,
+                stop: SubagentStop::Interrupted,
                 output: "interrupted before the child turn started".to_owned(),
             };
         }
         // The child's own session, parented to the caller's for lineage —
         // materialized EXACTLY as the manager ledgered it. The durable
-        // subagent/activated event names this id before the child runs,
-        // so crash recovery can reconnect the child log to its
-        // activation; minting a different one left the ledger pointing
-        // at a session that never existed.
+        // subagent/activated event names this id before the child runs
+        // (see the module's crash boundary: nothing consumes it after a
+        // crash today); minting a different one would leave the ledger
+        // pointing at a session that never existed.
         let child_session = match self.sessions.create_with_id(
             job.child_session,
             Some(job.request.parent_session),
@@ -92,22 +159,39 @@ impl ChildExecutor for InProcessExecutor {
             }
         };
         let child_agent = AgentId(job.child.0);
-        // Drive the child's turn to its terminal on the shared driver.
+        // Drive the child's turn to its terminal on the shared driver,
+        // under the delegator's step budget — the budget travels with
+        // the job, so a child can never take more steps than granted.
         // The driver is sync-driven under the hood here (a blocking
         // bridge); a full async bridge lands with the workflow engine.
-        match self
-            .runner
-            .run_child_turn(child_agent, &child_session.id(), &job.request.task)
-        {
-            Ok(report) => ChildOutcome {
-                activation: job.activation,
-                stop: if report.hit_step_limit {
-                    SubagentStop::MaxTokens
+        let limits = prax_contract::orchestration::ChildTurnLimits {
+            max_steps: job.request.budget.max_steps,
+        };
+        match self.runner.run_child_turn(
+            child_agent,
+            &child_session.id(),
+            &job.request.task,
+            limits,
+        ) {
+            Ok(report) => {
+                let (stop, reason) =
+                    honest_child_stop(self.sessions.as_ref(), &child_session.id(), &report);
+                // Silence on a non-completed terminal is the lie this
+                // executor exists to prevent: an empty text would read
+                // as success to the parent. The true reason is carried
+                // instead; a turn that genuinely completed with no
+                // text stays as it ended.
+                let output = if stop == SubagentStop::Completed || !report.final_text.is_empty() {
+                    report.final_text
                 } else {
-                    SubagentStop::Completed
-                },
-                output: report.final_text,
-            },
+                    format!("child turn produced no final answer: {reason}")
+                };
+                ChildOutcome {
+                    activation: job.activation,
+                    stop,
+                    output,
+                }
+            }
             Err(error) => ChildOutcome {
                 activation: job.activation,
                 stop: SubagentStop::Error,

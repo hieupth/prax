@@ -52,10 +52,14 @@ impl<'a> Transaction<'a> {
     /// Open the transaction: record the intent durably. Nothing external
     /// may run before this returns `Ok`. `Err` is the honest
     /// pre-dispatch refusal — a plain `Failed` saying nothing was
-    /// executed, never `UnknownEffect`.
+    /// executed, never `UnknownEffect`. The intent is attributed to the
+    /// REAL caller (`agent`) and the session it settles through — in the
+    /// gateway flow the two differ, and the audit trail must say which
+    /// agent drove the effect.
     pub(crate) fn open(
         ledger: &'a dyn EffectLedger,
         session: &SessionId,
+        agent: &AgentId,
         input_hash: &str,
         policy: &'a str,
         now: Timestamp,
@@ -65,7 +69,7 @@ impl<'a> Transaction<'a> {
             input_hash,
             PrincipalId("agent".to_owned()),
             PolicyRef(policy.to_owned()),
-            (AgentId(session.0), SessionId(session.0)),
+            (agent.clone(), session.clone()),
             now,
         );
         match permit {
@@ -175,11 +179,22 @@ pub(crate) fn unknown(permit: &EffectPermit, reason: &str) -> ToolOutcome {
     }
 }
 
-/// Hash of the exact payload an intent (and an approval) binds to.
-/// FNV-1a (64-bit, a fixed published algorithm): the digest is persisted
-/// in the durable ledger and approval events, and std's `DefaultHasher`
-/// explicitly does NOT stabilize its algorithm across releases or runs —
-/// which would make cross-run audit correlation meaningless.
+/// Digest of the exact payload an intent (and an approval) binds to,
+/// hex-encoded. FNV-1a (64-bit, a fixed published algorithm): the digest
+/// is persisted in the durable ledger and approval events, and std's
+/// `DefaultHasher` explicitly does NOT stabilize its algorithm across
+/// releases or runs — which would make cross-run audit correlation
+/// meaningless.
+///
+/// Collision properties, stated honestly: FNV-1a-64 is NOT
+/// collision-resistant. Accidental collisions sit at the birthday bound
+/// (~2^32 distinct payloads), and an adversary choosing payloads can
+/// craft a colliding pair cheaply. The digest is an audit-CORRELATION
+/// anchor — it binds durable records to each other and to a payload for
+/// humans and tests — never cryptographic proof that two payloads are
+/// identical; a threat model that includes a payload-crafting adversary
+/// needs a versioned, stronger digest migrated across the ledger and
+/// approval records (serde-additive for the recorded ones).
 pub(crate) fn arguments_hash(payload: &str) -> String {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -189,15 +204,6 @@ pub(crate) fn arguments_hash(payload: &str) -> String {
         hash = hash.wrapping_mul(PRIME);
     }
     format!("{hash:016x}")
-}
-
-/// Wall-clock now in epoch millis.
-pub(crate) fn unix_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 #[cfg(test)]
@@ -228,6 +234,7 @@ mod tests {
         steps: Mutex<Vec<&'static str>>,
         settled: Mutex<Vec<EffectStatus>>,
         refusals: Mutex<Vec<Refusal>>,
+        parents: Mutex<Vec<(AgentId, SessionId)>>,
     }
 
     impl FakeLedger {
@@ -236,6 +243,7 @@ mod tests {
                 steps: Mutex::new(Vec::new()),
                 settled: Mutex::new(Vec::new()),
                 refusals: Mutex::new(refusals.to_vec()),
+                parents: Mutex::new(Vec::new()),
             })
         }
 
@@ -266,10 +274,11 @@ mod tests {
             _input_hash: &str,
             _actor: PrincipalId,
             _policy: PolicyRef,
-            _parent: (AgentId, SessionId),
+            parent: (AgentId, SessionId),
             _now: Timestamp,
         ) -> Result<EffectPermit, String> {
             self.step("begin", &[Refusal::Begin])?;
+            self.parents.lock().expect("parents lock").push(parent);
             Ok(EffectPermit {
                 operation: OperationId(uuid::Uuid::new_v4()),
                 session: session.clone(),
@@ -309,6 +318,43 @@ mod tests {
         }
     }
 
+    /// RED-TEAM: the intent attributed every effect to
+    /// `(AgentId(session.0), session)` — a fabricated agent equal to the
+    /// session, wrong the moment the caller's agent id differs from it
+    /// (the gateway flow). Each transaction must attribute its intent to
+    /// the real caller and the session the effect settles through.
+    #[test]
+    fn an_intent_attributes_the_effect_to_its_own_agent_and_session() {
+        let ledger = FakeLedger::refusing(&[]);
+        let session_a = session();
+        let session_b = session();
+        let agent_a = AgentId(uuid::Uuid::new_v4());
+        let agent_b = AgentId(uuid::Uuid::new_v4());
+        Transaction::open(
+            ledger.as_ref(),
+            &session_a,
+            &agent_a,
+            "hash",
+            "builtin/run",
+            Timestamp(1),
+        )
+        .expect("the first transaction opens");
+        Transaction::open(
+            ledger.as_ref(),
+            &session_b,
+            &agent_b,
+            "hash",
+            "builtin/run",
+            Timestamp(2),
+        )
+        .expect("the second transaction opens");
+        assert_eq!(
+            *ledger.parents.lock().expect("parents lock"),
+            vec![(agent_a, session_a), (agent_b, session_b)],
+            "each intent is attributed to its own (agent, session) pair"
+        );
+    }
+
     #[test]
     fn an_opened_transaction_runs_intent_marker_settlement_in_order() {
         let ledger = FakeLedger::refusing(&[]);
@@ -316,6 +362,7 @@ mod tests {
         let transaction = Transaction::open(
             ledger.as_ref(),
             &session,
+            &AgentId(session.0),
             "hash",
             "builtin/run",
             Timestamp(1),
@@ -353,6 +400,7 @@ mod tests {
         let outcome = *Transaction::open(
             ledger.as_ref(),
             &session,
+            &AgentId(session.0),
             "hash",
             "builtin/write",
             Timestamp(1),
@@ -394,6 +442,7 @@ mod tests {
         let transaction = Transaction::open(
             ledger.as_ref(),
             &session,
+            &AgentId(session.0),
             "hash",
             "builtin/edit",
             Timestamp(1),
@@ -451,6 +500,7 @@ mod tests {
         let transaction = Transaction::open(
             ledger.as_ref(),
             &session,
+            &AgentId(session.0),
             "hash",
             "builtin/run",
             Timestamp(1),
@@ -499,6 +549,7 @@ mod tests {
         let transaction = Transaction::open(
             ledger.as_ref(),
             &session,
+            &AgentId(session.0),
             "hash",
             "builtin/run",
             Timestamp(1),

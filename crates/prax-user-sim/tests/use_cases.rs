@@ -756,8 +756,8 @@ async fn uc12_write_records_the_full_ledger_chain() {
 /// (`subagent.interrupt` — the exact seam an owner session drives).
 /// Three observable outcomes: the activation's token flips (the
 /// interrupt reports delivery), the activation settles the honest
-/// `Aborted` — never the natural `Completed` the child raced back with —
-/// and the parent turn sees the interruption through its task result and
+/// `Interrupted` — never the natural `Completed` the child raced back
+/// with — and the parent turn sees the interruption through its task result and
 /// wraps up on its own script.
 ///
 /// Seam note: the interrupt lands mid-command but the child DRIVER turn
@@ -897,14 +897,14 @@ async fn uc13_owner_interrupt_flips_the_child_and_the_parent_sees_it() {
     assert!(!report.hit_step_limit, "natural stop after the wrap-up");
 
     // The parent ledger holds the honest settlement: the activation
-    // settles Aborted, and the task result reports the abort upward.
+    // settles Interrupted, and the task result reports the abort upward.
     assert_interrupt_settlement(&sim, &activation);
 }
 
 /// The parent-ledger half of the uc13 contract: this turn's one tool
 /// result reports the abort upward (with the child's output verbatim),
-/// and the activation's single settlement reads `Aborted` — never the
-/// natural `Completed` the child actually raced back with.
+/// and the activation's single settlement reads `Interrupted` — never
+/// the natural `Completed` the child actually raced back with.
 fn assert_interrupt_settlement(
     sim: &rig::Sim,
     activation: &prax_contract::orchestration::ActivationId,
@@ -932,8 +932,8 @@ fn assert_interrupt_settlement(
                 );
                 assert_eq!(
                     value.get("stop").and_then(|stop| stop.as_str()),
-                    Some("Aborted"),
-                    "the task result reports the abort upward: {value}"
+                    Some("Interrupted"),
+                    "the task result reports the interrupt upward: {value}"
                 );
                 let child_output = match content.first() {
                     Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
@@ -954,8 +954,8 @@ fn assert_interrupt_settlement(
     );
     assert_eq!(
         settled_stop,
-        Some(prax_contract::orchestration::SubagentStop::Aborted),
-        "the activation settles Aborted, never the child's natural Completed"
+        Some(prax_contract::orchestration::SubagentStop::Interrupted),
+        "the activation settles Interrupted, never the child's natural Completed"
     );
 }
 

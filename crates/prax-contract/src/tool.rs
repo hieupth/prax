@@ -174,7 +174,11 @@ pub enum ToolOutcome {
         /// Model-visible failure content.
         content: ContentBlocks,
     },
-    /// Rejected before dispatch; nothing happened (§5).
+    /// Rejected before dispatch; nothing happened (§5). Durable outcome
+    /// vocabulary: logs written by earlier builds record it, the session
+    /// projection renders it, and the effect ledger's parallel
+    /// [`crate::error::EffectStatus::NotStarted`] is produced today — but
+    /// no current producer settles a tool call here.
     NotStarted,
     /// Dispatch may have happened and no receipt exists. Automatic retry is
     /// forbidden unless a provider-specific contract proves safety (§5).
@@ -496,11 +500,6 @@ pub trait ToolRegistry: Send + Sync {
     /// A conflict when the name already exists.
     fn register(&self, tool: Arc<dyn ToolImpl>) -> Result<Registration, Error>;
 
-    /// Remove exactly the registration this token describes. Unknown or
-    /// already-retired tokens are ignored (idempotent retire), and any
-    /// removal bumps the generation.
-    fn retire(&self, token: Registration);
-
     /// Freeze the current admitted set into an immutable snapshot.
     fn snapshot(&self) -> ToolSnapshot;
 
@@ -576,8 +575,11 @@ impl cordis_core::Service for ToolExecutorSlot {
 }
 
 /// A retire token: dropping it does nothing (tokens are cheap data), but
-/// handing it back to `ToolRegistryService::retire` removes exactly the
-/// registration that produced it.
+/// handing it back to the publishing registry's retire removes exactly the
+/// registration that produced it. Retirement is a concrete-registry
+/// operation, not contract vocabulary: the seam trait carries
+/// register/snapshot/resolve only, and no consumer ever retired through
+/// `dyn ToolRegistry`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
     /// The registered tool's full name.
@@ -630,7 +632,6 @@ mod seam_tests {
                 generation: Generation(0),
             })
         }
-        fn retire(&self, _token: Registration) {}
         fn snapshot(&self) -> ToolSnapshot {
             ToolSnapshot {
                 generation: Generation(1),
@@ -680,7 +681,7 @@ mod seam_tests {
             .expect("the fake accepts a registration through the seam");
         assert_eq!(token.name, "fake/tool");
         let _ = registry.registry.snapshot();
-        registry.registry.retire(token);
+        drop(token);
 
         let batch = ToolBatch {
             agent: AgentId(uuid::Uuid::new_v4()),

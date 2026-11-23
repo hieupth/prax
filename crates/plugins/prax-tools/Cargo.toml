@@ -16,7 +16,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
-prax-sessions = { workspace = true }
 
 [lints]
 workspace = true

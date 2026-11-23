@@ -174,19 +174,22 @@ impl CheckpointPolicyService {
         Ok(())
     }
 
-    /// Classify what a crash left behind. Never guesses: dispatched
-    /// without a receipt is `UnknownEffect`, regardless of how the story
-    /// "probably" ended.
+    /// Classify what a crash left behind, naming `operation` — the
+    /// operation the evidence is about. Never guesses: dispatched without
+    /// a receipt is `UnknownEffect` for THAT operation, regardless of how
+    /// the story "probably" ended. (The operation is a parameter now: the
+    /// old no-id signature fabricated a random `OperationId` into the
+    /// status, an identity no log and no ledger ever minted.)
     ///
     /// # Errors
     ///
     /// Returns the already-settled status when the log holds one.
     #[must_use]
-    pub fn classify(&self, evidence: Evidence) -> EffectStatus {
+    pub fn classify(&self, operation: OperationId, evidence: Evidence) -> EffectStatus {
         match (evidence.dispatched, evidence.receipt) {
             (false, _) => EffectStatus::NotStarted,
             (true, None) => EffectStatus::UnknownEffect {
-                operation: OperationId(uuid::Uuid::new_v4()),
+                operation,
                 last_observed: None,
             },
             (true, Some(receipt)) => EffectStatus::Succeeded { receipt },

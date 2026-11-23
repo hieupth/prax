@@ -2,7 +2,7 @@
 //! All headless through ratatui's `TestBackend`; no API, no terminal.
 
 use prax_tui::app::{App, Mode, TurnWorker};
-use prax_tui::backend::{ChatBackend, TurnOutcome};
+use prax_tui::backend::{ChatBackend, SettledTool, TurnOutcome};
 use prax_tui::blocks::{Block, Transcript};
 use prax_tui::events::{EventSource, KeyEvent, ScriptedEvents, TermEvent};
 use prax_tui::theme::Theme;
@@ -98,6 +98,7 @@ impl ChatBackend for ScriptedBackend {
         Ok(TurnOutcome {
             final_text: format!("Đã chạy xong: {text}"),
             steps: 2,
+            tools: Vec::new(),
         })
     }
     fn cancel(&self) {
@@ -231,6 +232,65 @@ fn markdown_header_and_code_span_colors() {
     assert!(text.contains("Tiêu đề"), "{text}");
 }
 
+/// The crate doc promises diff coloring for edits. Inside a fenced
+/// diff block, removed lines render red (kept with their `-`), added
+/// lines green; a `- ` bullet OUTSIDE a fence stays a bullet. Red on
+/// old code: `- ` lines always rendered as `•` bullets and the
+/// removal styling was unreachable.
+#[test]
+fn fenced_diff_lines_color_minus_and_plus() {
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    app.transcript
+        .assistant("```diff\n- removed line\n+ added line\n```\n- bullet item");
+    let buffer = render(&mut app, (80, 24));
+    let theme = Theme::claude_dark();
+
+    let mut removed: Option<(String, ratatui::style::Color)> = None;
+    let mut added: Option<(String, ratatui::style::Color)> = None;
+    let mut bullet = false;
+    for y in 0..buffer.area.height {
+        let cells = row(&buffer, y);
+        let text: String = cells.iter().map(|(c, _)| c).collect();
+        if text.contains("removed line") {
+            removed = Some((
+                text.trim().to_owned(),
+                cells
+                    .iter()
+                    .find(|(c, _)| *c == '-')
+                    .map_or(cells[0].1, |(_, fg)| *fg),
+            ));
+        }
+        if text.contains("added line") {
+            added = Some((
+                text.trim().to_owned(),
+                cells
+                    .iter()
+                    .find(|(c, _)| *c == '+')
+                    .map_or(cells[0].1, |(_, fg)| *fg),
+            ));
+        }
+        if text.contains("• bullet item") {
+            bullet = true;
+        }
+    }
+    let (removed_text, removed_fg) = removed.expect("- line rendered with its dash");
+    let (added_text, added_fg) = added.expect("+ line rendered");
+    assert!(
+        removed_text.starts_with("- removed line"),
+        "the removal keeps its dash: {removed_text}"
+    );
+    assert_eq!(
+        removed_fg, theme.error,
+        "the removal renders in the error color"
+    );
+    assert!(
+        added_text.starts_with("+ added line"),
+        "the addition keeps its plus: {added_text}"
+    );
+    assert_eq!(added_fg, theme.success, "the addition renders green");
+    assert!(bullet, "a `- ` outside a fence stays a markdown bullet");
+}
+
 #[test]
 fn spinner_shows_glyph_and_sentence_when_working() {
     let mut app = App::new("prax".to_owned(), "glm".to_owned());
@@ -299,6 +359,10 @@ fn golden_slash_menu_and_help() {
     let buffer = render(&mut app, (80, 24));
     let all: String = (0..24).map(|y| row_text(&buffer, y)).collect();
     assert!(all.contains("Ctrl+O"), "help shows shortcut");
+    assert!(
+        all.contains("k/j"),
+        "the help keeps advertising the k/j scroll keys"
+    );
 }
 
 // ---------- L3: scripted end-to-end ----------
@@ -558,6 +622,7 @@ impl ChatBackend for StreamingBackend {
         Ok(TurnOutcome {
             final_text: "Đã stream xong".to_owned(),
             steps: 2,
+            tools: Vec::new(),
         })
     }
 
@@ -582,6 +647,7 @@ impl ChatBackend for StreamingBackend {
         Ok(TurnOutcome {
             final_text: "Đã stream xong".to_owned(),
             steps: 2,
+            tools: Vec::new(),
         })
     }
 
@@ -676,6 +742,7 @@ fn default_run_turn_streaming_delegates_to_run_turn() {
             Ok(TurnOutcome {
                 final_text: "delegate".to_owned(),
                 steps: 1,
+                tools: Vec::new(),
             })
         }
         fn cancel(&self) {}
@@ -711,6 +778,85 @@ fn default_run_turn_streaming_delegates_to_run_turn() {
         vec![Block::Note("from run_turn".to_owned())],
         "the sink is forwarded to run_turn, not dropped"
     );
+}
+
+/// LEDGER (round 3): a streamed tool block kept `body = ""` forever —
+/// the driver streams the call the moment it is ledgered, before any
+/// result exists, and nothing filled the body afterwards. The settled
+/// report now carries the bodies; the transcript fills the streamed
+/// block when the turn settles. Red on old code: the body stayed
+/// empty.
+#[test]
+fn settled_report_fills_the_streamed_tool_block_body() {
+    struct BodylessStreamBackend;
+    impl ChatBackend for BodylessStreamBackend {
+        fn new_session(&self) -> Result<prax_contract::session::SessionId, String> {
+            Ok(prax_contract::session::SessionId(uuid::Uuid::from_u128(
+                0xB0D7,
+            )))
+        }
+        fn run_turn(
+            &self,
+            _session: &prax_contract::session::SessionId,
+            _text: &str,
+            _sink: &mut (dyn FnMut(Block) + Send),
+        ) -> Result<TurnOutcome, String> {
+            Ok(TurnOutcome {
+                final_text: "xong".to_owned(),
+                steps: 1,
+                tools: Vec::new(),
+            })
+        }
+        fn run_turn_streaming(
+            &self,
+            _session: &prax_contract::session::SessionId,
+            _text: &str,
+            sink: &mut (dyn FnMut(Block) + Send),
+        ) -> Result<TurnOutcome, String> {
+            sink(Block::ToolCall {
+                name: "builtin/run".to_owned(),
+                summary: "pwd".to_owned(),
+                body: String::new(),
+                expanded: false,
+            });
+            Ok(TurnOutcome {
+                final_text: "xong".to_owned(),
+                steps: 1,
+                tools: vec![SettledTool {
+                    name: "builtin/run".to_owned(),
+                    body: "exit: 0\n/workspace".to_owned(),
+                }],
+            })
+        }
+        fn cancel(&self) {}
+        fn label(&self) -> String {
+            "bodyless".to_owned()
+        }
+    }
+
+    let backend = std::sync::Arc::new(BodylessStreamBackend);
+    let worker = TurnWorker::spawn(worker_view(std::sync::Arc::clone(&backend)));
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    let (link, mut join) = worker.split();
+    app.attach_turns(link);
+    submit_text(&mut app, "đạt");
+    settle(&mut app);
+    assert_eq!(app.mode, Mode::Input, "the turn settled");
+    let body = app
+        .transcript
+        .blocks
+        .iter()
+        .find_map(|b| match b {
+            Block::ToolCall { name, body, .. } if name == "builtin/run" => Some(body.clone()),
+            _ => None,
+        })
+        .expect("the streamed tool block");
+    assert_eq!(
+        body, "exit: 0\n/workspace",
+        "the settled body filled the streamed block"
+    );
+    drop(app);
+    join.join();
 }
 
 // ---------- wrapping: visual-row selection ----------

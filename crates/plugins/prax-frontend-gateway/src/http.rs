@@ -102,11 +102,40 @@ async fn authorize(
     let presented = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
+        .and_then(bearer_token);
     match presented {
-        Some(token) if token == expected => Ok(next.run(req).await),
+        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => {
+            Ok(next.run(req).await)
+        }
         _ => Err(StatusCode::UNAUTHORIZED),
     }
+}
+
+/// The bearer credentials from an `Authorization` header value. The
+/// scheme match is ASCII case-insensitive (RFC 9110 11.2: an
+/// auth-scheme is case-insensitive — `bearer`, `Bearer`, `BEARER` are
+/// all the same scheme); everything after the scheme is the token.
+/// Operates on bytes so a non-ASCII header cannot panic on a slice.
+fn bearer_token(header: &str) -> Option<&str> {
+    let bytes = header.as_bytes();
+    if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"Bearer ") {
+        Some(&header[7..])
+    } else {
+        None
+    }
+}
+
+/// Constant-time byte equality for secret comparison. The length check
+/// is the only data-dependent early exit, and it reveals only the
+/// length class of the expected token, never its content; the body
+/// folds XOR over the whole input so timing does not show where a
+/// guess first diverged. Hand-rolled because the workspace carries no
+/// constant-time crate and this is the one place that needs one.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0_u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
 #[derive(Deserialize)]
@@ -173,13 +202,26 @@ async fn session_events(
         prax_contract::session::SessionSeq(0),
         prax_contract::session::SessionSeq,
     );
+    // SUBSCRIBE FIRST (round-3 race fix): an event committed between
+    // "read the log" and "attach live" used to land in NEITHER — read
+    // and subscribe were two calls, and the window between them was a
+    // permanent gap. Subscribing before the read means that window's
+    // commits sit in the live buffer; the catch-up below delivers them
+    // from the durable log, and the live leg skips every seq the
+    // catch-up already covered (the cursor seeds at the catch-up
+    // tail). A live subscriber that overruns the broadcast buffer is
+    // never left guessing: the feed surfaces a visible `events/gap`
+    // frame (missed count + resume cursor) instead of silently
+    // skipping committed events.
+    let live = handle.subscribe();
+    // Transient token deltas ride the SAME stream under their own tag:
+    // `assistant/delta` lines are lossy (no seq, no replay — a client
+    // joining late waits for the next fragment; the committed
+    // `assistant/message` is the authoritative settle).
+    let transient = handle.subscribe_transient();
     // Gap-free cut: everything committed strictly after the cursor
-    // first (the cursor itself is never redelivered; `after=0` means
-    // the whole log), then the live feed. The catch-up/live seam may
-    // still overlap — consumers dedup by seq. A live subscriber that
-    // overruns the broadcast buffer is never left guessing: the feed
-    // surfaces a visible `events/gap` frame (missed count + resume
-    // cursor) instead of silently skipping committed events.
+    // (the cursor itself is never redelivered; `after=0` means the
+    // whole log), then the live feed.
     let catch_up: Vec<_> = handle
         .events(Some(after))
         .into_iter()
@@ -187,11 +229,11 @@ async fn session_events(
         .collect();
     // The resume cursor seeds at the catch-up tail — the last seq this
     // stream has delivered — so a lagged client re-pages from exactly
-    // what it has seen.
-    let cursor = catch_up
-        .last()
-        .map_or(prax_contract::session::SessionSeq(0), |event| event.seq);
-    let live = handle.subscribe();
+    // what it has seen. `None` when the catch-up was empty: NOTHING has
+    // been delivered yet, so the live leg must deliver everything, seq
+    // 0 included (a session's first event carries seq 0 — seeding 0 as
+    // "delivered" would drop it as false overlap).
+    let cursor = catch_up.last().map(|event| event.seq);
     let catch_up_stream = futures_util::stream::iter(
         catch_up
             .into_iter()
@@ -199,11 +241,6 @@ async fn session_events(
     );
     let live_stream = committed_live_stream(live, cursor)
         .filter_map(|frame| futures_util::future::ready(render_committed(frame)));
-    // Transient token deltas ride the SAME stream under their own tag:
-    // `assistant/delta` lines are lossy (no seq, no replay — a client
-    // joining late waits for the next fragment; the committed
-    // `assistant/message` is the authoritative settle).
-    let transient = handle.subscribe_transient();
     let transient_stream =
         tokio_stream::wrappers::BroadcastStream::new(transient).filter_map(|item| {
             futures_util::future::ready(item.ok().map(|delta| {
@@ -265,37 +302,43 @@ fn broadcast_item_error(error: &BroadcastStreamRecvError) -> broadcast::error::R
 }
 
 /// The committed live leg: every broadcast item — lags included — maps
-/// to a frame. The cursor starts at the catch-up tail (the last seq
-/// already delivered on this stream) and follows live commits.
+/// to an OPTIONAL frame, `None` when the item is a duplicate the
+/// catch-up already delivered. The cursor starts at the catch-up tail
+/// (`None` when the catch-up was empty: nothing delivered yet) and
+/// follows live commits.
 fn committed_live_stream(
     live: broadcast::Receiver<prax_contract::session::SessionEvent>,
-    mut cursor: prax_contract::session::SessionSeq,
+    mut cursor: Option<prax_contract::session::SessionSeq>,
 ) -> impl futures_util::Stream<Item = FeedFrame<prax_contract::session::SessionEvent>> {
-    tokio_stream::wrappers::BroadcastStream::new(live).map(move |item| {
-        committed_frame(
+    tokio_stream::wrappers::BroadcastStream::new(live).filter_map(move |item| {
+        futures_util::future::ready(committed_frame(
             item.map_err(|error| broadcast_item_error(&error)),
             &mut cursor,
-        )
+        ))
     })
 }
 
 /// Map one committed-live item (and the resume cursor it leaves) to a
 /// frame: a commit carries the event and advances the cursor, a lag
-/// becomes a visible gap frame keeping the cursor, a close ends.
+/// becomes a visible gap frame keeping the cursor, a close ends, and —
+/// when the cursor holds a delivered seq — a commit at or before it is
+/// the subscribe/read overlap the catch-up already delivered, skipped
+/// so no fact arrives twice.
 fn committed_frame(
     item: Result<prax_contract::session::SessionEvent, broadcast::error::RecvError>,
-    cursor: &mut prax_contract::session::SessionSeq,
-) -> FeedFrame<prax_contract::session::SessionEvent> {
+    cursor: &mut Option<prax_contract::session::SessionSeq>,
+) -> Option<FeedFrame<prax_contract::session::SessionEvent>> {
     match item {
+        Ok(event) if cursor.is_some_and(|delivered| event.seq <= delivered) => None,
         Ok(event) => {
-            *cursor = event.seq;
-            FeedFrame::Item(event)
+            *cursor = Some(event.seq);
+            Some(FeedFrame::Item(event))
         }
-        Err(broadcast::error::RecvError::Lagged(missed)) => FeedFrame::Lagged {
+        Err(broadcast::error::RecvError::Lagged(missed)) => Some(FeedFrame::Lagged {
             missed,
-            resume: Some(*cursor),
-        },
-        Err(broadcast::error::RecvError::Closed) => FeedFrame::End,
+            resume: *cursor,
+        }),
+        Err(broadcast::error::RecvError::Closed) => Some(FeedFrame::End),
     }
 }
 
@@ -499,7 +542,6 @@ impl axum::response::IntoResponse for GatewayApiError {
     fn into_response(self) -> axum::response::Response {
         let status = match &self.0 {
             GatewayError::UnknownAgent | GatewayError::Session(_) => StatusCode::NOT_FOUND,
-            GatewayError::ApprovalTimeout => StatusCode::CONFLICT,
         };
         (status, Json(json!({ "error": self.0.to_string() }))).into_response()
     }
@@ -534,43 +576,135 @@ mod tests {
         }
     }
 
-    /// All three receive shapes map honestly on the committed feed: a
-    /// commit carries the event and advances the cursor, a lag becomes
-    /// a visible gap keeping the cursor, a close ends the stream.
+    /// All receive shapes map honestly on the committed feed: a commit
+    /// carries the event and advances the cursor, a lag becomes a
+    /// visible gap keeping the cursor, a close ends the stream — and a
+    /// commit at or before the cursor is the subscribe/read overlap the
+    /// catch-up already delivered, so it maps to NOTHING (no fact
+    /// arrives twice on one stream).
     #[test]
-    fn committed_frame_maps_the_three_receive_shapes() {
-        let mut cursor = prax_contract::session::SessionSeq(41);
+    fn committed_frame_maps_the_receive_shapes_and_skips_catch_up_overlap() {
+        let mut cursor = Some(prax_contract::session::SessionSeq(41));
 
         assert_eq!(
-            committed_frame(Ok(turn_start(42)), &mut cursor),
-            FeedFrame::Item(turn_start(42)),
-            "a committed item carries the event itself"
+            committed_frame(Ok(turn_start(41)), &mut cursor),
+            None,
+            "a seq the catch-up already delivered is skipped, not redelivered"
         );
         assert_eq!(
             cursor,
-            prax_contract::session::SessionSeq(42),
+            Some(prax_contract::session::SessionSeq(41)),
+            "a skipped overlap never moves the cursor"
+        );
+
+        assert_eq!(
+            committed_frame(Ok(turn_start(42)), &mut cursor),
+            Some(FeedFrame::Item(turn_start(42))),
+            "a fresh commit carries the event itself"
+        );
+        assert_eq!(
+            cursor,
+            Some(prax_contract::session::SessionSeq(42)),
             "delivery advances the resume cursor"
         );
 
         assert_eq!(
             committed_frame(Err(broadcast::error::RecvError::Lagged(3)), &mut cursor),
-            FeedFrame::Lagged {
+            Some(FeedFrame::Lagged {
                 missed: 3,
                 resume: Some(prax_contract::session::SessionSeq(42)),
-            },
+            }),
             "a lag is a visible gap carrying missed count + resume cursor"
         );
         assert_eq!(
             cursor,
-            prax_contract::session::SessionSeq(42),
+            Some(prax_contract::session::SessionSeq(42)),
             "a lag never advances the resume cursor"
         );
 
         assert_eq!(
             committed_frame(Err(broadcast::error::RecvError::Closed), &mut cursor),
-            FeedFrame::End,
+            Some(FeedFrame::End),
             "a closed feed ends the stream"
         );
+    }
+
+    /// An empty catch-up means NOTHING has been delivered yet: the very
+    /// first committed event (seq 0) must reach the live leg, and the
+    /// lag's resume cursor stays "the whole log" until something is
+    /// delivered. Seeding the cursor at 0 instead would drop the first
+    /// event as false overlap.
+    #[test]
+    fn an_empty_catch_up_delivers_seq_zero() {
+        let mut cursor = None;
+
+        assert_eq!(
+            committed_frame(Ok(turn_start(0)), &mut cursor),
+            Some(FeedFrame::Item(turn_start(0))),
+            "seq 0 on a stream that delivered nothing yet is a fresh fact"
+        );
+        assert_eq!(
+            cursor,
+            Some(prax_contract::session::SessionSeq(0)),
+            "delivery advances the cursor even from nothing"
+        );
+        assert_eq!(
+            committed_frame(Ok(turn_start(0)), &mut cursor),
+            None,
+            "a replayed seq 0 after delivery IS overlap and is skipped"
+        );
+
+        let mut cursor = None;
+        assert_eq!(
+            committed_frame(Err(broadcast::error::RecvError::Lagged(2)), &mut cursor),
+            Some(FeedFrame::Lagged {
+                missed: 2,
+                resume: None,
+            }),
+            "with nothing delivered, the safe resume is the whole log"
+        );
+    }
+
+    /// The auth scheme is case-insensitive (RFC 9110 11.2) and the
+    /// byte-level parse cannot panic on a non-ASCII header.
+    #[test]
+    fn bearer_scheme_matches_case_insensitively_and_never_panics() {
+        assert_eq!(bearer_token("Bearer s3cret"), Some("s3cret"));
+        assert_eq!(bearer_token("bearer s3cret"), Some("s3cret"));
+        assert_eq!(bearer_token("BEARER s3cret"), Some("s3cret"));
+        assert_eq!(bearer_token("BeArEr s3cret"), Some("s3cret"));
+        assert_eq!(
+            bearer_token("Bearer  spaced"),
+            Some(" spaced"),
+            "everything after the scheme is the token, as before"
+        );
+        assert_eq!(
+            bearer_token("Bearer"),
+            None,
+            "a scheme with no SP is no bearer pair"
+        );
+        assert_eq!(
+            bearer_token("Bearerx s3cret"),
+            None,
+            "the scheme is exactly bearer+SP"
+        );
+        assert_eq!(bearer_token("Basic s3cret"), None);
+        assert_eq!(bearer_token(""), None);
+        // A multibyte header must not panic on a byte-offset slice.
+        assert_eq!(bearer_token("Béarer s3cret"), None);
+        assert_eq!(bearer_token("Beareré"), None);
+    }
+
+    /// Constant-time equality: correct on equal, differing, and
+    /// length-mismatched inputs (the timing property itself is not
+    /// directly assertable — see the function docs).
+    #[test]
+    fn constant_time_eq_is_correct() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"s3cret", b"s3cret"));
+        assert!(!constant_time_eq(b"s3cret", b"s3creT"), "content differs");
+        assert!(!constant_time_eq(b"s3cret", b"s3cretX"), "length differs");
+        assert!(!constant_time_eq(b"", b"x"));
     }
 
     /// Rendering drops nothing but the feed's own end: committed items
@@ -640,7 +774,8 @@ mod tests {
 
         let frames = tokio::time::timeout(
             Duration::from_secs(2),
-            committed_live_stream(rx, prax_contract::session::SessionSeq(0)).collect::<Vec<_>>(),
+            committed_live_stream(rx, Some(prax_contract::session::SessionSeq(0)))
+                .collect::<Vec<_>>(),
         )
         .await
         .expect("the stream ends once the sender closes");

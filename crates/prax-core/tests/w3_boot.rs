@@ -70,7 +70,10 @@ async fn w1_to_w3_plugins_boot_and_resolve_each_other() {
     assert_eq!(host.roster().len(), 5);
 
     // Cross-crate service consumption, exactly how plugins do it:
-    // the agent registry creates an agent through the session store.
+    // the agent registry creates an agent through the session store,
+    // and the store's own seam opens the fresh log (the registry trait
+    // carries no session accessor — `SessionStore::open` is the shipped
+    // write path).
     let registry = ctx
         .try_service::<AgentRegistrySlot>()
         .expect("registry published");
@@ -81,10 +84,13 @@ async fn w1_to_w3_plugins_boot_and_resolve_each_other() {
             prax_sessions::core::now_millis(),
         )
         .expect("agent creation runs through the booted session store");
-    let session = registry
-        .registry
-        .session(&agent.id)
-        .expect("session resolves");
+    let store = ctx
+        .try_service::<SessionStoreSlot>()
+        .expect("store published");
+    let session = store
+        .store
+        .open(&agent.session)
+        .expect("the session store opens the agent's log");
     assert_eq!(session.events(None).len(), 0, "fresh log");
 
     host.shutdown().await.expect("reverse-order teardown");

@@ -155,12 +155,16 @@ impl Plugin for OrchestrationPlugin {
             .register(Arc::new(task))
             .map_err(|error| OrchestrationPluginError(error.to_string()))?;
         let runs = Arc::new(WorkflowService::new(Arc::clone(&sessions.store)));
-        let engine = Arc::new(WorkflowEngine::new(
-            runs,
-            manager,
-            child_executor,
-            EngineConfig::default(),
-        ));
+        // The workflow surface answers to the SAME child ceiling the
+        // `task` tool does: a workflow's nodes are child activations,
+        // and children never get more than their parent (contract §6)
+        // whatever surface starts them.
+        let mut engine =
+            WorkflowEngine::new(runs, manager, child_executor, EngineConfig::default());
+        if let Some(ceiling) = &input.ceiling {
+            engine = engine.with_ceiling(Arc::clone(ceiling));
+        }
+        let engine = Arc::new(engine);
         registry
             .register(Arc::new(WorkflowTool::new(engine)))
             .map_err(|error| OrchestrationPluginError(error.to_string()))?;

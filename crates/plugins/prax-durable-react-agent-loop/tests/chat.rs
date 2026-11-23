@@ -283,7 +283,6 @@ async fn resume_closes_a_crashed_turn_and_finishes_it() {
                     },
                     surface: prax_contract::session::DerivedSurface {
                         op: prax_contract::session::SurfaceOp::Append,
-                        source_event_seqs: vec![],
                     },
                 },
                 SessionEventData::TurnStart {

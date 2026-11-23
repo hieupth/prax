@@ -17,6 +17,7 @@ use prax_approval::approval::ApprovalService;
 use prax_compaction::CompactionPlugin;
 use prax_compaction::compact::CompactionPolicy;
 use prax_contract::approval::ApprovalDeciderService;
+use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::llm::{ModelClient, ModelClientService, ModelRoute};
 use prax_contract::prompt::SystemPromptSlot;
 use prax_contract::service::{ServiceName, required_for_posture};
@@ -190,7 +191,7 @@ impl BootStackBuilder {
     /// set, readiness probes, fail-closed transaction) and serve turns
     /// off the script, or bind a different provider for an embedded
     /// build. `prax/llm` still publishes the provider service over the
-    /// same routes (it is catalogue-required in every posture); only
+    /// same routes (informational — no core consumer resolves it); only
     /// the `prax/model-client` slot — the loop's ONLY view of a model —
     /// carries `model`, together with the same default route the
     /// default wiring would publish (the provider resolves routes by
@@ -431,7 +432,10 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
         // engine that publishes `prax/terminal-executor` is a valid
         // provider, so an alternative boots through `plugin_override`.
         probe::<TerminalExecutorService>(ServiceName::TerminalExecutorBridge),
-        probe::<LlmService>(ServiceName::Llm),
+        // `prax/llm` rides beside the model seam but nothing resolves
+        // it yet — informational, so the catalogue does not require it
+        // and no probe watches it. A probe here would demand evidence
+        // of a publication no consumer needs.
         probe::<ModelClientService>(ServiceName::ModelClient),
         probe::<TurnDriverSlot>(ServiceName::AgentDriverFactory),
         probe::<SandboxService>(ServiceName::Sandbox),
@@ -499,7 +503,12 @@ fn build_registry(
     } else {
         registry.register_plugin("llm", LlmPlugin::new(route));
     }
-    let mut agent_loop = ReactLoopPlugin::new(BackoffPolicy::default());
+    // The prompt presents the stack's REAL identity: the principal every
+    // admission runs under and the configured workspace directory.
+    let mut agent_loop = ReactLoopPlugin::new(BackoffPolicy::default()).with_identity(
+        PrincipalId("operator".to_owned()),
+        WorkspaceId(config.workspace.display().to_string()),
+    );
     if config.selector {
         agent_loop = agent_loop.with_step_selector(Arc::new(
             prax_tool_selector_cactus::selector::ToolSelectorService::new(Some(Arc::new(
@@ -544,9 +553,10 @@ fn build_registry(
 /// The default llm plugin with one difference: the `prax/model-client`
 /// slot carries the caller-supplied [`ModelClient`] instead of the
 /// provider's streaming adapter. `prax/llm` still publishes the real
-/// provider service over the same routes — it is catalogue-required in
-/// every posture — and the route in the seam slot is the same first
-/// route the default wiring would carry.
+/// provider service over the same routes — informational: no core
+/// consumer resolves it, and the boot does not require it — and the
+/// route in the seam slot is the same first route the default wiring
+/// would carry.
 #[derive(Clone)]
 struct ModelOverrideLlmPlugin {
     /// The route table backing the `prax/llm` publication.

@@ -59,13 +59,6 @@ impl ProviderSelection {
             config: serde_json::Value::Null,
         }
     }
-
-    /// Attach non-unit source configuration to this selection.
-    #[must_use]
-    pub fn with_config(mut self, config: serde_json::Value) -> Self {
-        self.config = config;
-        self
-    }
 }
 
 /// A validated-in-Rust trusted profile (docs/core/prax.md §2: the wire

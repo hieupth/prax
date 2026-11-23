@@ -25,12 +25,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
-use prax_contract::session::{SessionId, Timestamp};
+use prax_contract::session::now_millis;
 use prax_contract::tool::{
     NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
 };
 
-use crate::effect::{Transaction, arguments_hash, unix_millis};
+use crate::effect::{Transaction, arguments_hash};
 use crate::invalid;
 
 /// Failure specific to file tools.
@@ -197,8 +197,9 @@ impl WriteTool {
 
     /// The session-aware entry: argument checks and confinement first
     /// (refusals, not effects), then the ledger transaction around the
-    /// write itself.
-    fn invoke_for(&self, session: &SessionId, arguments: &serde_json::Value) -> ToolOutcome {
+    /// write itself. The intent is attributed to the REAL caller
+    /// (`ctx.agent`), never a session-derived stand-in.
+    fn invoke_for(&self, ctx: &ToolContext, arguments: &serde_json::Value) -> ToolOutcome {
         let (Some(path), Some(content)) = (
             arguments.get("path").and_then(|value| value.as_str()),
             arguments.get("content").and_then(|value| value.as_str()),
@@ -238,10 +239,11 @@ impl WriteTool {
         // from the ledger intent through the settlement, so the ledger's
         // order and the disk's order cannot invert.
         let _write_guard = self.root.write_guard();
-        let now = Timestamp(unix_millis());
+        let now = now_millis();
         let transaction = match Transaction::open(
             self.ledger.as_ref(),
-            session,
+            &ctx.session,
+            &ctx.agent,
             &operation_hash(&[path, content]),
             "builtin/write",
             now,
@@ -314,8 +316,9 @@ impl EditTool {
 
     /// The session-aware entry: the read and ambiguity checks run first
     /// (they never mutate), then the ledger transaction wraps only the
-    /// rewrite.
-    fn invoke_for(&self, session: &SessionId, arguments: &serde_json::Value) -> ToolOutcome {
+    /// rewrite. The intent is attributed to the REAL caller
+    /// (`ctx.agent`), never a session-derived stand-in.
+    fn invoke_for(&self, ctx: &ToolContext, arguments: &serde_json::Value) -> ToolOutcome {
         let (Some(path), Some(old), Some(new)) = (
             arguments.get("path").and_then(|value| value.as_str()),
             arguments.get("old").and_then(|value| value.as_str()),
@@ -352,10 +355,11 @@ impl EditTool {
                 updated.push_str(&text[..at]);
                 updated.push_str(new);
                 updated.push_str(&text[at + old.len()..]);
-                let now = Timestamp(unix_millis());
+                let now = now_millis();
                 let transaction = match Transaction::open(
                     self.ledger.as_ref(),
-                    session,
+                    &ctx.session,
+                    &ctx.agent,
                     &operation_hash(&[path, old, new]),
                     "builtin/edit",
                     now,
@@ -485,7 +489,7 @@ impl ToolImpl for WriteTool {
         ctx: &ToolContext,
         arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
-        Some(self.invoke_for(&ctx.session, arguments))
+        Some(self.invoke_for(ctx, arguments))
     }
 }
 
@@ -515,7 +519,7 @@ impl ToolImpl for EditTool {
         ctx: &ToolContext,
         arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
-        Some(self.invoke_for(&ctx.session, arguments))
+        Some(self.invoke_for(ctx, arguments))
     }
 }
 

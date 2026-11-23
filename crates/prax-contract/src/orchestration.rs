@@ -49,12 +49,20 @@ use uuid::Uuid;
 pub enum SubagentStop {
     /// The child completed its task.
     Completed,
-    /// The child was aborted before completion.
+    /// The child was aborted before completion (paths other than a
+    /// delivered interrupt — a delivered interrupt settles
+    /// [`SubagentStop::Interrupted`]).
     Aborted,
     /// The child failed terminally (model/transport/infrastructure).
     Error,
     /// The child hit its token budget.
     MaxTokens,
+    /// A delivered interrupt ended the child: its activation token was
+    /// flipped by the owner (`SubagentInterrupt`), and the terminal
+    /// records the interrupt rather than whatever the child raced back
+    /// with. Additive over ledgers written before the variant existed:
+    /// those still load, keeping their `Aborted` spelling.
+    Interrupted,
 }
 
 /// How a workflow run stopped. Closed set; `NeedsReconciliation` is the
@@ -124,6 +132,17 @@ pub struct ChildTurnReport {
     pub hit_step_limit: bool,
 }
 
+/// The per-child turn limits a delegation's budget maps onto. The
+/// delegator owns the budget; the runner enforces it inside the child's
+/// single turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildTurnLimits {
+    /// The most `ReAct` steps the child's turn may take. Once spent, the
+    /// turn ends on its step budget ([`ChildTurnReport::hit_step_limit`]
+    /// set) — never past it.
+    pub max_steps: u32,
+}
+
 /// Run one child turn to its terminal. Implemented by the agent-loop
 /// plugin's driver service; orchestration consumes it via the
 /// `prax/agent-driver-factory` slot.
@@ -139,6 +158,7 @@ pub trait ChildTurnRunner: Send + Sync {
         agent: crate::session::AgentId,
         session: &crate::session::SessionId,
         task: &str,
+        limits: ChildTurnLimits,
     ) -> Result<ChildTurnReport, String>;
 }
 
@@ -156,7 +176,7 @@ pub struct ActivationId(
 #[non_exhaustive]
 pub enum InterruptReport {
     /// The token flipped; the activation's single terminal settles
-    /// [`SubagentStop::Aborted`].
+    /// [`SubagentStop::Interrupted`].
     Delivered,
     /// The activation had already settled; nothing was left to interrupt.
     AlreadySettled,

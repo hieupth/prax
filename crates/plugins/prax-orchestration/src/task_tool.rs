@@ -1,19 +1,20 @@
-//! prax-tool-subagent — the `task` tool: delegate to a child agent.
+//! The `task` tool — delegate to a child agent.
 //!
-//! # What this crate is
+//! # What this module is
 //!
-//! The model-facing delegation tool. Calling `task` with a prompt opens
-//! one activation through the subagent manager and returns the child's
-//! final output as the tool result. The correlation is exact:
-//! `ToolCallId ↔ ActivationId` — the activation is created once per
-//! call, retries must reuse their tool-call id (the executor's snapshot
-//! rules already enforce idempotency at that layer).
+//! Part of the `prax-orchestration` crate: the model-facing delegation
+//! tool. Calling `task` with a prompt opens one activation through the
+//! subagent manager and returns the child's final output as the tool
+//! result. The correlation is exact: `ToolCallId ↔ ActivationId` — the
+//! activation is created once per call, retries must reuse their
+//! tool-call id (the executor's snapshot rules already enforce
+//! idempotency at that layer).
 //!
 //! # How to check this crate
 //!
 //! ```text
-//! cargo test -p prax-tool-subagent
-//! cargo clippy -p prax-tool-subagent --all-targets -- -D warnings
+//! cargo test -p prax-orchestration
+//! cargo clippy -p prax-orchestration --all-targets -- -D warnings
 //! ```
 
 use std::sync::Arc;
@@ -46,9 +47,11 @@ impl std::fmt::Debug for TaskTool {
     }
 }
 
-/// The tool's own namespaced name (the delegation the ceiling verdicts
-/// are computed for).
-fn task_name() -> NamespacedName {
+/// The tool's own namespaced name — THE delegation name every child
+/// ceiling verdict is computed for, whatever surface starts the child
+/// (the workflow engine admits its node delegations under this same
+/// name, so children never get more than their parent).
+pub(crate) fn task_name() -> NamespacedName {
     NamespacedName {
         namespace: "tool-subagent".to_owned(),
         name: "task".to_owned(),

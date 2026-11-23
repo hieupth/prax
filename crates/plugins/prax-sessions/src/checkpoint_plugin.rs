@@ -60,7 +60,7 @@
 //!
 //! // A crash right after dispatch, with no receipt:
 //! assert!(policy
-//!     .classify(Evidence { dispatched: true, receipt: None })
+//!     .classify(permit.operation, Evidence { dispatched: true, receipt: None })
 //!     .is_uncertain());
 //! ```
 //!

@@ -253,12 +253,20 @@ async fn start_failure_from_status(response: reqwest::Response, status: u16) -> 
     }
 }
 
+/// Cut `text` to at most `max` bytes. The cut backs up to the last
+/// UTF-8 character boundary — a byte-offset slice would panic on a
+/// multibyte character straddling it (round 3: an error body is
+/// arbitrary provider bytes decoded as UTF-8, and the panic killed the
+/// turn instead of returning the typed failure).
 fn truncate(text: &str, max: usize) -> String {
     if text.len() <= max {
-        text.to_owned()
-    } else {
-        format!("{}…", &text[..max])
+        return text.to_owned();
     }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 fn request_body(request: &LlmRequest, model: &str) -> serde_json::Value {
@@ -484,5 +492,24 @@ mod tests {
         let tool = &request_body(&ok, "mock-model")["messages"][0];
         assert_eq!(tool["content"], "done", "success carries no error marker");
         assert!(tool.get("prax_is_error").is_none());
+    }
+
+    /// An HTTP error body is arbitrary provider text decoded as UTF-8;
+    /// truncation used to slice at a fixed BYTE offset, which panics on
+    /// a multibyte character straddling the cut — killing the turn
+    /// instead of returning the typed failure. The cut must land on a
+    /// character boundary for every offset.
+    #[test]
+    fn truncate_cuts_on_char_boundaries_not_bytes() {
+        // 'é' is two bytes: a byte-offset cut at 1 lands inside it, and
+        // "héllo…" cut at 3 bytes lands right after the 'é'.
+        assert_eq!(truncate("ééé", 1), "…");
+        assert_eq!(truncate("héllo wörld", 3), "hé…");
+        // '🦀' is four bytes: cuts at 5 and 2 both back up to a boundary.
+        assert_eq!(truncate("🦀🦀🦀", 5), "🦀…");
+        assert_eq!(truncate("🦀🦀🦀", 2), "…");
+        // Text under the bound passes through untouched.
+        assert_eq!(truncate("héllo", 64), "héllo");
+        assert_eq!(truncate("", 8), "");
     }
 }

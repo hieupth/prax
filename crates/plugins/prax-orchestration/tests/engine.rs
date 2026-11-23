@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use prax_contract::orchestration::{SubagentStop, WorkflowStop};
+use prax_contract::orchestration::{SubagentStop, WorkflowRunId, WorkflowStop};
 use prax_contract::session::{
     AgentId, SessionEventData, SessionId, SessionStore, WorkflowEvent, WorkflowNodeOutcome,
 };
@@ -118,10 +118,10 @@ fn parallel_then_join_completes_every_node_once() {
         { "id": "d", "task": "summarize", "depends_on": ["b", "c"] },
     ]));
 
-    let stop = engine
+    let outcome = engine
         .execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec)
         .expect("executes");
-    assert_eq!(stop, WorkflowStop::Completed);
+    assert_eq!(outcome.stop, WorkflowStop::Completed);
     assert_eq!(
         counter.runs.load(Ordering::SeqCst),
         4,
@@ -154,10 +154,14 @@ fn failing_node_settles_the_run_failed() {
         { "id": "a", "task": "analyze" },
         { "id": "b", "task": "poison the well", "depends_on": ["a"] },
     ]));
-    let stop = engine
+    let outcome = engine
         .execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec)
         .expect("executes to a terminal");
-    assert_eq!(stop, WorkflowStop::Failed, "a failed node fails the run");
+    assert_eq!(
+        outcome.stop,
+        WorkflowStop::Failed,
+        "a failed node fails the run"
+    );
 }
 
 #[test]
@@ -192,10 +196,10 @@ fn a_node_settlement_carries_the_dag_node_id_and_only_the_reason() {
         { "id": "a", "task": "analyze" },
         { "id": "poison", "task": "poison the well", "depends_on": ["a"] },
     ]));
-    let stop = engine
+    let outcome = engine
         .execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec)
         .expect("executes to a terminal");
-    assert_eq!(stop, WorkflowStop::Failed);
+    assert_eq!(outcome.stop, WorkflowStop::Failed);
 
     let events = sessions.open(&session).expect("opens").events(None);
     let settlements: Vec<serde_json::Value> = events
@@ -273,10 +277,10 @@ fn resume_rebuilds_the_settled_set_from_real_node_ids() {
         .expect("node settles");
     }
 
-    let stop = engine
+    let outcome = engine
         .resume(&parent, &session, &spec, &handle.run)
         .expect("resumes");
-    assert_eq!(stop, WorkflowStop::Completed);
+    assert_eq!(outcome.stop, WorkflowStop::Completed);
     // Wave children run concurrently, so the task log's ORDER belongs
     // to the scheduler; the contract is the SET — exactly these nodes
     // ran, none else.
@@ -355,10 +359,14 @@ fn fully_settled_run_resumes_to_the_recorded_terminal_without_executing() {
     runs.settle_run(&handle, WorkflowStop::Completed, now_millis())
         .expect("run settles");
 
-    let stop = engine
+    let outcome = engine
         .resume(&parent, &session, &spec, &handle.run)
         .expect("resumes");
-    assert_eq!(stop, WorkflowStop::Completed, "the recorded terminal");
+    assert_eq!(
+        outcome.stop,
+        WorkflowStop::Completed,
+        "the recorded terminal"
+    );
     assert_eq!(
         counter.runs.load(Ordering::SeqCst),
         0,
@@ -413,10 +421,14 @@ fn resume_reruns_a_node_whose_settlement_failed() {
     )
     .expect("b settles");
 
-    let stop = engine
+    let outcome = engine
         .resume(&parent, &session, &spec, &handle.run)
         .expect("resumes");
-    assert_eq!(stop, WorkflowStop::Completed, "the re-run b completes");
+    assert_eq!(
+        outcome.stop,
+        WorkflowStop::Completed,
+        "the re-run b completes"
+    );
     let mut tasks = counter.tasks.lock().expect("task log poisoned").clone();
     tasks.sort();
     assert_eq!(
@@ -442,8 +454,12 @@ fn resume_reruns_a_node_whose_settlement_failed() {
     );
 }
 
-/// A run that recorded a terminal while nodes remain unsettled refuses
-/// to resume: its story ended — continuing would contradict the ledger.
+/// A run that recorded a FINAL terminal (cancelled, reconciled away)
+/// while nodes remain unsettled refuses to resume: its story ended —
+/// continuing would contradict the ledger. A `Failed` terminal is not
+/// final in this sense: a failed run with unsettled nodes RESUMES (the
+/// failed node re-runs; its completed siblings never do), which is the
+/// same-run retry path the sibling-settling fix serves.
 #[test]
 fn a_settled_run_with_unsettled_nodes_refuses_resume() {
     let counter = Arc::new(RecordingExecutor::default());
@@ -566,12 +582,12 @@ fn width_two_actually_overlaps_children() {
         { "id": "b", "task": "right" },
     ]));
 
-    let stop = engine
+    let outcome = engine
         .execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec)
         .expect("executes to a terminal");
 
     assert_eq!(
-        stop,
+        outcome.stop,
         WorkflowStop::Completed,
         "both children met the two-way rendezvous"
     );
@@ -663,12 +679,12 @@ fn settle_failure_after_effect_produces_needs_reconciliation() {
         { "id": "b", "task": "publish", "depends_on": ["a"] },
     ]));
 
-    let stop = engine
+    let outcome = engine
         .execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec)
         .expect("the run settles to a terminal even when a record append is refused");
 
     assert_eq!(
-        stop,
+        outcome.stop,
         WorkflowStop::NeedsReconciliation,
         "b's effect ran; its refused record settles the run NeedsReconciliation"
     );
@@ -705,4 +721,201 @@ fn settle_failure_after_effect_produces_needs_reconciliation() {
         vec!["a"],
         "a's record landed; b's refused record leaves no settlement — the terminal says reconcile: {settled:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 (fix3-orchestration): a failed wave settles its completed
+// siblings, and an unusable width is refused instead of hung.
+// ---------------------------------------------------------------------------
+
+/// A concurrent wave that loses a node must still settle its COMPLETED
+/// siblings before the run stops: their children already ran, so a
+/// same-spec retry that re-executes them repeats real effects. The
+/// `Failed` terminal semantics stay; the completed sibling keeps a
+/// proven `Completed` settlement that the resume reuses.
+#[test]
+fn a_failed_wave_settles_its_completed_siblings_before_stopping() {
+    let executor: Arc<dyn ChildExecutor> = Arc::new(FailsNode {
+        fail_on: "poison".to_owned(),
+    });
+    let (engine, sessions, session, runs) = engine_with(executor);
+    let parent = AgentId(uuid::Uuid::new_v4());
+    // `poison` lists FIRST in spec order, so it settles first in wave
+    // order — exactly where the old early-return dropped its sibling.
+    let spec = dag(serde_json::json!([
+        { "id": "root", "task": "analyze" },
+        { "id": "poison", "task": "poison the well", "depends_on": ["root"] },
+        { "id": "sibling", "task": "harmless work", "depends_on": ["root"] },
+    ]));
+    let outcome = engine
+        .execute(&parent, &session, &spec)
+        .expect("executes to a terminal");
+    assert_eq!(
+        outcome.stop,
+        WorkflowStop::Failed,
+        "the failure stays terminal"
+    );
+
+    let run = sessions
+        .open(&session)
+        .expect("opens")
+        .events(None)
+        .iter()
+        .find_map(|event| match &event.data {
+            SessionEventData::Workflow(WorkflowEvent::Started { run, .. }) => Some(run.0),
+            _ => None,
+        })
+        .expect("the run started");
+    let settled: Vec<(String, WorkflowNodeOutcome)> = sessions
+        .open(&session)
+        .expect("opens")
+        .events(None)
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::Workflow(WorkflowEvent::NodeSettled { node, outcome, .. }) => {
+                Some((node.0.clone(), *outcome))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        settled.contains(&("sibling".to_owned(), WorkflowNodeOutcome::Completed)),
+        "the completed sibling of the failed wave is settled, not dropped: {settled:?}"
+    );
+
+    // The retry is a fresh engine over the same ledger (a restarted
+    // process resuming the interrupted run).
+    let retry = Arc::new(RecordingExecutor::default());
+    let retry_shared: Arc<RecordingExecutor> = Arc::clone(&retry);
+    let retry_executor: Arc<dyn ChildExecutor> = retry_shared;
+    let retry_engine = WorkflowEngine::new(
+        Arc::clone(&runs),
+        Arc::new(SubagentManagerService::new(Arc::clone(&sessions))),
+        retry_executor,
+        EngineConfig { width: 2 },
+    );
+    let outcome = retry_engine
+        .resume(&parent, &session, &spec, &WorkflowRunId(run))
+        .expect("resumes");
+    assert_eq!(outcome.stop, WorkflowStop::Completed);
+    let tasks = retry.tasks.lock().expect("task log poisoned").clone();
+    assert_eq!(
+        tasks,
+        vec!["poison the well".to_owned()],
+        "only the failed node re-runs — the sibling's completed effect is never re-executed: {tasks:?}"
+    );
+}
+
+/// `width = 0` can never admit a node: the wave loop would spin forever
+/// on an empty wave. The engine refuses the unusable config up front —
+/// before anything is ledgered — instead of hanging the run.
+#[test]
+fn a_zero_width_engine_is_refused_not_hung() {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let session = sessions.create(None, now_millis()).expect("session").id();
+    let runs = Arc::new(WorkflowService::new(Arc::clone(&sessions)));
+    let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
+    let engine = WorkflowEngine::new(
+        runs,
+        manager,
+        Arc::new(AlwaysOk {
+            runs: AtomicUsize::new(0),
+        }),
+        EngineConfig { width: 0 },
+    );
+    let result = engine.execute(
+        &AgentId(uuid::Uuid::new_v4()),
+        &session,
+        &dag(serde_json::json!([{ "id": "a", "task": "one" }])),
+    );
+    let error = result.expect_err("width 0 is refused, never hung");
+    assert!(
+        error.to_string().contains("width"),
+        "the refusal names the unusable width: {error}"
+    );
+    let events = sessions.open(&session).expect("opens").events(None);
+    assert!(
+        !events
+            .iter()
+            .any(|event| prax_contract::wire::tag_of(&event.data) == "workflow/started"),
+        "the refusal lands before anything is ledgered"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 (fix3-orchestration): the workflow surface answers to the same
+// child ceiling as the `task` tool.
+// ---------------------------------------------------------------------------
+
+/// A ceiling seam that refuses every child delegation.
+struct DenyCeiling;
+
+impl prax_contract::tool::ChildCeiling for DenyCeiling {
+    fn ceiling(
+        &self,
+        _tool: &prax_contract::tool::NamespacedName,
+    ) -> prax_contract::tool::GateVerdict {
+        prax_contract::tool::GateVerdict::Deny {
+            reason: "the ceiling refuses".to_owned(),
+        }
+    }
+}
+
+/// A ceiling seam that admits every child delegation (the positive
+/// control).
+struct AllowCeiling;
+
+impl prax_contract::tool::ChildCeiling for AllowCeiling {
+    fn ceiling(
+        &self,
+        _tool: &prax_contract::tool::NamespacedName,
+    ) -> prax_contract::tool::GateVerdict {
+        prax_contract::tool::GateVerdict::Allow
+    }
+}
+
+/// Workflow nodes are child activations: the SAME ceiling that gates the
+/// `task` tool must gate the engine's node admission. The engine used to
+/// admit child nodes with NO ceiling check, so the workflow surface
+/// bypassed the delegation policy entirely. A denying ceiling refuses
+/// the run before anything executes or is ledgered.
+#[test]
+fn workflow_node_admission_answers_to_the_child_ceiling() {
+    let counter = Arc::new(AlwaysOk {
+        runs: AtomicUsize::new(0),
+    });
+    let shared: Arc<AlwaysOk> = Arc::clone(&counter);
+    let executor: Arc<dyn ChildExecutor> = shared;
+    let (engine, sessions, session, _runs) = engine_with(executor);
+    let engine = engine.with_ceiling(Arc::new(DenyCeiling));
+    let spec = dag(serde_json::json!([{ "id": "a", "task": "one" }]));
+
+    let result = engine.execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec);
+    let error = result.expect_err("a denied ceiling refuses the run");
+    assert!(
+        error.to_string().contains("the ceiling refuses"),
+        "the policy's reason surfaces: {error}"
+    );
+    assert_eq!(
+        counter.runs.load(Ordering::SeqCst),
+        0,
+        "the refusal executes no children"
+    );
+    let events = sessions.open(&session).expect("opens").events(None);
+    assert!(
+        !events
+            .iter()
+            .any(|event| prax_contract::wire::tag_of(&event.data) == "workflow/started"),
+        "the refusal lands before anything is ledgered"
+    );
+
+    // Positive control: the same spec under an allowing ceiling runs.
+    let (engine, _sessions, session, _runs) = engine_with(Arc::new(AlwaysOk {
+        runs: AtomicUsize::new(0),
+    }));
+    let engine = engine.with_ceiling(Arc::new(AllowCeiling));
+    let outcome = engine
+        .execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec)
+        .expect("an allowing ceiling admits the run");
+    assert_eq!(outcome.stop, WorkflowStop::Completed);
 }

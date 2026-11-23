@@ -16,10 +16,12 @@ use prax_contract::tool::{Generation, Provenance, ToolSnapshot};
 /// every existing import path keeps working.
 pub use prax_contract::tool::{Registration, ResolvedTool, ToolDefinition, ToolImpl};
 
-/// One registered tool: its definition and its implementation.
+/// One registered tool: its definition, its implementation, and the
+/// generation it was admitted at (a retire token must name it exactly).
 struct Registered {
     definition: ToolDefinition,
     implementation: Arc<dyn ToolImpl>,
+    generation: Generation,
 }
 
 type ToolMap = BTreeMap<String, Registered>;
@@ -94,6 +96,7 @@ impl ToolRegistryService {
             Registered {
                 definition,
                 implementation: tool,
+                generation,
             },
         );
         Ok(Registration {
@@ -102,18 +105,24 @@ impl ToolRegistryService {
         })
     }
 
-    /// Remove exactly the registration this token describes. Unknown or
-    /// already-retired tokens are ignored (idempotent retire), and any
-    /// removal bumps the generation.
+    /// Remove exactly the registration this token describes: the token's
+    /// generation must match the registration currently living under the
+    /// token's name. A stale token — one whose registration was already
+    /// retired and possibly replaced — removes NOTHING, so an old token
+    /// can never retire a newer registration it never described.
+    /// Unknown names are ignored (idempotent retire); any removal bumps
+    /// the generation.
     ///
     /// # Panics
     ///
     /// Panics if the registry lock is poisoned.
-    pub fn retire(&self, token: Registration) {
-        let Registration { name, .. } = token;
+    pub fn retire(&self, token: &Registration) {
         let mut tools = self.inner.tools.write().expect("registry lock poisoned");
-        let removed = tools.remove(&name);
-        if removed.is_some() {
+        let current = tools
+            .get(&token.name)
+            .is_some_and(|registered| registered.generation == token.generation);
+        if current {
+            tools.remove(&token.name);
             self.inner.generation.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -155,13 +164,21 @@ impl ToolRegistryService {
     /// [`Error::StaleGeneration`] when the snapshot is out of date or the
     /// name is unknown.
     pub fn resolve(&self, snapshot: &ToolSnapshot, name: &str) -> Result<ResolvedTool, Error> {
+        // ONE lock scope for the pair (generation, map): the two reads
+        // must not straddle a registration. In the old shape a
+        // register/retire landing between the atomic load and the lock
+        // slipped a tool in under the stale snapshot's identity — the
+        // model never saw that tool, so the dispatch must fail closed
+        // instead. `register` and `retire` bump the generation while
+        // holding the write lock, so a generation read under the read
+        // lock always describes exactly this map.
+        let tools = self.inner.tools.read().expect("registry lock poisoned");
         let current = Generation(self.inner.generation.load(Ordering::SeqCst));
         if snapshot.generation != current {
             return Err(Error::StaleGeneration {
                 expected: snapshot.generation,
             });
         }
-        let tools = self.inner.tools.read().expect("registry lock poisoned");
         let registered = tools.get(name).ok_or_else(|| Error::StaleGeneration {
             // Unknown names surface as stale on purpose: the caller's
             // snapshot does not describe reality.
@@ -182,10 +199,6 @@ impl ToolRegistryService {
 impl prax_contract::tool::ToolRegistry for ToolRegistryService {
     fn register(&self, tool: Arc<dyn ToolImpl>) -> Result<Registration, Error> {
         ToolRegistryService::register(self, tool)
-    }
-
-    fn retire(&self, token: Registration) {
-        ToolRegistryService::retire(self, token);
     }
 
     fn snapshot(&self) -> ToolSnapshot {
@@ -262,7 +275,7 @@ mod tests {
 
         // Any change bumps the generation; the frozen snapshot stops
         // resolving — the model never saw this new reality.
-        registry.retire(token);
+        registry.retire(&token);
         let stale = registry.resolve(&frozen, "t/one");
         assert!(
             matches!(stale, Err(Error::StaleGeneration { .. })),
@@ -271,13 +284,96 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_retire_token_never_removes_a_newer_registration() {
+        let registry = ToolRegistryService::new();
+        let first = registry.register(tool("t", "one")).expect("registers");
+        registry.retire(&first);
+        let second = registry
+            .register(tool("t", "one"))
+            .expect("the name is free again");
+        assert_ne!(
+            first.generation, second.generation,
+            "a replacement registration is a new generation"
+        );
+
+        // The stale token names the RETIRED registration. It must not
+        // remove the newer registration now living under the same name.
+        registry.retire(&first);
+        assert_eq!(
+            registry.snapshot().schemas.len(),
+            1,
+            "the stale token must not retire the registration that replaced its own"
+        );
+        assert!(
+            registry.resolve(&registry.snapshot(), "t/one").is_ok(),
+            "the replacement registration still resolves"
+        );
+    }
+
+    #[test]
     fn retire_is_idempotent_and_scoped() {
         let registry = ToolRegistryService::new();
         let one = registry.register(tool("t", "one")).expect("registers");
         registry.register(tool("t", "two")).expect("registers");
-        registry.retire(one.clone());
-        registry.retire(one); // second retire: no-op
+        registry.retire(&one);
+        registry.retire(&one); // second retire: no-op
         assert_eq!(registry.snapshot().schemas.len(), 1, "only `t/two` remains");
+    }
+
+    #[test]
+    fn resolve_never_returns_a_registration_the_snapshot_never_saw() {
+        // Round 3: resolve loaded the generation BEFORE taking the map
+        // lock, so a registration landing in that gap slipped in under
+        // the stale snapshot's identity — a tool the model never saw
+        // could resolve. The generation and the map must be read under
+        // ONE lock scope.
+        let registry = Arc::new(ToolRegistryService::new());
+        registry.register(tool("t", "one")).expect("registers");
+        let frozen = registry.snapshot();
+        assert_eq!(frozen.schemas.len(), 1, "the snapshot carries one tool");
+
+        // A writer mid-register: it holds the map's write lock and is
+        // about to insert the new tool and bump the generation. The
+        // resolver parks behind that lock.
+        let mut writer = registry
+            .inner
+            .tools
+            .write()
+            .expect("registry lock poisoned");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let resolver_registry = Arc::clone(&registry);
+        let resolver = std::thread::spawn(move || {
+            let resolved = resolver_registry.resolve(&frozen, "t/two");
+            sender.send(resolved).expect("resolver reports its result");
+        });
+        // The resolver cannot complete while the write lock is held;
+        // give it time to reach its generation load (the old code's
+        // gap) before the writer mutates.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // The writer's mutation — exactly what `register` does — done
+        // by hand because `register` would deadlock on the held lock.
+        let newcomer = tool("t", "two");
+        writer.insert(
+            "t/two".to_owned(),
+            Registered {
+                definition: newcomer.definition(),
+                implementation: newcomer,
+                generation: Generation(registry.inner.generation.load(Ordering::SeqCst) + 1),
+            },
+        );
+        registry.inner.generation.fetch_add(1, Ordering::SeqCst);
+        drop(writer);
+
+        resolver.join().expect("resolver joins");
+        let verdict = receiver.recv().expect("the resolver reported exactly once");
+        assert!(
+            matches!(verdict, Err(Error::StaleGeneration { .. })),
+            "a tool the frozen snapshot never carried must fail closed even \
+             when its registration lands between the generation check and \
+             the lookup: {verdict:?}"
+        );
     }
 
     #[test]

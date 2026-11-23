@@ -241,7 +241,6 @@ mod tests {
                 },
                 surface: prax_contract::session::DerivedSurface {
                     op: prax_contract::session::SurfaceOp::Append,
-                    source_event_seqs: vec![],
                 },
             },
         }];

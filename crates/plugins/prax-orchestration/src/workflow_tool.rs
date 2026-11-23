@@ -1,22 +1,26 @@
-//! prax-tool-workflow — the `workflow` tool: run a DAG from chat.
+//! The `workflow` tool — run a DAG from chat.
 //!
-//! # What this crate is
+//! # What this module is
 //!
-//! The model-facing workflow tool. Calling `workflow` with a JSON DAG
-//! executes it through the selected engine and returns the terminal +
-//! per-node outcomes. When no engine is mounted the tool is **omitted
-//! from the snapshot** (registry-level: the orchestration plugin fails
-//! to register it, and the loop's frozen snapshot never advertises it)
-//! — `Unavailable` is for runtime engine absence, not for silent
-//! absence of the capability.
+//! Part of the `prax-orchestration` crate: the model-facing workflow
+//! tool. Calling `workflow` with a JSON DAG executes it through the
+//! selected engine and returns the terminal + per-node outcomes + the
+//! RUN ID — on every outcome, success and failure alike, because the
+//! run id is the only key a resume accepts and a crashed run that
+//! never surfaced its id is unrecoverable. When no engine is mounted
+//! the tool is **omitted from the snapshot** (registry-level: the
+//! orchestration plugin fails to register it, and the loop's frozen
+//! snapshot never advertises it) — `Unavailable` is for runtime engine
+//! absence, not for silent absence of the capability.
 //!
 //! # How to check this crate
 //!
 //! ```text
-//! cargo test -p prax-tool-workflow
-//! cargo clippy -p prax-tool-workflow --all-targets -- -D warnings
+//! cargo test -p prax-orchestration
+//! cargo clippy -p prax-orchestration --all-targets -- -D warnings
 //! ```
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::dag::WorkflowSpec;
@@ -53,7 +57,7 @@ impl ToolImpl for WorkflowTool {
                 namespace: "tool-workflow".to_owned(),
                 name: "workflow".to_owned(),
             },
-            "Run a declarative workflow DAG (nodes with dependencies; each node is a child-agent task)",
+            "Run a declarative workflow DAG (nodes with dependencies; each node is a child-agent task). Every result names the workflow run id — pass it to `resume` to continue an interrupted run",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -77,7 +81,7 @@ impl ToolImpl for WorkflowTool {
                     },
                     "resume": {
                         "type": "string",
-                        "description": "Resume an interrupted run by its run id instead of starting a new one. Requires the SAME `spec` the run started with (a different spec is refused).",
+                        "description": "Resume an interrupted run by its run id instead of starting a new one. The run id is present in EVERY `workflow` result (`run` field on success; named in the failure text), so a crashed or failed run is always resumable. Requires the SAME `spec` the run started with (a different spec is refused).",
                     },
                 },
                 "required": ["spec"],
@@ -117,19 +121,20 @@ impl ToolImpl for WorkflowTool {
         // The REAL parent agent from the call context: the run's lineage
         // events must attribute to the caller, not to a throwaway id.
         let parent = AgentId(ctx.agent.0);
+        let requested = resume.clone();
         let settled = match resume {
             Some(run) => self.engine.resume(&parent, &ctx.session, &spec, &run),
             None => self.engine.execute(&parent, &ctx.session, &spec),
         };
         match settled {
-            Ok(stop) => {
+            Ok(outcome) => {
                 // One honest label per terminal. `WorkflowStop` is
                 // `#[non_exhaustive]`, so a future variant must reach
                 // the model as what it IS — never flattened into a
                 // generic "workflow settled" that hides a
                 // NeedsReconciliation from the caller who must
                 // reconcile before any replay.
-                let text = match stop {
+                let text = match outcome.stop {
                     WorkflowStop::Completed => {
                         "workflow completed: every node settled successfully".to_owned()
                     }
@@ -141,9 +146,29 @@ impl ToolImpl for WorkflowTool {
                     }
                     other => format!("workflow stopped: {other:?}"),
                 };
+                // The run id rides EVERY result — the resume key must
+                // never be something the model has to guess at — and
+                // the per-node outcomes tell the model what actually
+                // ran (the crate doc promises them; the ledger events
+                // carry them).
+                let mut content = format!("{text} (run {})", outcome.run.0);
+                for node in &outcome.nodes {
+                    let _ = write!(content, "\nnode {}: {:?}", node.node, node.outcome);
+                    if let Some(detail) = &node.detail {
+                        let _ = write!(content, " — {detail}");
+                    }
+                }
                 Some(ToolOutcome::Succeeded {
-                    value: serde_json::json!({ "stop": format!("{stop:?}") }),
-                    content: vec![ContentBlock::Text { text }],
+                    value: serde_json::json!({
+                        "run": outcome.run.0.to_string(),
+                        "stop": format!("{:?}", outcome.stop),
+                        "nodes": outcome.nodes.iter().map(|node| serde_json::json!({
+                            "node": node.node,
+                            "outcome": format!("{:?}", node.outcome),
+                            "detail": node.detail,
+                        })).collect::<Vec<_>>(),
+                    }),
+                    content: vec![ContentBlock::Text { text: content }],
                     provenance: Provenance {
                         provider: "tool-workflow".to_owned(),
                         operation: None,
@@ -152,27 +177,47 @@ impl ToolImpl for WorkflowTool {
                 })
             }
             Err(error) => {
+                // The run id, when one exists: an engine error that
+                // belongs to an OPENED run names it (a crashed run the
+                // model can resume), and a resume refusal echoes the
+                // id the caller asked about.
+                let run_id = match (&error, requested.as_ref()) {
+                    (crate::engine::EngineError::Run { run: Some(run), .. }, _)
+                    | (_, Some(run)) => Some(run.clone()),
+                    _ => None,
+                };
                 // The refusal's class, not just the fact that something
                 // failed: a lifecycle refusal (digest conflict,
                 // already-settled, unknown run) is a CONFLICT with the
                 // run's committed ledger state — the engine and its
                 // store were healthy, so `Unavailable` would send the
-                // model chasing a service that never went away. Only a
+                // model chasing a service that never went away. A
+                // ceiling denial is the policy's `Forbidden`, exactly
+                // as the `task` tool reports it. A boot-time
+                // misconfiguration is OUR breakage (`Internal`). Only a
                 // ledger-path failure keeps `Unavailable` (the store is
                 // genuinely unreachable then).
                 let classified = match &error {
                     crate::engine::EngineError::Refused(reason) => Error::Conflict {
                         reason: prax_contract::error::SafeString(reason.clone()),
                     },
-                    crate::engine::EngineError::Run(_) => Error::Unavailable {
+                    crate::engine::EngineError::Policy(reason) => Error::Forbidden {
+                        scope: prax_contract::error::Scope(reason.clone()),
+                    },
+                    crate::engine::EngineError::Config(_) => Error::Internal {
+                        cause: Arc::new(error.clone()),
+                    },
+                    crate::engine::EngineError::Run { .. } => Error::Unavailable {
                         service: std::borrow::Cow::Borrowed("prax/workflow-engine"),
                     },
                 };
+                let content = match &run_id {
+                    Some(run) => format!("workflow run {} could not settle: {error}", run.0),
+                    None => error.to_string(),
+                };
                 Some(ToolOutcome::Failed {
                     error: classified,
-                    content: vec![ContentBlock::Text {
-                        text: error.to_string(),
-                    }],
+                    content: vec![ContentBlock::Text { text: content }],
                 })
             }
         }

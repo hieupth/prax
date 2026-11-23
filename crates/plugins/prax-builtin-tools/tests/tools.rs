@@ -1255,3 +1255,222 @@ fn a_cancelled_token_ends_the_find_and_search_walks() {
     let hits = succeeded_text(search.invoke(serde_json::json!({ "pattern": "fn main" })));
     assert!(hits.contains("src/main.rs:1:"), "{hits}");
 }
+
+// ---------- round 3: spawn failure, cancelled presentation, actor attribution ----------
+
+/// A terminal seam whose calls fail before anything could start.
+#[derive(Debug)]
+struct FailingExecutor(TerminalFailure);
+
+impl TerminalExecutor for FailingExecutor {
+    fn run(
+        &self,
+        _agent: &prax_contract::session::AgentId,
+        _command: &str,
+        _timeout: Duration,
+    ) -> Result<TerminalOutput, TerminalFailure> {
+        Err(self.0.clone())
+    }
+}
+
+/// RED-TEAM: a spawn failure settled as `UnknownEffect` — "dispatch may
+/// have happened, never retry" — although the executor answers `Spawn`
+/// only when the command NEVER STARTED. Nothing ran, so the effect is
+/// observed-not-dispatched: it must settle Failed with the spawn error,
+/// and the ledger must hold that settlement (the unknown would forbid a
+/// retry that is actually safe).
+#[test]
+fn a_spawn_failure_settles_failed_nothing_executed_not_unknown() {
+    let rig = ledger_rig();
+    let tool = RunTool::new(
+        Arc::new(FailingExecutor(TerminalFailure::Spawn(
+            "no such file".to_owned(),
+        ))),
+        policy_service(Effect::Allow),
+        Arc::clone(&rig.approval),
+        Arc::clone(&rig.checkpoint),
+    );
+    let outcome = tool
+        .invoke_with_session(
+            &run_ctx(&rig.session),
+            &serde_json::json!({ "command": "echo hi" }),
+        )
+        .expect("run handles sessions");
+    match &outcome {
+        ToolOutcome::UnknownEffect { .. } => panic!(
+            "a spawn that never started is observed-not-dispatched, never \
+             unknown: {outcome:?}"
+        ),
+        ToolOutcome::Failed { .. } => {
+            let text = failed_text(&outcome);
+            assert!(
+                text.contains("cannot start command"),
+                "carries the spawn error: {text}"
+            );
+            assert!(
+                text.contains("nothing was executed"),
+                "states that nothing ran: {text}"
+            );
+        }
+        other => panic!("expected a failed settlement, got {other:?}"),
+    }
+    assert!(
+        matches!(
+            settled_status(&rig),
+            prax_contract::error::EffectStatus::Failed {
+                error: Error::Internal { .. },
+                ..
+            }
+        ),
+        "the ledger holds the failed spawn settlement"
+    );
+}
+
+/// The boundary of the spawn fix: a WAIT failure means the process DID
+/// start and its completion was lost — dispatch really may have taken
+/// effect, so the honest outcome stays the `UnknownEffect` a retry is
+/// forbidden to guess past.
+#[test]
+fn a_wait_failure_stays_the_honest_unknown() {
+    let rig = ledger_rig();
+    let tool = RunTool::new(
+        Arc::new(FailingExecutor(TerminalFailure::Wait(
+            "reaping lost".to_owned(),
+        ))),
+        policy_service(Effect::Allow),
+        Arc::clone(&rig.approval),
+        Arc::clone(&rig.checkpoint),
+    );
+    let outcome = tool
+        .invoke_with_session(
+            &run_ctx(&rig.session),
+            &serde_json::json!({ "command": "echo hi" }),
+        )
+        .expect("run handles sessions");
+    match &outcome {
+        ToolOutcome::UnknownEffect {
+            last_observed: Some(receipt),
+            ..
+        } => {
+            assert_eq!(
+                receipt.evidence,
+                serde_json::Value::String("wait failed: reaping lost".to_owned()),
+                "the diagnostic names the lost wait: {receipt:?}"
+            );
+        }
+        other => panic!("expected the honest unknown, got {other:?}"),
+    }
+}
+
+/// RED-TEAM: a cancelled run presented "exit: killed" — but the kill
+/// was OBSERVED as a cancellation (the token flipped, the process group
+/// died), and the model reads the header to decide what happened. The
+/// header must say `exit: cancelled`.
+#[test]
+fn a_cancelled_run_presents_exit_cancelled_not_killed() {
+    let rig = rig();
+    let executor = Arc::new(StubExecutor {
+        calls: Mutex::new(Vec::new()),
+        answer: TerminalOutput {
+            output: String::new(),
+            exit_code: None,
+            timed_out: false,
+            truncated: false,
+            cancelled: true,
+        },
+    });
+    let tool = run_with(&rig, Effect::Allow, executor);
+    let outcome = tool
+        .invoke_with_session(
+            &run_ctx(&rig.session),
+            &serde_json::json!({ "command": "sleep 5" }),
+        )
+        .expect("run handles sessions");
+    assert!(
+        matches!(
+            &outcome,
+            ToolOutcome::Failed {
+                error: Error::Cancelled { .. },
+                ..
+            }
+        ),
+        "a cancel settles cancelled: {outcome:?}"
+    );
+    let text = failed_text(&outcome);
+    assert!(
+        text.starts_with("exit: cancelled"),
+        "the header names the cancellation: {text}"
+    );
+    assert!(
+        !text.contains("exit: killed"),
+        "a cancelled run is never presented as a bare kill: {text}"
+    );
+}
+
+/// RED-TEAM: the ledger intent attributed every effect to
+/// `(AgentId(session.0), session)` — a FABRICATED agent equal to the
+/// session. In the gateway flow the agent id differs from the session
+/// id, so effects landed under the wrong agent in the audit trail. Two
+/// different (agent, session) pairs must produce intents attributed to
+/// their OWN agents; the shell key stays session-keyed by design (a
+/// different concept).
+#[test]
+fn ledger_intents_attribute_each_effect_to_its_own_agent() {
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
+    let session_a = sessions
+        .create(None, prax_sessions::core::now_millis())
+        .expect("session a")
+        .id();
+    let session_b = sessions
+        .create(None, prax_sessions::core::now_millis())
+        .expect("session b")
+        .id();
+    let agent_a = prax_contract::session::AgentId(uuid::Uuid::new_v4());
+    let agent_b = prax_contract::session::AgentId(uuid::Uuid::new_v4());
+    let executor = stub(0, "");
+    let tool = RunTool::new(
+        executor,
+        policy_service(Effect::Allow),
+        Arc::clone(&rig_approval()),
+        Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions))),
+    );
+    for (session, agent) in [(&session_a, &agent_a), (&session_b, &agent_b)] {
+        let outcome = tool
+            .invoke_with_session(
+                &prax_contract::tool::ToolContext {
+                    session: SessionId(session.0),
+                    agent: agent.clone(),
+                    cancellation: prax_contract::tool::CancellationToken::new(),
+                },
+                &serde_json::json!({ "command": "echo hi" }),
+            )
+            .expect("run handles sessions");
+        assert!(
+            matches!(outcome, ToolOutcome::Succeeded { .. }),
+            "the command ran for {agent:?}"
+        );
+    }
+    for (session, agent) in [(&session_a, &agent_a), (&session_b, &agent_b)] {
+        let intent = sessions
+            .open(session)
+            .expect("the session opens")
+            .events(None)
+            .into_iter()
+            .find_map(|event| match event.data {
+                prax_contract::session::SessionEventData::Operation(
+                    prax_contract::session::OperationEvent::Intent { parent, .. },
+                ) => Some(parent),
+                _ => None,
+            })
+            .expect("one intent in the ledger");
+        assert_eq!(
+            intent.0, *agent,
+            "the intent names the REAL calling agent, not the session"
+        );
+        assert_eq!(
+            intent.1, *session,
+            "the intent names the session the effect settles through"
+        );
+    }
+}

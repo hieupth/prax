@@ -32,16 +32,16 @@
 //!
 //! let policy = Policy::from_rules(
 //!     vec![
-//!         Rule::exact("tool-files/read", Effect::Allow),
-//!         Rule::exact("tool-shell/bash", Effect::Ask),
+//!         Rule::exact("builtin/read", Effect::Allow),
+//!         Rule::exact("builtin/run", Effect::Ask),
 //!     ],
 //!     Effect::Deny,
 //! );
 //!
-//! let read = policy.decide(&NamespacedName { namespace: "tool-files".into(), name: "read".into() });
+//! let read = policy.decide(&NamespacedName { namespace: "builtin".into(), name: "read".into() });
 //! assert!(matches!(read, Decision::Allow));
-//! let bash = policy.decide(&NamespacedName { namespace: "tool-shell".into(), name: "bash".into() });
-//! assert!(matches!(bash, Decision::Ask { .. }));
+//! let run = policy.decide(&NamespacedName { namespace: "builtin".into(), name: "run".into() });
+//! assert!(matches!(run, Decision::Ask { .. }));
 //! let unknown = policy.decide(&NamespacedName { namespace: "mcp".into(), name: "anything".into() });
 //! assert!(matches!(unknown, Decision::Deny { .. }), "default is deny");
 //! ```

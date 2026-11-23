@@ -27,12 +27,35 @@ pub use prax_contract::turn::{TurnEvent, TurnReport};
 
 use std::sync::Arc;
 
+use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::llm::ModelRoute;
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::session::{SessionError, SessionStore};
 use prax_contract::tool::{CancellationToken, ToolExecutor, ToolRegistry};
 use prax_contract::turn::TurnDriver;
+
+/// The identity a turn's prompt presents: the principal the stack serves
+/// and the workspace the agent works in. The composition root wires the
+/// real values via [`ReactDriver::with_identity`]; unwired, the prompt
+/// renders `unknown` — honest about not knowing — rather than a
+/// plausible-looking fake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptIdentity {
+    /// The principal the stack serves.
+    pub principal: PrincipalId,
+    /// The workspace the agent works in.
+    pub workspace: WorkspaceId,
+}
+
+impl Default for PromptIdentity {
+    fn default() -> Self {
+        Self {
+            principal: PrincipalId("unknown".to_owned()),
+            workspace: WorkspaceId("unknown".to_owned()),
+        }
+    }
+}
 
 /// The optional live-event sink threaded through the internal drive
 /// path: `None` is the plain `run_turn` path, where every emission is
@@ -77,6 +100,9 @@ pub struct ReactDriver {
         std::collections::BTreeMap<uuid::Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>,
     >,
     backoff: BackoffPolicy,
+    /// The identity every step's prompt presents (real values wired by
+    /// the composition root; `unknown` until then).
+    identity: PromptIdentity,
     /// Optional per-step tool selector (None = the full set always —
     /// the version-A behavior, byte-identical requests).
     step_selector: Option<std::sync::Arc<dyn StepSelector>>,
@@ -124,9 +150,23 @@ impl ReactDriver {
             route,
             turn_locks: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             backoff,
+            identity: PromptIdentity::default(),
             step_selector: None,
             cancellations: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    /// Wire the REAL identity the turn's prompt presents — the
+    /// principal the stack serves and the workspace the agent works in.
+    /// Every production composition root calls this; the `unknown`
+    /// default is for rigs that assert nothing about identity.
+    #[must_use]
+    pub fn with_identity(mut self, principal: PrincipalId, workspace: WorkspaceId) -> Self {
+        self.identity = PromptIdentity {
+            principal,
+            workspace,
+        };
+        self
     }
 
     /// Mount the per-step selector (version B). Unmounted, every step
@@ -148,13 +188,19 @@ impl prax_contract::orchestration::ChildTurnRunner for ReactDriver {
         agent: AgentId,
         session: &SessionId,
         task: &str,
+        limits: prax_contract::orchestration::ChildTurnLimits,
     ) -> Result<prax_contract::orchestration::ChildTurnReport, String> {
-        self.run_turn_blocking(agent, session, task)
-            .map(|report| prax_contract::orchestration::ChildTurnReport {
-                final_text: report.final_text,
-                hit_step_limit: report.hit_step_limit,
-            })
-            .map_err(|error| error.to_string())
+        self.run_turn_blocking_with_limits(
+            agent,
+            session,
+            task,
+            usize::try_from(limits.max_steps).expect("step budget fits usize"),
+        )
+        .map(|report| prax_contract::orchestration::ChildTurnReport {
+            final_text: report.final_text,
+            hit_step_limit: report.hit_step_limit,
+        })
+        .map_err(|error| error.to_string())
     }
 }
 

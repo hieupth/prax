@@ -29,8 +29,6 @@ pub struct RunHandle {
     pub run: WorkflowRunId,
     /// The parent's session (the ledger).
     pub session: SessionId,
-    /// The digest this run is bound to.
-    pub digest: String,
 }
 
 /// The `prax/workflow` service: the run registry over the ledger.
@@ -45,8 +43,10 @@ impl std::fmt::Debug for WorkflowService {
 }
 
 impl cordis_core::Service for WorkflowService {
-    const NAME: &'static str =
-        <prax_contract::service::WorkflowEngine as cordis_core::Service>::NAME;
+    // The catalogue marker this name used to borrow was removed with
+    // the `workflow-engine-linux` realm; the service keeps its
+    // rendezvous name as a literal.
+    const NAME: &'static str = "prax/workflow-engine";
 }
 
 impl WorkflowService {
@@ -77,14 +77,13 @@ impl WorkflowService {
             vec![SessionEventData::Workflow(WorkflowEvent::Started {
                 run: WorkflowRunId(run.0),
                 parent: AgentId(parent.0),
-                spec_hash: digest.clone(),
+                spec_hash: digest,
             })],
             now_millis(),
         )?;
         Ok(RunHandle {
             run: WorkflowRunId(run.0),
             session: SessionId(session.0),
-            digest,
         })
     }
 

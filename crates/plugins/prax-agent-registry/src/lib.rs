@@ -7,12 +7,17 @@
 //! session (created through the session plugin, so the log rules hold),
 //! and admits external commands **exactly once** per
 //! `(principal, agent, command_id)` — a reconnecting or retrying client
-//! never double-runs its command.
+//! never double-runs its command. The exactly-once record lives for the
+//! lifetime of the process: it is memory, not durable state, so a
+//! restart re-admits a retried id (durable admission is roadmap, not
+//! shipped). Admission is a verdict only — there is no command queue
+//! behind it. The gateway already drives turns directly, so the
+//! once-documented "inbox pump" had no consumer and was removed;
+//! `submit` records the verdict and the caller drives the command.
 //!
-//! The agent loop (a later plugin) registers its factory lease here and
-//! drains the inbox; frontends submit through the gateway, which calls
-//! `submit` on the contract's `AgentRegistry` seam — the trait this
-//! plugin implements and publishes as `AgentRegistrySlot`.
+//! Frontends submit through the gateway, which calls `submit` on the
+//! contract's `AgentRegistry` seam — the trait this plugin implements
+//! and publishes as `AgentRegistrySlot`.
 //!
 //! # Reading order
 //!
@@ -46,8 +51,11 @@
 //!     command: CommandId("cmd-1".to_owned()),
 //! };
 //! assert_eq!(registry.submit(command.clone()).unwrap(), Admission::Admitted);
-//! assert_eq!(registry.submit(command).unwrap(), Admission::Duplicate);
-//! assert_eq!(registry.inbox_len(), 1, "the replay queued nothing");
+//! assert_eq!(
+//!     registry.submit(command).unwrap(),
+//!     Admission::Duplicate,
+//!     "the replay is not re-admitted"
+//! );
 //! ```
 //!
 //! # How to check this crate

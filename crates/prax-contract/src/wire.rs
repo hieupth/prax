@@ -569,7 +569,6 @@ mod tests {
                 },
                 surface: DerivedSurface {
                     op: SurfaceOp::Append,
-                    source_event_seqs: vec![],
                 },
             },
         };
@@ -724,7 +723,9 @@ mod tests {
     #[test]
     fn unknown_surface_survives_the_round_trip() {
         // Canonical shape carrying a surface instruction (the unknown event
-        // was a message-carrying variant for its writer).
+        // was a message-carrying variant for its writer). The surface keeps
+        // the `source_event_seqs` key an older writer emitted: unknown
+        // surfaces are raw JSON, losslessly preserved either way.
         let event: SessionEvent = serde_json::from_str(
             r#"{"seq":2,"time":1,"data":{"Unknown":{"tag":"plugin/telemetry","payload":{"v":2},"ignorable":true,"surface":{"op":"Append","source_event_seqs":[]}}}}"#,
         )

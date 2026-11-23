@@ -50,6 +50,76 @@ pub trait EventSink: Send + Sync {
     /// Returns the backend's failure (a corrupted middle of the log is a
     /// hard stop; a torn tail should already have been truncated).
     fn load_lines(&self, session: SessionId) -> Result<Vec<String>, SessionError>;
+
+    /// Create a session log whose only content is `header_line`, refusing
+    /// when anything is already stored under `session`.
+    ///
+    /// The existence check and the write are one atomic step for backends
+    /// that can make them so (both in-crate sinks do); the provided
+    /// default validates, then appends.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Persistence`] when a log already exists under the
+    /// session; otherwise the backend's failure, with nothing written.
+    fn create_session_log(
+        &self,
+        session: SessionId,
+        header_line: &str,
+    ) -> Result<(), SessionError> {
+        if !self.load_lines(SessionId(session.0))?.is_empty() {
+            return Err(SessionError::Persistence {
+                detail: format!("session {} already has a durable log", session.0),
+            });
+        }
+        self.append_lines(SessionId(session.0), &[header_line.to_owned()])
+    }
+
+    /// Persist one batch only while the durable log still ends exactly
+    /// where the caller's snapshot ends: `expected_events` is the caller's
+    /// committed event count (the header excluded). A handle whose
+    /// in-memory seq is behind the durable log is refused here instead of
+    /// writing seqs the log already has — a duplicate seq would fail the
+    /// contiguity contract on every later replay, bricking the log.
+    ///
+    /// The validation and the write are one atomic step for backends that
+    /// can make them so (both in-crate sinks do); the provided default
+    /// validates, then appends.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Persistence`] naming both seqs when the durable
+    /// log does not end at the caller's snapshot; otherwise the backend's
+    /// failure, with nothing written.
+    fn append_lines_on_tail(
+        &self,
+        session: SessionId,
+        expected_events: u64,
+        lines: &[String],
+    ) -> Result<(), SessionError> {
+        let durable_events = u64::try_from(
+            self.load_lines(SessionId(session.0))?
+                .len()
+                .saturating_sub(1),
+        )
+        .expect("event count fits u64");
+        if durable_events != expected_events {
+            return Err(stale_snapshot(expected_events, durable_events));
+        }
+        self.append_lines(SessionId(session.0), lines)
+    }
+}
+
+/// The refusal for a handle whose in-memory tail is behind the durable
+/// log: appending would write seqs the log already has.
+pub(crate) fn stale_snapshot(expected_events: u64, durable_events: u64) -> SessionError {
+    SessionError::Persistence {
+        detail: format!(
+            "stale session snapshot: the handle ends at seq {expected_events} but the durable \
+             log ends at seq {durable_events}; refusing to append seqs the durable log already \
+             has — reopen the session"
+        ),
+    }
 }
 
 /// An in-memory [`EventSink`]: durable within the process, gone with it.
@@ -84,6 +154,43 @@ impl EventSink for InMemorySink {
             .get(&session.0.to_string())
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// Atomic: the emptiness check and the header write share one lock,
+    /// so two cores over one sink cannot both create the same log.
+    fn create_session_log(
+        &self,
+        session: SessionId,
+        header_line: &str,
+    ) -> Result<(), SessionError> {
+        let mut logs = self.logs.lock().expect("in-memory sink lock poisoned");
+        let log = logs.entry(session.0.to_string()).or_default();
+        if !log.is_empty() {
+            return Err(SessionError::Persistence {
+                detail: format!("session {} already has a durable log", session.0),
+            });
+        }
+        log.push(header_line.to_owned());
+        Ok(())
+    }
+
+    /// Atomic: the tail check and the batch extend share one lock, so
+    /// two stale handles cannot both pass it and write duplicate seqs.
+    fn append_lines_on_tail(
+        &self,
+        session: SessionId,
+        expected_events: u64,
+        lines: &[String],
+    ) -> Result<(), SessionError> {
+        let mut logs = self.logs.lock().expect("in-memory sink lock poisoned");
+        let log = logs.entry(session.0.to_string()).or_default();
+        let durable_events =
+            u64::try_from(log.len().saturating_sub(1)).expect("event count fits u64");
+        if durable_events != expected_events {
+            return Err(stale_snapshot(expected_events, durable_events));
+        }
+        log.extend_from_slice(lines);
+        Ok(())
     }
 }
 
@@ -217,12 +324,42 @@ impl SessionHandle {
                 data,
             })
             .collect();
+        // A compaction marker's cutoff must cut exactly at the marker's
+        // own seq: the projection fold drops every event at or before
+        // `through_seq` and clears everything before the marker, so an
+        // event committed between the summarizer's snapshot and this
+        // commit (seq in `(through_seq, marker_seq)`) would be silently
+        // destroyed — neither in the summary nor model-visible. The
+        // append lock makes this check and the commit one atomic step, so
+        // the race window between snapshot and marker can no longer
+        // produce a committed lie (Round-3 confirmed).
+        for (index, event) in events.iter().enumerate() {
+            if let SessionEventData::Compaction { through_seq, .. } = &event.data {
+                let marker_seq = base.0 + u64::try_from(index).expect("index fits u64");
+                if through_seq.0.checked_add(1) != Some(marker_seq) {
+                    return Err(SessionError::Persistence {
+                        detail: format!(
+                            "refusing compaction marker: its cutoff through_seq {} must equal \
+                             the seq immediately before the marker (the marker would take seq \
+                             {marker_seq}), or events committed after the summarized snapshot \
+                             are silently dropped — re-run compaction on the current log",
+                            through_seq.0
+                        ),
+                    });
+                }
+            }
+        }
         let lines: Vec<String> = events
             .iter()
             .map(prax_contract::wire::to_line)
             .collect::<Result<Vec<_>, _>>()?;
 
-        self.sink.append_lines(SessionId(self.id.0), &lines)?;
+        // Seqs are contiguous from zero, so the committed count IS the
+        // next seq: the sink refuses unless the durable log ends exactly
+        // here — a handle whose snapshot is behind the durable log never
+        // writes duplicate seqs (Round-3 confirmed).
+        self.sink
+            .append_lines_on_tail(SessionId(self.id.0), base.0, &lines)?;
         self.state
             .lock()
             .expect("session lock poisoned")
@@ -432,7 +569,11 @@ impl SessionCore {
     ///
     /// A duplicate id is refused before anything durable happens: a
     /// second header for an existing log would corrupt its replay (open
-    /// reads the first header and replays the remainder as events).
+    /// reads the first header and replays the remainder as events). The
+    /// duplicate check, the durable create, and the registry insert share
+    /// one lock scope, and the durable create itself is atomic-on-empty —
+    /// so two concurrent creates of one id yield exactly one live handle,
+    /// within this core and across cores or processes sharing a sink.
     ///
     /// # Panics
     ///
@@ -450,32 +591,25 @@ impl SessionCore {
         now: Timestamp,
     ) -> Result<SessionHandle, SessionError> {
         let id_value = id.0;
-        {
-            let sessions = self.sessions.lock().expect("session core lock poisoned");
-            if sessions.contains_key(&id_value.to_string()) {
-                return Err(SessionError::Persistence {
-                    detail: format!("session {id_value} already exists"),
-                });
-            }
-        }
-        // A log the sink already holds is a duplicate too: this process
-        // may not have the id live (fresh restart), but the durable log
-        // is somebody's already.
-        if !self.sink.load_lines(SessionId(id_value))?.is_empty() {
-            return Err(SessionError::Persistence {
-                detail: format!("session {id_value} already has a durable log"),
-            });
-        }
+        let key = id_value.to_string();
         let header = SessionHeader {
             version: SESSION_FORMAT_VERSION,
             id,
             created_at: now,
             parent_session: parent,
         };
+        let header_line =
+            serde_json::to_string(&header).map_err(|error| SessionError::Persistence {
+                detail: error.to_string(),
+            })?;
+        let header_wire =
+            serde_json::json!({ "header": serde_json::from_str::<serde_json::Value>(&header_line)
+                .map_err(|error| SessionError::Persistence { detail: error.to_string() })? })
+            .to_string();
         let handle = SessionHandle {
             append_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(LogState {
-                header: header.clone(),
+                header,
                 events: Vec::new(),
             })),
             sink: Arc::clone(&self.sink),
@@ -483,20 +617,24 @@ impl SessionCore {
             transient: broadcast::channel(256).0,
             id: SessionId(id_value),
         };
-        let header_line =
-            serde_json::to_string(&header).map_err(|error| SessionError::Persistence {
-                detail: error.to_string(),
-            })?;
-        self.sink.append_lines(
-            SessionId(id_value),
-            &[serde_json::json!({ "header": serde_json::from_str::<serde_json::Value>(&header_line)
-                .map_err(|error| SessionError::Persistence { detail: error.to_string() })? })
-            .to_string()],
-        )?;
-        self.sessions
-            .lock()
-            .expect("session core lock poisoned")
-            .insert(id_value.to_string(), handle.clone());
+        // ONE lock scope covers the duplicate check, the durable header
+        // create, and the registry insert. The old shape checked under one
+        // scope and inserted under a later one, with the durable append in
+        // between: two concurrent creates of one id both passed the check
+        // and both committed a header — two live handles with independent
+        // append locks, and a replay-breaking double header (Round-3
+        // confirmed). The sink-side create is atomic-on-empty too, so two
+        // cores over one sink — separate registries — are excluded as
+        // well; across processes the write lease serializes it.
+        let mut sessions = self.sessions.lock().expect("session core lock poisoned");
+        if sessions.contains_key(&key) {
+            return Err(SessionError::Persistence {
+                detail: format!("session {id_value} already exists"),
+            });
+        }
+        self.sink
+            .create_session_log(SessionId(id_value), &header_wire)?;
+        sessions.insert(key, handle.clone());
         Ok(handle)
     }
 

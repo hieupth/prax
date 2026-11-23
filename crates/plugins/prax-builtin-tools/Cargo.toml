@@ -16,6 +16,7 @@ ignore = { workspace = true }
 regex = { workspace = true }
 glob = { workspace = true }
 syn = { workspace = true }
+# `span-locations` (via the workspace row) powers the SKILL scaffold's error spans.
 proc-macro2 = { workspace = true }
 
 [dev-dependencies]

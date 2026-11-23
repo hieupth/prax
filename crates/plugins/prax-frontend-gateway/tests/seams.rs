@@ -101,11 +101,6 @@ impl AgentRegistry for FakeRegistry {
             .ok_or(RegistryError::UnknownAgent)
     }
 
-    fn session(&self, agent: &AgentId) -> Result<SessionHandle, RegistryError> {
-        let entry = self.get(agent)?;
-        Ok(self.sessions.open(&entry.session)?)
-    }
-
     fn submit(&self, command: AdmittedCommand) -> Result<Admission, RegistryError> {
         self.get(&command.agent)?;
         if self.refuse_submissions {

@@ -432,16 +432,16 @@ fn interrupt_via_the_tool_actually_cancels_the_manager_activation() {
         .expect("the activation completes");
     assert_eq!(
         child.stop,
-        SubagentStop::Aborted,
+        SubagentStop::Interrupted,
         "the tool's interrupt must flip the manager's token, not merely claim to"
     );
-    // The durable ledger records the abort, not the natural stop.
+    // The durable ledger records the interrupt, not the natural stop.
     let settled = rig.sessions.open(&rig.session).expect("opens").events(None);
     assert!(matches!(
         &settled[1].data,
         prax_contract::session::SessionEventData::Subagent(
             prax_contract::session::SubagentEvent::Settled { stop, .. }
-        ) if *stop == SubagentStop::Aborted
+        ) if *stop == SubagentStop::Interrupted
     ));
 }
 

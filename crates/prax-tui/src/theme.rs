@@ -17,10 +17,8 @@ pub struct Theme {
     pub tool: Color,
     /// Success.
     pub success: Color,
-    /// Failure.
+    /// Failure, and diff removals inside a fenced block.
     pub error: Color,
-    /// Warning / ask.
-    pub warning: Color,
     /// The selected row in menus and dialogs.
     pub selected: Color,
 }
@@ -44,7 +42,6 @@ impl Theme {
             tool: Color::LightCyan, // ⏺ reads cool
             success: Color::LightGreen,
             error: Color::LightRed,
-            warning: Color::LightYellow,
             selected: Color::Cyan,
         }
     }

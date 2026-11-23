@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::PolicyRef;
-use prax_contract::session::{AgentId, SessionId};
+use prax_contract::session::{AgentId, OperationId, SessionId};
 use prax_contract::session::{OperationEvent, SessionEventData, SessionStore, Timestamp};
 use prax_sessions::checkpoint::{CheckpointError, CheckpointPolicyService, EffectPermit, Evidence};
 use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
@@ -226,22 +226,39 @@ fn concurrent_settles_settle_exactly_once() {
 #[test]
 fn classification_is_honest_about_every_crash_point() {
     let (_sessions, policy, _session) = setup();
+    // The evidence names its operation: the classification must carry
+    // THAT identity, never a fabricated one.
+    let uuid = uuid::Uuid::new_v4();
     // Crash before dispatch: nothing happened.
     assert!(matches!(
-        policy.classify(Evidence {
-            dispatched: false,
-            receipt: None
-        }),
+        policy.classify(
+            OperationId(uuid),
+            Evidence {
+                dispatched: false,
+                receipt: None
+            }
+        ),
         prax_contract::error::EffectStatus::NotStarted
     ));
-    // Crash after dispatch without a receipt: uncertain, forever.
+    // Crash after dispatch without a receipt: uncertain, forever — and
+    // the uncertainty names the operation the evidence is about.
+    let uncertain = policy.classify(
+        OperationId(uuid),
+        Evidence {
+            dispatched: true,
+            receipt: None,
+        },
+    );
+    assert!(uncertain.is_uncertain());
     assert!(
-        policy
-            .classify(Evidence {
-                dispatched: true,
-                receipt: None
-            })
-            .is_uncertain()
+        matches!(
+            &uncertain,
+            prax_contract::error::EffectStatus::UnknownEffect {
+                operation: carried,
+                ..
+            } if carried.0 == uuid
+        ),
+        "the carried operation is the evidence's own, not a fabricated one: {uncertain:?}"
     );
     // Receipt observed: settled.
     let receipt = prax_contract::error::Receipt {
@@ -249,10 +266,13 @@ fn classification_is_honest_about_every_crash_point() {
         evidence: serde_json::json!({ "code": 0 }),
     };
     assert!(matches!(
-        policy.classify(Evidence {
-            dispatched: true,
-            receipt: Some(receipt),
-        }),
+        policy.classify(
+            OperationId(uuid),
+            Evidence {
+                dispatched: true,
+                receipt: Some(receipt),
+            }
+        ),
         prax_contract::error::EffectStatus::Succeeded { .. }
     ));
     let _ = Timestamp(0);

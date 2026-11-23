@@ -69,7 +69,9 @@ pub trait TerminalExecutor: Send + Sync {
     /// the outcome reports `cancelled`. A token already flipped before
     /// the spawn means the command never runs at all.
     ///
-    /// The default delegates to [`TerminalExecutor::run`], so existing
+    /// The default honors that clause up front: a pre-flipped token
+    /// returns the cancelled outcome without spawning. With a live
+    /// token it delegates to [`TerminalExecutor::run`], so existing
     /// implementations keep compiling: their runs simply cannot observe
     /// a mid-flight flip and stay timeout-bounded only.
     ///
@@ -84,7 +86,15 @@ pub trait TerminalExecutor: Send + Sync {
         timeout: Duration,
         token: &CancellationToken,
     ) -> Result<TerminalOutput, TerminalFailure> {
-        let _ = token; // the plain path cannot observe a mid-flight flip
+        if token.is_cancelled() {
+            return Ok(TerminalOutput {
+                output: String::new(),
+                exit_code: None,
+                timed_out: false,
+                truncated: false,
+                cancelled: true,
+            });
+        }
         self.run(agent, command, timeout)
     }
 }
@@ -111,4 +121,67 @@ impl std::fmt::Debug for TerminalExecutorService {
 impl cordis_core::Service for TerminalExecutorService {
     const NAME: &'static str =
         <crate::service::TerminalExecutorBridge as cordis_core::Service>::NAME;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal implementation that relies on the default
+    /// `run_cancellable`: it records every `run` and never observes a
+    /// token by itself.
+    struct RunsAndIgnoresTokens {
+        ran: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TerminalExecutor for RunsAndIgnoresTokens {
+        fn run(
+            &self,
+            _agent: &AgentId,
+            command: &str,
+            _timeout: Duration,
+        ) -> Result<TerminalOutput, TerminalFailure> {
+            self.ran
+                .lock()
+                .expect("run log lock poisoned")
+                .push(command.to_owned());
+            Ok(TerminalOutput {
+                output: "ran".to_owned(),
+                exit_code: Some(0),
+                timed_out: false,
+                truncated: false,
+                cancelled: false,
+            })
+        }
+    }
+
+    #[test]
+    fn a_pre_flipped_token_through_the_default_never_runs_the_command() {
+        let executor = RunsAndIgnoresTokens {
+            ran: std::sync::Mutex::new(Vec::new()),
+        };
+        let token = CancellationToken::new();
+        token.cancel();
+        let outcome = executor
+            .run_cancellable(
+                &AgentId(uuid::Uuid::new_v4()),
+                "sleep 30",
+                Duration::from_secs(30),
+                &token,
+            )
+            .expect("a pre-flipped token cancels without spawning");
+        assert!(
+            outcome.cancelled,
+            "the default must report the pre-flip as a cancellation"
+        );
+        assert_eq!(outcome.exit_code, None, "nothing ran, so nothing exited");
+        assert!(
+            executor
+                .ran
+                .lock()
+                .expect("run log lock poisoned")
+                .is_empty(),
+            "the default must not hand a pre-flipped token to run()"
+        );
+    }
 }

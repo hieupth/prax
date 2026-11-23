@@ -21,14 +21,14 @@ use prax_contract::error::{CancelCause, EffectStatus, Error, PolicyRef, Receipt}
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
 use prax_contract::sandbox::{EnforcementReport, SandboxPreflight};
-use prax_contract::session::{AgentId, SessionId, Timestamp};
-use prax_contract::terminal::{TerminalExecutor, TerminalOutput};
+use prax_contract::session::{AgentId, SessionId, now_millis};
+use prax_contract::terminal::{TerminalExecutor, TerminalFailure, TerminalOutput};
 use prax_contract::tool::{
     Decision as PolicyDecision, NamespacedName, Provenance, Scheduling, ToolContext,
     ToolDefinition, ToolImpl, ToolOutcome, VerdictPolicy,
 };
 
-use crate::effect::{Transaction, arguments_hash, unix_millis, unknown};
+use crate::effect::{Transaction, arguments_hash, unknown};
 use crate::invalid;
 
 /// How long an approval request stays answerable.
@@ -59,12 +59,14 @@ impl ApprovalDecider for Always {
 }
 
 /// The ledgered approval an `ask` verdict produced. Dispatch rechecks
-/// it against the exact payload and its expiry right before the effect
-/// begins: the decision that authorizes a command is the one in the
-/// ledger, never the decider's in-memory answer.
+/// it right before the effect begins: the decision that authorizes a
+/// command is the one in the ledger, never the decider's in-memory
+/// answer — and the payload binding is established at dispatch by
+/// presenting the RECOMPUTED digest of the command being dispatched
+/// against the hash the ledger recorded, never by echoing this
+/// permit's in-memory copy back to it.
 struct ApprovalPermit {
     approval: ApprovalId,
-    operation_hash: String,
 }
 
 /// The `builtin/run` tool.
@@ -258,17 +260,24 @@ impl RunTool {
         // Ledger facts are stamped when they are written. The approval
         // may have waited minutes for a human, so the transaction's
         // clock starts here, not at the call's start.
-        let now = Timestamp(unix_millis());
+        let now = now_millis();
 
         // 3. Dispatch-time approval recheck (contract §6): the ledgered
-        //    decision must be a terminal allow for THIS exact payload,
-        //    still unexpired, at the moment of dispatch. The decider's
-        //    answer alone never authorizes anything.
+        //    decision must be a terminal allow for the payload being
+        //    dispatched, still unexpired, at the moment of dispatch. The
+        //    presented digest is RECOMPUTED from the command about to
+        //    run — the ledger compares it against the hash it recorded
+        //    durably (`HashMismatch` otherwise); echoing the permit's
+        //    own copy back would compare the record with itself and
+        //    could never fail on payload grounds. The decider's answer
+        //    alone never authorizes anything.
         if let Some(permit) = approval {
-            match self
-                .approval
-                .recheck(&ctx.session, &permit.approval, &permit.operation_hash, now)
-            {
+            match self.approval.recheck(
+                &ctx.session,
+                &permit.approval,
+                &arguments_hash(command),
+                now,
+            ) {
                 Recheck::Allow => {}
                 verdict => {
                     return refused(&format!(
@@ -280,10 +289,13 @@ impl RunTool {
         }
 
         // 4. Checkpoint transaction around the real effect. A refused
-        //    open is a pre-dispatch failure: nothing ran.
+        //    open is a pre-dispatch failure: nothing ran. The intent is
+        //    attributed to the REAL caller (`ctx.agent`) — the shell key
+        //    below stays session-keyed by design, a different concept.
         let transaction = match Transaction::open(
             self.ledger.as_ref(),
             &ctx.session,
+            &ctx.agent,
             &arguments_hash(command),
             "builtin/run",
             now,
@@ -347,6 +359,27 @@ impl RunTool {
                 }
                 present(&outcome, transaction.permit(), &status, self.absence_note())
             }
+            Err(TerminalFailure::Spawn(reason)) => {
+                // A spawn that never started is observed-not-dispatched:
+                // nothing ran, so the honest settlement is Failed and a
+                // retry is safe — never the unknown, which would forbid
+                // it.
+                transaction.settle_before_dispatch(
+                    Error::Internal {
+                        cause: Arc::new(std::io::Error::other(format!(
+                            "cannot start command: {reason}"
+                        ))),
+                    },
+                    format!(
+                        "the command could not start, so nothing was executed \
+                         (cannot start command: {reason})"
+                    ),
+                    "the spawn-failure settlement could not be recorded",
+                )
+            }
+            // The process DID start and its completion was lost —
+            // dispatch really may have taken effect, so the honest
+            // outcome stays the unknown a retry must not guess past.
             Err(error) => unknown(transaction.permit(), &error.to_string()),
         }
     }
@@ -372,22 +405,23 @@ impl RunTool {
             .expect("run decider lock poisoned")
             .clone()?;
         // No decider is deny-by-default: no human-routing bridge attached.
+        // The summary is built ONCE: the ledger records it and the SAME
+        // string reaches the decider, so a human approves exactly what
+        // the durable record proves was asked.
+        let summary = format!("{reason}: `{command}`");
         let request = ApprovalRequest {
             principal: PrincipalId("agent".to_owned()),
             operation_hash: arguments_hash(command),
-            summary: format!("{reason}: `{command}`"),
+            summary: summary.clone(),
             expires_after_ms: self.approval_ttl_ms,
         };
-        let pending = self
-            .approval
-            .request(session, request, Timestamp(unix_millis()))
-            .ok()?;
+        let pending = self.approval.request(session, request, now_millis()).ok()?;
         // The decider sees what the ledger recorded — session, exact
         // operation digest, summary, expiry — never more, never less.
         let asked = decider.decide(&ApprovalAsk {
             session: SessionId(session.0),
             operation_hash: pending.operation_hash.clone(),
-            summary: format!("run: `{command}`"),
+            summary,
             expires_at: pending.expires_at.0,
         });
         // AllowOnce is the only permit an approval can grant; everything
@@ -396,18 +430,14 @@ impl RunTool {
             ApprovalDecision::AllowOnce => ApprovalDecision::AllowOnce,
             _ => ApprovalDecision::Reject,
         };
-        let recorded = self.approval.decide(
-            session,
-            &pending.approval,
-            decision,
-            Timestamp(unix_millis()),
-        );
+        let recorded = self
+            .approval
+            .decide(session, &pending.approval, decision, now_millis());
         if recorded.is_err() || decision != ApprovalDecision::AllowOnce {
             return None;
         }
         Some(ApprovalPermit {
             approval: pending.approval,
-            operation_hash: pending.operation_hash,
         })
     }
 }
@@ -511,12 +541,19 @@ fn present(
     status: &EffectStatus,
     note: Option<&str>,
 ) -> ToolOutcome {
-    let header = format!(
-        "exit: {}",
-        outcome
-            .exit_code
-            .map_or_else(|| "killed".to_owned(), |code| code.to_string()),
-    );
+    // A cancellation is an OBSERVED kill: the header names it, because
+    // the model reads the header to decide what happened. A bare
+    // "killed" (no exit status) stays for everything else.
+    let header = if outcome.cancelled {
+        "exit: cancelled".to_owned()
+    } else {
+        format!(
+            "exit: {}",
+            outcome
+                .exit_code
+                .map_or_else(|| "killed".to_owned(), |code| code.to_string()),
+        )
+    };
     let mut output = outcome.output.clone();
     if output.chars().count() > RUN_MAX_CHARS {
         let skipped = output.chars().count() - RUN_MAX_CHARS;
@@ -713,6 +750,188 @@ mod tests {
             *recorder.0.lock().expect("recorder lock poisoned"),
             vec!["echo in time".to_owned()],
             "the command ran exactly once"
+        );
+    }
+
+    // ----- round 3: the recheck binds the REQUESTED payload, and the
+    // decider sees the ledgered summary -----
+
+    use prax_contract::approval::{DecisionOutcome, PendingApproval};
+    use prax_contract::session::{ApprovalEvent, ApprovalOutcome, SessionEventData, Timestamp};
+
+    /// An approval ledger whose pending handle echoes a hash that is NOT
+    /// the recorded one: the durable record is the only authority, so a
+    /// recheck presenting the permit's own echo back must never pass.
+    struct PoisonedEchoLedger {
+        recorded: Mutex<Option<String>>,
+    }
+
+    impl ApprovalLedger for PoisonedEchoLedger {
+        fn request(
+            &self,
+            _session: &SessionId,
+            request: ApprovalRequest,
+            now: Timestamp,
+        ) -> Result<PendingApproval, String> {
+            *self.recorded.lock().expect("recorded lock poisoned") =
+                Some(request.operation_hash.clone());
+            Ok(PendingApproval {
+                approval: ApprovalId(uuid::Uuid::new_v4()),
+                // Deliberately wrong: anything that authorizes with this
+                // string never consulted the ledger's record.
+                operation_hash: "poisoned: not the recorded digest".to_owned(),
+                expires_at: Timestamp(now.0 + request.expires_after_ms),
+            })
+        }
+
+        fn decide(
+            &self,
+            _session: &SessionId,
+            _approval: &ApprovalId,
+            _decision: ApprovalDecision,
+            _now: Timestamp,
+        ) -> Result<DecisionOutcome, String> {
+            Ok(DecisionOutcome::Decided {
+                outcome: ApprovalOutcome::AllowedOnce,
+            })
+        }
+
+        fn recheck(
+            &self,
+            _session: &SessionId,
+            _approval: &ApprovalId,
+            operation_hash: &str,
+            _now: Timestamp,
+        ) -> Recheck {
+            let recorded = self.recorded.lock().expect("recorded lock poisoned");
+            match recorded.as_deref() {
+                Some(digest) if digest == operation_hash => Recheck::Allow,
+                Some(_) => Recheck::HashMismatch,
+                None => Recheck::Unknown,
+            }
+        }
+    }
+
+    /// RED-TEAM: the dispatch-time recheck passed the permit's OWN
+    /// `operation_hash` back into the ledger — comparing the record with
+    /// itself, so the check could never fail on payload grounds and
+    /// nothing bound the approved digest to the payload actually being
+    /// dispatched. The recheck must present the digest of the requested
+    /// payload, RECOMPUTED at dispatch, for the ledger to compare
+    /// against its durable record.
+    #[test]
+    fn the_dispatch_recheck_presents_the_requested_payload_digest() {
+        let recorder = Arc::new(RecordingExecutor(Mutex::new(Vec::new())));
+        let executor: Arc<dyn TerminalExecutor> = Arc::<RecordingExecutor>::clone(&recorder);
+        let sessions: Arc<dyn SessionStore> =
+            Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+        let session = sessions
+            .create(None, prax_sessions::core::now_millis())
+            .expect("session")
+            .id();
+        let ledger = Arc::new(PoisonedEchoLedger {
+            recorded: Mutex::new(None),
+        });
+        let tool = RunTool::new(
+            executor,
+            Arc::new(PermissionPolicyService {
+                policy: Arc::new(Policy::from_rules(
+                    vec![Rule::exact("builtin/run", Effect::Ask)],
+                    Effect::Deny,
+                )),
+            }),
+            Arc::clone(&ledger),
+            Arc::new(CheckpointPolicyService::new(sessions)),
+        );
+        tool.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+        let outcome = tool.invoke_ctx(
+            &ToolContext {
+                session: SessionId(session.0),
+                agent: AgentId(session.0),
+                cancellation: CancellationToken::new(),
+            },
+            &serde_json::json!({ "command": "echo hi" }),
+        );
+        assert!(
+            matches!(outcome, ToolOutcome::Succeeded { .. }),
+            "the recheck passes on the recomputed payload digest, not the \
+             permit's echo: {outcome:?}"
+        );
+        assert_eq!(
+            *recorder.0.lock().expect("recorder lock poisoned"),
+            vec!["echo hi".to_owned()],
+            "the approved command dispatched exactly once"
+        );
+    }
+
+    /// A decider that records the whole ask it saw.
+    struct RecordingDecider(Arc<Mutex<Option<ApprovalAsk>>>);
+
+    impl ApprovalDecider for RecordingDecider {
+        fn decide(&self, ask: &ApprovalAsk) -> ApprovalDecision {
+            *self.0.lock().expect("recording decider lock poisoned") = Some(ask.clone());
+            ApprovalDecision::Reject
+        }
+    }
+
+    /// RED-TEAM: the decider was handed a LOCALLY-BUILT summary
+    /// ("run: `cmd`") while the ledger recorded a different string — the
+    /// human approved what the tool said, not what the ledger proves was
+    /// asked. The summary is built once, ledgered, and the SAME string
+    /// reaches the decider.
+    #[test]
+    fn the_decider_sees_the_ledgered_summary_verbatim() {
+        let recorder = Arc::new(RecordingExecutor(Mutex::new(Vec::new())));
+        let executor: Arc<dyn TerminalExecutor> = Arc::<RecordingExecutor>::clone(&recorder);
+        let sessions: Arc<dyn SessionStore> =
+            Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+        let session = sessions
+            .create(None, prax_sessions::core::now_millis())
+            .expect("session")
+            .id();
+        let tool = RunTool::new(
+            executor,
+            Arc::new(PermissionPolicyService {
+                policy: Arc::new(Policy::from_rules(
+                    vec![Rule::exact("builtin/run", Effect::Ask)],
+                    Effect::Deny,
+                )),
+            }),
+            Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+            Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions))),
+        );
+        let seen: Arc<Mutex<Option<ApprovalAsk>>> = Arc::new(Mutex::new(None));
+        tool.attach_decider(Arc::new(RecordingDecider(Arc::clone(&seen))));
+        let outcome = tool.invoke_ctx(
+            &ToolContext {
+                session: SessionId(session.0),
+                agent: AgentId(session.0),
+                cancellation: CancellationToken::new(),
+            },
+            &serde_json::json!({ "command": "cargo build" }),
+        );
+        assert!(
+            matches!(outcome, ToolOutcome::Failed { .. }),
+            "the recording decider rejects; the ask itself still happened: {outcome:?}"
+        );
+        let ask = seen
+            .lock()
+            .expect("recording decider lock poisoned")
+            .clone()
+            .expect("the decider was asked");
+        let ledgered = sessions
+            .open(&session)
+            .expect("the session opens")
+            .events(None)
+            .into_iter()
+            .find_map(|event| match event.data {
+                SessionEventData::Approval(ApprovalEvent::Requested { scope, .. }) => Some(scope.0),
+                _ => None,
+            })
+            .expect("the approval request was ledgered");
+        assert_eq!(
+            ask.summary, ledgered,
+            "the decider saw exactly the ledgered summary"
         );
     }
 }

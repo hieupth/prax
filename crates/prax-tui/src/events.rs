@@ -144,6 +144,8 @@ impl EventSource for CrosstermEvents {
                     C::Down => TermEvent::Key(KeyEvent::Named("down")),
                     C::Left => TermEvent::Key(KeyEvent::Named("left")),
                     C::Right => TermEvent::Key(KeyEvent::Named("right")),
+                    C::Home => TermEvent::Key(KeyEvent::Named("home")),
+                    C::End => TermEvent::Key(KeyEvent::Named("end")),
                     C::Tab => TermEvent::Key(KeyEvent::Named("tab")),
                     _ => TermEvent::Tick,
                 }

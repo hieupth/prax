@@ -44,12 +44,13 @@ pub mod driver;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
+use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::prompt::SystemPromptSlot;
 use prax_contract::session::SessionStoreSlot;
 use prax_contract::tool::{ToolExecutorSlot, ToolRegistrySlot};
 use prax_contract::turn::TurnDriverSlot;
 
-use crate::driver::{BackoffPolicy, ReactDriver};
+use crate::driver::{BackoffPolicy, PromptIdentity, ReactDriver};
 
 /// Failure while publishing the service.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +62,9 @@ pub struct AgentLoopPluginError(pub String);
 #[derive(Clone)]
 pub struct ReactLoopPlugin {
     backoff: BackoffPolicy,
+    /// The identity the prompt presents (real values wired by the
+    /// composition root; `unknown` until then).
+    identity: PromptIdentity,
     /// Optional per-step tool selector (None = always advertise the
     /// full set: the frozen version-A behavior).
     step_selector: Option<std::sync::Arc<dyn driver::StepSelector>>,
@@ -70,6 +74,7 @@ impl std::fmt::Debug for ReactLoopPlugin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReactLoopPlugin")
             .field("backoff", &self.backoff)
+            .field("identity", &self.identity)
             .field("step_selector_mounted", &self.step_selector.is_some())
             .finish()
     }
@@ -78,6 +83,7 @@ impl std::fmt::Debug for ReactLoopPlugin {
 /// Prepared input: the sealed configuration.
 pub struct ReactLoopInput {
     backoff: BackoffPolicy,
+    identity: PromptIdentity,
     step_selector: Option<std::sync::Arc<dyn driver::StepSelector>>,
 }
 
@@ -85,19 +91,35 @@ impl std::fmt::Debug for ReactLoopInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReactLoopInput")
             .field("backoff", &self.backoff)
+            .field("identity", &self.identity)
             .field("step_selector_mounted", &self.step_selector.is_some())
             .finish()
     }
 }
 
 impl ReactLoopPlugin {
-    /// Publish the driver over `routes` with a backoff policy.
+    /// Publish the driver over `routes` with a backoff policy. Pair with
+    /// [`with_identity`](Self::with_identity) so the prompt presents the
+    /// REAL principal and workspace, never the `unknown` default.
     #[must_use]
     pub fn new(backoff: BackoffPolicy) -> Self {
         Self {
             backoff,
+            identity: PromptIdentity::default(),
             step_selector: None,
         }
+    }
+
+    /// Wire the REAL identity the prompt presents: the principal the
+    /// stack serves and the workspace the agent works in. Both render
+    /// into the model-visible Context section.
+    #[must_use]
+    pub fn with_identity(mut self, principal: PrincipalId, workspace: WorkspaceId) -> Self {
+        self.identity = PromptIdentity {
+            principal,
+            workspace,
+        };
+        self
     }
 
     /// Mount the per-step tool selector (version B's optimizer).
@@ -120,6 +142,7 @@ impl Plugin for ReactLoopPlugin {
     fn prepare(&self, (): ()) -> Result<ReactLoopInput, std::convert::Infallible> {
         Ok(ReactLoopInput {
             backoff: self.backoff.clone(),
+            identity: self.identity.clone(),
             step_selector: self.step_selector.clone(),
         })
     }
@@ -167,6 +190,10 @@ impl Plugin for ReactLoopPlugin {
             std::sync::Arc::clone(&model.model),
             route,
             input.backoff.clone(),
+        )
+        .with_identity(
+            input.identity.principal.clone(),
+            input.identity.workspace.clone(),
         );
         let driver = match &input.step_selector {
             Some(selector) => driver.with_step_selector(std::sync::Arc::clone(selector)),

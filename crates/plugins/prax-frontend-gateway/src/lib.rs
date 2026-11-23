@@ -19,7 +19,9 @@
 //! completion — the durable events are the truth. Authentication is a
 //! static bearer token the composition root hands the plugin as data
 //! (`None` leaves the routes open); the server binds loopback by
-//! default.
+//! default. The crate's ONE environment read is the
+//! `PRAX_APPROVAL_BRIDGE_TIMEOUT_SECS` approval-TTL override — never
+//! an auth input.
 //!
 //! # Reading order
 //!
@@ -74,7 +76,9 @@ impl cordis_core::Service for GatewayService {
 /// boot path for the gateway: every dependency arrives through its
 /// CONTRACT slot, and the plugin assembles and publishes the complete
 /// gateway state. The bearer token is data the composition root hands
-/// in; this crate reads nothing from the environment.
+/// in — the only environment read anywhere in this crate is the
+/// `PRAX_APPROVAL_BRIDGE_TIMEOUT_SECS` approval-TTL override (see
+/// [`state::approval_bridge_timeout`]); it never touches auth.
 #[derive(Clone)]
 pub struct GatewayPlugin {
     /// The static bearer token requests must present; `None` disables auth.

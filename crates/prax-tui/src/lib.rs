@@ -13,8 +13,8 @@
 //! The visual language (Claude Code's): a bottom input box with `❯`,
 //! markdown-rendered assistant text, `✻` thinking lines, `⏺` tool
 //! blocks that collapse by default (Ctrl+O expands), diff coloring for
-//! edits, a spinning status glyph with Vietnamese status sentences,
-//! and a status line (model · dir · branch · turn/step).
+//! fenced edits, a spinning status glyph with Vietnamese status
+//! sentences, and a status line (model · dir · branch · turn/step).
 //!
 //! # How to check this crate
 //!
@@ -33,7 +33,7 @@ pub mod spinner;
 pub mod theme;
 
 pub use app::{App, Mode};
-pub use backend::{ChatBackend, LocalBackend, TurnOutcome};
+pub use backend::{ChatBackend, LocalBackend, SettledTool, TurnOutcome};
 pub use blocks::{Block, Transcript};
 pub use events::{EventSource, KeyEvent, Point, ScriptedEvents, TermEvent};
 pub use theme::Theme;

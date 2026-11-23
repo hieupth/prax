@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use prax_contract::orchestration::{ActivationId, ChildTurnReport, ChildTurnRunner, SubagentStop};
+use prax_contract::orchestration::{
+    ActivationId, ChildTurnLimits, ChildTurnReport, ChildTurnRunner, SubagentStop,
+};
 use prax_contract::session::{
     AgentId, SessionEventData, SessionId, SessionStore, SubagentEvent, TurnEndReason, TurnId,
 };
@@ -26,6 +28,7 @@ impl ChildTurnRunner for TurnCounter {
         _agent: AgentId,
         _session: &SessionId,
         _task: &str,
+        _limits: ChildTurnLimits,
     ) -> Result<ChildTurnReport, String> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(ChildTurnReport {
@@ -67,17 +70,17 @@ fn job(parent_session: SessionId, cancellation: CancellationToken) -> Activation
     }
 }
 
-/// The shipped adapter threads the token: a flipped token aborts the
+/// The shipped adapter threads the token: a flipped token interrupts the
 /// activation BEFORE the child turn starts — no doomed turn is driven.
 #[test]
-fn flipped_token_aborts_before_the_child_turn_starts() {
+fn flipped_token_interrupts_before_the_child_turn_starts() {
     let (_sessions, parent, turns, executor) = rig();
     let token = CancellationToken::new();
     token.cancel();
 
     let outcome = executor.run(job(parent, token));
 
-    assert_eq!(outcome.stop, SubagentStop::Aborted);
+    assert_eq!(outcome.stop, SubagentStop::Interrupted);
     assert_eq!(
         turns.load(Ordering::SeqCst),
         0,
@@ -109,6 +112,7 @@ impl ChildTurnRunner for TurnWritingRunner {
         _agent: AgentId,
         session: &SessionId,
         _task: &str,
+        _limits: ChildTurnLimits,
     ) -> Result<ChildTurnReport, String> {
         let handle = self
             .sessions
@@ -131,6 +135,107 @@ impl ChildTurnRunner for TurnWritingRunner {
             hit_step_limit: false,
         })
     }
+}
+
+/// A runner that reports the lossy shape a REAL truncation produces —
+/// `Ok` with an empty text and the step-limit flag DOWN — while the
+/// durable child log tells the truth about how the turn ended. The
+/// executor must settle the honest terminal from that ledger, never
+/// `Completed` over silence.
+struct TruncatingRunner {
+    sessions: Arc<dyn SessionStore>,
+    reason: TurnEndReason,
+}
+
+impl ChildTurnRunner for TruncatingRunner {
+    fn run_child_turn(
+        &self,
+        _agent: AgentId,
+        session: &SessionId,
+        _task: &str,
+        _limits: ChildTurnLimits,
+    ) -> Result<ChildTurnReport, String> {
+        let handle = self
+            .sessions
+            .open(session)
+            .map_err(|error| error.to_string())?;
+        handle
+            .append(
+                vec![
+                    SessionEventData::TurnStart { turn: TurnId(0) },
+                    SessionEventData::TurnEnd {
+                        turn: TurnId(0),
+                        reason: self.reason.clone(),
+                    },
+                ],
+                now_millis(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(ChildTurnReport {
+            final_text: String::new(),
+            hit_step_limit: false,
+        })
+    }
+}
+
+fn truncating_rig(reason: TurnEndReason) -> (InProcessExecutor, SessionId) {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let parent = sessions.create(None, now_millis()).expect("session").id();
+    let executor = InProcessExecutor::new(
+        Arc::clone(&sessions),
+        Arc::new(TruncatingRunner {
+            sessions: Arc::clone(&sessions),
+            reason,
+        }),
+    );
+    (executor, parent)
+}
+
+/// A child turn the budget cut off (empty text, step-limit flag down)
+/// must settle the LIMIT terminal with the true reason — not
+/// `Completed` with silence, which the parent would read as success.
+#[test]
+fn a_budget_truncated_child_turn_is_not_completed() {
+    let (executor, parent) = truncating_rig(TurnEndReason::MaxTokens);
+
+    let outcome = executor.run(job(parent, CancellationToken::new()));
+
+    assert_eq!(
+        outcome.stop,
+        SubagentStop::MaxTokens,
+        "a budget-cut turn settles the limit terminal, not Completed"
+    );
+    assert!(
+        !outcome.output.is_empty(),
+        "the limit terminal carries why, never silence: {:?}",
+        outcome.output
+    );
+}
+
+/// A child turn that died on a provider failure (the driver ledgers a
+/// `TurnEndReason::Error`, then reports `Ok` with empty text and the
+/// limit flag down) settles `Error` with the true reason carried.
+#[test]
+fn a_failed_child_turn_carries_the_true_reason() {
+    let (executor, parent) = truncating_rig(TurnEndReason::Error {
+        failure: prax_contract::llm::LlmFailure {
+            message: prax_contract::error::SafeString("turn ended on MaxTokens".to_owned()),
+            code: prax_contract::error::ProviderFailureCode("finish".to_owned()),
+            kind: prax_contract::llm::FailureKind::Other,
+            status: None,
+            provider_request_id: None,
+            retry_after: None,
+        },
+    });
+
+    let outcome = executor.run(job(parent, CancellationToken::new()));
+
+    assert_eq!(outcome.stop, SubagentStop::Error);
+    assert!(
+        outcome.output.contains("turn ended on MaxTokens"),
+        "the true reason survives into the outcome: {:?}",
+        outcome.output
+    );
 }
 
 /// The lineage the manager ledgered names the REAL child log: the
@@ -202,5 +307,54 @@ fn ledgered_child_session_is_the_real_child_session() {
             prax_contract::session::tags::TURN_END.to_owned(),
         ],
         "the child turn ran on the ledgered log: {tags:?}"
+    );
+}
+
+/// A runner that captures the limits the executor hands the seam — the
+/// witness that the delegation budget actually travels.
+struct LimitsCapturingRunner {
+    seen: Arc<std::sync::Mutex<Option<ChildTurnLimits>>>,
+}
+
+impl ChildTurnRunner for LimitsCapturingRunner {
+    fn run_child_turn(
+        &self,
+        _agent: AgentId,
+        _session: &SessionId,
+        _task: &str,
+        limits: ChildTurnLimits,
+    ) -> Result<ChildTurnReport, String> {
+        *self.seen.lock().expect("capture lock poisoned") = Some(limits);
+        Ok(ChildTurnReport {
+            final_text: "done".to_owned(),
+            hit_step_limit: false,
+        })
+    }
+}
+
+/// The delegation budget reaches the runner seam: the executor maps the
+/// job's `budget.max_steps` onto the child-turn limits, so the driver
+/// can enforce the delegator's grant inside the child turn.
+#[test]
+fn the_delegation_budget_travels_to_the_runner_seam() {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let parent = sessions.create(None, now_millis()).expect("session").id();
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let executor = InProcessExecutor::new(
+        Arc::clone(&sessions),
+        Arc::new(LimitsCapturingRunner {
+            seen: Arc::clone(&seen),
+        }),
+    );
+
+    let mut request_job = job(parent, CancellationToken::new());
+    request_job.request.budget.max_steps = 7;
+    executor.run(request_job);
+
+    let captured = seen.lock().expect("capture lock poisoned");
+    assert_eq!(
+        *captured,
+        Some(ChildTurnLimits { max_steps: 7 }),
+        "the job's budget.max_steps reaches the seam, not a default"
     );
 }

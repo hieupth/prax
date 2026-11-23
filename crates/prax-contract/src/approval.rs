@@ -143,8 +143,15 @@ pub trait ApprovalLedger: Send + Sync {
     ) -> Result<DecisionOutcome, String>;
 
     /// Recheck right before dispatch: the approval must be terminal-allow
-    /// for *this exact* payload and unexpired. Any verdict other than
-    /// [`Recheck::Allow`] refuses the dispatch.
+    /// for the payload being dispatched and unexpired. `operation_hash`
+    /// is the digest of THAT payload, recomputed by the caller at
+    /// dispatch time — never the pending handle's echoed copy — and the
+    /// implementation compares it against the hash recorded with the
+    /// durable request, answering [`Recheck::HashMismatch`] on any
+    /// mismatch. (The digest's collision properties are the publishing
+    /// hash function's own — FNV-1a-64 in the built-in tools is an
+    /// audit-correlation anchor, not a collision-resistant binding.)
+    /// Any verdict other than [`Recheck::Allow`] refuses the dispatch.
     fn recheck(
         &self,
         session: &SessionId,

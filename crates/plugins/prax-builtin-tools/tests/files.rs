@@ -473,6 +473,44 @@ fn edit_settles_the_checkpoint_ledger() {
     }
 }
 
+/// RED-TEAM: the ledger intent attributed write (and edit) effects to
+/// `(AgentId(session.0), session)` — a FABRICATED agent equal to the
+/// session — instead of the real caller. The intent must carry the
+/// calling agent from `ToolContext`, so the audit trail attributes the
+/// effect to whoever drove it.
+#[test]
+fn write_intents_attribute_the_effect_to_the_calling_agent() {
+    let root = temp_root("actor-write");
+    let rig = rig();
+    let agent = prax_contract::session::AgentId(uuid::Uuid::new_v4());
+    let outcome = write_of(&root, &rig)
+        .invoke_with_session(
+            &ToolContext {
+                session: SessionId(rig.session.0),
+                agent: agent.clone(),
+                cancellation: prax_contract::tool::CancellationToken::new(),
+            },
+            &serde_json::json!({ "path": "a.txt", "content": "hello" }),
+        )
+        .expect("write handles session-aware calls");
+    assert!(
+        matches!(outcome, ToolOutcome::Succeeded { .. }),
+        "the write landed"
+    );
+    let ops = operation_events(&rig);
+    let OperationEvent::Intent { parent, .. } = &ops[0] else {
+        panic!("first ledger event is the intent, got {:?}", ops[0]);
+    };
+    assert_eq!(
+        parent.0, agent,
+        "the intent names the REAL calling agent, not the session"
+    );
+    assert_eq!(
+        parent.1, rig.session,
+        "the intent names the session the effect settles through"
+    );
+}
+
 /// Contract change with the ledger: a session-less write/edit cannot
 /// record its transaction anywhere, so plain `invoke` refuses as
 /// invalid instead of silently skipping the ledger (run.rs's contract).

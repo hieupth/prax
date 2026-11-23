@@ -67,6 +67,7 @@ impl ChatBackend for FakeBackend {
         Ok(prax_tui::backend::TurnOutcome {
             final_text,
             steps: 2,
+            tools: Vec::new(),
         })
     }
 

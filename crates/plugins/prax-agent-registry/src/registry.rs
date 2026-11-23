@@ -21,7 +21,6 @@ pub struct AgentRegistryService {
 struct Inner {
     agents: BTreeMap<String, AgentEntry>,
     admitted: BTreeSet<(String, String, String)>,
-    inbox: Vec<AdmittedCommand>,
 }
 
 impl std::fmt::Debug for AgentRegistryService {
@@ -40,7 +39,6 @@ impl AgentRegistryService {
             agents: std::sync::Mutex::new(Inner {
                 agents: BTreeMap::new(),
                 admitted: BTreeSet::new(),
-                inbox: Vec::new(),
             }),
         }
     }
@@ -108,9 +106,13 @@ impl AgentRegistryService {
     }
 
     /// Admit a command, at most once per
-    /// `(principal, agent, command_id)`. A replay returns
-    /// [`Admission::Duplicate`] and queues nothing — a reconnecting
-    /// client never double-runs its command.
+    /// `(principal, agent, command_id)` for the lifetime of this
+    /// process: the exactly-once record is memory, not durable state,
+    /// so a restart re-admits a retried id (durable admission is
+    /// roadmap). A replay returns [`Admission::Duplicate`] and runs
+    /// nothing — a reconnecting client never double-runs its command.
+    /// Admission is a verdict only: driving the admitted command is the
+    /// caller's job (the gateway turn loop), exactly as in production.
     ///
     /// # Errors
     ///
@@ -121,43 +123,16 @@ impl AgentRegistryService {
     /// Panics if the registry lock is poisoned.
     pub fn submit(&self, command: AdmittedCommand) -> Result<Admission, RegistryError> {
         let mut inner = self.agents.lock().expect("registry lock poisoned");
-        if !inner.agents.contains_key(&command.agent.0.to_string()) {
+        let agent = command.agent.0.to_string();
+        if !inner.agents.contains_key(&agent) {
             return Err(RegistryError::UnknownAgent);
         }
-        let key = (
-            command.principal.0.clone(),
-            command.agent.0.to_string(),
-            command.command.0.clone(),
-        );
-        if !inner.admitted.insert(key) {
-            return Ok(Admission::Duplicate);
+        let key = (command.principal.0, agent, command.command.0);
+        if inner.admitted.insert(key) {
+            Ok(Admission::Admitted)
+        } else {
+            Ok(Admission::Duplicate)
         }
-        inner.inbox.push(command);
-        Ok(Admission::Admitted)
-    }
-
-    /// Drain queued commands (the agent loop's inbox pump), oldest first.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the registry lock is poisoned.
-    #[must_use]
-    pub fn drain_inbox(&self) -> Vec<AdmittedCommand> {
-        std::mem::take(&mut self.agents.lock().expect("registry lock poisoned").inbox)
-    }
-
-    /// How many commands wait in the inbox.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the registry lock is poisoned.
-    #[must_use]
-    pub fn inbox_len(&self) -> usize {
-        self.agents
-            .lock()
-            .expect("registry lock poisoned")
-            .inbox
-            .len()
     }
 }
 
@@ -177,10 +152,6 @@ impl prax_contract::session::AgentRegistry for AgentRegistryService {
 
     fn get(&self, agent: &AgentId) -> Result<AgentEntry, RegistryError> {
         self.get(agent)
-    }
-
-    fn session(&self, agent: &AgentId) -> Result<SessionHandle, RegistryError> {
-        self.session(agent)
     }
 
     fn submit(&self, command: AdmittedCommand) -> Result<Admission, RegistryError> {

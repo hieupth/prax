@@ -8,7 +8,7 @@ use prax_contract::session::SessionSeq;
 use prax_contract::session::TurnId;
 use prax_contract::session::{AttemptId, StepId};
 use prax_contract::session::{
-    CompactionId, DerivedSurface, SessionEventData, SurfaceOp, Timestamp,
+    CompactionId, DerivedSurface, SessionEventData, SessionId, SurfaceOp, Timestamp,
 };
 use prax_contract::tool::ToolCallId;
 use prax_contract::tool::ToolOutcome;
@@ -24,7 +24,6 @@ fn user_message(text: &str) -> SessionEventData {
         },
         surface: DerivedSurface {
             op: SurfaceOp::Append,
-            source_event_seqs: vec![],
         },
     }
 }
@@ -165,7 +164,6 @@ fn reopen_replays_the_identical_log() {
                     outcome: ToolOutcome::NotStarted,
                     surface: DerivedSurface {
                         op: SurfaceOp::Append,
-                        source_event_seqs: vec![],
                     },
                 },
             ],
@@ -196,11 +194,14 @@ fn compaction_marker_replays_as_compaction_after_reopen() {
     let seed = SessionCore::new(dyn_sink);
     let session = seed.create(None, now_millis()).expect("creates");
     session
+        .append(vec![user_message("history to summarize")], Timestamp(1))
+        .expect("seeds one event");
+    session
         .append(
             vec![SessionEventData::Compaction {
                 compaction: CompactionId(uuid::Uuid::new_v4()),
-                through_seq: SessionSeq(1),
-                summary: "everything before seq 1, summarized".to_owned(),
+                through_seq: SessionSeq(0),
+                summary: "everything before seq 0, summarized".to_owned(),
             }],
             Timestamp(2),
         )
@@ -208,12 +209,12 @@ fn compaction_marker_replays_as_compaction_after_reopen() {
 
     let reopened = SessionCore::new(sink).open(&session.id()).expect("replays");
     let replayed = reopened.events(None);
-    assert_eq!(replayed.len(), 1, "exactly the one marker event");
+    assert_eq!(replayed.len(), 2, "the event and the marker event");
     assert!(
-        matches!(&replayed[0].data, SessionEventData::Compaction { .. }),
+        matches!(&replayed[1].data, SessionEventData::Compaction { .. }),
         "the marker must replay as Compaction, not degrade to an ignorable \
          Unknown: {:?}",
-        replayed[0].data
+        replayed[1].data
     );
     assert_eq!(
         reopened.events(None),
@@ -402,10 +403,13 @@ fn replay_refuses_a_log_with_a_seq_gap() {
 #[test]
 fn concurrent_opens_share_one_handle() {
     /// Holds both replays inside `load_lines` on a shared barrier, so
-    /// they genuinely overlap and both reach the registry insert.
+    /// they genuinely overlap and both reach the registry insert. Only
+    /// the first two loads are gated — later loads (the appends below
+    /// consult the durable log through the same method) pass freely.
     struct GateSink {
         inner: Arc<InMemorySink>,
         barrier: Arc<std::sync::Barrier>,
+        gated_left: std::sync::atomic::AtomicUsize,
     }
     impl EventSink for GateSink {
         fn append_lines(
@@ -419,7 +423,17 @@ fn concurrent_opens_share_one_handle() {
             &self,
             session: prax_contract::session::SessionId,
         ) -> Result<Vec<String>, SessionError> {
-            self.barrier.wait();
+            if self
+                .gated_left
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+            {
+                self.barrier.wait();
+            }
             self.inner.load_lines(session)
         }
     }
@@ -434,6 +448,7 @@ fn concurrent_opens_share_one_handle() {
     let gate = Arc::new(GateSink {
         inner: Arc::clone(&inner),
         barrier: Arc::clone(&barrier),
+        gated_left: std::sync::atomic::AtomicUsize::new(2),
     });
     let core = Arc::new(SessionCore::new(gate));
 
@@ -484,4 +499,208 @@ fn concurrent_opens_share_one_handle() {
         vec![0, 1],
         "one append lock gives contiguous seqs; two handles would assign seq 0 twice: {seqs:?}"
     );
+}
+
+/// RED-TEAM (Round 3): `create_with_id` checked the registry under one
+/// lock scope and inserted under a much later one, with the durable
+/// header append between them — two concurrent creates of one id both
+/// passed the check and both committed a header: two live handles on one
+/// log with independent append locks, and a replay-breaking double
+/// header. The check, the durable create, and the insert now share one
+/// lock scope, and the durable create itself is atomic-on-empty.
+#[test]
+fn concurrent_create_with_id_yields_one_handle() {
+    /// Parks the FIRST caller inside `load_lines` — squarely in the old
+    /// check-then-act window — until the test releases it, then returns
+    /// the SNAPSHOT taken at park time, so the resumed create acts on
+    /// stale knowledge exactly like a real interleaving.
+    struct SnapshotGateSink {
+        inner: InMemorySink,
+        arm: std::sync::atomic::AtomicBool,
+        parked: std::sync::atomic::AtomicBool,
+        release: std::sync::Mutex<bool>,
+        release_signal: std::sync::Condvar,
+    }
+    impl EventSink for SnapshotGateSink {
+        fn append_lines(
+            &self,
+            session: prax_contract::session::SessionId,
+            lines: &[String],
+        ) -> Result<(), SessionError> {
+            self.inner.append_lines(session, lines)
+        }
+        fn load_lines(
+            &self,
+            session: prax_contract::session::SessionId,
+        ) -> Result<Vec<String>, SessionError> {
+            let snapshot = self.inner.load_lines(session)?;
+            if self.arm.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.parked.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut released = self.release.lock().expect("gate lock poisoned");
+                while !*released {
+                    released = self
+                        .release_signal
+                        .wait(released)
+                        .expect("gate lock poisoned");
+                }
+            }
+            Ok(snapshot)
+        }
+    }
+
+    let gate = Arc::new(SnapshotGateSink {
+        inner: InMemorySink::new(),
+        arm: std::sync::atomic::AtomicBool::new(true),
+        parked: std::sync::atomic::AtomicBool::new(false),
+        release: std::sync::Mutex::new(false),
+        release_signal: std::sync::Condvar::new(),
+    });
+    let gate_for_core = Arc::clone(&gate);
+    let gate_dyn: Arc<dyn EventSink> = gate_for_core;
+    let core = Arc::new(SessionCore::new(gate_dyn));
+    let uuid = uuid::Uuid::new_v4();
+
+    // First create: parks inside the durable-log check, before its
+    // header append and registry insert.
+    let first = {
+        let core = Arc::clone(&core);
+        let id = SessionId(uuid);
+        std::thread::spawn(move || core.create_with_id(id, None, Timestamp(1)))
+    };
+    while !gate.parked.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    // Second create of the SAME id, started while the first is parked.
+    let second = {
+        let core = Arc::clone(&core);
+        let id = SessionId(uuid);
+        std::thread::spawn(move || core.create_with_id(id, None, Timestamp(2)))
+    };
+    // Free the first create only after the second has started.
+    *gate.release.lock().expect("gate lock poisoned") = true;
+    gate.release_signal.notify_all();
+
+    let first = first.join().expect("first create joins");
+    let second = second.join().expect("second create joins");
+    let outcomes = [first, second];
+    let wins = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+    let refusals: Vec<String> = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.as_ref().err().map(ToString::to_string))
+        .collect();
+    assert_eq!(
+        wins, 1,
+        "exactly one create of the id wins; refusals: {refusals:?}"
+    );
+    let lines = gate
+        .inner
+        .load_lines(SessionId(uuid))
+        .expect("reads the durable log");
+    assert_eq!(lines.len(), 1, "exactly one header line landed: {lines:?}");
+}
+
+/// RED-TEAM (Round 3): a handle replayed by a second core over the same
+/// sink holds a stale snapshot once another handle appends — the old
+/// append path wrote seqs the durable log already had, permanently
+/// bricking replay (a duplicate seq fails the contiguity contract). The
+/// sink now validates the caller's tail at write time and refuses.
+#[test]
+fn stale_handle_append_is_refused_not_duplicated() {
+    let sink = Arc::new(InMemorySink::new());
+    let concrete: Arc<InMemorySink> = Arc::clone(&sink);
+    let dyn_sink: Arc<dyn EventSink> = concrete;
+    let core_a = SessionCore::new(Arc::clone(&dyn_sink));
+    // A second core over the SAME sink: its own registry, its own replay.
+    let core_b = SessionCore::new(dyn_sink);
+    let uuid = uuid::Uuid::new_v4();
+    let live = core_a
+        .create_with_id(SessionId(uuid), None, Timestamp(1))
+        .expect("the first core creates");
+    let stale = core_b
+        .open(&SessionId(uuid))
+        .expect("the second core replays");
+
+    live.append(vec![user_message("committed elsewhere")], Timestamp(2))
+        .expect("the live handle appends seq 0");
+    let error = stale
+        .append(vec![user_message("from the stale snapshot")], Timestamp(3))
+        .expect_err("a stale-snapshot append must be refused, not duplicated");
+    assert!(
+        matches!(error, SessionError::Persistence { ref detail } if detail.contains("seq")),
+        "the refusal names both seqs: {error:?}"
+    );
+    let lines = sink
+        .load_lines(SessionId(uuid))
+        .expect("reads the durable log");
+    assert_eq!(
+        lines.len(),
+        2,
+        "header + the one real event; no duplicated seq: {lines:?}"
+    );
+    live.append(
+        vec![user_message("the live handle continues")],
+        Timestamp(4),
+    )
+    .expect("the honest handle keeps working");
+}
+
+/// RED-TEAM (Round 3): the compactor snapshots `through_seq`, then awaits
+/// the summary. A message committed inside that window has a higher seq
+/// but predates the summary content — and committing the stale marker let
+/// the projection fold destroy it (`messages.clear()`), silently dropping
+/// a user turn from the model-visible surface. A marker whose cutoff does
+/// not cut exactly at its own seq is now refused at commit time, inside
+/// the append lock, so the race window cannot produce a committed lie.
+#[test]
+fn stale_compaction_marker_is_refused_not_committed() {
+    let core = SessionCore::new(Arc::new(InMemorySink::new()));
+    let session = core.create(None, now_millis()).expect("creates");
+    let history: Vec<SessionEventData> = (0..9)
+        .map(|index| user_message(&format!("history {index}")))
+        .collect();
+    session
+        .append(history, Timestamp(1))
+        .expect("seeds nine events (seqs 0..=8)");
+
+    // The summarizer snapshot said "through seq 8"; a commit lands while
+    // the summary is awaited.
+    session
+        .append(
+            vec![user_message("committed while the summarizer awaited")],
+            Timestamp(2),
+        )
+        .expect("the concurrent commit takes seq 9");
+
+    let error = session
+        .append(
+            vec![SessionEventData::Compaction {
+                compaction: CompactionId(uuid::Uuid::new_v4()),
+                through_seq: SessionSeq(8),
+                summary: "summary of the stale snapshot".to_owned(),
+            }],
+            Timestamp(3),
+        )
+        .expect_err("a stale cutoff must be refused, never silently drop the late event");
+    assert!(
+        matches!(error, SessionError::Persistence { ref detail } if detail.contains("seq")),
+        "the refusal names the seqs: {error:?}"
+    );
+    assert_eq!(
+        session.seq(),
+        SessionSeq(10),
+        "the refusal left the log unchanged"
+    );
+
+    // The honest retry — re-snapshot and cut at the live tail — commits.
+    session
+        .append(
+            vec![SessionEventData::Compaction {
+                compaction: CompactionId(uuid::Uuid::new_v4()),
+                through_seq: SessionSeq(9),
+                summary: "summary of the fresh snapshot".to_owned(),
+            }],
+            Timestamp(4),
+        )
+        .expect("a marker cut at the live tail commits");
+    assert_eq!(session.seq(), SessionSeq(11));
 }

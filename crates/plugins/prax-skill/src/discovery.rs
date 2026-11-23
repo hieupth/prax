@@ -61,16 +61,30 @@ pub fn discover(root: &Path) -> (BTreeMap<String, Skill>, Vec<SkillError>) {
     (skills, errors)
 }
 
-/// Parse one SKILL.md: `---` frontmatter (name, description) then the
-/// body as instructions; sibling files are resources.
+/// Split `---`-delimited frontmatter off the body. Each delimiter must
+/// be a line holding exactly `---` (trailing `\r` tolerated), so a `---`
+/// inside a frontmatter value stays data and does not close the block.
+fn split_frontmatter(text: &str) -> Result<(&str, &str), String> {
+    let mut lines = text.split_inclusive('\n');
+    let opened = match lines.next() {
+        Some(open) if open.trim_end() == "---" => open.len(),
+        _ => return Err("missing frontmatter (start with ---)".to_owned()),
+    };
+    let mut end = opened;
+    for line in lines {
+        end += line.len();
+        if line.trim_end() == "---" {
+            return Ok((&text[opened..end - line.len()], &text[end..]));
+        }
+    }
+    Err("unterminated frontmatter (close with ---)".to_owned())
+}
+
+/// Parse one SKILL.md: `---`-delimited frontmatter (name, description)
+/// then the body as instructions; sibling files are resources.
 fn parse(name: &str, text: &str, dir: &Path) -> Result<Skill, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let rest = text
-        .strip_prefix("---")
-        .ok_or("missing frontmatter (start with ---)")?;
-    let (frontmatter, body) = rest
-        .split_once("---")
-        .ok_or("unterminated frontmatter (close with ---)")?;
+    let (frontmatter, body) = split_frontmatter(text)?;
     let mut description = String::new();
     let mut front_name: Option<String> = None;
     for line in frontmatter.lines() {

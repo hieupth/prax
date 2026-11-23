@@ -93,20 +93,16 @@ pub struct SessionHeader {
 }
 
 /// Surface projection instruction carried by message events only
-/// (contract §4). Replays derive the model-visible surface from the log; a
-/// `Replace` op rewrites a committed span instead of appending to it.
+/// (contract §4). Replays derive the model-visible surface from the log;
+/// every current producer appends. (A `Replace` op that rewrote a
+/// committed span existed on paper only — zero producers, zero readers —
+/// and was removed; reintroduce it together with its replay semantics,
+/// not as vocabulary alone.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum SurfaceOp {
     /// Append this message to the model-visible surface.
     Append,
-    /// Replace the committed span `[start_seq, end_seq]` on the surface.
-    Replace {
-        /// First replaced event.
-        start_seq: SessionSeq,
-        /// Last replaced event (inclusive).
-        end_seq: SessionSeq,
-    },
 }
 
 /// Surface intent of an `assistant/message` event. Assistant messages are
@@ -118,14 +114,14 @@ pub struct AssistantSurface {
     pub op: SurfaceOp,
 }
 
-/// Surface intent of user/system/tool-result messages, which may cite the
-/// committed events they derive from.
+/// Surface intent of user/system/tool-result messages. A `source_event_seqs`
+/// citation field used to ride along; every writer sent it empty and no
+/// reader ever consumed it, so it was removed. Old log lines that still
+/// carry the key deserialize unchanged (unknown surface keys are ignored).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedSurface {
     /// What happens to the model-visible surface.
     pub op: SurfaceOp,
-    /// Committed events this surface entry derives from; may be empty.
-    pub source_event_seqs: Vec<SessionSeq>,
 }
 
 /// Why a turn ended (upstream `TurnEndReasonMap`; `forked` is kept because
@@ -135,23 +131,23 @@ pub struct DerivedSurface {
 pub enum TurnEndReason {
     /// The driver finished the turn normally.
     Completed,
-    /// An abort was requested; carries the cancellation cause.
-    Aborted {
-        /// Why the turn was aborted.
-        cause: crate::error::CancelCause,
-    },
-    /// The turn could not admit a step (rejected pre-step).
-    Blocked,
     /// The model/provider failed terminally for this turn.
     Error {
         /// Provider failure details.
         failure: crate::llm::LlmFailure,
     },
-    /// The model hit the token budget.
+    /// The model hit the token budget (or the per-turn step budget —
+    /// the durable log names this reason for both; see
+    /// docs/RED-TEAM-REPORT.md).
     MaxTokens,
-    /// The turn was interrupted (operator or reconnect semantics).
+    /// The turn was interrupted (operator cancel or reconnect
+    /// semantics). This is the produced cancellation vocabulary:
+    /// requested cancellations settle here, not in a separate abort
+    /// reason.
     Interrupted,
-    /// The session was forked from this point.
+    /// The session was forked from this point. Roadmap vocabulary
+    /// (context fork, contract §7): no producer exists yet; a forked
+    /// session log written by a future build must still replay here.
     Forked,
 }
 
@@ -224,7 +220,11 @@ pub enum ApprovalOutcome {
     AllowedOnce,
     /// A permitted decider rejected it.
     Rejected,
-    /// The request was withdrawn before a decision.
+    /// The request was withdrawn before a decision. Upstream-parity
+    /// vocabulary (the closed set is `allowed-once | rejected |
+    /// cancelled | unavailable`); no producer exists yet — a withdrawal
+    /// path (gateway "cancel request") is the anticipated consumer, and
+    /// logs from such a build must still replay here.
     Cancelled,
     /// No decider was available; treated as deny.
     Unavailable,
@@ -1044,10 +1044,12 @@ pub enum Admission {
     Duplicate,
 }
 
-/// The agent-registry seam: frontends create agents, read their
-/// sessions, and admit commands exactly once through this interface.
-/// Implemented by the registry plugin; consumers resolve it through
-/// [`AgentRegistrySlot`] and never name the concrete registry.
+/// The agent-registry seam: frontends create agents, look them up, and
+/// admit commands exactly once through this interface. Implemented by the
+/// registry plugin; consumers resolve it through [`AgentRegistrySlot`]
+/// and never name the concrete registry. (Session handles are opened
+/// through the session store's own seam — `SessionStore::open` — not
+/// here.)
 pub trait AgentRegistry: Send + Sync {
     /// Create an agent with its own fresh session.
     ///
@@ -1062,14 +1064,6 @@ pub trait AgentRegistry: Send + Sync {
     ///
     /// [`RegistryError::UnknownAgent`] when the id is not registered.
     fn get(&self, agent: &AgentId) -> Result<AgentEntry, RegistryError>;
-
-    /// The agent's live session handle (the sole way to write its log).
-    ///
-    /// # Errors
-    ///
-    /// [`RegistryError::UnknownAgent`] for an unknown agent, or the
-    /// session store's error when the session must be restored.
-    fn session(&self, agent: &AgentId) -> Result<SessionHandle, RegistryError>;
 
     /// Admit a command, at most once per
     /// `(principal, agent, command_id)`. A replay returns
@@ -1318,7 +1312,6 @@ mod seam_tests {
                         ),
                         surface: DerivedSurface {
                             op: SurfaceOp::Append,
-                            source_event_seqs: vec![],
                         },
                     }],
                     now,
@@ -1530,11 +1523,6 @@ mod seam_tests {
                 .ok_or(RegistryError::UnknownAgent)
         }
 
-        fn session(&self, agent: &AgentId) -> Result<SessionHandle, RegistryError> {
-            let entry = self.get(agent)?;
-            Ok(self.store.open(&entry.session)?)
-        }
-
         fn submit(&self, command: AdmittedCommand) -> Result<Admission, RegistryError> {
             self.get(&command.agent)?;
             let key = (
@@ -1582,14 +1570,6 @@ mod seam_tests {
             entry.session,
             "lookup returns the minted session"
         );
-        assert_eq!(
-            slot.registry
-                .session(&entry.id)
-                .expect("the fake opens the agent's log")
-                .id(),
-            entry.session,
-            "the handle is the agent's session"
-        );
 
         let command = AdmittedCommand {
             principal,
@@ -1618,13 +1598,6 @@ mod seam_tests {
                 .expect_err("an unknown agent has no entry"),
             RegistryError::UnknownAgent,
             "the fake's refusal reaches the caller unmapped"
-        );
-        assert_eq!(
-            slot.registry
-                .session(&stranger)
-                .expect_err("an unknown agent has no session"),
-            RegistryError::UnknownAgent,
-            "the refusal is the contract error, never a store error"
         );
         assert_eq!(
             slot.registry

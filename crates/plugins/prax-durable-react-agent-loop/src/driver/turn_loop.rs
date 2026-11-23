@@ -123,8 +123,30 @@ impl ReactDriver {
         session: &SessionId,
         user_text: &str,
     ) -> Result<TurnReport, DriverError> {
-        let mut no_sink: TurnSink<'_> = None;
-        self.run_turn_inner(agent, session, user_text, &mut no_sink)
+        self.run_turn_inner(agent, session, user_text, &mut None, MAX_STEPS_PER_TURN)
+            .await
+    }
+
+    /// Run one full turn capped at `max_steps` steps (the child-turn
+    /// budget path): once spent, the turn settles
+    /// `turn/end{reason:max_tokens}` with `hit_step_limit` set — never a
+    /// step past the budget.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run_turn`](Self::run_turn).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the turn lock is poisoned.
+    pub async fn run_turn_with_step_limit(
+        &self,
+        agent: AgentId,
+        session: &SessionId,
+        user_text: &str,
+        max_steps: usize,
+    ) -> Result<TurnReport, DriverError> {
+        self.run_turn_inner(agent, session, user_text, &mut None, max_steps)
             .await
     }
 
@@ -152,7 +174,7 @@ impl ReactDriver {
     ) -> Result<TurnReport, DriverError> {
         let mut sink = Some(sink);
         let outcome = self
-            .run_turn_inner(agent, session, user_text, &mut sink)
+            .run_turn_inner(agent, session, user_text, &mut sink, MAX_STEPS_PER_TURN)
             .await;
         if outcome.is_ok()
             && let Some(sink) = sink
@@ -163,14 +185,16 @@ impl ReactDriver {
     }
 
     /// The shared admission-and-drive path under `run_turn` /
-    /// `run_turn_with_sink`: a `None` sink behaves exactly like the
-    /// plain turn (emissions compile to nothing).
+    /// `run_turn_with_sink` / `run_turn_with_step_limit`: a `None` sink
+    /// behaves exactly like the plain turn (emissions compile to
+    /// nothing).
     async fn run_turn_inner(
         &self,
         agent: AgentId,
         session: &SessionId,
         user_text: &str,
         sink: &mut TurnSink<'_>,
+        max_steps: usize,
     ) -> Result<TurnReport, DriverError> {
         let token = self.register_cancel(&agent);
         let _registration = CancelRegistration {
@@ -191,12 +215,21 @@ impl ReactDriver {
         if let Some(open) = Self::open_turn(&handle) {
             return Err(DriverError::TurnOpen { turn: open });
         }
+        // The previous turn may have died AFTER its tool calls executed
+        // but BEFORE their results settled (a settlement death closes
+        // the turn with the calls unanswered). Admitting over a stranded
+        // orphan would drive a provider-illegal request forever, so the
+        // evidence-aware repair runs on the CLOSED turn first.
+        if let Some(past) = Self::last_turn(&handle) {
+            Self::settle_orphan_tool_calls(&handle, past)?;
+        }
         Self::admit_user_message(&handle, user_text).map_err(|error| session_failure(&error))?;
         let turn = Self::next_turn(&handle);
         handle
             .append(vec![SessionEventData::TurnStart { turn }], now_millis())
             .map_err(|error| session_failure(&error))?;
-        self.drive_turn(agent, &handle, turn, &token, sink).await
+        self.drive_turn(agent, &handle, turn, &token, sink, max_steps)
+            .await
     }
 
     /// The blocking bridge for synchronous executors (subagent children,
@@ -217,6 +250,24 @@ impl ReactDriver {
         session: &SessionId,
         user_text: &str,
     ) -> Result<TurnReport, DriverError> {
+        self.run_turn_blocking_with_limits(agent, session, user_text, MAX_STEPS_PER_TURN)
+    }
+
+    /// [`run_turn_blocking`](Self::run_turn_blocking) under a per-child
+    /// step budget: the child turn ends on its budget, never past it.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run_turn`](Self::run_turn). Calling from inside a
+    /// CURRENT-THREAD runtime is refused with a clear error instead of
+    /// panicking in `block_in_place`.
+    pub fn run_turn_blocking_with_limits(
+        &self,
+        agent: AgentId,
+        session: &SessionId,
+        user_text: &str,
+        max_steps: usize,
+    ) -> Result<TurnReport, DriverError> {
         let ambient = tokio::runtime::Handle::try_current();
         match ambient {
             // No ambient runtime: a fresh single-threaded runtime is safe.
@@ -227,7 +278,8 @@ impl ReactDriver {
                     .map_err(|error| DriverError::Infrastructure {
                         detail: format!("the blocking bridge runtime could not be built: {error}"),
                     })?;
-                runtime.block_on(self.run_turn(agent, session, user_text))
+                runtime
+                    .block_on(self.run_turn_with_step_limit(agent, session, user_text, max_steps))
             }
             // Multi-threaded runtime: `block_in_place` parks this worker
             // while a fresh runtime drives the turn.
@@ -241,7 +293,9 @@ impl ReactDriver {
                                 "the blocking bridge runtime could not be built: {error}"
                             ),
                         })?;
-                    runtime.block_on(self.run_turn(agent, session, user_text))
+                    runtime.block_on(
+                        self.run_turn_with_step_limit(agent, session, user_text, max_steps),
+                    )
                 })
             }
             // Current-thread runtime: blocking here deadlocks the only
@@ -255,9 +309,14 @@ impl ReactDriver {
         }
     }
 
-    /// Resume an open turn after a crash: close any dangling brackets
-    /// deterministically, settle any tool calls the crash orphaned, then
-    /// keep stepping.
+    /// Resume after a crash: repair the most recent turn's ledger, then
+    /// keep stepping if that turn is still open. The repair closes any
+    /// dangling step bracket (open turns only), settles every tool call
+    /// the crash stranded — whether the turn is open (a mid-flight
+    /// crash) or already closed by a settlement death — and never
+    /// invents outcomes: each settlement reads the evidence the log
+    /// itself holds. `Ok(None)` when there is no turn to repair and
+    /// nothing open to drive.
     ///
     /// # Errors
     ///
@@ -283,11 +342,12 @@ impl ReactDriver {
             .sessions
             .open(session)
             .map_err(|error| session_failure(&error))?;
-        let Some(turn) = Self::open_turn(&handle) else {
+        let Some(turn) = Self::last_turn(&handle) else {
             return Ok(None);
         };
         // Deterministic bracket repair: a StepStart without StepEnd is a
-        // step that died mid-flight — close it, then continue.
+        // step that died mid-flight — close it, then continue. Only an
+        // OPEN turn carries a dangling bracket.
         if Self::step_is_open(&handle, turn) {
             handle
                 .append(
@@ -304,13 +364,27 @@ impl ReactDriver {
         // assistant message and its call ledgerings — either way the
         // history carries `tool_use` with no answer, so every later model
         // request would carry an orphan tool_call (provider-illegal,
-        // forever). Settle the orphans honestly — case-honest by dispatch
-        // evidence — before driving on.
+        // forever). Settle the orphans honestly — case-honest by
+        // dispatch/child evidence — before driving on. A CLOSED turn is
+        // repaired too: a settlement death closes the turn with its
+        // calls unanswered, and leaving them stranded would poison every
+        // later request.
         Self::settle_orphan_tool_calls(&handle, turn)?;
+        if Self::open_turn(&handle).is_none() {
+            // Nothing to drive — the repair was the whole job.
+            return Ok(None);
+        }
         let mut no_sink: TurnSink<'_> = None;
-        self.drive_turn(agent, &handle, turn, &token, &mut no_sink)
-            .await
-            .map(Some)
+        self.drive_turn(
+            agent,
+            &handle,
+            turn,
+            &token,
+            &mut no_sink,
+            MAX_STEPS_PER_TURN,
+        )
+        .await
+        .map(Some)
     }
 
     /// Mint the turn's cancellation token and file it under the agent so
@@ -338,9 +412,15 @@ impl ReactDriver {
         turn: TurnId,
         token: &CancellationToken,
         sink: &mut TurnSink<'_>,
+        max_steps: usize,
     ) -> Result<TurnReport, DriverError> {
         let final_text = String::new();
-        let mut steps = 0_usize;
+        // The step counter continues from the ledger: a resumed turn has
+        // already ledgered steps, and restarting at 1 would duplicate
+        // `step/start{turn, step}` inside one turn. The budget counts the
+        // whole turn's steps, pre-crash steps included.
+        let mut steps =
+            usize::try_from(Self::steps_ledgered(handle, turn)).expect("ledgered steps fit usize");
         loop {
             // STEP BOUNDARY: the one place a cancel converts into an
             // honest settle without an open step to repair — the loop
@@ -349,7 +429,7 @@ impl ReactDriver {
                 return Self::close_interrupted(handle, turn, None, steps);
             }
             steps += 1;
-            if steps > MAX_STEPS_PER_TURN {
+            if steps > max_steps {
                 handle
                     .append(
                         vec![SessionEventData::TurnEnd {
@@ -529,10 +609,15 @@ impl ReactDriver {
                 }
             },
         };
+        // The prompt presents the REAL identity the composition root
+        // wired (principal + workspace): the rendered Context section
+        // reaches the model, so a fake value here would be a lie the
+        // model reads as truth. Unwired, `unknown` renders — honest
+        // about not knowing.
         let prompt = self.prompt.assemble(
             &PromptRequest {
-                principal: prax_contract::auth::PrincipalId("agent".to_owned()),
-                workspace: prax_contract::auth::WorkspaceId("workspace".to_owned()),
+                principal: self.identity.principal.clone(),
+                workspace: self.identity.workspace.clone(),
                 agent,
                 extra_instructions: Vec::new(),
             },

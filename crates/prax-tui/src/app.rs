@@ -347,12 +347,18 @@ impl App {
         produced
     }
 
-    /// Apply everything the worker has streamed so far.
+    /// Apply everything the worker has streamed so far. The updates
+    /// drain from the link first — applying them takes `&mut self`,
+    /// which cannot nest under the link's borrow.
     fn drain_turns(&mut self, produced: &mut Vec<crate::blocks::Block>) {
         let Some(link) = &self.turns else {
             return;
         };
+        let mut updates = Vec::new();
         while let Some(update) = link.try_update() {
+            updates.push(update);
+        }
+        for update in updates {
             match update {
                 TurnUpdate::Session(session) => self.session = Some(session),
                 TurnUpdate::Block(block) => {
@@ -389,6 +395,7 @@ impl App {
                         self.transcript.assistant(settled.final_text);
                     }
                     self.streamed_final = None;
+                    self.fill_settled_tool_bodies(&settled.tools);
                     let next = self.status.last_turn.map_or(1, |(t, _)| t + 1);
                     self.status.last_turn = Some((next, settled.steps));
                     self.mode = Mode::Input;
@@ -402,11 +409,43 @@ impl App {
         }
     }
 
+    /// Fill the streamed tool blocks that never received a body: the
+    /// driver streams a call at ledger time, before its result exists,
+    /// so bodies land only with the settled report. Only this turn's
+    /// blocks fill — the scan stops at the user block that opened the
+    /// turn — and each settled body is consumed once, matched by tool
+    /// name in ledger order.
+    fn fill_settled_tool_bodies(&mut self, tools: &[crate::backend::SettledTool]) {
+        if tools.is_empty() {
+            return;
+        }
+        let mut used = vec![false; tools.len()];
+        for block in self.transcript.blocks.iter_mut().rev() {
+            match block {
+                crate::blocks::Block::User(_) => break,
+                crate::blocks::Block::ToolCall { name, body, .. } if body.is_empty() => {
+                    for (index, tool) in tools.iter().enumerate() {
+                        if !used[index] && &tool.name == name {
+                            used[index] = true;
+                            body.clone_from(&tool.body);
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn on_key(&mut self, key: crate::events::KeyEvent) {
         use crate::events::KeyEvent as K;
         match (&self.mode, key) {
             (_, K::Ctrl('c')) => self.quit = true,
             (_, K::Ctrl('o')) => self.transcript.toggle_last_tool(),
+            // k/j scroll while a turn runs — the one mode where they
+            // cannot mean typing (the help dialog names them).
+            (Mode::Working, K::Char('k')) => self.transcript.scroll_up(),
+            (Mode::Working, K::Char('j')) => self.transcript.scroll_down(),
             (Mode::Help, K::Char('?') | K::Esc) => self.mode = Mode::Input,
             // Esc while a turn runs cancels it (best effort); the turn
             // still settles through its own drive loop and the `Done`
@@ -419,6 +458,20 @@ impl App {
             (Mode::Input, K::Esc) => {
                 self.input.clear();
                 self.cursor = 0;
+            }
+            // LEDGER (round 3): arrows moved nothing — the cursor was
+            // reachable only by typing and backspace. Char-index steps,
+            // saturating at both ends; Home/End jump.
+            (Mode::Input, K::Named("left")) => {
+                self.cursor = self.cursor.saturating_sub(1);
+            }
+            (Mode::Input, K::Named("right")) => {
+                let len = self.input.chars().count();
+                self.cursor = self.cursor.saturating_add(1).min(len);
+            }
+            (Mode::Input, K::Named("home")) => self.cursor = 0,
+            (Mode::Input, K::Named("end")) => {
+                self.cursor = self.input.chars().count();
             }
             (Mode::SlashMenu, K::Named("up")) => {
                 self.slash_selected = self.slash_selected.saturating_sub(1);
@@ -548,5 +601,57 @@ mod tests {
         assert_eq!(app.mode, Mode::Input, "? after text does not open help");
         assert_eq!(app.input, "a?", "? typed into a non-empty line");
         assert_eq!(app.cursor, 2, "cursor after the typed characters");
+    }
+
+    /// LEDGER (round 3): events.rs mapped `Named(left/right)` but the
+    /// app had no Input arms — the cursor moved only by typing and
+    /// backspace. Arrows step one char, saturating at the ends;
+    /// Home/End jump to the ends.
+    #[test]
+    fn arrow_keys_and_home_end_move_the_input_cursor() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        for c in "abc".chars() {
+            app.on_event(TermEvent::Key(K::Char(c)));
+        }
+        assert_eq!(app.cursor, 3, "typed to the end");
+        app.on_event(TermEvent::Key(K::Named("left")));
+        app.on_event(TermEvent::Key(K::Named("left")));
+        assert_eq!(app.cursor, 1, "left steps back one char");
+        app.on_event(TermEvent::Key(K::Named("left")));
+        app.on_event(TermEvent::Key(K::Named("left")));
+        assert_eq!(app.cursor, 0, "left saturates at the start");
+        app.on_event(TermEvent::Key(K::Char('^')));
+        assert_eq!(app.input, "^abc", "insert at the moved cursor");
+        assert_eq!(app.cursor, 1);
+        app.on_event(TermEvent::Key(K::Named("end")));
+        assert_eq!(app.cursor, 4, "end jumps to the char count");
+        app.on_event(TermEvent::Key(K::Named("right")));
+        assert_eq!(app.cursor, 4, "right saturates at the char count");
+        app.on_event(TermEvent::Key(K::Named("home")));
+        assert_eq!(app.cursor, 0, "home jumps to the start");
+        app.on_event(TermEvent::Key(K::Named("left")));
+        app.on_event(TermEvent::Key(K::Named("right")));
+        assert_eq!(app.cursor, 1, "right steps forward from home");
+        app.on_event(TermEvent::Key(K::Backspace));
+        assert_eq!(app.input, "abc", "backspace removes before the cursor");
+        assert_eq!(app.cursor, 0);
+    }
+
+    /// The help dialog advertises k/j as scroll keys, but nothing was
+    /// bound. They scroll while a turn runs — the one mode where they
+    /// cannot mean typing — and typing `k` on the input line is
+    /// untouched.
+    #[test]
+    fn k_and_j_scroll_the_transcript_while_working() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.on_event(TermEvent::Key(K::Char('k')));
+        assert_eq!(app.input, "k", "k types while idle");
+
+        app.mode = Mode::Working;
+        app.transcript.note("một");
+        app.on_event(TermEvent::Key(K::Char('k')));
+        assert_eq!(app.transcript.scroll, 3, "k scrolls while working");
+        app.on_event(TermEvent::Key(K::Char('j')));
+        assert_eq!(app.transcript.scroll, 0, "j scrolls back down");
     }
 }

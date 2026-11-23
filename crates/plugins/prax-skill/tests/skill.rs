@@ -52,6 +52,64 @@ fn discovery_finds_skills_and_their_resources() {
 }
 
 #[test]
+fn a_frontmatter_value_may_contain_a_dash_run() {
+    let root = workspace("dash-value");
+    let dir = root.join(".prax").join("skills").join("tricky");
+    std::fs::create_dir_all(&dir).expect("creates skill dir");
+    // `---` inside a frontmatter VALUE is data, not a delimiter: the
+    // frontmatter runs to the line that is exactly `---`.
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: tricky\ndescription: uses --- separators in prose\n---\nBody.\n",
+    )
+    .expect("writes");
+
+    let (skills, errors) = discover(&root);
+    assert!(
+        errors.is_empty(),
+        "a `---` inside a value must not corrupt the skill: {errors:?}"
+    );
+    let skill = skills.get("tricky").expect("the skill is found");
+    assert_eq!(
+        skill.description, "uses --- separators in prose",
+        "the full value survives"
+    );
+    assert_eq!(
+        skill.instructions, "Body.",
+        "the body starts after the delimiter"
+    );
+}
+
+#[test]
+fn delimiters_must_be_lines_of_their_own() {
+    let root = workspace("delimiter-lines");
+    let dir = root.join(".prax").join("skills").join("tight");
+    std::fs::create_dir_all(&dir).expect("creates skill dir");
+    // `---name: tight` is not an opening delimiter, so the file has no
+    // frontmatter at all and the skill is skipped with that reason.
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---name: tight\ndescription: x\n---\nBody.\n",
+    )
+    .expect("writes");
+
+    let (skills, errors) = discover(&root);
+    assert!(
+        skills.is_empty(),
+        "a file without real frontmatter is not a skill: {skills:?}"
+    );
+    assert_eq!(errors.len(), 1, "exactly one skipped entry: {errors:?}");
+    let reason = errors
+        .first()
+        .map(|error| error.reason.clone())
+        .unwrap_or_default();
+    assert!(
+        reason.contains("missing frontmatter"),
+        "the reason names the missing delimiter: {reason:?}"
+    );
+}
+
+#[test]
 fn broken_skills_are_skipped_with_reasons_not_fatal() {
     let root = workspace("broken");
     write_skill(&root, "good", "name: good\ndescription: works\n", "body");

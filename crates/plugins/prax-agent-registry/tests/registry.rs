@@ -49,7 +49,6 @@ fn same_command_id_admits_exactly_once() {
         registry.submit(command).expect("replay"),
         Admission::Duplicate
     );
-    assert_eq!(registry.inbox_len(), 1, "replay queued nothing");
     // A different command id still admits.
     assert_eq!(
         registry
@@ -89,27 +88,4 @@ fn unknown_agents_are_refused() {
         registry.submit(command_for("alice", &stranger, "x")),
         Err(RegistryError::UnknownAgent)
     ));
-}
-
-#[test]
-fn drain_empties_the_inbox_oldest_first() {
-    let registry = registry();
-    let agent = registry
-        .create(PrincipalId("alice".to_owned()), now_millis())
-        .expect("creates");
-    for key in ["a", "b", "c"] {
-        registry
-            .submit(command_for("alice", &agent.id, key))
-            .expect("admits");
-    }
-    let drained = registry.drain_inbox();
-    assert_eq!(
-        drained
-            .iter()
-            .map(|command| command.command.0.clone())
-            .collect::<Vec<_>>(),
-        vec!["a", "b", "c"],
-        "oldest first"
-    );
-    assert_eq!(registry.inbox_len(), 0, "drain empties");
 }

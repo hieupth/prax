@@ -75,8 +75,6 @@ impl ToolRegistry for FakeRegistry {
         })
     }
 
-    fn retire(&self, _token: Registration) {}
-
     fn snapshot(&self) -> ToolSnapshot {
         ToolSnapshot {
             generation: prax_contract::tool::Generation(3),
@@ -236,4 +234,114 @@ fn the_slots_publish_under_the_catalogue_names() {
         <prax_contract::prompt::SystemPromptSlot as Service>::NAME,
         "prax/system-prompt"
     );
+}
+
+/// A prompt seam that records every request, so a test can inspect the
+/// identity the driver actually presents to the model. The log is shared
+/// with the test through its own handle — the seam object itself is
+/// consumed as the trait object.
+struct CapturingPrompt(std::sync::Arc<std::sync::Mutex<Vec<PromptRequest>>>);
+
+impl SystemPrompt for CapturingPrompt {
+    fn assemble(&self, request: &PromptRequest, _snapshot: &ToolSnapshot) -> Prompt {
+        self.0
+            .lock()
+            .expect("capture lock poisoned")
+            .push(request.clone());
+        Prompt {
+            text: "identity probe".to_owned(),
+            digest: 1,
+        }
+    }
+}
+
+/// A model that stops after one step — the identity probe needs a
+/// single prompt assembly, no tools.
+struct OneStopModel;
+
+impl ModelClient for OneStopModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<AssembledAttempt, prax_contract::llm::LlmFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::Text {
+                    text: "identity ok".to_owned(),
+                }],
+                finish: FinishReason::Stop,
+                usage: None,
+                chunks: Vec::new(),
+            })
+        })
+    }
+}
+
+/// MED (round-3, b): the prompt renders the principal and workspace into
+/// the model-visible Context section, so the values must be the REAL
+/// identity the composition root wired — never the hardcoded
+/// `"agent"`/`"workspace"` stand-ins. Unwired, the driver renders
+/// `unknown` — honest about not knowing.
+#[tokio::test]
+async fn the_prompt_presents_the_wired_identity_not_stand_ins() {
+    use prax_contract::auth::{PrincipalId, WorkspaceId};
+
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let session = sessions.create(None, now_millis()).expect("session").id();
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prompt: Arc<dyn SystemPrompt> = Arc::new(CapturingPrompt(Arc::clone(&log)));
+    let driver = ReactDriver::new(
+        Arc::clone(&sessions),
+        Arc::new(FakeRegistry),
+        Arc::new(FakeExecutor),
+        prompt,
+        Arc::new(OneStopModel),
+        ModelRoute {
+            provider: "scripted".to_owned(),
+            model: "scripted".to_owned(),
+        },
+        BackoffPolicy {
+            base: std::time::Duration::from_millis(1),
+            ceiling: std::time::Duration::from_millis(5),
+            max_attempts: 3,
+        },
+    )
+    .with_identity(
+        PrincipalId("operator".to_owned()),
+        WorkspaceId("/ws/repo".to_owned()),
+    );
+
+    let report = driver
+        .run_turn(
+            prax_contract::session::AgentId(session.0),
+            &session,
+            "who are you",
+        )
+        .await
+        .expect("the turn settles");
+    assert_eq!(report.final_text, "identity ok");
+
+    let requests = log.lock().expect("capture lock poisoned");
+    assert!(
+        !requests.is_empty(),
+        "the prompt seam was consulted at least once"
+    );
+    for request in requests.iter() {
+        assert_eq!(
+            request.principal.0, "operator",
+            "the REAL principal reaches the prompt, never a stand-in"
+        );
+        assert_eq!(
+            request.workspace.0, "/ws/repo",
+            "the REAL workspace reaches the prompt, never a stand-in"
+        );
+    }
 }
