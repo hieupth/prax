@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
+use cordis_core::Context;
 use prax_contract::error::{Error, PolicyRef};
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId, Timestamp};
 use prax_contract::tool::{
-    GateVerdict, PolicyGate, ResolvedTool, Scheduling, ToolBatch, ToolCallId, ToolContext,
-    ToolExecutor, ToolOutcome, ToolRegistry,
+    GateVerdict, PolicyGate, PolicyGateService, ResolvedTool, Scheduling, ToolBatch, ToolCallId,
+    ToolContext, ToolExecutor, ToolOutcome, ToolRegistry,
 };
 
 /// One settled call, in model order — CONTRACT-owned so the driver
@@ -15,6 +16,42 @@ use prax_contract::tool::{
 /// (`prax_contract::tool::SettledCall`; re-exported here so every
 /// existing import path keeps working).
 pub use prax_contract::tool::SettledCall;
+
+/// One resolved call in flight: the model's call id, the registry's
+/// answer, the raw arguments.
+type ResolvedCall = (ToolCallId, Result<ResolvedTool, Error>, serde_json::Value);
+
+/// The fail-closed refusal when no policy gate is mounted: the plugin
+/// path cannot distinguish "no policy yet" from "no policy ever", so
+/// absence refuses.
+const NO_POLICY_GATE_MOUNTED: &str =
+    "no policy gate is mounted in this stack; every tool call is refused";
+
+/// Where the executor-level policy gate comes from. The distinction is
+/// load-bearing: an executor the PLUGIN publishes must never run
+/// ungated, while bare test rigs construct the service directly with
+/// no policy in the picture.
+#[derive(Clone)]
+enum GateSource {
+    /// Explicit construction without a gate ([`new`]): bare test rigs
+    /// that mount no policy at all dispatch ungated. The plugin path
+    /// never selects this.
+    ///
+    /// [`new`]: ToolExecutorService::new
+    Ungated,
+    /// A gate resolved once at construction ([`with_gate`]).
+    ///
+    /// [`with_gate`]: ToolExecutorService::with_gate
+    Fixed(Arc<dyn PolicyGate>),
+    /// Resolved from the live runtime at EVERY execute
+    /// ([`with_context_gate`]): the plugin publishes with this, so a
+    /// gate mounted after the executor plugin applies still binds (the
+    /// shipped boot's real ordering), and a boot that mounts no policy
+    /// refuses every call CLOSED.
+    ///
+    /// [`with_context_gate`]: ToolExecutorService::with_context_gate
+    FromContext(Context),
+}
 
 /// The executor service (`prax/tool-executor`): validates every call
 /// through the frozen snapshot, runs parallel-safe calls in a bounded
@@ -29,9 +66,9 @@ pub struct ToolExecutorService {
     /// The pre-dispatch policy boundary (RED-TEAM HIGH: the policy used
     /// to be enforced only inside `builtin/run`'s own guard chain — any
     /// other registered tool dispatched untouched, so a policy Deny for
-    /// e.g. an mcp tool was pure decoration). `None` only in bare test
-    /// rigs that mount no policy at all.
-    gate: Option<Arc<dyn PolicyGate>>,
+    /// e.g. an mcp tool was pure decoration). Where it resolves from,
+    /// and what happens when it cannot, is the [`GateSource`] story.
+    gate_source: GateSource,
 }
 
 impl std::fmt::Debug for ToolExecutorService {
@@ -47,13 +84,16 @@ impl cordis_core::Service for ToolExecutorService {
 }
 
 impl ToolExecutorService {
-    /// Build over the registry seam and parallelism bound.
+    /// Build over the registry seam and parallelism bound, UNGATED.
+    /// Bare test rigs only: this is the explicit-construction path for
+    /// code that mounts no policy at all. The plugin never uses it —
+    /// see [`with_context_gate`](Self::with_context_gate).
     #[must_use]
     pub fn new(registry: Arc<dyn ToolRegistry>, max_parallel: usize) -> Self {
         Self {
             registry,
             max_parallel: max_parallel.max(1),
-            gate: None,
+            gate_source: GateSource::Ungated,
         }
     }
 
@@ -68,7 +108,31 @@ impl ToolExecutorService {
         Self {
             registry,
             max_parallel: max_parallel.max(1),
-            gate: Some(gate),
+            gate_source: GateSource::Fixed(gate),
+        }
+    }
+
+    /// The plugin-path constructor: the gate resolves from `ctx` at
+    /// EVERY execute, not once at publication. Two properties this
+    /// buys (both red-team findings):
+    ///
+    /// - a gate mounted AFTER the executor plugin applies still binds —
+    ///   the shipped boot spawns the executor before the permission
+    ///   plugin, so an apply-time lookup missed it and every shipped
+    ///   boot ran ungated;
+    /// - a boot that mounts no policy refuses every call CLOSED: the
+    ///   executor is the policy boundary, so its absence is a refusal,
+    ///   never an ungated mode.
+    #[must_use]
+    pub fn with_context_gate(
+        registry: Arc<dyn ToolRegistry>,
+        max_parallel: usize,
+        ctx: Context,
+    ) -> Self {
+        Self {
+            registry,
+            max_parallel: max_parallel.max(1),
+            gate_source: GateSource::FromContext(ctx),
         }
     }
 
@@ -84,15 +148,10 @@ impl ToolExecutorService {
     /// # Panics
     ///
     /// Panics if an internal lock is poisoned.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one coherent batch flow: resolve, gate, schedule, settle in model order"
-    )]
     pub fn execute(&self, batch: &ToolBatch, now: Timestamp) -> Vec<SettledCall> {
         // Resolve everything first: a stale snapshot fails the whole
         // batch honestly rather than half-dispatching.
-        type Resolved = (ToolCallId, Result<ResolvedTool, Error>, serde_json::Value);
-        let mut resolved: Vec<Resolved> = batch
+        let mut resolved: Vec<ResolvedCall> = batch
             .calls
             .iter()
             .map(|call| {
@@ -109,44 +168,21 @@ impl ToolExecutorService {
         // bind only `builtin/run`'s private guard chain, so any other
         // registered tool dispatched untouched — a Deny verdict was pure
         // decoration for it. EVERY resolved call passes this boundary
-        // now, before any dispatch. `Ask` verdicts pass through only to
-        // tools that run their own approval chain (`self_gated`);
-        // anything else asked-or-denied is refused closed here.
-        if let Some(gate) = &self.gate {
-            resolved.retain(|(call, tool, _)| {
-                let Ok(tool) = tool.as_ref() else {
-                    // Registry miss: settles as its own honest failure below.
-                    return true;
-                };
-                match gate.gate(&tool.definition.name) {
-                    GateVerdict::Allow => true,
-                    GateVerdict::Ask => {
-                        if tool.implementation.self_gated() {
-                            // The tool's own chain asks through the
-                            // approval seam and revalidates at dispatch.
-                            true
-                        } else {
-                            let reason = "the policy requires approval for \
-                                          this tool, and it provides no \
-                                          approval path";
-                            results.push((call.clone(), policy_refused(reason)));
-                            false
-                        }
-                    }
-                    GateVerdict::Deny { reason } => {
-                        results.push((call.clone(), policy_refused(&reason)));
-                        false
-                    }
-                    // A verdict kind of an unknown shape refuses closed:
-                    // an unfamiliar policy answer must never open the
-                    // door (same direction as `run`'s own guard chain).
-                    _ => {
-                        let reason = "policy verdict of an unknown kind";
-                        results.push((call.clone(), policy_refused(reason)));
-                        false
+        // before any dispatch — and through the plugin path the gate
+        // resolves HERE, per execute, from the live runtime: a gate
+        // mounted after the executor applies still binds, and a boot
+        // with no policy at all refuses closed.
+        match &self.gate_source {
+            GateSource::Ungated => {}
+            GateSource::Fixed(gate) => Self::gate_resolved(gate, &mut resolved, &mut results),
+            GateSource::FromContext(ctx) => match ctx.try_service::<PolicyGateService>() {
+                Ok(slot) => Self::gate_resolved(&slot.gate, &mut resolved, &mut results),
+                Err(_) => {
+                    for (call, _, _) in resolved.drain(..) {
+                        results.push((call, policy_refused(NO_POLICY_GATE_MOUNTED)));
                     }
                 }
-            });
+            },
         }
 
         // ATTACK (hunt, high): the mode came from `resolved.first()`
@@ -173,11 +209,11 @@ impl ToolExecutorService {
             {
                 // Bounded parallel pool over parallel-safe calls. Threads
                 // get the context by value, never a batch reference.
-                let chunks: Vec<Vec<Resolved>> = resolved
+                let chunks: Vec<Vec<ResolvedCall>> = resolved
                     .into_iter()
                     .collect::<Vec<_>>()
                     .chunks(self.max_parallel)
-                    .map(<[Resolved]>::to_vec)
+                    .map(<[ResolvedCall]>::to_vec)
                     .collect();
                 for chunk in chunks {
                     let handles: Vec<_> = chunk
@@ -213,15 +249,19 @@ impl ToolExecutorService {
                                     .map(|s| (*s).to_owned())
                                     .or_else(|| panic.downcast_ref::<String>().cloned())
                                     .unwrap_or_else(|| "tool panicked".to_owned());
+                                // The panic reason must be model-visible TEXT:
+                                // serialization never carries the `Internal`
+                                // cause, so an empty content settled as
+                                // "error: " with nothing — same shape as the
+                                // registry-miss settlement below.
+                                let detail = format!("tool impl panicked: {message}");
                                 vec![SettledCall {
                                     call,
                                     outcome: ToolOutcome::Failed {
                                         error: Error::Internal {
-                                            cause: Arc::new(std::io::Error::other(format!(
-                                                "tool impl panicked: {message}"
-                                            ))),
+                                            cause: Arc::new(std::io::Error::other(detail.clone())),
                                         },
-                                        content: vec![],
+                                        content: vec![ContentBlock::Text { text: detail }],
                                     },
                                 }]
                             }
@@ -290,6 +330,54 @@ impl ToolExecutorService {
             return outcome;
         }
         tool.implementation.invoke(arguments)
+    }
+
+    /// The gate pass over one batch's resolved calls: allowed calls
+    /// stay, asked-or-denied calls settle refused and are dropped from
+    /// dispatch. `Ask` verdicts pass through only to tools that run
+    /// their own approval chain (`self_gated`); anything else
+    /// asked-or-denied is refused closed here. Registry misses pass
+    /// through too — they settle as their own honest failure below,
+    /// before any dispatch.
+    fn gate_resolved(
+        gate: &Arc<dyn PolicyGate>,
+        resolved: &mut Vec<ResolvedCall>,
+        results: &mut Vec<(ToolCallId, ToolOutcome)>,
+    ) {
+        resolved.retain(|(call, tool, _)| {
+            let Ok(tool) = tool.as_ref() else {
+                // Registry miss: settles as its own honest failure below.
+                return true;
+            };
+            match gate.gate(&tool.definition.name) {
+                GateVerdict::Allow => true,
+                GateVerdict::Ask => {
+                    if tool.implementation.self_gated() {
+                        // The tool's own chain asks through the
+                        // approval seam and revalidates at dispatch.
+                        true
+                    } else {
+                        let reason = "the policy requires approval for \
+                                      this tool, and it provides no \
+                                      approval path";
+                        results.push((call.clone(), policy_refused(reason)));
+                        false
+                    }
+                }
+                GateVerdict::Deny { reason } => {
+                    results.push((call.clone(), policy_refused(&reason)));
+                    false
+                }
+                // A verdict kind of an unknown shape refuses closed:
+                // an unfamiliar policy answer must never open the
+                // door (same direction as `run`'s own guard chain).
+                _ => {
+                    let reason = "policy verdict of an unknown kind";
+                    results.push((call.clone(), policy_refused(reason)));
+                    false
+                }
+            }
+        });
     }
 }
 

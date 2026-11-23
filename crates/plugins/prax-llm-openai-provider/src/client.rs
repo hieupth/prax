@@ -79,15 +79,18 @@ impl Attempt {
         &self.request_id
     }
 
-    /// Feed one parsed SSE payload; returns chunks to forward live.
+    /// Feed one parsed SSE payload; returns every chunk the frame
+    /// carried, to forward live. One frame can carry several — some
+    /// backends fold usage into the last content frame — and each of
+    /// them is model-visible stream text.
     ///
     /// # Errors
     ///
     /// Returns [`LlmFailure`] when the payload is not a valid chunk.
-    pub fn feed(&mut self, payload: &str) -> Result<Option<LlmChunk>, LlmFailure> {
+    pub fn feed(&mut self, payload: &str) -> Result<Vec<LlmChunk>, LlmFailure> {
         let value: serde_json::Value = serde_json::from_str(payload)
             .map_err(|error| self.transport_failure(format!("malformed chunk: {error}")))?;
-        let mut out: Option<LlmChunk> = None;
+        let mut out: Vec<LlmChunk> = Vec::new();
         let choice = value
             .pointer("/choices/0")
             .cloned()
@@ -106,7 +109,7 @@ impl Attempt {
                 fragment: text.to_owned(),
             };
             self.chunks.push(chunk.clone());
-            out = Some(chunk);
+            out.push(chunk);
         }
         if let Some(text) = delta.get("content").and_then(serde_json::Value::as_str) {
             let chunk = LlmChunk::TextDelta {
@@ -114,7 +117,7 @@ impl Attempt {
                 fragment: text.to_owned(),
             };
             self.chunks.push(chunk.clone());
-            out = Some(chunk);
+            out.push(chunk);
         }
         if let Some(fragments) = delta
             .get("tool_calls")
@@ -132,7 +135,7 @@ impl Attempt {
             self.usage = Some(parsed);
             let chunk = LlmChunk::Usage(parsed);
             self.chunks.push(chunk.clone());
-            out = Some(chunk);
+            out.push(chunk);
         }
         if let Some(reason) = choice
             .get("finish_reason")
@@ -223,12 +226,12 @@ impl Attempt {
         for accumulator in &self.tool_calls {
             let Some(call_id) = &accumulator.call_id else {
                 return Err(
-                    self.transport_failure("tool call fragment stream never carried a call id")
+                    self.protocol_failure("tool call fragment stream never carried a call id")
                 );
             };
             let Some(name) = &accumulator.name else {
                 return Err(self
-                    .transport_failure("tool call fragment stream never carried a function name"));
+                    .protocol_failure("tool call fragment stream never carried a function name"));
             };
             content.push(ContentBlock::ToolCall {
                 id: call_id.clone(),
@@ -250,11 +253,30 @@ impl Attempt {
         })
     }
 
+    /// A genuine transport death: the connection ended before the
+    /// attempt completed (malformed bytes on the wire, a mid-stream
+    /// close, assembly before the terminal frame arrived).
     fn transport_failure(&self, message: impl Into<String>) -> LlmFailure {
         LlmFailure {
             message: prax_contract::error::SafeString(message.into()),
             code: prax_contract::error::ProviderFailureCode("transport".to_owned()),
             kind: FailureKind::TransportClosed,
+            status: None,
+            provider_request_id: Some(self.request_id.clone()),
+            retry_after: None,
+        }
+    }
+
+    /// A deterministic protocol violation: the transport DELIVERED the
+    /// stream, and what it carried breaks the streaming contract (e.g. a
+    /// tool call that never received a function name or call id). Named
+    /// [`FailureKind::Protocol`] — not `TransportClosed` — so callers
+    /// never read a provider wire bug as a transient transport death.
+    fn protocol_failure(&self, message: impl Into<String>) -> LlmFailure {
+        LlmFailure {
+            message: prax_contract::error::SafeString(message.into()),
+            code: prax_contract::error::ProviderFailureCode("protocol".to_owned()),
+            kind: FailureKind::Protocol,
             status: None,
             provider_request_id: Some(self.request_id.clone()),
             retry_after: None,
@@ -273,14 +295,14 @@ impl Attempt {
         }
     }
 
-    pub(crate) fn feed_event(&mut self, event: SseEvent) -> Result<Option<LlmChunk>, LlmFailure> {
+    pub(crate) fn feed_event(&mut self, event: SseEvent) -> Result<Vec<LlmChunk>, LlmFailure> {
         match event {
             SseEvent::Data(payload) => self.feed(&payload),
             SseEvent::Done => {
                 self.finish();
-                Ok(Some(LlmChunk::Finish {
+                Ok(vec![LlmChunk::Finish {
                     reason: self.finished.clone().unwrap_or(FinishReason::Stop),
-                }))
+                }])
             }
         }
     }
@@ -369,6 +391,16 @@ mod tests {
                 .to_string()
                 .contains("never carried a call id")
         );
+        // The transport DELIVERED the stream; what it carried broke the
+        // streaming contract — a deterministic protocol fact, not a
+        // transient transport death the retry policy might wait on.
+        assert_eq!(
+            failure.kind,
+            FailureKind::Protocol,
+            "a missing call id is a protocol violation, got {:?}",
+            failure.kind
+        );
+        assert_eq!(failure.code.0, "protocol");
     }
 
     #[test]
@@ -392,5 +424,12 @@ mod tests {
                 .to_string()
                 .contains("never carried a function name")
         );
+        assert_eq!(
+            failure.kind,
+            FailureKind::Protocol,
+            "a missing function name is a protocol violation, got {:?}",
+            failure.kind
+        );
+        assert_eq!(failure.code.0, "protocol");
     }
 }

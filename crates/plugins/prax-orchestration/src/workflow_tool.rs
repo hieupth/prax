@@ -152,14 +152,30 @@ impl ToolImpl for WorkflowTool {
                     },
                 })
             }
-            Err(error) => Some(ToolOutcome::Failed {
-                error: Error::Unavailable {
-                    service: std::borrow::Cow::Borrowed("prax/workflow-engine"),
-                },
-                content: vec![ContentBlock::Text {
-                    text: error.to_string(),
-                }],
-            }),
+            Err(error) => {
+                // The refusal's class, not just the fact that something
+                // failed: a lifecycle refusal (digest conflict,
+                // already-settled, unknown run) is a CONFLICT with the
+                // run's committed ledger state — the engine and its
+                // store were healthy, so `Unavailable` would send the
+                // model chasing a service that never went away. Only a
+                // ledger-path failure keeps `Unavailable` (the store is
+                // genuinely unreachable then).
+                let classified = match &error {
+                    crate::engine::EngineError::Refused(reason) => Error::Conflict {
+                        reason: prax_contract::error::SafeString(reason.clone()),
+                    },
+                    crate::engine::EngineError::Run(_) => Error::Unavailable {
+                        service: std::borrow::Cow::Borrowed("prax/workflow-engine"),
+                    },
+                };
+                Some(ToolOutcome::Failed {
+                    error: classified,
+                    content: vec![ContentBlock::Text {
+                        text: error.to_string(),
+                    }],
+                })
+            }
         }
     }
 

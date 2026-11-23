@@ -71,11 +71,17 @@ impl ChildExecutor for InProcessExecutor {
                 output: "interrupted before the child turn started".to_owned(),
             };
         }
-        // The child's own session, parented to the caller's for lineage.
-        let child_session = match self
-            .sessions
-            .create(Some(job.request.parent_session), now_millis())
-        {
+        // The child's own session, parented to the caller's for lineage —
+        // materialized EXACTLY as the manager ledgered it. The durable
+        // subagent/activated event names this id before the child runs,
+        // so crash recovery can reconnect the child log to its
+        // activation; minting a different one left the ledger pointing
+        // at a session that never existed.
+        let child_session = match self.sessions.create_with_id(
+            job.child_session,
+            Some(job.request.parent_session),
+            now_millis(),
+        ) {
             Ok(handle) => handle,
             Err(error) => {
                 return ChildOutcome {

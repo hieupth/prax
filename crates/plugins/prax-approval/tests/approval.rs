@@ -109,7 +109,7 @@ fn expiry_is_deny_even_for_an_allow() {
         }
     ));
     assert_eq!(
-        service.recheck(&same(&pending.approval), "h1", Timestamp(5_000)),
+        service.recheck(&session, &same(&pending.approval), "h1", Timestamp(5_000)),
         Recheck::Deny
     );
 }
@@ -129,17 +129,17 @@ fn recheck_binds_the_exact_payload() {
         )
         .expect("allows");
     assert_eq!(
-        service.recheck(&same(&pending.approval), "deadbeef", now_millis()),
+        service.recheck(&session, &same(&pending.approval), "deadbeef", now_millis()),
         Recheck::Allow
     );
     assert_eq!(
-        service.recheck(&same(&pending.approval), "cafef00d", now_millis()),
+        service.recheck(&session, &same(&pending.approval), "cafef00d", now_millis()),
         Recheck::HashMismatch,
         "a decision for another payload authorizes nothing"
     );
     let stranger = prax_contract::approval::ApprovalId(uuid::Uuid::new_v4());
     assert_eq!(
-        service.recheck(&stranger, "deadbeef", now_millis()),
+        service.recheck(&session, &stranger, "deadbeef", now_millis()),
         Recheck::Unknown
     );
 }
@@ -205,7 +205,7 @@ fn a_refused_audit_append_leaves_the_request_answerable() {
     // Nothing was decided: the recheck is still pending and the ledger
     // carries no Decided event for this approval.
     assert_eq!(
-        service.recheck(&same(&pending.approval), "h1", now_millis()),
+        service.recheck(&session, &same(&pending.approval), "h1", now_millis()),
         Recheck::Pending,
         "an unledgered decision must not authorize dispatch"
     );
@@ -234,7 +234,99 @@ fn a_refused_audit_append_leaves_the_request_answerable() {
         }
     ));
     assert_eq!(
-        service.recheck(&same(&pending.approval), "h1", now_millis()),
+        service.recheck(&session, &same(&pending.approval), "h1", now_millis()),
         Recheck::Allow
     );
+}
+
+/// Decisions are durable across a restart: a fresh service over the
+/// same store replays the ledger's approval facts on first access, so
+/// the recorded terminals still bind — a replayed allow authorizes
+/// dispatch, a replayed deny blocks it, nothing can be re-decided, and
+/// a request that was still open stays answerable.
+#[test]
+fn decisions_survive_a_service_restart() {
+    let (sessions, service, session) = setup();
+    let allowed = service
+        .request(&session, request("allow-me", 60_000), now_millis())
+        .expect("records");
+    service
+        .decide(
+            &session,
+            &allowed.approval,
+            Decision::AllowOnce,
+            now_millis(),
+        )
+        .expect("allows");
+    let rejected = service
+        .request(&session, request("deny-me", 60_000), now_millis())
+        .expect("records");
+    service
+        .decide(&session, &rejected.approval, Decision::Reject, now_millis())
+        .expect("rejects");
+
+    // The restart: a brand-new service over the SAME session store.
+    let restarted = ApprovalService::new(Arc::clone(&sessions));
+    assert_eq!(
+        restarted.recheck(&session, &same(&allowed.approval), "allow-me", now_millis()),
+        Recheck::Allow,
+        "the durable allow authorizes dispatch after a restart"
+    );
+    assert_eq!(
+        restarted.recheck(&session, &same(&rejected.approval), "deny-me", now_millis()),
+        Recheck::Deny,
+        "the durable deny still denies after a restart"
+    );
+    // Exactly-once survives the replay: a recorded terminal cannot be
+    // re-decided, and the recorded outcome — not Unavailable — is what
+    // the late caller sees.
+    let again = restarted
+        .decide(
+            &session,
+            &allowed.approval,
+            Decision::AllowOnce,
+            now_millis(),
+        )
+        .expect("contained");
+    assert!(
+        matches!(
+            again,
+            DecisionOutcome::AlreadyDecided {
+                outcome: ApprovalOutcome::AllowedOnce
+            }
+        ),
+        "the replayed terminal is reported, not Unavailable: {again:?}"
+    );
+
+    // A request the old service never got a decision for stays
+    // answerable across the restart: a fresh service sees it pending
+    // and can still decide it — durably.
+    let pending = service
+        .request(&session, request("still-open", 60_000), now_millis())
+        .expect("records");
+    let fresh = ApprovalService::new(Arc::clone(&sessions));
+    assert_eq!(
+        fresh.recheck(
+            &session,
+            &same(&pending.approval),
+            "still-open",
+            now_millis()
+        ),
+        Recheck::Pending,
+        "an undecided request is still pending after a restart"
+    );
+    let late = fresh
+        .decide(
+            &session,
+            &pending.approval,
+            Decision::AllowOnce,
+            now_millis(),
+        )
+        .expect("decides");
+    assert!(matches!(
+        late,
+        DecisionOutcome::Decided {
+            outcome: ApprovalOutcome::AllowedOnce
+        }
+    ));
 }

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use prax_contract::error::Error;
 use prax_contract::session::SessionId;
 use prax_contract::tool::{
     NamespacedName, Scheduling, ToolBatch, ToolCallId, ToolContext, ToolOutcome, ToolRegistry,
@@ -452,5 +453,62 @@ fn the_executor_runs_over_a_fake_contract_registry() {
         matches!(settled[0].outcome, ToolOutcome::Succeeded { .. }),
         "the fake's tool settled through the seam: {:?}",
         settled[0].outcome
+    );
+}
+
+// ---------- the panic substitute names the panic (fix-taxonomy) ----------
+//
+// A panicked tool settles as an honest `Internal` failure — but
+// serialization never carries the `Internal` cause, so an EMPTY content
+// settled as "error: " with nothing. The panic reason is model-visible
+// text, same as the registry-miss path.
+
+/// A tool that always panics mid-run.
+struct Panics;
+
+impl ToolImpl for Panics {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            NamespacedName {
+                namespace: "t".to_owned(),
+                name: "boom".to_owned(),
+            },
+            "panics on every call",
+            serde_json::json!({ "type": "object" }),
+        )
+    }
+    fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
+        panic!("the budget blew up: -17")
+    }
+}
+
+/// The substituted settlement must carry the panic message in its
+/// content Text block — the only channel serialization keeps.
+#[test]
+fn panicked_tool_content_names_the_panic() {
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
+    registry.register(Arc::new(Panics)).expect("registers");
+    let executor = ToolExecutorService::new(Arc::clone(&registry), 2);
+    let mut batch = batch_with(&[("boom", 0)]);
+    batch.snapshot = registry.snapshot();
+    let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
+    assert_eq!(settled.len(), 1, "the panic still settles exactly once");
+    let ToolOutcome::Failed { error, content } = &settled[0].outcome else {
+        panic!(
+            "expected the panic substitute, got {:?}",
+            settled[0].outcome
+        );
+    };
+    assert!(
+        matches!(error, Error::Internal { .. }),
+        "the settlement is an honest Internal: {error:?}"
+    );
+    let text = match content.first() {
+        Some(prax_contract::llm::ContentBlock::Text { text }) => text,
+        other => panic!("the panic substitute carries text, got {other:?}"),
+    };
+    assert!(
+        text.contains("tool impl panicked: the budget blew up: -17"),
+        "the panic reason is model-visible: {text:?}"
     );
 }

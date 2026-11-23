@@ -7,7 +7,9 @@ use prax_contract::llm::{ContentBlock, ContentBlocks, RequestMessage};
 use prax_contract::session::SessionSeq;
 use prax_contract::session::TurnId;
 use prax_contract::session::{AttemptId, StepId};
-use prax_contract::session::{DerivedSurface, SessionEventData, SurfaceOp, Timestamp};
+use prax_contract::session::{
+    CompactionId, DerivedSurface, SessionEventData, SurfaceOp, Timestamp,
+};
 use prax_contract::tool::ToolCallId;
 use prax_contract::tool::ToolOutcome;
 use prax_contract::wire;
@@ -179,6 +181,45 @@ fn reopen_replays_the_identical_log() {
         "wire round-trip must be lossless"
     );
     assert_eq!(handle.header(), session.header());
+}
+
+/// The replay contract: every committed variant maps to a stable wire tag
+/// and replays as itself. A committed compaction marker must come back as
+/// a `Compaction` event after reopen — degrading it to an ignorable
+/// `Unknown` would fold the full pre-compaction history back into the
+/// model view on every restart.
+#[test]
+fn compaction_marker_replays_as_compaction_after_reopen() {
+    let sink = Arc::new(InMemorySink::new());
+    let concrete = Arc::clone(&sink);
+    let dyn_sink: Arc<dyn EventSink> = concrete;
+    let seed = SessionCore::new(dyn_sink);
+    let session = seed.create(None, now_millis()).expect("creates");
+    session
+        .append(
+            vec![SessionEventData::Compaction {
+                compaction: CompactionId(uuid::Uuid::new_v4()),
+                through_seq: SessionSeq(1),
+                summary: "everything before seq 1, summarized".to_owned(),
+            }],
+            Timestamp(2),
+        )
+        .expect("commits the compaction marker");
+
+    let reopened = SessionCore::new(sink).open(&session.id()).expect("replays");
+    let replayed = reopened.events(None);
+    assert_eq!(replayed.len(), 1, "exactly the one marker event");
+    assert!(
+        matches!(&replayed[0].data, SessionEventData::Compaction { .. }),
+        "the marker must replay as Compaction, not degrade to an ignorable \
+         Unknown: {:?}",
+        replayed[0].data
+    );
+    assert_eq!(
+        reopened.events(None),
+        session.events(None),
+        "the replay is lossless"
+    );
 }
 
 /// The projection shows messages only: lifecycle events and settled

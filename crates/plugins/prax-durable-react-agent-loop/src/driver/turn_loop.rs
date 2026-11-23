@@ -109,7 +109,10 @@ impl ReactDriver {
     /// # Errors
     ///
     /// [`DriverError::Session`] for a refused append; model failures as
-    /// noted on [`DriverError`].
+    /// noted on [`DriverError`]; [`DriverError::TurnOpen`] when the
+    /// session already holds an open turn (a previous crash) — nothing
+    /// is admitted then, and the caller resumes with
+    /// [`resume`](Self::resume) instead.
     ///
     /// # Panics
     ///
@@ -178,6 +181,13 @@ impl ReactDriver {
         let session_lock = self.lock_for(session);
         let _one_writer_per_session = session_lock.lock().await;
         let handle = self.sessions.open(session)?;
+        // Fail-closed admission: a still-open turn means the previous
+        // run died mid-turn — nesting a new turn over it would bury the
+        // crash and break the bracket discipline. Refuse BEFORE anything
+        // is admitted, so a retried message is never ledgered twice.
+        if let Some(open) = Self::open_turn(&handle) {
+            return Err(DriverError::TurnOpen { turn: open });
+        }
         Self::admit_user_message(&handle, user_text)?;
         let turn = Self::next_turn(&handle);
         handle.append(vec![SessionEventData::TurnStart { turn }], now_millis())?;
@@ -243,7 +253,8 @@ impl ReactDriver {
     }
 
     /// Resume an open turn after a crash: close any dangling brackets
-    /// deterministically, then keep stepping.
+    /// deterministically, settle any tool calls the crash orphaned, then
+    /// keep stepping.
     ///
     /// # Errors
     ///
@@ -280,6 +291,12 @@ impl ReactDriver {
                 now_millis(),
             )?;
         }
+        // Bracket repair alone is not enough: a crash can land AFTER a
+        // ToolCall was ledgered but BEFORE its ToolResult — the assistant
+        // message already carries tool_use, so every later model request
+        // would carry an orphan tool_call (provider-illegal, forever).
+        // Settle the orphans honestly before driving on.
+        Self::settle_orphan_tool_calls(&handle, turn)?;
         let mut no_sink: TurnSink<'_> = None;
         self.drive_turn(agent, &handle, turn, &token, &mut no_sink)
             .await

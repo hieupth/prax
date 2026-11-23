@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use prax_contract::error::Error;
 use prax_contract::orchestration::{SubagentStop, WorkflowStop};
 use prax_contract::session::{
     AgentId, SessionEventData, SessionId, WorkflowEvent, WorkflowNodeOutcome,
@@ -246,5 +247,102 @@ fn resume_with_a_garbled_run_id_is_refused_not_run_fresh() {
     assert!(
         format!("{content:?}").contains("resume"),
         "the refusal names the `resume` argument: {content:?}"
+    );
+}
+
+/// Resume refusals — digest conflict, unknown run, already-settled —
+/// are CONFLICTS with the run's committed ledger state, not an
+/// unavailable engine. `Unavailable` lied: the engine and its store
+/// were healthy the whole time; the caller's request contradicted what
+/// the ledger had committed, and retrying it can never succeed.
+#[test]
+fn resume_refusal_is_conflict_not_unavailable() {
+    let (tool, _sessions, session, runs) = tool_with_session();
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let original = serde_json::json!({
+        "nodes": [{ "id": "a", "task": "first" }]
+    });
+    let spec = WorkflowSpec::from_value(&original).expect("valid spec");
+
+    // (1) Digest conflict: the run started with a DIFFERENT spec.
+    let handle = runs.open(&parent, &session, &spec).expect("opens");
+    let changed = serde_json::json!({
+        "nodes": [{ "id": "a", "task": "a DIFFERENT task" }]
+    });
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session, &parent),
+            &serde_json::json!({
+                "resume": handle.run.0.to_string(),
+                "spec": changed,
+            }),
+        )
+        .expect("settles with a refusal");
+    assert!(
+        matches!(
+            outcome,
+            ToolOutcome::Failed {
+                error: Error::Conflict { .. },
+                ..
+            }
+        ),
+        "a digest conflict is a Conflict, got {outcome:?}"
+    );
+
+    // (2) Unknown run: no `workflow/started` ever landed for this id.
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session, &parent),
+            &serde_json::json!({
+                "resume": uuid::Uuid::new_v4().to_string(),
+                "spec": original,
+            }),
+        )
+        .expect("settles with a refusal");
+    assert!(
+        matches!(
+            outcome,
+            ToolOutcome::Failed {
+                error: Error::Conflict { .. },
+                ..
+            }
+        ),
+        "an unknown run id is a Conflict, got {outcome:?}"
+    );
+
+    // (3) Already-settled run: a recorded terminal plus unsettled nodes
+    // refuses re-resume (the terminal is final, the DAG unfinished).
+    let two_node = serde_json::json!({
+        "nodes": [
+            { "id": "a", "task": "first" },
+            { "id": "b", "task": "second", "depends_on": ["a"] },
+        ]
+    });
+    let settled_spec = WorkflowSpec::from_value(&two_node).expect("valid spec");
+    let settled_handle = runs.open(&parent, &session, &settled_spec).expect("opens");
+    runs.settle_run(
+        &settled_handle,
+        WorkflowStop::Failed,
+        prax_sessions::core::now_millis(),
+    )
+    .expect("terminal lands");
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session, &parent),
+            &serde_json::json!({
+                "resume": settled_handle.run.0.to_string(),
+                "spec": two_node,
+            }),
+        )
+        .expect("settles with a refusal");
+    assert!(
+        matches!(
+            outcome,
+            ToolOutcome::Failed {
+                error: Error::Conflict { .. },
+                ..
+            }
+        ),
+        "re-resuming a settled run is a Conflict, got {outcome:?}"
     );
 }

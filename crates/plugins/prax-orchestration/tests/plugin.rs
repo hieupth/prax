@@ -231,3 +231,64 @@ async fn a_failing_apply_shuts_the_host_down() {
         "rollback withdraws the session store — the host was shut down"
     );
 }
+
+/// A service claiming the CONTRACT manager name, for the probe below.
+struct SquattingSlot;
+
+impl cordis_core::Service for SquattingSlot {
+    const NAME: &'static str =
+        <prax_contract::service::SubagentManager as cordis_core::Service>::NAME;
+}
+
+/// `prax/subagent-manager` has exactly ONE publisher. The crate once
+/// shipped two: the seam module carried its own plugin and service
+/// struct (a second manager instance), so the dead instance satisfied
+/// resolutions by apply order and its doc claims were false. The
+/// publication lives only in `plugin`; the seam module carries the
+/// `ChildExecutor` trait alone.
+#[test]
+fn boot_publishes_exactly_one_subagent_manager() {
+    let seam = include_str!("../src/subagents.rs");
+    assert!(
+        !seam.contains("impl Plugin for"),
+        "the seam module must not publish services: it carries only the ChildExecutor trait"
+    );
+    assert!(
+        !seam.contains("cordis_core::Service for"),
+        "the seam module must not claim the prax/subagent-manager slot"
+    );
+    let plugin_source = include_str!("../src/plugin.rs");
+    assert!(
+        plugin_source.contains("SubagentManagerSlot"),
+        "the orchestration plugin is the one publisher of the manager slot"
+    );
+}
+
+/// And the booted context holds exactly one publication on the slot:
+/// it resolves after apply, and a second claimant on the contract name
+/// refuses.
+#[tokio::test]
+async fn the_manager_slot_admits_exactly_one_publication() {
+    let ctx = healthy_ctx();
+    let plugin = OrchestrationPlugin::new(Arc::new(ScriptedRunner));
+    let input = plugin
+        .prepare(())
+        .expect("orchestration prepare is infallible");
+    plugin
+        .apply(ctx.clone(), &input)
+        .await
+        .expect("apply publishes the manager slot");
+    assert!(
+        ctx.try_service::<prax_contract::orchestration::SubagentManagerSlot>()
+            .is_ok(),
+        "the slot resolves after apply"
+    );
+    let squat = ctx
+        .provide(Arc::new(SquattingSlot))
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    assert!(
+        squat.is_err(),
+        "a second claimant on prax/subagent-manager refuses: {squat:?}"
+    );
+}

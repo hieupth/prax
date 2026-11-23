@@ -107,6 +107,18 @@ pub enum DriverError {
     /// The model failed in a way retrying cannot fix.
     #[error("model failed: {0}")]
     ModelFatal(prax_contract::llm::LlmFailure),
+    /// A turn is already open in this session — the previous run crashed
+    /// or was killed mid-turn, and its `turn/start` never closed. Starting
+    /// another turn would nest open brackets and bury the crash. Refused
+    /// before anything is admitted: the caller resumes the open turn with
+    /// [`ReactDriver::resume`], which repairs and finishes it.
+    #[error(
+        "turn {turn:?} is still open in this session; resume it (ReactDriver::resume) instead of starting a new turn"
+    )]
+    TurnOpen {
+        /// The turn that is still open.
+        turn: TurnId,
+    },
 }
 
 /// The durable `ReAct` driver (`prax/agent-driver` service payload).

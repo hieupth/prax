@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use prax_contract::error::{Error, SafeString};
-use prax_contract::llm::{AssembledAttempt, ContentBlock};
+use prax_contract::llm::{AssembledAttempt, ContentBlock, LlmFailure};
 use prax_contract::session::{
     AgentId, AssistantSurface, DerivedSurface, SessionEventData, StepId, SurfaceOp, TurnEndReason,
     TurnId,
@@ -18,6 +18,79 @@ use prax_sessions::core::{SessionError, SessionHandle, now_millis};
 use super::{DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink, emit_turn_event};
 
 impl ReactDriver {
+    /// Repair a crash mid-tool-step: scan the open turn's ledger for
+    /// `ToolCall` events with no matching `ToolResult` and settle each
+    /// with an honest `Failed` outcome. The assistant message already
+    /// carries `tool_use` — without the synthesized results EVERY later
+    /// model request for this session would carry an orphan `tool_call`,
+    /// a provider protocol violation that no later turn can fix. Called
+    /// by [`resume`](super::ReactDriver::resume) after the dangling step
+    /// bracket is closed; the results land as plain ledger events, so
+    /// the very next step request projects the legal pair.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::Session`] when the settlement batch is refused —
+    /// the orphans then stay orphaned and the caller sees why.
+    pub(super) fn settle_orphan_tool_calls(
+        handle: &SessionHandle,
+        turn: TurnId,
+    ) -> Result<(), DriverError> {
+        // Calls ledgered in THIS turn, oldest first, minus the ones that
+        // settled — what remains after a crash are the orphans. Matching
+        // is scoped to the turn: settlement always lands in the turn
+        // that ledgered the call.
+        let mut open: Vec<(StepId, prax_contract::tool::ToolCallId)> = Vec::new();
+        for event in handle.events(None) {
+            match &event.data {
+                SessionEventData::ToolCall {
+                    turn: at,
+                    step,
+                    call,
+                    ..
+                } if *at == turn => {
+                    open.push((*step, call.clone()));
+                }
+                SessionEventData::ToolResult { turn: at, call, .. } if *at == turn => {
+                    if let Some(position) = open.iter().position(|(_, open_call)| open_call == call)
+                    {
+                        open.remove(position);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if open.is_empty() {
+            return Ok(());
+        }
+        let results = open
+            .into_iter()
+            .map(|(step, call)| SessionEventData::ToolResult {
+                turn,
+                step,
+                call,
+                outcome: ToolOutcome::Failed {
+                    error: Error::InvalidInput {
+                        detail: SafeString(
+                            "interrupted by a crash before execution; re-issue the call".to_owned(),
+                        ),
+                    },
+                    content: vec![ContentBlock::Text {
+                        text: "the tool call was interrupted by a crash before it executed; \
+                               re-issue the call"
+                            .to_owned(),
+                    }],
+                },
+                surface: DerivedSurface {
+                    op: SurfaceOp::Append,
+                    source_event_seqs: vec![],
+                },
+            })
+            .collect();
+        handle.append(results, now_millis())?;
+        Ok(())
+    }
+
     /// Close the log's brackets for a dying model, THEN surface the
     /// error — the durable log never keeps a dangling turn/start and
     /// the caller still learns the turn failed.
@@ -30,7 +103,7 @@ impl ReactDriver {
         let failure = match &error {
             DriverError::ModelFatal(failure)
             | DriverError::ModelExhausted { last: failure, .. } => failure.clone(),
-            DriverError::Session(_) => return Err(error),
+            DriverError::Session(_) | DriverError::TurnOpen { .. } => return Err(error),
         };
         handle.append(
             vec![
@@ -43,6 +116,51 @@ impl ReactDriver {
             now_millis(),
         )?;
         Err(error)
+    }
+
+    /// Close the log's brackets when a tool settlement cannot be
+    /// ledgered, THEN surface the error. Continuing past a refused
+    /// settlement would drive the next model request with an orphan
+    /// `tool_use` (the `ToolCall` is already in the ledger — the RT-6
+    /// failure the failed-settlement fix exists to prevent), so the
+    /// turn ends here instead. Best-effort closure: if even the bracket
+    /// append is refused, the error still names that second refusal.
+    pub(super) fn close_turn_on_settlement_death(
+        handle: &SessionHandle,
+        turn: TurnId,
+        step: StepId,
+        call: &str,
+        failure: &SessionError,
+    ) -> DriverError {
+        let failure_text = failure.to_string();
+        let reason = TurnEndReason::Error {
+            failure: LlmFailure {
+                message: SafeString(format!(
+                    "tool settlement for call {call} could not be ledgered: {failure_text}"
+                )),
+                code: prax_contract::error::ProviderFailureCode("settlement".to_owned()),
+                kind: prax_contract::llm::FailureKind::Other,
+                status: None,
+                provider_request_id: None,
+                retry_after: None,
+            },
+        };
+        let closed = handle.append(
+            vec![
+                SessionEventData::StepEnd { turn, step },
+                SessionEventData::TurnEnd { turn, reason },
+            ],
+            now_millis(),
+        );
+        let closure = match closed {
+            Ok(_) => "the turn was closed to avoid an orphan tool_use".to_owned(),
+            Err(closure) => format!("the closing append was refused too ({closure})"),
+        };
+        DriverError::Session(SessionError::Persistence {
+            detail: format!(
+                "tool settlement for call {call} could not be ledgered ({failure_text}); {closure}"
+            ),
+        })
     }
 
     /// Settle a cancelled turn (CC-F-08 server side, CC-B-13): the
@@ -317,7 +435,15 @@ pub(super) fn speak_and_ledger_calls(
                             source_event_seqs: vec![],
                         },
                     }];
-                    handle.append(failed, now_millis()).ok();
+                    // The failed settlement is load-bearing: if the store
+                    // refuses it, the orphan this fix exists to prevent is
+                    // back and the failure must not be swallowed. Close the
+                    // turn, then surface the refusal — never continue.
+                    if let Err(failure) = handle.append(failed, now_millis()) {
+                        return Err(ReactDriver::close_turn_on_settlement_death(
+                            handle, turn, step, &id.0, &failure,
+                        ));
+                    }
                     continue;
                 }
             };

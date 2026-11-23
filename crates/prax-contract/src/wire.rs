@@ -299,12 +299,7 @@ fn data_from_wire(
         tag::TOOL_CALL => SessionEventData::ToolCall {
             turn: TurnId(u64_field(&data, "turn")?),
             step: StepId(u64_field(&data, "step")?),
-            call: crate::tool::ToolCallId(
-                field(&data, "call")?
-                    .as_str()
-                    .ok_or_else(|| bad("`call` must be a string"))?
-                    .to_owned(),
-            ),
+            call: tool_call_id(&data)?,
             name: field(&data, "name")?
                 .as_str()
                 .ok_or_else(|| bad("`name` must be a string"))?
@@ -317,16 +312,12 @@ fn data_from_wire(
         tag::TOOL_RESULT => SessionEventData::ToolResult {
             turn: TurnId(u64_field(&data, "turn")?),
             step: StepId(u64_field(&data, "step")?),
-            call: crate::tool::ToolCallId(
-                field(&data, "call")?
-                    .as_str()
-                    .ok_or_else(|| bad("`call` must be a string"))?
-                    .to_owned(),
-            ),
+            call: tool_call_id(&data)?,
             outcome: serde_json::from_value(field(&data, "outcome")?.clone())
                 .map_err(|error| bad(error.to_string()))?,
             surface: serde_json::from_value(surface).map_err(|error| bad(error.to_string()))?,
         },
+        tag::COMPACTION => compaction_event(&data)?,
         tag::OPERATION_INTENT => {
             family_event::<crate::session::OperationEvent>(&data, "Intent", None)?
         }
@@ -488,6 +479,35 @@ fn step_event(wire_tag: &str, data: &serde_json::Value) -> Result<SessionEventDa
     } else {
         SessionEventData::StepEnd { turn, step }
     })
+}
+
+/// Parse a `compaction` line: the marker identity, the summarized-up-to
+/// seq, and the summary itself.
+fn compaction_event(data: &serde_json::Value) -> Result<SessionEventData, WireError> {
+    Ok(SessionEventData::Compaction {
+        compaction: crate::session::CompactionId(
+            field(data, "compaction")?
+                .as_str()
+                .ok_or_else(|| bad("`compaction` must be a string"))?
+                .parse::<uuid::Uuid>()
+                .map_err(|error| bad(format!("`compaction` must be a UUID: {error}")))?,
+        ),
+        through_seq: SessionSeq(u64_field(data, "through_seq")?),
+        summary: field(data, "summary")?
+            .as_str()
+            .ok_or_else(|| bad("`summary` must be a string"))?
+            .to_owned(),
+    })
+}
+
+/// The `call` field shared by `tool/call` and `tool/result` lines.
+fn tool_call_id(data: &serde_json::Value) -> Result<crate::tool::ToolCallId, WireError> {
+    Ok(crate::tool::ToolCallId(
+        field(data, "call")?
+            .as_str()
+            .ok_or_else(|| bad("`call` must be a string"))?
+            .to_owned(),
+    ))
 }
 
 fn u64_field(data: &serde_json::Value, name: &str) -> Result<u64, WireError> {
@@ -726,6 +746,32 @@ mod tests {
             from_line(&line).expect("reads back"),
             event,
             "the round trip keeps the whole event"
+        );
+    }
+
+    #[test]
+    fn compaction_line_round_trips() {
+        let event = SessionEvent {
+            seq: SessionSeq(4),
+            time: crate::session::Timestamp(3),
+            data: SessionEventData::Compaction {
+                compaction: crate::session::CompactionId(uuid::Uuid::new_v4()),
+                through_seq: SessionSeq(3),
+                summary: "turns 1-2 summarized".to_owned(),
+            },
+        };
+        let line = to_line(&event).expect("serializes");
+        let encoded: serde_json::Value = serde_json::from_str(&line).expect("line is json");
+        assert_eq!(
+            encoded["event"],
+            serde_json::json!(tag::COMPACTION),
+            "the compaction marker travels under its own stable tag, got {line}"
+        );
+        assert_eq!(
+            from_line(&line).expect("reads back"),
+            event,
+            "the compaction marker must replay as itself, not degrade to an \
+             ignorable Unknown: {line}"
         );
     }
 

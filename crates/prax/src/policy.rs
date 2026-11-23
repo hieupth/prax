@@ -4,8 +4,9 @@
 
 use prax_permission_policy::policy::{Effect, Policy, Rule};
 
-/// The serve posture: reads and delegation allowed, `builtin/run` asks
-/// the human behind the gateway, everything else denied.
+/// The serve posture: reads, delegation, and shipped workflows allowed,
+/// `builtin/run` asks the human behind the gateway, everything else
+/// denied.
 pub(crate) fn serve_policy() -> Policy {
     Policy::from_rules(
         vec![
@@ -17,6 +18,7 @@ pub(crate) fn serve_policy() -> Policy {
             Rule::exact("builtin/search", Effect::Allow),
             Rule::exact("skill/*", Effect::Allow),
             Rule::exact("tool-subagent/*", Effect::Allow),
+            Rule::exact("tool-workflow/*", Effect::Allow),
             Rule::exact("builtin/run", Effect::Ask),
         ],
         Effect::Deny,
@@ -31,6 +33,7 @@ pub(crate) fn permissive_policy() -> Policy {
             Rule::exact("builtin/*", Effect::Allow),
             Rule::exact("skill/*", Effect::Allow),
             Rule::exact("tool-subagent/*", Effect::Allow),
+            Rule::exact("tool-workflow/*", Effect::Allow),
         ],
         Effect::Deny,
     )
@@ -59,6 +62,13 @@ mod tests {
             "serve mode lets file reads through"
         );
         assert!(
+            matches!(
+                policy.decide(&tool("tool-workflow/workflow")),
+                Decision::Allow
+            ),
+            "serve mode lets shipped workflows through"
+        );
+        assert!(
             matches!(policy.decide(&tool("builtin/run")), Decision::Ask { .. }),
             "serve mode routes builtin/run to a human"
         );
@@ -74,7 +84,12 @@ mod tests {
     #[test]
     fn permissive_policy_allows_the_shipped_namespaces_and_denies_the_rest() {
         let policy = permissive_policy();
-        for target in ["builtin/run", "skill/docs", "tool-subagent/spawn"] {
+        for target in [
+            "builtin/run",
+            "skill/docs",
+            "tool-subagent/spawn",
+            "tool-workflow/workflow",
+        ] {
             assert!(
                 matches!(policy.decide(&tool(target)), Decision::Allow),
                 "headless mode allows {target}"

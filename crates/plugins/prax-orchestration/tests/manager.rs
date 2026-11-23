@@ -301,6 +301,82 @@ impl EventSink for RefusingOnceSink {
     }
 }
 
+/// A child that arms the sink's one refusal as it runs: the activated
+/// append (before the child) lands, the settled append (after it) is
+/// refused — exactly the fault window the settle path must survive.
+struct ArmAndRefuseSettle {
+    sink: Arc<RefusingOnceSink>,
+}
+
+impl ChildExecutor for ArmAndRefuseSettle {
+    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> ChildOutcome {
+        self.sink.refuse.store(true, Ordering::SeqCst);
+        ChildOutcome {
+            activation: job.activation,
+            stop: SubagentStop::Completed,
+            output: "x".to_owned(),
+        }
+    }
+}
+
+/// AUDIT BEFORE MUTATION: a refused settle append leaves memory honest —
+/// the activation stays unsettled and live, and a retry can still
+/// ledger the terminal. Flagging settled BEFORE the append (the old
+/// order) permanently lost the terminal event while memory claimed
+/// settled: no retry, no durable record, ever.
+#[test]
+fn settle_append_failure_leaves_the_flag_unset() {
+    let sink = Arc::new(RefusingOnceSink {
+        inner: InMemorySink::new(),
+        refuse: AtomicBool::new(false),
+    });
+    let durable: Arc<RefusingOnceSink> = Arc::clone(&sink);
+    let sessions = Arc::new(SessionCore::new(durable));
+    let session = sessions.create(None, now_millis()).expect("session").id();
+    let manager = SubagentManagerService::new(Arc::clone(&sessions));
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let mut request = request(&session, 0, Budget::default());
+    request.parent = AgentId(parent.0);
+
+    let arming: Arc<dyn ChildExecutor> = Arc::new(ArmAndRefuseSettle {
+        sink: Arc::clone(&sink),
+    });
+    let error = manager
+        .start(&request, arming.as_ref())
+        .expect_err("the settle append is refused");
+    assert!(matches!(error, SubagentError::Session(_)), "got {error:?}");
+
+    // Only the activated event landed; the terminal never did.
+    let events = sessions.open(&session).expect("opens").events(None);
+    assert_eq!(events.len(), 1, "a refused settle must not half-land");
+
+    // Memory stays honest: unsettled, still live — and settable again.
+    let activation = live_activation_of(&sessions, &session);
+    assert!(
+        !manager.is_settled(&activation),
+        "a refused settle must not flag memory settled"
+    );
+    assert_eq!(
+        manager.live_count(&parent),
+        1,
+        "the activation is still live"
+    );
+
+    manager
+        .settle(
+            ChildOutcome {
+                activation: activation.clone(),
+                stop: SubagentStop::Completed,
+                output: "x".to_owned(),
+            },
+            now_millis(),
+        )
+        .expect("the retry ledgers the terminal");
+    let events = sessions.open(&session).expect("opens").events(None);
+    assert_eq!(events.len(), 2, "the retry's terminal landed");
+    assert!(manager.is_settled(&activation), "the retry settled");
+}
+
 #[test]
 fn refused_ledger_append_leaves_no_phantom_reservation() {
     let sink = Arc::new(RefusingOnceSink {
@@ -652,4 +728,100 @@ fn gated_child_executor_observes_the_cancellation_token() {
         SessionEventData::Subagent(SubagentEvent::Settled { stop, .. })
             if *stop == SubagentStop::Aborted
     ));
+}
+
+/// The child agent the manager created for the `index`-th activation in
+/// the parent's log (index 0 = the first delegation).
+fn child_agent_of(sessions: &SessionCore, session: &SessionId, index: usize) -> AgentId {
+    sessions
+        .open(session)
+        .expect("opens")
+        .events(None)
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::Subagent(SubagentEvent::Activated { child, .. }) => {
+                let (agent, _) = child;
+                Some(AgentId(agent.0))
+            }
+            _ => None,
+        })
+        .nth(index)
+        .expect("the activation is ledgered")
+}
+
+/// A nested delegation at the mounted constant depth, as a re-delegating
+/// child actually issues it.
+fn child_delegation(parent: &AgentId, session: &SessionId, task: &str) -> ActivationRequest {
+    ActivationRequest {
+        parent: AgentId(parent.0),
+        parent_session: SessionId(session.0),
+        task: task.to_owned(),
+        depth: 1,
+        budget: Budget::default(),
+    }
+}
+
+/// The depth ceiling binds the DERIVED lineage depth, not the mounted
+/// tool's constant: a re-delegating child claims the same fixed depth-1
+/// its mount passes, but its true depth is its own activation's + 1 —
+/// so recursive delegation terminates at the ceiling instead of running
+/// away under a depth that never grows.
+#[test]
+fn delegation_beyond_the_depth_ceiling_is_refused() {
+    let (sessions, manager, session) = rig();
+    let root = AgentId(uuid::Uuid::new_v4());
+
+    // Level 1: the root's mount passes its constant 1 — true depth 1.
+    manager
+        .start(
+            &child_delegation(&root, &session, "level 1"),
+            &InstantChild { output: "one" },
+        )
+        .expect("level 1 admits");
+    let child1 = child_agent_of(&sessions, &session, 0);
+
+    // Level 2: the child re-delegates, claiming the SAME constant 1 —
+    // admitted at its honest depth 2.
+    manager
+        .start(
+            &child_delegation(&child1, &session, "level 2"),
+            &InstantChild { output: "two" },
+        )
+        .expect("level 2 admits at the derived depth");
+    let child2 = child_agent_of(&sessions, &session, 1);
+
+    // Level 3: still claiming 1 — refused at the derived depth 3, which
+    // is the ceiling.
+    let error = manager
+        .start(&child_delegation(&child2, &session, "level 3"), &NeverRuns)
+        .expect_err("the chain terminates at the ceiling");
+    assert!(
+        matches!(error, SubagentError::DepthCeiling { depth: 3 }),
+        "got {error:?}"
+    );
+}
+
+/// An exhausted step budget refuses at admission: a child that may not
+/// take one step must not open and burn the parent's slot — the budget
+/// is enforced, not advisory.
+#[test]
+fn delegation_with_an_exhausted_step_budget_is_refused() {
+    let (_sessions, manager, session) = rig();
+    let error = manager
+        .start(
+            &request(
+                &session,
+                1,
+                Budget {
+                    max_steps: 0,
+                    max_concurrent: 4,
+                },
+            ),
+            &NeverRuns,
+        )
+        .expect_err("a budget granting no steps refuses");
+    assert!(
+        matches!(error, SubagentError::StepBudgetExhausted),
+        "got {error:?}"
+    );
 }

@@ -46,7 +46,7 @@ pub enum JsonlError {
 /// One JSONL-backed sink for many sessions under one data directory.
 pub struct JsonlSink {
     dir: PathBuf,
-    leases: Mutex<BTreeMap<String, File>>,
+    leases: Mutex<BTreeMap<String, (File, nix::fcntl::Flock<File>)>>,
 }
 
 impl std::fmt::Debug for JsonlSink {
@@ -82,10 +82,21 @@ impl JsonlSink {
 
     /// Acquire the cross-process lease for one session's log, or reuse the
     /// already-held one.
+    ///
+    /// The lease is an OS advisory lock (`flock`, exclusive, nonblocking):
+    /// the kernel releases it when the holder dies, so there is no stale
+    /// detection and no takeover window — either the flock wins RIGHT NOW,
+    /// or a live holder exists. The previous pid-file check-then-act let
+    /// two live processes both seize a dead pid's lease and splice
+    /// concurrent, colliding appends into one log (Round-1 confirmed,
+    /// repro-probed), and a same-process second sink silently bypassed it
+    /// because the holder check trusted our own pid. Both are structurally
+    /// gone: flock conflicts per open-file-description, even within one
+    /// process.
     fn lease(&self, session: &SessionId) -> Result<File, JsonlError> {
         let key = session.0.to_string();
         let session_value = session.0;
-        if let Some(file) = self
+        if let Some((file, _lock)) = self
             .leases
             .lock()
             .expect("jsonl lease lock poisoned")
@@ -94,40 +105,38 @@ impl JsonlSink {
             return file.try_clone().map_err(JsonlError::Io);
         }
         let lock_path = self.lock_path(&SessionId(session_value));
-        let content = format!("{}", std::process::id());
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&lock_path)?;
+        let lock = match nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
         {
-            Ok(mut file) => {
-                file.write_all(content.as_bytes())?;
-                drop(file);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let holder = std::fs::read_to_string(&lock_path)
+            Ok(lock) => lock,
+            Err((_, nix::errno::Errno::EWOULDBLOCK)) => {
+                // A LIVE holder exists (kernel-held lock). The pid in the
+                // file is best-effort diagnostics only.
+                let pid = std::fs::read_to_string(&lock_path)
                     .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok());
-                match holder {
-                    Some(pid) if pid != std::process::id() && process_is_alive(pid) => {
-                        return Err(JsonlError::LeaseHeld {
-                            session: SessionId(session_value),
-                            pid,
-                        });
-                    }
-                    // Stale (dead owner) or our own process: take over.
-                    _ => std::fs::write(&lock_path, content)?,
-                }
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                return Err(JsonlError::LeaseHeld {
+                    session: SessionId(session_value),
+                    pid,
+                });
             }
-            Err(error) => return Err(JsonlError::Io(error)),
-        }
+            Err((_, error)) => return Err(JsonlError::Io(std::io::Error::from(error))),
+        };
+        // Best-effort diagnostics for a live holder's error message; the
+        // lock itself is the ownership proof, not this content.
+        let _ = std::fs::write(&lock_path, format!("{}", std::process::id()));
         let log = OpenOptions::new()
             .create(true)
             .append(true)
             .read(true)
             .open(self.log_path(&SessionId(session_value)))?;
         let mut leases = self.leases.lock().expect("jsonl lease lock poisoned");
-        leases.insert(key, log.try_clone()?);
+        leases.insert(key, (log.try_clone()?, lock));
         Ok(log)
     }
 }
@@ -268,10 +277,6 @@ fn io_failure(error: &std::io::Error) -> SessionError {
     SessionError::Persistence {
         detail: error.to_string(),
     }
-}
-
-fn process_is_alive(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
 }
 
 #[cfg(test)]

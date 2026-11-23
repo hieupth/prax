@@ -148,7 +148,14 @@ impl RunTool {
         }
     }
 
-    /// Run the full guard chain for one call (the executor's entry).
+    /// LEGACY direct entry (out-of-tree callers): the full guard chain
+    /// for one call under a session id. NOT the production entry — the
+    /// executor-facing session-aware path
+    /// ([`ToolImpl::invoke_with_session`]) is, because it carries the
+    /// batch's cancellation token. This one builds a FRESH token, so a
+    /// command started here can never be cancelled mid-flight (RT-4's
+    /// kill switch does not reach it) and is bounded by its timeout
+    /// alone.
     pub fn invoke_for(&self, session: &SessionId, arguments: &serde_json::Value) -> ToolOutcome {
         // Direct entry without a batch: there is no token to honor, so
         // the command is bounded by its timeout alone. The executor's

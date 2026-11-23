@@ -413,7 +413,10 @@ impl SessionCore {
     }
 
     /// Create a fresh session (optionally under a parent, for subagent
-    /// lineage) and commit its header.
+    /// lineage) and commit its header. The id is minted here — the one
+    /// minting path; a caller that already owns the identity (the
+    /// delegation ledger names the child session before it exists) uses
+    /// [`SessionCore::create_with_id`] instead.
     ///
     /// # Panics
     ///
@@ -427,8 +430,52 @@ impl SessionCore {
         parent: Option<SessionId>,
         now: Timestamp,
     ) -> Result<SessionHandle, SessionError> {
-        let id_value = uuid::Uuid::new_v4();
-        let id = SessionId(id_value);
+        self.create_with_id(SessionId(uuid::Uuid::new_v4()), parent, now)
+    }
+
+    /// Create the session with the caller's `id` (optionally under a
+    /// parent, for subagent lineage) and commit its header. This is the
+    /// path for an identity minted upstream — the delegation ledger
+    /// records the child session before the child runs, so the executor
+    /// must materialize EXACTLY that id for the durable lineage to name
+    /// a session that opens.
+    ///
+    /// A duplicate id is refused before anything durable happens: a
+    /// second header for an existing log would corrupt its replay (open
+    /// reads the first header and replays the remainder as events).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session-core lock is poisoned.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Persistence`] when a session with this id already
+    /// exists — live in the registry or durable in the sink —; otherwise
+    /// the first persistence failure, with nothing registered then.
+    pub fn create_with_id(
+        &self,
+        id: SessionId,
+        parent: Option<SessionId>,
+        now: Timestamp,
+    ) -> Result<SessionHandle, SessionError> {
+        let id_value = id.0;
+        {
+            let sessions = self.sessions.lock().expect("session core lock poisoned");
+            if sessions.contains_key(&id_value.to_string()) {
+                return Err(SessionError::Persistence {
+                    detail: format!("session {id_value} already exists"),
+                });
+            }
+        }
+        // A log the sink already holds is a duplicate too: this process
+        // may not have the id live (fresh restart), but the durable log
+        // is somebody's already.
+        if !self.sink.load_lines(SessionId(id_value))?.is_empty() {
+            return Err(SessionError::Persistence {
+                detail: format!("session {id_value} already has a durable log"),
+            });
+        }
         let header = SessionHeader {
             version: SESSION_FORMAT_VERSION,
             id,
@@ -501,11 +548,26 @@ impl SessionCore {
                     detail: format!("corrupt log line: {error}"),
                 })?;
             if value.get("header").is_some() {
-                header = Some(serde_json::from_value(value["header"].clone()).map_err(
-                    |error| SessionError::Persistence {
+                let parsed: SessionHeader = serde_json::from_value(value["header"].clone())
+                    .map_err(|error| SessionError::Persistence {
                         detail: format!("corrupt header: {error}"),
-                    },
-                )?);
+                    })?;
+                // [`SESSION_FORMAT_VERSION`] is declared as the single bump
+                // point, so open must enforce it the moment the header is
+                // read — before any event decode: a foreign-schema log can
+                // carry event shapes this build cannot decode, and gating
+                // late would refuse with a misleading wire error instead of
+                // naming the version mismatch (BUGS-BACKLOG wire/version).
+                if parsed.version != SESSION_FORMAT_VERSION {
+                    return Err(SessionError::Persistence {
+                        detail: format!(
+                            "session log format version {} is not supported: this build expects \
+                             {SESSION_FORMAT_VERSION}",
+                            parsed.version
+                        ),
+                    });
+                }
+                header = Some(parsed);
             } else {
                 events.push(prax_contract::wire::from_line(line)?);
             }
@@ -513,20 +575,6 @@ impl SessionCore {
         let Some(header) = header else {
             return Err(SessionError::UnknownSession);
         };
-        // [`SESSION_FORMAT_VERSION`] is declared as the single bump
-        // point, so open must enforce it: a log written by a different
-        // schema version would decode its events against the wrong
-        // shapes — refusing, never replaying silently (BUGS-BACKLOG
-        // wire/version).
-        if header.version != SESSION_FORMAT_VERSION {
-            return Err(SessionError::Persistence {
-                detail: format!(
-                    "session log format version {} is not supported: this build expects \
-                     {SESSION_FORMAT_VERSION}",
-                    header.version
-                ),
-            });
-        }
         replay_is_contiguous(&events)?;
         let fresh = SessionHandle {
             append_lock: Arc::new(Mutex::new(())),

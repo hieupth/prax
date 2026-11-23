@@ -480,3 +480,41 @@ async fn zero_timeout_is_an_explicit_contract_violation() {
         failure.message
     );
 }
+
+#[tokio::test]
+async fn frame_with_content_and_usage_keeps_both_chunks() {
+    // Some backends fold usage into the LAST content frame instead of
+    // sending a separate usage-only frame. That frame carries TWO live
+    // chunks — the final text fragment AND the usage — and the live
+    // stream must forward BOTH: the model-visible stream lost the final
+    // text fragment when one frame had a single out slot.
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"final fragment\"},",
+        "\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":14}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (addr, _requests) =
+        spawn_server("HTTP/1.1 200 OK", "content-type: text/event-stream", body).await;
+    let service = service_for(addr, "PRAX_TEST_LLM_KEY_7");
+    let (chunks, outcome) = collect(&service).await;
+    assert_eq!(outcome, Ok(()), "healthy stream ends cleanly");
+    let fragments: Vec<&str> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            LlmChunk::TextDelta { fragment, .. } => Some(fragment.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fragments,
+        vec!["final fragment"],
+        "the frame's text fragment is forwarded live, got chunks {chunks:?}"
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| matches!(chunk, LlmChunk::Usage(_))),
+        "the same frame's usage is forwarded too, got chunks {chunks:?}"
+    );
+}

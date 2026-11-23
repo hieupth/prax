@@ -1,6 +1,7 @@
 //! The `task` tool: delegation through the manager, correlation exact.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use prax_contract::error::Error;
 use prax_contract::orchestration::SubagentStop;
@@ -9,7 +10,7 @@ use prax_contract::tool::ToolImpl;
 use prax_contract::tool::{ToolContext, ToolOutcome};
 use prax_orchestration::manager::{Budget, ChildOutcome, SubagentManagerService};
 use prax_orchestration::subagents::ChildExecutor;
-use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
+use prax_sessions::core::{EventSink, InMemorySink, SessionCore, SessionError, now_millis};
 
 struct ScriptedChild {
     output: &'static str,
@@ -103,8 +104,19 @@ fn task_at_max_depth_fails_honestly() {
         )
         .expect("tool settles with a failure");
     assert!(
-        matches!(outcome, ToolOutcome::Failed { .. }),
-        "depth ceiling is an honest failure"
+        matches!(
+            outcome,
+            ToolOutcome::Failed {
+                error: Error::Conflict { .. },
+                ..
+            }
+        ),
+        "the depth ceiling is contention with committed policy, not malformed \
+         input: {outcome:?}"
+    );
+    assert!(
+        model_text_of(&outcome).contains("depth ceiling"),
+        "the ceiling's reason reaches the model: {outcome:?}"
     );
 }
 
@@ -267,4 +279,70 @@ fn model_text_of(outcome: &ToolOutcome) -> String {
             _ => None,
         })
         .collect()
+}
+
+/// A sink that refuses the next append, to force the manager's ledger
+/// write to fail (same rig as the manager's phantom-reservation test).
+struct RefusingOnceSink {
+    inner: InMemorySink,
+    refuse: AtomicBool,
+}
+
+impl EventSink for RefusingOnceSink {
+    fn append_lines(&self, session: SessionId, lines: &[String]) -> Result<(), SessionError> {
+        if self.refuse.swap(false, Ordering::SeqCst) {
+            return Err(SessionError::Persistence {
+                detail: "forced refusal".to_owned(),
+            });
+        }
+        self.inner.append_lines(session, lines)
+    }
+
+    fn load_lines(&self, session: SessionId) -> Result<Vec<String>, SessionError> {
+        self.inner.load_lines(session)
+    }
+}
+
+/// A refused ledger append is OUR breakage, not the caller's: the
+/// arguments were fine — the store refused the write. Settling it as
+/// `InvalidInput` told the model its prompt was malformed, so it would
+/// rewrite the very arguments that were never the problem.
+#[test]
+fn task_persistence_failure_is_not_invalid_input() {
+    let sink = Arc::new(RefusingOnceSink {
+        inner: InMemorySink::new(),
+        refuse: AtomicBool::new(false),
+    });
+    let durable: Arc<RefusingOnceSink> = Arc::clone(&sink);
+    let sessions = SessionCore::new(durable);
+    let session = sessions.create(None, now_millis()).expect("session").id();
+    let manager = Arc::new(SubagentManagerService::new(Arc::new(sessions)));
+    let tool = prax_orchestration::task_tool::TaskTool::new(
+        manager,
+        Arc::new(ScriptedChild { output: "x" }),
+        0,
+        Budget::default(),
+    );
+    sink.refuse.store(true, Ordering::SeqCst);
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
+            &serde_json::json!({ "prompt": "analyze the dataset" }),
+        )
+        .expect("tool settles");
+    assert!(
+        matches!(
+            outcome,
+            ToolOutcome::Failed {
+                error: Error::Internal { .. },
+                ..
+            }
+        ),
+        "a refused ledger append is an Internal failure, not bad input: \
+         {outcome:?}"
+    );
+    assert!(
+        model_text_of(&outcome).contains("persistence failed"),
+        "the store's reason still reaches the model: {outcome:?}"
+    );
 }

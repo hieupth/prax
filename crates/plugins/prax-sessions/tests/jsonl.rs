@@ -245,32 +245,64 @@ fn torn_tail_of_a_live_foreign_writer_is_kept_on_disk() {
 }
 
 #[test]
-fn live_foreign_lease_is_refused_and_stale_is_taken_over() {
+fn live_foreign_lease_is_refused_and_release_frees_it() {
     let dir = temp_dir("lease");
     let store = sink(&dir);
     let session_id = SessionId(uuid::Uuid::new_v4());
-
-    // A lock owned by a live foreign process (pid 1 always exists here).
     let lock_path = dir.join(format!("{}.jsonl.lock", session_id.0));
-    std::fs::write(&lock_path, "1\n").expect("writes lock");
+
+    // A LIVE foreign holder: a real advisory flock on the lock file — the
+    // same primitive the sink uses, held the way another process would
+    // hold it. There is no pid-file stale detection anymore: the kernel
+    // owns the lease, so the ONLY refusal is an actual held lock.
+    let foreign = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(&lock_path)
+        .expect("opens the lock file");
+    let foreign_lock =
+        nix::fcntl::Flock::lock(foreign, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .expect("the foreign holder takes the flock first");
+
     let error = store
-        .load_lines(SessionId(session_id.0))
-        .and_then(|lines| {
-            store
-                .append_lines(SessionId(session_id.0), &["{}".to_owned()])
-                .map(|()| lines)
-        })
-        .expect_err("live foreign pid refuses");
+        .append_lines(SessionId(session_id.0), &["{}".to_owned()])
+        .expect_err("a live foreign holder refuses");
     assert!(
         matches!(error, SessionError::Persistence { ref detail } if detail.contains("locked")),
         "got {error:?}"
     );
 
-    // A lock owned by a dead pid is stale: taken over silently.
-    std::fs::write(&lock_path, "999999999\n").expect("writes stale lock");
+    // Release (a dead holder needs no takeover: the kernel frees the
+    // flock on exit/drop) and the sink acquires atomically.
+    drop(foreign_lock);
     store
         .append_lines(SessionId(session_id.0), &["{}".to_owned()])
-        .expect("stale lock taken over");
+        .expect("released lease is acquirable");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// RED-TEAM: the old pid-file lease trusted our own pid — a second sink
+/// INSTANCE in the same process silently bypassed the holder check and
+/// appended concurrently to a log another instance held. flock conflicts
+/// per open file description, so two sinks in ONE process exclude each
+/// other too.
+#[test]
+fn a_second_sink_in_the_same_process_is_refused() {
+    let dir = temp_dir("lease-same-process");
+    let store = sink(&dir);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+    store
+        .append_lines(SessionId(session_id.0), &["{}".to_owned()])
+        .expect("the first sink holds the lease");
+    let second = sink(&dir);
+    let error = second
+        .append_lines(SessionId(session_id.0), &["{}".to_owned()])
+        .expect_err("the same-process second sink is refused");
+    assert!(
+        matches!(error, SessionError::Persistence { ref detail } if detail.contains("locked")),
+        "got {error:?}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

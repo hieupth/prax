@@ -585,10 +585,15 @@ fn profile(gateway: bool) -> TrustedProfile {
         selection(ServiceName::SessionStore, "session"),
         selection(ServiceName::SystemPrompt, "system-prompt"),
         selection(ServiceName::ToolRegistry, "tools"),
+        // The permission policy spawns BEFORE the tool executor (the
+        // gate is mounted when the executor's service is published).
+        // Defense in depth only: the executor resolves the gate at
+        // EXECUTE time from the live runtime, so the gate binds even
+        // when this order is wrong.
+        selection(ServiceName::PermissionPolicy, "permission-policy"),
         selection(ServiceName::ToolExecutor, "tool-executor"),
         selection(ServiceName::Approval, "approval"),
         selection(ServiceName::CheckpointPolicy, "checkpoint-policy"),
-        selection(ServiceName::PermissionPolicy, "permission-policy"),
         selection(ServiceName::AgentRegistry, "agent-registry"),
         selection(ServiceName::Terminal, "terminal"),
         selection(ServiceName::TerminalExecutorBridge, "terminal"),

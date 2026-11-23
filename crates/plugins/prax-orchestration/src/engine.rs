@@ -34,7 +34,7 @@ use std::collections::BTreeSet;
 
 use crate::dag::WorkflowSpec;
 use crate::manager::{ActivationRequest, Budget, SubagentManagerService};
-use crate::run::{RunHandle, WorkflowService};
+use crate::run::{RunError, RunHandle, WorkflowService};
 use crate::subagents::ChildExecutor;
 use prax_contract::orchestration::{WorkflowRunId, WorkflowStop};
 use prax_contract::session::AgentId;
@@ -60,6 +60,14 @@ pub enum EngineError {
     /// The run could not be opened or ledgered.
     #[error("run: {0}")]
     Run(String),
+    /// The requested run lifecycle conflicts with the run's committed
+    /// ledger state — an unknown run id, a spec digest that differs from
+    /// the run's recorded one, or a run that already settled. Distinct
+    /// from [`EngineError::Run`]: the ledger is healthy, the caller's
+    /// request contradicts what it committed, so retrying unchanged can
+    /// never succeed.
+    #[error("refused: {0}")]
+    Refused(String),
 }
 
 /// The engine (`prax/workflow-engine`).
@@ -150,8 +158,9 @@ impl WorkflowEngine {
     ///
     /// # Errors
     ///
-    /// [`EngineError::Run`] for ledger failures, a digest conflict, a
-    /// settled run with unsettled nodes, or an unknown run id.
+    /// [`EngineError::Refused`] for the lifecycle refusals — an unknown
+    /// run id, a digest conflict, a settled run with unsettled nodes;
+    /// [`EngineError::Run`] for ledger failures.
     pub fn resume(
         &self,
         parent: &AgentId,
@@ -167,9 +176,14 @@ impl WorkflowEngine {
         let state = self
             .runs
             .resume_state(&handle)
-            .map_err(|error| EngineError::Run(error.to_string()))?;
+            .map_err(|error| match error {
+                RunError::UnknownRun => {
+                    EngineError::Refused(format!("unknown workflow run {}", run.0))
+                }
+                other => EngineError::Run(other.to_string()),
+            })?;
         if state.spec_hash != spec.digest() {
-            return Err(EngineError::Run(
+            return Err(EngineError::Refused(
                 "resume with a different spec is a digest conflict".to_owned(),
             ));
         }
@@ -179,7 +193,7 @@ impl WorkflowEngine {
                 // returning it again must not append a second one.
                 return Ok(stop);
             }
-            return Err(EngineError::Run(format!(
+            return Err(EngineError::Refused(format!(
                 "run {} already settled {stop:?}; refusing re-resume",
                 run.0
             )));

@@ -10,7 +10,7 @@ use prax_contract::approval::{ApprovalAsk, ApprovalDecider};
 use prax_contract::auth::{CommandId, PrincipalId};
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::session::{DerivedSurface, SessionEventData, SurfaceOp, Timestamp};
-use prax_durable_react_agent_loop::driver::ReactDriver;
+use prax_durable_react_agent_loop::driver::{DriverError, ReactDriver};
 use prax_sessions::core::{SessionCore, SessionError, now_millis};
 
 /// How long a human may answer before the bridge denies. Declared
@@ -277,44 +277,57 @@ impl GatewayState {
         let session = entry.session;
         let gateway = Arc::clone(self);
         tokio::spawn(async move {
+            // A crash can leave the previous turn open: the driver
+            // refuses to nest (fail-closed admission). Self-heal — finish
+            // the stranded turn first, then run this message as its own
+            // turn: it was never admitted, and dropping it would
+            // silently lose the user's ask.
+            let outcome = match driver.run_turn(agent.clone(), &session, &text).await {
+                Err(DriverError::TurnOpen { turn }) => {
+                    warn_operator(&format!(
+                        "gateway: turn {turn:?} is still open (previous crash); \
+                         resuming it before the new message"
+                    ));
+                    match driver.resume(agent.clone(), &session).await {
+                        Ok(_) => driver.run_turn(agent, &session, &text).await,
+                        Err(resume_error) => Err(resume_error),
+                    }
+                }
+                outcome => outcome,
+            };
             // A swallowed failure here strands the user on a silent
             // session: log it, and surface a durable note on the agent's
             // log so frontends (and the next turn) see why the turn
             // died. Cancellations are settle reasons, not errors, so
             // they never produce a note.
-            if let Err(error) = driver.run_turn(agent, &session, &text).await {
+            if let Err(error) = outcome {
                 warn_operator(&format!(
                     "gateway: turn for agent {agent_id} failed: {error}"
                 ));
-                match gateway.sessions.open(&session) {
-                    Ok(handle) => {
-                        let note = SessionEventData::SystemMessage {
-                            message: format!("turn failed: {error}"),
-                            surface: DerivedSurface {
-                                op: SurfaceOp::Append,
-                                source_event_seqs: Vec::new(),
-                            },
-                        };
-                        if let Err(failure) = handle.append(vec![note], now_millis()) {
-                            warn_operator(&format!(
-                                "gateway: cannot ledger the failed-turn note: {failure}"
-                            ));
-                        }
-                    }
-                    Err(failure) => {
-                        warn_operator(&format!(
-                            "gateway: cannot open the session for the failed-turn note: {failure}"
-                        ));
-                    }
-                }
+                ledger_session_note(
+                    &gateway.sessions,
+                    &session,
+                    &format!("turn failed: {error}"),
+                    "the failed-turn",
+                );
             }
             // Maintenance: compact when the session crossed the token
             // threshold (best-effort — never fails anything user-facing).
+            // A failure is still NAMED durably: a persistently failing
+            // compaction would otherwise drive the session into
+            // context-length failures nobody can see.
             if let Some(compaction) = gateway.compaction.as_ref()
                 && let Ok(handle) = gateway.sessions.open(&session)
                 && compaction.should_compact(&handle)
+                && let Err(error) = compaction.compact(&handle).await
             {
-                let _ = compaction.compact(&handle).await;
+                warn_operator(&format!("gateway: compaction failed: {error}"));
+                ledger_session_note(
+                    &gateway.sessions,
+                    &session,
+                    &format!("compaction failed: {error}"),
+                    "the compaction-failure",
+                );
             }
         });
         Ok(true)
@@ -444,6 +457,40 @@ pub fn now() -> Timestamp {
 )]
 fn warn_operator(message: &str) {
     eprintln!("{message}");
+}
+
+/// Ledger one durable `SystemMessage` note on a session (best-effort):
+/// the model and every frontend see why something failed even when no
+/// operator watches stderr. `note_kind` names the note in the warnings
+/// ("the failed-turn", "the compaction-failure") so a refusal is still
+/// diagnosable.
+fn ledger_session_note(
+    sessions: &SessionCore,
+    session: &SessionId,
+    message: &str,
+    note_kind: &str,
+) {
+    match sessions.open(session) {
+        Ok(handle) => {
+            let note = SessionEventData::SystemMessage {
+                message: message.to_owned(),
+                surface: DerivedSurface {
+                    op: SurfaceOp::Append,
+                    source_event_seqs: Vec::new(),
+                },
+            };
+            if let Err(failure) = handle.append(vec![note], now_millis()) {
+                warn_operator(&format!(
+                    "gateway: cannot ledger {note_kind} note: {failure}"
+                ));
+            }
+        }
+        Err(failure) => {
+            warn_operator(&format!(
+                "gateway: cannot open the session for {note_kind} note: {failure}"
+            ));
+        }
+    }
 }
 
 impl GatewayState {

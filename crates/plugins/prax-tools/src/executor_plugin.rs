@@ -12,7 +12,8 @@
 //! # Reading order
 //!
 //! 1. `executor` — `ToolExecutorService::execute`, `SettledCall`
-//! 2. this module — the Cordis wiring (resolve after `tools`)
+//! 2. this module — the Cordis wiring (resolve after `tools`; the
+//!    policy gate resolves at EXECUTE time, never at apply)
 //!
 //! # How to check this crate
 //!
@@ -83,25 +84,19 @@ impl Plugin for ToolExecutorPlugin {
                     "the executor consumes the tool registry; spawn `tools` first: {error}"
                 ))
             })?;
-        // The policy gate is contract-owned (`prax/policy-gate`,
-        // published by the permission plugin): with it, EVERY dispatched
-        // call passes the policy boundary; without it (bare test rigs
-        // mounting no policy) the executor dispatches ungated.
-        let service = match ctx
-            .try_service::<prax_contract::tool::PolicyGateService>()
-            .ok()
-            .map(|slot| Arc::clone(&slot.gate))
-        {
-            Some(gate) => Arc::new(ToolExecutorService::with_gate(
-                Arc::clone(&registry_slot.registry),
-                input.max_parallel,
-                gate,
-            )),
-            None => Arc::new(ToolExecutorService::new(
-                Arc::clone(&registry_slot.registry),
-                input.max_parallel,
-            )),
-        };
+        // The policy gate resolves at EXECUTE time, from the live
+        // runtime handle the service keeps (FIX: this plugin used to
+        // resolve it here, at apply — but the permission plugin
+        // publishes the gate AFTER the executor applies, so the lookup
+        // always missed and every shipped boot ran ungated; the absent
+        // case also fell back to an ungated executor). The plugin never
+        // publishes an ungated executor: a boot that mounts no policy
+        // refuses every call CLOSED.
+        let service = Arc::new(ToolExecutorService::with_context_gate(
+            Arc::clone(&registry_slot.registry),
+            input.max_parallel,
+            ctx.clone(),
+        ));
         // Published as the CONTRACT slot (`prax/tool-executor`): the loop
         // resolves `prax_contract::tool::ToolExecutorSlot` and never this crate.
         let _publication = ctx

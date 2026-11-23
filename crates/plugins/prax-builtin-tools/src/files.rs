@@ -6,9 +6,20 @@
 //! FOLLOW symlinks. Write and edit settle their external effect through
 //! the checkpoint ledger (`builtin/run`'s intent → dispatch → settle
 //! transaction); read serves bytes and mutates nothing.
+//!
+//! Writes and edits serialize two ways (red-team: parallel same-path
+//! effects could invert the rename order against the ledger's settle
+//! order, leaving a Succeeded receipt for bytes no longer on disk):
+//! both declare `Scheduling::Exclusive` — the executor runs such a call
+//! as a batch barrier — and every mutation holds a per-`WorkspaceRoot`
+//! write lock, so same-path effects serialize across batches too.
+//! Last-writer-wins ACROSS separate calls stays the semantic; each
+//! write is atomic and complete. The workspace root itself is not a
+//! file: a path that resolves onto it is refused before anything
+//! mutates.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
@@ -41,6 +52,12 @@ pub enum FileError {
 #[derive(Debug, Clone)]
 pub struct WorkspaceRoot {
     root: PathBuf,
+    /// Serializes mutating effects (write's rename, edit's
+    /// read-check-replace) across EVERY tool holding a clone of this
+    /// root — `register_all` clones one root into all three tools — so
+    /// same-path writes cannot interleave even across batches or direct
+    /// entries that bypass the executor barrier.
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl WorkspaceRoot {
@@ -58,15 +75,31 @@ impl WorkspaceRoot {
             // `.` normalizes to empty: resolve to the absolute cwd so
             // confinement still has a real boundary.
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-            return Self { root: cwd };
+            return Self {
+                root: cwd,
+                write_lock: Arc::new(Mutex::new(())),
+            };
         }
-        Self { root: normalized }
+        Self {
+            root: normalized,
+            write_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     /// The confined root itself.
     #[must_use]
     pub fn as_path(&self) -> &Path {
         &self.root
+    }
+
+    /// Hold the workspace's write serialization lock across one mutating
+    /// effect. The `()` payload is never read, so a poisoned lock still
+    /// excludes: it is recovered from instead of bricking every later
+    /// write after one panicking call.
+    pub(crate) fn write_guard(&self) -> MutexGuard<'_, ()> {
+        self.write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn resolve(&self, relative: &str) -> Result<PathBuf, FileError> {
@@ -178,6 +211,24 @@ impl WriteTool {
         let Ok(resolved) = self.root.resolve(path) else {
             return escape();
         };
+        // The root itself is not a file: `""`, `"."`, and `"sub/.."` all
+        // normalize onto it, and an unconditional write used to
+        // `create_dir_all` the parent and rename a plain file ONTO the
+        // (possibly not-yet-existing) root — converting the workspace
+        // root into a FILE and bricking every later call. Refused before
+        // the ledger transaction, so nothing mutates and nothing is
+        // recorded.
+        if resolved.as_path() == self.root.as_path() {
+            return invalid(
+                "refusing to write the workspace root itself: `path` \
+                 must name a file inside the workspace",
+            );
+        }
+        // Serialize against every other write/edit on this root (the
+        // executor barrier covers one batch; this lock covers the rest),
+        // from the ledger intent through the settlement, so the ledger's
+        // order and the disk's order cannot invert.
+        let _write_guard = self.root.write_guard();
         let now = Timestamp(unix_millis());
         let permit = match begin_transaction(
             &self.checkpoint,
@@ -190,7 +241,7 @@ impl WriteTool {
             Err(reason) => return ledger_refused("builtin/write", &reason),
         };
         if self.checkpoint.mark_dispatched(&permit, now).is_err() {
-            return unknown(&permit, "the dispatch marker could not be recorded");
+            return dispatch_marker_failed(&self.checkpoint, &permit, "builtin/write", now);
         }
         match write_atomically(&resolved, content) {
             Ok(()) => {
@@ -264,6 +315,11 @@ impl EditTool {
         let Ok(resolved) = self.root.resolve(path) else {
             return escape();
         };
+        // Serialize against every other write/edit on this root from the
+        // pre-effect read onward: two concurrent same-path edits would
+        // otherwise both read, both replace, and the second rename would
+        // silently lose the first edit while BOTH ledgers say Succeeded.
+        let _write_guard = self.root.write_guard();
         let text = match std::fs::read_to_string(&resolved) {
             Ok(text) => text,
             Err(error) => return io_failed(&resolved, &error.to_string()),
@@ -294,7 +350,7 @@ impl EditTool {
                     Err(reason) => return ledger_refused("builtin/edit", &reason),
                 };
                 if self.checkpoint.mark_dispatched(&permit, now).is_err() {
-                    return unknown(&permit, "the dispatch marker could not be recorded");
+                    return dispatch_marker_failed(&self.checkpoint, &permit, "builtin/edit", now);
                 }
                 match replace_atomically(&resolved, &updated) {
                     Ok(()) => {
@@ -357,7 +413,12 @@ const MAX_WRITE_BYTES: usize = 1024 * 1024;
 
 impl ToolImpl for ReadTool {
     fn definition(&self) -> ToolDefinition {
-        file_definition("read", "Read one text file from the workspace", &["path"])
+        file_definition(
+            "read",
+            "Read one text file from the workspace (read-only, parallel-safe)",
+            &["path"],
+        )
+        .with_scheduling(Scheduling::Parallel)
     }
 
     fn invoke(&self, arguments: serde_json::Value) -> ToolOutcome {
@@ -390,9 +451,11 @@ impl ToolImpl for WriteTool {
     fn definition(&self) -> ToolDefinition {
         file_definition(
             "write",
-            "Write one text file (atomic replace)",
+            "Write one text file (atomic replace; runs exclusively so \
+             workspace file mutations never overlap)",
             &["path", "content"],
         )
+        .with_scheduling(Scheduling::Exclusive)
     }
 
     fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
@@ -420,9 +483,11 @@ impl ToolImpl for EditTool {
         file_definition(
             "edit",
             "Replace one unique text span in a file (refuses ambiguous matches; \
-             lints Rust after the edit)",
+             lints Rust after the edit; runs exclusively so workspace file \
+             mutations never overlap)",
             &["path", "old", "new"],
         )
+        .with_scheduling(Scheduling::Exclusive)
     }
 
     fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
@@ -460,6 +525,9 @@ fn lint_note(path: &Path, updated: &str) -> Option<String> {
     }
 }
 
+/// Build one `builtin/<name>` file definition with exactly the
+/// parameters that tool reads. The scheduling stays with the caller —
+/// read is parallel-safe, write and edit declare `Exclusive`.
 fn file_definition(name: &str, description: &str, required: &[&str]) -> ToolDefinition {
     let mut properties = serde_json::Map::new();
     properties.insert("path".to_owned(), serde_json::json!({ "type": "string" }));
@@ -486,7 +554,6 @@ fn file_definition(name: &str, description: &str, required: &[&str]) -> ToolDefi
             "required": required,
         }),
     )
-    .with_scheduling(Scheduling::Parallel)
 }
 
 fn file_provenance(action: &str) -> Provenance {
@@ -544,6 +611,42 @@ fn ledger_refused(policy: &str, reason: &str) -> ToolOutcome {
             text: format!(
                 "the effect ledger refused to open this {policy} \
                  transaction ({reason}); nothing was written"
+            ),
+        }],
+    }
+}
+
+/// The dispatch marker could not be recorded: write and edit dispatch
+/// strictly AFTER the marker, so the external effect provably never ran
+/// and `UnknownEffect` ("dispatch may have happened") would contradict
+/// the contract and forbid a retry that is actually safe. The failed
+/// settlement is recorded first — run.rs's open-refusal pattern — and
+/// only a ledger that refuses even THAT surfaces as the honest unknown.
+fn dispatch_marker_failed(
+    checkpoint: &CheckpointPolicyService,
+    permit: &EffectPermit,
+    policy: &str,
+    now: Timestamp,
+) -> ToolOutcome {
+    let reason = format!("the {policy} dispatch marker could not be recorded");
+    let status = EffectStatus::Failed {
+        error: Error::Internal {
+            cause: Arc::new(std::io::Error::other(format!(
+                "{reason}; nothing was executed"
+            ))),
+        },
+    };
+    if let Some(outcome) = settle(checkpoint, permit, status, now) {
+        return outcome;
+    }
+    ToolOutcome::Failed {
+        error: Error::Internal {
+            cause: Arc::new(std::io::Error::other(reason.clone())),
+        },
+        content: vec![ContentBlock::Text {
+            text: format!(
+                "{reason}, so nothing was executed; the ledger \
+                 transaction is settled failed"
             ),
         }],
     }

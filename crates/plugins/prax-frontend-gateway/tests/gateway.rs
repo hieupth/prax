@@ -1111,3 +1111,341 @@ async fn a_failed_turn_leaves_a_durable_note() {
         "the failed turn still closed its bracket"
     );
 }
+
+// ---------- crash self-heal + compaction honesty (state level) ----------
+
+/// A scripted model: pops one text answer per call, "done" when the
+/// script runs dry.
+struct ScriptedTextModel {
+    responses: Mutex<Vec<&'static str>>,
+}
+
+impl ModelClient for ScriptedTextModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let next = self.responses.lock().expect("script lock poisoned").pop();
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::Text {
+                    text: next.unwrap_or("done").to_owned(),
+                }],
+                finish: FinishReason::Stop,
+                usage: None,
+                chunks: Vec::new(),
+            })
+        })
+    }
+}
+
+/// A summarizer that is never reached in these tests (the compaction
+/// fails at the boundary check before summarizing).
+struct NoSummarizer;
+
+impl prax_contract::session::Summarizer for NoSummarizer {
+    fn summarize<'a>(
+        &'a self,
+        _events: &'a [prax_contract::session::SessionEvent],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
+        Box::pin(async { String::new() })
+    }
+}
+
+/// A state-level rig without HTTP: enough wiring to drive
+/// `submit_message`'s spawned turn task — the crash self-heal and
+/// post-turn compaction paths — with an optional compaction service.
+/// Returns the state, one admitted agent, and that agent's session.
+fn state_rig(
+    model: Arc<dyn ModelClient>,
+    compaction: Option<Arc<prax_compaction::compact::CompactionService>>,
+) -> (
+    Arc<GatewayState>,
+    prax_contract::session::AgentId,
+    prax_contract::session::SessionId,
+) {
+    let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let agents = Arc::new(AgentRegistryService::new(Arc::clone(&sessions)));
+    let approvals = Arc::new(ApprovalService::new(Arc::clone(&sessions)));
+
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
+    let executor: Arc<dyn ToolExecutor> =
+        Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+    let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
+    let driver = Arc::new(ReactDriver::new(
+        Arc::clone(&sessions),
+        Arc::clone(&registry),
+        executor,
+        prompt,
+        model,
+        ModelRoute {
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+        },
+        BackoffPolicy::default(),
+    ));
+
+    let state = GatewayState::new(sessions, agents, approvals, driver);
+    let state = match compaction {
+        Some(service) => state.with_compaction(service),
+        None => state,
+    };
+    let state = Arc::new(state);
+    let agent = state.create_agent().expect("agent");
+    let session = state.agent_session(&agent).expect("agent session");
+    (state, agent, session)
+}
+
+/// One orphaned tool step the way an OLDER build left it behind: the
+/// brackets were repaired on resume (step and turn closed) but the
+/// ledgered tool call never settled — the artifact the compaction
+/// boundary check refuses.
+fn append_abandoned_tool_step(handle: &prax_sessions::core::SessionHandle) {
+    use prax_contract::session::{
+        AssistantSurface, DerivedSurface, SessionEventData, SurfaceOp, TurnId,
+    };
+    let turn = TurnId(1);
+    let step = prax_contract::session::StepId(1);
+    handle
+        .append(
+            vec![
+                SessionEventData::UserMessage {
+                    message: prax_contract::llm::RequestMessage::User {
+                        content: vec![prax_contract::llm::ContentBlock::Text {
+                            text: "the old crashed ask".to_owned(),
+                        }],
+                    },
+                    surface: DerivedSurface {
+                        op: SurfaceOp::Append,
+                        source_event_seqs: vec![],
+                    },
+                },
+                SessionEventData::TurnStart { turn },
+                SessionEventData::StepStart { turn, step },
+                SessionEventData::AssistantMessage {
+                    turn,
+                    step,
+                    attempt: prax_contract::session::AttemptId(1),
+                    content: vec![prax_contract::llm::ContentBlock::ToolCall {
+                        id: prax_contract::tool::ToolCallId("call-1".to_owned()),
+                        name: "builtin/run".to_owned(),
+                        arguments: "{}".to_owned(),
+                    }],
+                    usage: None,
+                    surface: AssistantSurface {
+                        op: SurfaceOp::Append,
+                    },
+                },
+                SessionEventData::ToolCall {
+                    turn,
+                    step,
+                    call: prax_contract::tool::ToolCallId("call-1".to_owned()),
+                    name: "builtin/run".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+                SessionEventData::StepEnd { turn, step },
+                SessionEventData::TurnEnd {
+                    turn,
+                    reason: prax_contract::session::TurnEndReason::Interrupted,
+                },
+            ],
+            prax_sessions::core::now_millis(),
+        )
+        .expect("abandoned-tool-step history");
+}
+
+/// Poll the ledger until `expected` turn/end events have committed —
+/// the spawned turn task settles asynchronously (busy can flip early).
+async fn wait_for_turn_ends(
+    state: &GatewayState,
+    session: &prax_contract::session::SessionId,
+    expected: usize,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let events = state.sessions.open(session).expect("opens").events(None);
+        let ends = count_turn_brackets(&events).1;
+        if ends >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turns never settled: {ends} turn/ends, wanted {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The ledger's turn bracket counts: (starts, ends).
+fn count_turn_brackets(events: &[prax_contract::session::SessionEvent]) -> (usize, usize) {
+    let mut starts = 0;
+    let mut ends = 0;
+    for event in events {
+        match &event.data {
+            prax_contract::session::SessionEventData::TurnStart { .. } => starts += 1,
+            prax_contract::session::SessionEventData::TurnEnd { .. } => ends += 1,
+            _ => {}
+        }
+    }
+    (starts, ends)
+}
+
+/// Whether `turn` ended with the `Completed` reason.
+fn turn_completed(events: &[prax_contract::session::SessionEvent], turn: u64) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::TurnEnd {
+                turn: prax_contract::session::TurnId(at),
+                reason: prax_contract::session::TurnEndReason::Completed,
+            } if *at == turn
+        )
+    })
+}
+
+/// The event position where `turn` ended.
+fn position_of_turn_end(
+    events: &[prax_contract::session::SessionEvent],
+    turn: u64,
+) -> Option<usize> {
+    events.iter().position(|event| {
+        matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::TurnEnd {
+                turn: prax_contract::session::TurnId(at),
+                ..
+            } if *at == turn
+        )
+    })
+}
+
+/// MED (round-1): after a crash, the shipped gateway started turn N+1
+/// while turn N was still open (nested open brackets) — both resume
+/// mechanisms were unreachable in shipped boots. The next message must
+/// resume the stranded turn first (the driver now refuses to nest),
+/// then run the new ask as its own turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn next_message_after_crash_resumes_the_open_turn_instead_of_nesting() {
+    let model = Arc::new(ScriptedTextModel {
+        responses: Mutex::new(vec!["fresh answer", "resumed!"]),
+    });
+    let (state, agent, session) = state_rig(model, None);
+    let handle = state.sessions.open(&session).expect("opens");
+    handle
+        .append(
+            vec![
+                prax_contract::session::SessionEventData::TurnStart {
+                    turn: prax_contract::session::TurnId(1),
+                },
+                prax_contract::session::SessionEventData::StepStart {
+                    turn: prax_contract::session::TurnId(1),
+                    step: prax_contract::session::StepId(1),
+                },
+            ],
+            prax_sessions::core::now_millis(),
+        )
+        .expect("crash-shaped log");
+
+    let command = prax_contract::auth::CommandId(uuid::Uuid::new_v4().to_string());
+    let admitted = state
+        .submit_message(&agent, command, "the next ask".to_owned())
+        .expect("admits");
+    assert!(admitted, "first admission spawns the self-healing turn");
+
+    // The spawned task resumes turn 1, then runs the message as turn 2.
+    wait_for_turn_ends(&state, &session, 2).await;
+
+    let events = state.sessions.open(&session).expect("opens").events(None);
+    let (starts, ends) = count_turn_brackets(&events);
+    assert_eq!(
+        starts, ends,
+        "no nested open brackets — every turn/start closed: {starts} starts vs {ends} ends"
+    );
+    assert!(
+        turn_completed(&events, 1),
+        "the crashed turn was resumed to completion, not abandoned"
+    );
+
+    // The stranded turn closed BEFORE the new ask was admitted — the
+    // user's message then ran as its own turn, never silently dropped.
+    let turn1_end = position_of_turn_end(&events, 1).expect("turn 1 ended");
+    let next_ask = events
+        .iter()
+        .position(|event| {
+            matches!(
+                &event.data,
+                prax_contract::session::SessionEventData::UserMessage {
+                    message: prax_contract::llm::RequestMessage::User { content },
+                    ..
+                } if content.iter().any(|block| matches!(
+                    block,
+                    prax_contract::llm::ContentBlock::Text { text } if text == "the next ask"
+                ))
+            )
+        })
+        .expect("the new ask was admitted as a user message");
+    assert!(
+        turn1_end < next_ask,
+        "the stranded turn settled before the new message entered: {turn1_end} vs {next_ask}"
+    );
+    assert!(
+        turn_completed(&events, 2),
+        "the new ask ran as its own turn and completed"
+    );
+}
+
+/// LOW (round-1): the gateway dropped compaction errors completely —
+/// a persistently failing compaction would drive the session into
+/// context-length failures invisibly. The failure must land as the same
+/// durable `SystemMessage` note pattern the turn-failure handler uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_failure_is_named_in_the_session() {
+    // The boundary check fails deterministically: the history above
+    // holds an unsettled tool call inside a CLOSED turn.
+    let compaction = Arc::new(prax_compaction::compact::CompactionService::new(
+        Arc::new(NoSummarizer),
+        prax_compaction::compact::CompactionPolicy {
+            threshold_tokens: 0,
+            min_events: 1,
+        },
+    ));
+    let model = Arc::new(ScriptedTextModel {
+        responses: Mutex::new(vec!["fine"]),
+    });
+    let (state, agent, session) = state_rig(model, Some(compaction));
+    let handle = state.sessions.open(&session).expect("opens");
+    append_abandoned_tool_step(&handle);
+
+    let command = prax_contract::auth::CommandId(uuid::Uuid::new_v4().to_string());
+    let admitted = state
+        .submit_message(&agent, command, "compact-killer".to_owned())
+        .expect("admits");
+    assert!(admitted, "the message admits and spawns the turn");
+
+    // The turn completes, the post-turn compaction refuses, and the
+    // refusal must be named durably — poll the ledger for the note.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut note_seen = None;
+    while tokio::time::Instant::now() < deadline {
+        let events = state.sessions.open(&session).expect("opens").events(None);
+        note_seen = events.iter().find_map(|event| match &event.data {
+            prax_contract::session::SessionEventData::SystemMessage { message, .. }
+                if message.contains("compaction failed") =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        });
+        if note_seen.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let note = note_seen.expect("the failed compaction must be named in the session");
+    assert!(
+        note.contains("awaiting settlement"),
+        "the note carries the actual compaction failure: {note}"
+    );
+}

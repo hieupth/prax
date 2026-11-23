@@ -10,6 +10,9 @@
 //!   lose the record of what was pending;
 //! - **exactly one decision** — two racing approvers produce one terminal
 //!   decision and one `AlreadyDecided`; there is no second allow;
+//! - **decisions survive a restart** — the recorded facts are replayed
+//!   from the ledger on first access per session, so a fresh service
+//!   over an existing store inherits what was decided;
 //! - **expiry is deny** — an unanswered request past its expiry is
 //!   terminal deny, and asking about it again cannot revive it;
 //! - **recheck at dispatch** — the executor re-validates the decision
@@ -55,11 +58,11 @@
 //!     .expect("first decision wins");
 //! assert!(matches!(outcome, DecisionOutcome::Decided { .. }));
 //! assert_eq!(
-//!     service.recheck(&pending.approval, "deadbeef", now_millis()),
+//!     service.recheck(&session.id(), &pending.approval, "deadbeef", now_millis()),
 //!     Recheck::Allow,
 //! );
 //! assert_eq!(
-//!     service.recheck(&pending.approval, "other-hash", now_millis()),
+//!     service.recheck(&session.id(), &pending.approval, "other-hash", now_millis()),
 //!     Recheck::HashMismatch,
 //! );
 //! ```

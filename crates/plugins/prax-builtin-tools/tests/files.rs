@@ -118,6 +118,49 @@ fn ctx(session: &SessionId) -> ToolContext {
     }
 }
 
+/// An in-memory sink whose Nth `append_lines` call is refused once — a
+/// transient backend failure, deterministic ledger-step injection for
+/// the transaction tests (append order: session header, intent,
+/// dispatched, settlement).
+struct FailingSink {
+    inner: InMemorySink,
+    fail_call: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl FailingSink {
+    fn failing_call(fail_call: usize) -> Self {
+        Self {
+            inner: InMemorySink::new(),
+            fail_call,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl EventSink for FailingSink {
+    fn append_lines(
+        &self,
+        session: SessionId,
+        lines: &[String],
+    ) -> Result<(), prax_sessions::core::SessionError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if call == self.fail_call {
+            return Err(prax_sessions::core::SessionError::Persistence {
+                detail: "injected transient append failure".to_owned(),
+            });
+        }
+        self.inner.append_lines(session, lines)
+    }
+
+    fn load_lines(
+        &self,
+        session: SessionId,
+    ) -> Result<Vec<String>, prax_sessions::core::SessionError> {
+        self.inner.load_lines(session)
+    }
+}
+
 /// The external-effect ledger entries of the rig's session, in order.
 fn operation_events(rig: &Rig) -> Vec<OperationEvent> {
     rig.sessions
@@ -467,6 +510,234 @@ fn write_and_edit_need_a_session_context() {
             }
         ),
         "session-less edit refuses as invalid, got {outcome:?}"
+    );
+}
+
+/// RED (barrier-sync repro): two same-path writes in one batch used to
+/// run on parallel executor threads; each rename is individually
+/// atomic (unique tmp names), but the RENAME order and the ledger
+/// SETTLE order could invert — the ledger's last settled write then
+/// named bytes no longer on disk, and one Succeeded receipt described
+/// data the other call had already clobbered. Write now declares
+/// `Scheduling::Exclusive` (the executor barrier serializes within a
+/// batch) AND holds a per-`WorkspaceRoot` write lock (the same-path
+/// serialization across batches), so disk order == ledger order and
+/// exactly one winner agrees with the ledger.
+#[test]
+fn parallel_same_path_writes_serialize_exactly_one_winner_with_consistent_ledger() {
+    // MANY concurrent same-path writers: on the pre-fix code the last
+    // thread to RENAME is rarely the last to SETTLE, so one round
+    // already exposes the inversion; the fix makes the two orders
+    // identical by construction.
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 50;
+    let root = planted_root("parallel-writes");
+    let rig = rig();
+    // ONE tool instance (and one shared `WorkspaceRoot`), exactly what
+    // the registry hands every call of a batch.
+    let write = Arc::new(write_of(&root, &rig));
+    // Distinct lengths, so the receipt's byte evidence identifies the
+    // winner independently of the payload hash.
+    let payloads: Vec<String> = (1..=WRITERS).map(|length| "x".repeat(length)).collect();
+
+    for _ in 0..ROUNDS {
+        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+        let handles: Vec<_> = payloads
+            .iter()
+            .map(|content| {
+                let write = Arc::clone(&write);
+                let barrier = Arc::clone(&barrier);
+                let session = rig.session.clone();
+                let content = content.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    write
+                        .invoke_with_session(
+                            &ctx(&session),
+                            &serde_json::json!({ "path": "same.txt", "content": content }),
+                        )
+                        .expect("write handles session-aware calls")
+                })
+            })
+            .collect();
+        for handle in handles {
+            let outcome = handle.join().expect("writer thread does not panic");
+            assert!(
+                matches!(outcome, ToolOutcome::Succeeded { .. }),
+                "every same-path write settles succeeded: {outcome:?}"
+            );
+        }
+
+        // The file holds exactly ONE complete payload — never torn bytes.
+        let on_disk = std::fs::read_to_string(root.as_path().join("same.txt"))
+            .expect("the winner is readable");
+        assert!(
+            payloads.contains(&on_disk),
+            "exactly one complete payload lands: {on_disk:?}"
+        );
+
+        // The ledger agrees with disk: the LAST settled write bound the
+        // payload actually there (its intent hash and its byte count).
+        let ops = operation_events(&rig);
+        let last_settled = ops
+            .iter()
+            .filter_map(|event| match event {
+                OperationEvent::Settled { operation, status } => {
+                    Some((operation.clone(), status.clone()))
+                }
+                _ => None,
+            })
+            .next_back()
+            .expect("both writes settled");
+        let intent_hash = ops
+            .iter()
+            .find_map(|event| match event {
+                OperationEvent::Intent {
+                    operation,
+                    input_hash,
+                    ..
+                } if operation.0 == last_settled.0.0 => Some(input_hash.clone()),
+                _ => None,
+            })
+            .expect("the settled write has an intent");
+        assert_eq!(
+            intent_hash,
+            fnv1a64_hex(&format!("same.txt\0{on_disk}")),
+            "the last settled write is the write whose bytes are on disk"
+        );
+        let EffectStatus::Succeeded { receipt } = &last_settled.1 else {
+            panic!("a landed write settles succeeded: {:?}", last_settled.1);
+        };
+        assert_eq!(
+            receipt.evidence,
+            serde_json::json!({ "bytes": on_disk.len() }),
+            "the receipt's byte count matches the bytes on disk"
+        );
+    }
+}
+
+/// RED: `""`, `"."`, and `"sub/.."` all normalize ONTO the workspace
+/// root, and the write used to `create_dir_all` the parent and rename a
+/// plain file onto the root — converting a not-yet-existing workspace
+/// root into a FILE and bricking every later call. The root itself is
+/// refused before the ledger transaction opens, so nothing mutates and
+/// nothing is recorded, and the workspace stays usable.
+#[test]
+fn write_refuses_to_overwrite_the_workspace_root() {
+    let root = temp_root("root-brick"); // deliberately never created as a dir
+    let rig = rig();
+    for evil in ["", ".", "sub/.."] {
+        let outcome = call(
+            &write_of(&root, &rig),
+            &rig,
+            &serde_json::json!({ "path": evil, "content": "bricks the workspace" }),
+        );
+        match &outcome {
+            ToolOutcome::Failed {
+                error: Error::InvalidInput { .. },
+                content,
+            } => {
+                let text = match content.first() {
+                    Some(ContentBlock::Text { text }) => text,
+                    other => panic!("no diagnostic text, got {other:?}"),
+                };
+                assert!(
+                    text.contains("refusing to write the workspace root"),
+                    "names the refused target: {text}"
+                );
+            }
+            other => panic!("writing {evil:?} onto the root must refuse, got {other:?}"),
+        }
+        assert!(
+            !root.as_path().exists(),
+            "the workspace root is never converted into a file ({evil:?})"
+        );
+    }
+    assert!(
+        operation_events(&rig).is_empty(),
+        "a refusal before the effect opens no ledger transaction"
+    );
+    call(
+        &write_of(&root, &rig),
+        &rig,
+        &serde_json::json!({ "path": "real.txt", "content": "fine" }),
+    );
+    assert!(
+        root.as_path().join("real.txt").exists(),
+        "the workspace stayed usable after the refused calls"
+    );
+}
+
+/// RED: the dispatch marker could not be recorded, yet the outcome was
+/// `UnknownEffect` — "dispatch may have happened" — for an effect that
+/// provably never dispatched (write dispatches strictly after the
+/// marker). The honest settlement is a RECORDED Failed(Internal) that
+/// says nothing was executed, mirroring run.rs's open-refusal.
+#[test]
+fn write_dispatch_marker_failure_settles_failed_not_unknown() {
+    // Appends: 1 = session header, 2 = intent, 3 = DISPATCHED (fails),
+    // 4 = the failed settlement (a transient backend, so it lands).
+    let sink = Arc::new(FailingSink::failing_call(3));
+    let sessions = Arc::new(SessionCore::new(sink));
+    let session = sessions
+        .create(None, prax_sessions::core::now_millis())
+        .expect("session")
+        .id();
+    let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions)));
+    let root = temp_root("dispatch-marker");
+    let outcome = WriteTool::new(root.clone(), Arc::clone(&checkpoint))
+        .invoke_with_session(
+            &ctx(&session),
+            &serde_json::json!({ "path": "a.txt", "content": "x" }),
+        )
+        .expect("write handles session-aware calls");
+    match &outcome {
+        ToolOutcome::UnknownEffect { .. } => panic!(
+            "the marker failed BEFORE dispatch — UnknownEffect contradicts \
+             the contract, got {outcome:?}"
+        ),
+        ToolOutcome::Failed {
+            error: Error::Internal { .. },
+            content,
+        } => {
+            let text = match content.first() {
+                Some(ContentBlock::Text { text }) => text,
+                other => panic!("no diagnostic text, got {other:?}"),
+            };
+            assert!(
+                text.contains("nothing was executed"),
+                "states that nothing ran: {text}"
+            );
+        }
+        other => panic!("expected a failed settlement, got {other:?}"),
+    }
+    assert!(
+        !root.as_path().join("a.txt").exists(),
+        "the effect never ran"
+    );
+    let settled = sessions
+        .open(&session)
+        .expect("session opens")
+        .events(None)
+        .into_iter()
+        .filter_map(|event| match event.data {
+            SessionEventData::Operation(operation) => Some(operation),
+            _ => None,
+        })
+        .find_map(|operation| match operation {
+            OperationEvent::Settled { status, .. } => Some(status),
+            _ => None,
+        })
+        .expect("the failed settlement is recorded");
+    assert!(
+        matches!(
+            settled,
+            EffectStatus::Failed {
+                error: Error::Internal { .. },
+                ..
+            }
+        ),
+        "the ledger holds Failed(Internal), got {settled:?}"
     );
 }
 

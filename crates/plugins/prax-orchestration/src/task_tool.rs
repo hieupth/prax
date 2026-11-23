@@ -154,14 +154,31 @@ impl ToolImpl for TaskTool {
                     policy: None,
                 },
             }),
-            Err(error) => Some(ToolOutcome::Failed {
-                error: Error::InvalidInput {
-                    detail: prax_contract::error::SafeString(error.to_string()),
-                },
-                content: vec![ContentBlock::Text {
-                    text: error.to_string(),
-                }],
-            }),
+            Err(error) => {
+                // The refusal's class, not just the fact that something
+                // failed: nothing here is "your arguments were wrong".
+                // A refused ledger append is OUR breakage (`Internal`);
+                // contention with committed state — the concurrency cap,
+                // the depth ceiling, an activation that already settled
+                // — is a retryable-contention fact (`Conflict`).
+                let classified = match &error {
+                    crate::manager::SubagentError::Session(_) => Error::Internal {
+                        cause: Arc::new(error.clone()),
+                    },
+                    crate::manager::SubagentError::ConcurrencyCap { .. }
+                    | crate::manager::SubagentError::DepthCeiling { .. }
+                    | crate::manager::SubagentError::StepBudgetExhausted
+                    | crate::manager::SubagentError::UnknownActivation => Error::Conflict {
+                        reason: prax_contract::error::SafeString(error.to_string()),
+                    },
+                };
+                Some(ToolOutcome::Failed {
+                    error: classified,
+                    content: vec![ContentBlock::Text {
+                        text: error.to_string(),
+                    }],
+                })
+            }
         }
     }
 

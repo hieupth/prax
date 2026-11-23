@@ -214,9 +214,9 @@ impl StreamingAttempt {
     ) -> Result<Vec<LlmChunk>, prax_contract::llm::LlmFailure> {
         let mut chunks = Vec::new();
         for event in events {
-            if let Some(chunk) = self.attempt.feed_event(event)? {
-                chunks.push(chunk);
-            }
+            // Every chunk the frame carries forwards — a frame with
+            // content AND usage yields both.
+            chunks.extend(self.attempt.feed_event(event)?);
         }
         Ok(chunks)
     }

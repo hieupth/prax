@@ -295,6 +295,15 @@ pub enum FailureKind {
     InvalidRequest,
     /// Transport closed before the terminal frame.
     TransportClosed,
+    /// The provider's stream violated the protocol deterministically —
+    /// e.g. a tool-call fragment stream that never carried the function
+    /// name or call id. Not transient: the transport delivered exactly
+    /// what it had, and retrying the same request cannot repair the
+    /// provider's output, so the retry policy must not treat this like
+    /// a transport death. (Additive, fix-taxonomy: these violations used
+    /// to wear `TransportClosed`, mislabeling a deterministic protocol
+    /// fact as a transient transport failure.)
+    Protocol,
     /// Anything else.
     Other,
 }

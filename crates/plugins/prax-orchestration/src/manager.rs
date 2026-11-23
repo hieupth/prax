@@ -13,9 +13,13 @@ use prax_sessions::core::{SessionCore, SessionError, now_millis};
 /// What a child may spend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
-    /// Maximum `ReAct` steps the child may take.
+    /// Maximum `ReAct` steps the child may take. Enforced at admission:
+    /// a delegation whose budget grants no steps is refused, never
+    /// admitted to burn the parent's slot. The in-turn step ceiling
+    /// stays the driver's own until the runner seam carries budgets.
     pub max_steps: u32,
-    /// Maximum concurrent live siblings per parent.
+    /// Maximum concurrent live siblings per parent (enforced atomically
+    /// with the slot reservation).
     pub max_concurrent: u32,
 }
 
@@ -106,6 +110,11 @@ pub enum SubagentError {
     /// settled — the refusals are identical, so probing leaks nothing.
     #[error("unknown or already-settled activation")]
     UnknownActivation,
+    /// The delegation's step budget was already exhausted: admitting a
+    /// child that may not take one step would burn the parent's slot
+    /// for nothing.
+    #[error("step budget exhausted: the delegation grants no steps")]
+    StepBudgetExhausted,
 }
 
 /// What an interrupt request reported. Interrupting is idempotent: an
@@ -131,7 +140,16 @@ pub struct SubagentManagerService {
 struct LiveActivation {
     parent: AgentId,
     parent_session: SessionId,
+    /// The child agent this activation created — the lookup key for the
+    /// lineage depth when that child itself delegates.
+    child: AgentId,
+    /// The activation's true delegation depth (its parent's depth + 1).
+    depth: u32,
     settled: bool,
+    /// Reserved while a settle append is in flight, so racing settles
+    /// stay exactly-once; released again if the append is refused, so a
+    /// retry can still ledger the terminal.
+    settling: bool,
     /// Minted with the activation; [`SubagentManagerService::interrupt`]
     /// flips it and the settle path honors the flip.
     cancellation: CancellationToken,
@@ -155,7 +173,7 @@ impl SubagentManagerService {
     }
 
     /// Open an activation: validate budget + depth, reserve the parent's
-    /// concurrency slot (check and reservation are ONE atomic decision),
+    /// concurrency slot (checks and reservation are ONE atomic decision),
     /// ledger the intent (subagent/activated in the PARENT's log —
     /// durable before the child starts), then hand the job to the
     /// executor and settle its single terminal (subagent/settled). The
@@ -163,12 +181,21 @@ impl SubagentManagerService {
     /// [`SubagentManagerService::interrupt`] flips it and the settle
     /// path then records the abort.
     ///
+    /// The delegation depth is the manager's own lineage record, not the
+    /// caller's claim: when the parent is itself a child this manager
+    /// activated, the new child sits one level below that activation —
+    /// a re-delegating child claims the mounted tool's constant, never
+    /// its true depth. An unknown parent (a root, or a lineage this
+    /// process never opened) stands by its claim. Either way the depth
+    /// ceiling is enforced, so recursive delegation terminates.
+    ///
     /// # Errors
     ///
-    /// [`SubagentError::ConcurrencyCap`] / [`SubagentError::DepthCeiling`]
-    /// refuse before anything is ledgered; [`SubagentError::Session`] if
-    /// an append is refused (the reservation is rolled back, so a
-    /// refused write never consumes the parent's budget).
+    /// [`SubagentError::DepthCeiling`] / [`SubagentError::StepBudgetExhausted`]
+    /// / [`SubagentError::ConcurrencyCap`] refuse before anything is
+    /// ledgered; [`SubagentError::Session`] if an append is refused (the
+    /// reservation is rolled back, so a refused write never consumes the
+    /// parent's budget).
     ///
     /// # Panics
     ///
@@ -178,12 +205,6 @@ impl SubagentManagerService {
         request: &ActivationRequest,
         executor: &dyn crate::subagents::ChildExecutor,
     ) -> Result<ChildOutcome, SubagentError> {
-        if request.depth >= max_depth() {
-            return Err(SubagentError::DepthCeiling {
-                depth: request.depth,
-            });
-        }
-
         // Durable intent in the PARENT's log before the child exists.
         let cancellation = CancellationToken::new();
         let job = ActivationJob {
@@ -194,11 +215,22 @@ impl SubagentManagerService {
             cancellation: cancellation.clone(),
         };
 
-        // Check the cap and take the slot in ONE lock scope: racing
-        // starts must not both pass a count that predates either
-        // reservation.
+        // Check depth, step budget, and the cap; take the slot — all in
+        // ONE lock scope: racing starts must not both pass a count (or
+        // a lineage depth) that predates either reservation.
         {
             let mut inner = self.inner.lock().expect("subagent lock poisoned");
+            let parent_depth = inner
+                .values()
+                .find(|live| live.child == request.parent)
+                .map(|live| live.depth);
+            let true_depth = parent_depth.map_or(request.depth, |depth| depth + 1);
+            if true_depth >= max_depth() {
+                return Err(SubagentError::DepthCeiling { depth: true_depth });
+            }
+            if request.budget.max_steps == 0 {
+                return Err(SubagentError::StepBudgetExhausted);
+            }
             let live_for_parent = inner
                 .values()
                 .filter(|live| !live.settled && live.parent == request.parent)
@@ -214,7 +246,10 @@ impl SubagentManagerService {
                 LiveActivation {
                     parent: AgentId(request.parent.0),
                     parent_session: SessionId(request.parent_session.0),
+                    child: AgentId(job.child.0),
+                    depth: true_depth,
                     settled: false,
+                    settling: false,
                     cancellation,
                 },
             );
@@ -243,12 +278,17 @@ impl SubagentManagerService {
     }
 
     /// Settle one activation: exactly-once, ledgered in the parent's
-    /// log (subagent/settled).
+    /// log (subagent/settled). AUDIT BEFORE MUTATION: the durable
+    /// terminal lands first; the in-memory settled flag commits only on
+    /// success — a refused append leaves the activation honestly
+    /// unsettled and settable again, never memory-settled with the
+    /// ledger event lost.
     ///
     /// # Errors
     ///
     /// [`SubagentError::UnknownActivation`] for unknown/double settles;
-    /// [`SubagentError::Session`] if the append is refused.
+    /// [`SubagentError::Session`] if the append is refused (the settle
+    /// reservation is released, so a retry can ledger the terminal).
     ///
     /// # Panics
     ///
@@ -264,10 +304,10 @@ impl SubagentManagerService {
             let Some(live) = inner.get_mut(&key) else {
                 return Err(SubagentError::UnknownActivation);
             };
-            if live.settled {
+            if live.settled || live.settling {
                 return Err(SubagentError::UnknownActivation);
             }
-            live.settled = true;
+            live.settling = true;
             // A flipped token is a delivered interrupt: exactly one
             // terminal, recorded as the abort it became — never the
             // natural stop the child raced back with.
@@ -278,13 +318,42 @@ impl SubagentManagerService {
             };
             (SessionId(live.parent_session.0), stop)
         };
-        self.sessions.open(&parent_session)?.append(
-            vec![SessionEventData::Subagent(SubagentEvent::Settled {
-                activation: ActivationId(outcome.activation.0),
-                stop,
-            })],
-            now,
-        )?;
+        let committed = self.sessions.open(&parent_session).and_then(|session| {
+            session.append(
+                vec![SessionEventData::Subagent(SubagentEvent::Settled {
+                    activation: ActivationId(outcome.activation.0),
+                    stop,
+                })],
+                now,
+            )
+        });
+        match committed {
+            Ok(_) => {
+                if let Some(live) = self
+                    .inner
+                    .lock()
+                    .expect("subagent lock poisoned")
+                    .get_mut(&key)
+                {
+                    live.settled = true;
+                    live.settling = false;
+                }
+            }
+            Err(error) => {
+                // The terminal never landed: release the reservation so
+                // the activation stays unsettled — a retry can still
+                // ledger the terminal.
+                if let Some(live) = self
+                    .inner
+                    .lock()
+                    .expect("subagent lock poisoned")
+                    .get_mut(&key)
+                {
+                    live.settling = false;
+                }
+                return Err(SubagentError::Session(error));
+            }
+        }
         Ok(ChildOutcome { stop, ..outcome })
     }
 
@@ -319,7 +388,9 @@ impl SubagentManagerService {
         if live.parent != *by {
             return Err(InterruptRefused);
         }
-        if live.settled {
+        if live.settled || live.settling {
+            // A settle in flight has already decided the terminal;
+            // reporting delivered would flip a token nobody reads.
             return Ok(InterruptReport::AlreadySettled);
         }
         live.cancellation.cancel();

@@ -8,6 +8,18 @@ use cordis_core::Context;
 use prax_contract::llm::ModelClientService;
 use prax_contract::session::Summarizer;
 
+/// The largest byte offset `<= i` that is a char boundary of `s` (`i`
+/// itself when it already is one). Compaction cuts a transcript at a
+/// byte budget; a raw cut panics whenever it lands mid-character, so
+/// the budget floors to the nearest boundary (the kept tail then runs a
+/// few bytes over the budget, never under).
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// The LLM-backed compaction summarizer: flattens the model-visible
 /// transcript (bounded), asks the same route the loop uses, and
 /// degrades to a deterministic note when the model cannot be reached.
@@ -56,7 +68,12 @@ impl Summarizer for LlmSummarizer {
             }
             let bound = 12_000;
             if transcript.len() > bound {
-                transcript.drain(..transcript.len() - bound);
+                // Cut at a char boundary: `drain` on a raw `len - bound`
+                // byte offset panics inside a multibyte transcript
+                // (Vietnamese, CJK), which kills the spawned compaction
+                // turn and leaves the session uncompactable.
+                let cut = floor_char_boundary(&transcript, transcript.len() - bound);
+                transcript.drain(..cut);
             }
 
             let request = prax_contract::llm::LlmRequest {
@@ -187,6 +204,54 @@ mod tests {
         assert_eq!(
             summary, "scripted compaction summary",
             "the model's summary reaches the marker verbatim"
+        );
+    }
+
+    #[test]
+    fn multibyte_transcript_truncates_without_panicking() {
+        // Regression: the compaction cut ran at the RAW BYTE offset
+        // `len - 12_000`, which lands mid-character whenever the
+        // transcript tail is multibyte (Vietnamese, CJK) — `drain`
+        // panicked on its char-boundary assertion, killing the spawned
+        // compaction turn and leaving the session uncompactable. The
+        // cut floors to a boundary and the summary still answers.
+        let ctx = Context::new();
+        let _seat = ctx
+            .provide(Arc::new(ModelClientService {
+                model: Arc::new(ScriptedSummaryModel),
+                route: route_config().model_route(),
+            }))
+            .expect("provides the model");
+        let summarizer = LlmSummarizer {
+            ctx,
+            route: route_config().model_route(),
+        };
+        // One user turn whose text is a run of two-byte characters: the
+        // flattened transcript is "USER: " (6 bytes) + 16_000 bytes of
+        // two-byte chars + "\n", so the raw `len - 12_000` offset (an
+        // odd byte inside the run) splits a character — exactly the
+        // shape that panicked the old cut.
+        let word = "à".repeat(8_000);
+        let events = vec![prax_contract::session::SessionEvent {
+            seq: prax_contract::session::SessionSeq(0),
+            time: prax_contract::session::Timestamp(0),
+            data: prax_contract::session::SessionEventData::UserMessage {
+                message: prax_contract::llm::RequestMessage::User {
+                    content: vec![prax_contract::llm::ContentBlock::Text { text: word }],
+                },
+                surface: prax_contract::session::DerivedSurface {
+                    op: prax_contract::session::SurfaceOp::Append,
+                    source_event_seqs: vec![],
+                },
+            },
+        }];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime");
+        let summary = runtime.block_on(Summarizer::summarize(&summarizer, &events));
+        assert_eq!(
+            summary, "scripted compaction summary",
+            "a multibyte transcript summarizes instead of panicking"
         );
     }
 }

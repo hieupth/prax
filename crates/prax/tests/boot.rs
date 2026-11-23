@@ -11,18 +11,22 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use prax::BootStackBuilder;
+use prax::BootedStack;
 use prax::StackConfig;
 use prax::contract::auth::{PrincipalId, WorkspaceId};
+use prax::contract::error::Error;
 use prax::contract::llm::{
     AssembledAttempt, ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelClient,
     ModelClientService,
 };
 use prax::contract::prompt::{PromptRequest, SystemPromptSlot};
-use prax::contract::session::AgentId;
-use prax::contract::tool::{Generation, ToolSnapshot};
+use prax::contract::session::{AgentId, SessionEventData, SessionId};
+use prax::contract::tool::{Generation, ToolOutcome, ToolSnapshot};
 use prax_agent_registry::registry::AgentRegistryService;
 use prax_durable_react_agent_loop::ReactDriverService;
-use prax_sessions::core::now_millis;
+use prax_permission_policy::PermissionPlugin;
+use prax_permission_policy::policy::{Effect, Policy, Rule};
+use prax_sessions::core::{SessionCore, now_millis};
 use prax_system_prompt::SystemPromptPlugin;
 
 fn boot_dir(tag: &str) -> PathBuf {
@@ -375,4 +379,229 @@ async fn builder_refuses_an_unknown_plugin_override() {
 /// A throwaway agent id for prompt-assembly fixtures (never booted).
 fn agent_id_for_test() -> uuid::Uuid {
     uuid::Uuid::new_v4()
+}
+
+// ---------- the executor-level policy gate engages through the boot ----------
+//
+// The executor plugin used to resolve the policy gate at APPLY time and
+// silently publish an ungated executor when it was absent — and the
+// permission plugin publishes the gate AFTER the executor applies, so
+// the gate never attached in any shipped boot. These tests drive the
+// REAL builder in both postures.
+
+/// A scripted model over prebuilt attempts — tool calls included.
+/// Plays in push order; when the script runs dry it answers "done"
+/// (a miscounted script fails the flow loudly, not by hanging).
+struct ScriptedAttempts {
+    /// The queued attempts in play order.
+    attempts: Mutex<VecDeque<AssembledAttempt>>,
+}
+
+impl ScriptedAttempts {
+    fn with(attempts: Vec<AssembledAttempt>) -> Self {
+        Self {
+            attempts: Mutex::new(attempts.into()),
+        }
+    }
+}
+
+impl ModelClient for ScriptedAttempts {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            let next = self.attempts.lock().expect("script lock").pop_front();
+            Ok(next.unwrap_or_else(|| AssembledAttempt {
+                content: vec![ContentBlock::Text {
+                    text: "done".to_owned(),
+                }],
+                finish: FinishReason::Stop,
+                usage: None,
+                chunks: Vec::new(),
+            }))
+        })
+    }
+}
+
+/// One assistant attempt calling a single tool with raw JSON arguments.
+fn tool_call_attempt(name: &str, arguments: &str) -> AssembledAttempt {
+    AssembledAttempt {
+        content: vec![ContentBlock::ToolCall {
+            id: prax::contract::tool::ToolCallId(format!("call-{}", uuid::Uuid::new_v4())),
+            name: name.to_owned(),
+            arguments: arguments.to_owned(),
+        }],
+        finish: FinishReason::ToolCalls,
+        usage: None,
+        chunks: Vec::new(),
+    }
+}
+
+/// The committed ledger of a booted session, as plain event data.
+fn ledger(stack: &BootedStack, session: &SessionId) -> Vec<SessionEventData> {
+    let sessions = stack
+        .ctx
+        .try_service::<SessionCore>()
+        .expect("the session core resolves after boot");
+    let handle = sessions.open(session).expect("open the session log");
+    handle
+        .events(None)
+        .into_iter()
+        .map(|event| event.data)
+        .collect()
+}
+
+/// The gate must EXECUTE a deny rule through the real serve boot: a
+/// scripted model calls `tool-workflow/workflow` under an explicit
+/// deny rule (a single-plugin override of the permission plugin — the
+/// shipped serve posture's deny-by-default for unlisted namespaces,
+/// pinned literally so the test targets the gate mechanics), and the
+/// call must settle as `SecurityDenied` IN the ledger with the workflow
+/// engine never started. Red on the pre-fix code: the executor plugin
+/// resolved the gate at apply time — before the permission plugin
+/// published it — so the shipped executor ran ungated and the call
+/// dispatched.
+#[tokio::test]
+async fn serve_boot_executes_a_deny_rule_as_security_denied() {
+    let dir = boot_dir("serve-deny-gate");
+    let deny_workflow = Policy::from_rules(
+        vec![Rule::exact("tool-workflow/workflow", Effect::Deny)],
+        Effect::Deny,
+    );
+    let stack = BootStackBuilder::new(config(&dir, Posture::Serve, 0))
+        .model_client(Arc::new(ScriptedAttempts::with(vec![tool_call_attempt(
+            "tool-workflow/workflow",
+            "{}",
+        )])))
+        .plugin_override("permission-policy", PermissionPlugin::new(deny_workflow))
+        .build()
+        .await
+        .expect("serve boot");
+    let agents = stack
+        .ctx
+        .try_service::<AgentRegistryService>()
+        .expect("agent registry resolves after boot");
+    let driver = stack
+        .ctx
+        .try_service::<ReactDriverService>()
+        .expect("driver resolves after boot");
+    let agent = agents
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    let report = driver
+        .driver
+        .run_turn(agent.id, &agent.session, "run the workflow")
+        .await
+        .expect("one scripted turn");
+    assert_eq!(report.steps, 2, "the tool step plus the final answer");
+    let events = ledger(&stack, &agent.session);
+    let outcomes: Vec<&ToolOutcome> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEventData::ToolResult { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "exactly one settled call in the ledger: {outcomes:?}"
+    );
+    assert!(
+        matches!(
+            outcomes[0],
+            ToolOutcome::Failed {
+                error: Error::SecurityDenied { .. },
+                ..
+            }
+        ),
+        "the deny rule executed as SecurityDenied: {:?}",
+        outcomes[0]
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SessionEventData::Workflow(_))),
+        "the workflow engine never started: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SessionEventData::Operation(_))),
+        "no external effect was ledgered: {events:?}"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+/// Guard the fail-closed fix against over-blocking: the shipped
+/// headless boot mounts its policy and the executor resolves it at
+/// execute time, so a builtin read the policy ALLOWS still runs
+/// end-to-end — its real output lands in the ledger, refused by
+/// nothing.
+#[tokio::test]
+async fn permissive_boot_still_allows_builtin_tools() {
+    let dir = boot_dir("permissive-allows");
+    std::fs::write(dir.join("note.txt"), "battery histogram").expect("workspace file");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .model_client(Arc::new(ScriptedAttempts::with(vec![tool_call_attempt(
+            "builtin/view",
+            r#"{"path":"note.txt"}"#,
+        )])))
+        .build()
+        .await
+        .expect("headless boot");
+    let agents = stack
+        .ctx
+        .try_service::<AgentRegistryService>()
+        .expect("agent registry resolves after boot");
+    let driver = stack
+        .ctx
+        .try_service::<ReactDriverService>()
+        .expect("driver resolves after boot");
+    let agent = agents
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    driver
+        .driver
+        .run_turn(agent.id, &agent.session, "view the note")
+        .await
+        .expect("one scripted turn");
+    let events = ledger(&stack, &agent.session);
+    let outcomes: Vec<&ToolOutcome> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEventData::ToolResult { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "exactly one settled call in the ledger: {outcomes:?}"
+    );
+    let ToolOutcome::Succeeded { content, .. } = outcomes[0] else {
+        panic!("the allowed builtin tool ran to success: {:?}", outcomes[0]);
+    };
+    assert!(
+        content.iter().any(|block| match block {
+            ContentBlock::Text { text } => text.contains("battery histogram"),
+            _ => false,
+        }),
+        "the tool read the real workspace file: {content:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            SessionEventData::ToolResult {
+                outcome: ToolOutcome::Failed {
+                    error: Error::SecurityDenied { .. },
+                    ..
+                },
+                ..
+            }
+        )),
+        "nothing was refused in the permissive posture: {events:?}"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
 }

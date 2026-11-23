@@ -13,7 +13,8 @@
 //!   that refuse ambiguity instead of guessing — and **lint Rust after
 //!   edit** so a broken change is reported with its location
 //!   immediately; write and edit settle their external effect through
-//!   the checkpoint ledger like `run`
+//!   the checkpoint ledger like `run`, declare `Exclusive`, and hold a
+//!   per-workspace write lock so same-path mutations serialize
 //! - `builtin/view` — a windowed file view with line numbers (bounded)
 //! - `builtin/run` — the ONE gated command door: permission policy →
 //!   `ask` ⇒ approval by the contract decider (absent ⇒ deny) →
