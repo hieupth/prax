@@ -226,6 +226,54 @@ impl Plugin for PermissionPlugin {
                 policy: verdicts,
             }))
             .map_err(|error| PermissionPluginError(error.to_string()))?;
+        // The delegation seam (`prax/child-ceiling`) sits beside the
+        // concrete service exactly like the gate and the verdict slot:
+        // the composition root resolves `ChildCeilingSlot` and wires the
+        // orchestration ceiling, so a replacement policy engine
+        // implementing the contract traits boots through
+        // `plugin_override`. Move-and-coerce, as above.
+        let ceilings = Arc::new(PermissionPolicyService {
+            policy: Arc::clone(&input.policy),
+        });
+        let ceilings: Arc<dyn prax_contract::tool::ChildCeiling> = ceilings;
+        let _ceiling_publication = ctx
+            .provide(Arc::new(prax_contract::tool::ChildCeilingSlot {
+                ceiling: ceilings,
+            }))
+            .map_err(|error| PermissionPluginError(error.to_string()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Effect;
+    use prax_contract::service::ChildCeilingBridge;
+    use prax_contract::tool::{GateVerdict, NamespacedName};
+
+    #[test]
+    fn the_shipped_policy_answers_the_child_ceiling_seam() {
+        // The seam the composition root wires (`prax/child-ceiling`):
+        // the shipped policy satisfies it through the slot, and a
+        // deny-by-default policy refuses delegation through it.
+        let slot = prax_contract::tool::ChildCeilingSlot {
+            ceiling: Arc::new(PermissionPolicyService {
+                policy: Arc::new(Policy::from_rules(Vec::new(), Effect::Deny)),
+            }),
+        };
+        assert_eq!(
+            <prax_contract::tool::ChildCeilingSlot as cordis_core::Service>::NAME,
+            <ChildCeilingBridge as cordis_core::Service>::NAME,
+            "the slot publishes under the catalogue's rendezvous name"
+        );
+        let delegation = NamespacedName {
+            namespace: "tool-subagent".to_owned(),
+            name: "task".to_owned(),
+        };
+        assert!(
+            matches!(slot.ceiling.ceiling(&delegation), GateVerdict::Deny { .. }),
+            "deny-by-default refuses delegation through the seam"
+        );
     }
 }

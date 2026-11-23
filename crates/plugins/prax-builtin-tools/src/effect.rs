@@ -12,17 +12,18 @@
 //! settlement of an effect that already ran, surfaces as the honest
 //! unknown.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use prax_contract::approval::{
-    ApprovalAsk, ApprovalDecider, ApprovalLedger, ApprovalRequest, Decision as ApprovalDecision,
+    ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, ApprovalRequest,
+    Decision as ApprovalDecision, Recheck,
 };
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, OperationId, SessionId, Timestamp, now_millis};
-use prax_contract::tool::ToolOutcome;
+use prax_contract::tool::{Decision as PolicyDecision, NamespacedName, ToolOutcome, VerdictPolicy};
 
 /// One opened ledger transaction: the intent is durable; the dispatch
 /// marker and the one settlement are still owed. `policy` names the
@@ -237,7 +238,7 @@ pub(crate) fn round_ask_to_decider(
     session: &SessionId,
     operation_hash: String,
     summary: String,
-) -> Option<prax_contract::approval::ApprovalId> {
+) -> Option<ApprovalId> {
     let decider = decider?;
     let request = ApprovalRequest {
         principal: PrincipalId("agent".to_owned()),
@@ -263,6 +264,152 @@ pub(crate) fn round_ask_to_decider(
         return None;
     }
     Some(pending.approval)
+}
+
+/// The guard chain every self-gated built-in tool carries — the same
+/// trio: the verdict policy decides the door, the approval ledger
+/// records the ask, the decider answers it. ONE copy here, so `run`,
+/// `write`, and `edit` cannot drift apart on who may act.
+pub(crate) struct GuardChain {
+    policy: Arc<dyn VerdictPolicy>,
+    approval: Arc<dyn ApprovalLedger>,
+    /// Who answers `ask` verdicts; until one is attached, an `ask`
+    /// refuses (deny-by-default, the safe direction — no human-routing
+    /// bridge in the stack).
+    decider: Mutex<Option<Arc<dyn ApprovalDecider>>>,
+}
+
+impl GuardChain {
+    pub(crate) fn new(policy: Arc<dyn VerdictPolicy>, approval: Arc<dyn ApprovalLedger>) -> Self {
+        Self {
+            policy,
+            approval,
+            decider: Mutex::new(None),
+        }
+    }
+
+    /// Set who answers `ask` verdicts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the decider lock is poisoned.
+    pub(crate) fn attach_decider(&self, decider: Arc<dyn ApprovalDecider>) {
+        self.decider
+            .lock()
+            .expect("guard-chain decider lock poisoned")
+            .replace(decider);
+    }
+
+    fn decider(&self) -> Option<Arc<dyn ApprovalDecider>> {
+        self.decider
+            .lock()
+            .expect("guard-chain decider lock poisoned")
+            .clone()
+    }
+
+    /// The approval ledger behind the chain, for a caller's own
+    /// dispatch-time recheck wording (`run` names the command; the
+    /// file tools share [`GuardChain::recheck`]).
+    pub(crate) fn approval(&self) -> &Arc<dyn ApprovalLedger> {
+        &self.approval
+    }
+
+    /// Open the approval request and round it to the attached decider
+    /// (the chain in [`round_ask_to_decider`]). `Some` is the ledgered
+    /// approval dispatch rechecks; `None` means the approver rejected
+    /// (or could not be asked).
+    fn ask(
+        &self,
+        session: &SessionId,
+        operation_hash: String,
+        summary: String,
+        approval_ttl_ms: u64,
+    ) -> Option<ApprovalId> {
+        round_ask_to_decider(
+            self.decider(),
+            self.approval.as_ref(),
+            approval_ttl_ms,
+            session,
+            operation_hash,
+            summary,
+        )
+    }
+
+    /// The dispatch-time approval recheck: `Ok(())` dispatches, `Err`
+    /// is the client-safe refusal naming the ledger's verdict.
+    pub(crate) fn recheck(
+        &self,
+        session: &SessionId,
+        approval: &ApprovalId,
+        operation_hash: &str,
+        now: Timestamp,
+    ) -> Result<(), String> {
+        match self
+            .approval
+            .recheck(session, approval, operation_hash, now)
+        {
+            Recheck::Allow => Ok(()),
+            verdict => Err(format!(
+                "the approval no longer permits this mutation at dispatch \
+                 ({verdict:?}); request it again"
+            )),
+        }
+    }
+
+    /// The verdict leg of the guard chain, used as-is by `run`, `write`,
+    /// and `edit`: the policy verdict decides the door; an `ask` verdict
+    /// yields the ledgered approval dispatch rechecks (nobody to ask is
+    /// a refusal); an outright `allow` carries none; and the
+    /// dispatch-time policy-swap revalidation must still pass. `Err` is
+    /// the settled refusal — the call never reaches the effect. The
+    /// payload summary is named by the caller; the chain prefixes the
+    /// policy's ask reason.
+    pub(crate) fn authorize(
+        &self,
+        session: &SessionId,
+        tool: &NamespacedName,
+        operation_hash: &str,
+        payload_summary: &str,
+        approval_ttl_ms: u64,
+    ) -> Result<Option<ApprovalId>, Box<ToolOutcome>> {
+        let decision = self.policy.decide(tool);
+        let sealed = self.policy.seal(decision.clone());
+        let approval = match &decision {
+            PolicyDecision::Deny { reason } => return Err(Box::new(refused(reason))),
+            PolicyDecision::Ask { reason } => {
+                let summary = format!("{reason}: {payload_summary}");
+                match self.ask(session, operation_hash.to_owned(), summary, approval_ttl_ms) {
+                    Some(approval) => Some(approval),
+                    None => {
+                        return Err(Box::new(refused(&format!(
+                            "{tool} call was rejected by the approver"
+                        ))));
+                    }
+                }
+            }
+            PolicyDecision::Allow => None,
+            _ => return Err(Box::new(refused("policy verdict of an unknown kind"))),
+        };
+        if !self.policy.still_current(&sealed) {
+            return Err(Box::new(refused(
+                "the permission policy changed mid-flight; retry the call",
+            )));
+        }
+        Ok(approval)
+    }
+}
+
+/// The guard-chain refusal: the call never reached the effect, and the
+/// reason is the policy's or the approver's own client-safe wording.
+pub(crate) fn refused(reason: &str) -> ToolOutcome {
+    ToolOutcome::Failed {
+        error: Error::SecurityDenied {
+            policy: PolicyRef(reason.to_owned()),
+        },
+        content: vec![ContentBlock::Text {
+            text: reason.to_owned(),
+        }],
+    }
 }
 
 #[cfg(test)]

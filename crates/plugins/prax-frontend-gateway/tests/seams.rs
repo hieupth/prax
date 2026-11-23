@@ -342,3 +342,160 @@ fn agent_creation_maps_the_registry_refusal_faithfully() {
         "an unknown-agent refusal stays the unknown-agent error"
     );
 }
+
+/// A registry whose `get` refuses with a scripted error — the shape the
+/// real registry returns when its session store fails mid-lookup. The
+/// `agent_session` lookup, the `agent_busy` check, and the submit
+/// admission's first step all sit on `get`.
+struct RefusingGet {
+    refusal: RegistryError,
+}
+
+impl AgentRegistry for RefusingGet {
+    fn create(
+        &self,
+        _principal: PrincipalId,
+        _now: Timestamp,
+    ) -> Result<AgentEntry, RegistryError> {
+        Err(RegistryError::UnknownAgent)
+    }
+
+    fn get(&self, _agent: &AgentId) -> Result<AgentEntry, RegistryError> {
+        Err(self.refusal.clone())
+    }
+
+    fn submit(&self, _command: AdmittedCommand) -> Result<Admission, RegistryError> {
+        Err(RegistryError::UnknownAgent)
+    }
+}
+
+/// A registry whose `get` answers a fabricated entry and whose `submit`
+/// refuses with a scripted error — the admission leg of
+/// `submit_message`, reached only after the lookup succeeded.
+struct RefusingSubmit {
+    refusal: RegistryError,
+}
+
+impl AgentRegistry for RefusingSubmit {
+    fn create(
+        &self,
+        _principal: PrincipalId,
+        _now: Timestamp,
+    ) -> Result<AgentEntry, RegistryError> {
+        Err(RegistryError::UnknownAgent)
+    }
+
+    fn get(&self, agent: &AgentId) -> Result<AgentEntry, RegistryError> {
+        Ok(AgentEntry {
+            id: agent.clone(),
+            principal: PrincipalId("operator".to_owned()),
+            session: SessionId(uuid::Uuid::new_v4()),
+        })
+    }
+
+    fn submit(&self, _command: AdmittedCommand) -> Result<Admission, RegistryError> {
+        Err(self.refusal.clone())
+    }
+}
+
+/// The sibling registry interactions — the submit lookup, the submit
+/// admission, `agent_session`, and `agent_busy` — map the registry's
+/// refusal FAITHFULLY, exactly as creation does: a session-store
+/// refusal carries the store's own error (`GatewayError::Session`, the
+/// wire's 503 class), it is not swallowed into a 404 "unknown agent";
+/// an unknown-agent refusal stays `GatewayError::UnknownAgent`.
+#[test]
+fn sibling_registry_refusals_map_faithfully() {
+    let stranger = AgentId(uuid::Uuid::new_v4());
+    let command = || CommandId("cmd-1".to_owned());
+    let store_refusal = || {
+        RegistryError::Session(SessionError::Persistence {
+            detail: "disk refused".to_owned(),
+        })
+    };
+    let carries_the_store_error = |error: GatewayError, what: &str| {
+        assert!(
+            matches!(
+                &error,
+                GatewayError::Session(SessionError::Persistence { detail })
+                    if detail == "disk refused"
+            ),
+            "{what} surfaces as the session error, verbatim — not a 404: {error:?}"
+        );
+    };
+
+    // The lookup leg (`get`).
+    let refused_lookup = Arc::new(GatewayState::new(
+        store(),
+        Arc::new(RefusingGet {
+            refusal: store_refusal(),
+        }),
+        Arc::new(SettlingDriver),
+        None,
+    ));
+    carries_the_store_error(
+        refused_lookup
+            .agent_session(&stranger)
+            .expect_err("the lookup's store refusal must surface"),
+        "the agent_session lookup",
+    );
+    carries_the_store_error(
+        refused_lookup
+            .agent_busy(&stranger)
+            .expect_err("the busy-check's store refusal must surface"),
+        "the agent_busy check",
+    );
+    carries_the_store_error(
+        refused_lookup
+            .submit_message(&stranger, command(), "hello".to_owned())
+            .expect_err("the submit lookup's store refusal must surface"),
+        "the submit lookup",
+    );
+
+    // The admission leg (`submit`), reached after the lookup succeeded.
+    let refused_admission = Arc::new(GatewayState::new(
+        store(),
+        Arc::new(RefusingSubmit {
+            refusal: store_refusal(),
+        }),
+        Arc::new(SettlingDriver),
+        None,
+    ));
+    carries_the_store_error(
+        refused_admission
+            .submit_message(&stranger, command(), "hello".to_owned())
+            .expect_err("the admission's store refusal must surface"),
+        "the submit admission",
+    );
+
+    // The control: an unknown-agent refusal stays the unknown-agent
+    // error at every leg.
+    let unknown_lookup = GatewayState::new(
+        store(),
+        Arc::new(RefusingGet {
+            refusal: RegistryError::UnknownAgent,
+        }),
+        Arc::new(SettlingDriver),
+        None,
+    );
+    assert!(matches!(
+        unknown_lookup.agent_session(&stranger),
+        Err(GatewayError::UnknownAgent)
+    ));
+    assert!(matches!(
+        unknown_lookup.agent_busy(&stranger),
+        Err(GatewayError::UnknownAgent)
+    ));
+    let unknown_admission = Arc::new(GatewayState::new(
+        store(),
+        Arc::new(RefusingSubmit {
+            refusal: RegistryError::UnknownAgent,
+        }),
+        Arc::new(SettlingDriver),
+        None,
+    ));
+    assert!(matches!(
+        unknown_admission.submit_message(&stranger, command(), "hello".to_owned()),
+        Err(GatewayError::UnknownAgent)
+    ));
+}

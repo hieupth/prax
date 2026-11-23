@@ -156,6 +156,15 @@ pub struct SubagentManager;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VerdictPolicyBridge;
 
+/// The child-ceiling seam (`prax/child-ceiling`): the delegation
+/// ceiling — the effective verdict for admitting a child at one tool.
+/// The permission plugin publishes it beside its concrete service; the
+/// composition root wires it as the orchestration ceiling at boot.
+/// Contract-owned so the orchestration crate never depends on the
+/// policy plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChildCeilingBridge;
+
 /// The approval-ledger seam (`prax/approval-ledger`): durable approval
 /// records — request, decide at most once, dispatch-time recheck. The
 /// approval plugin publishes it beside its concrete service; the asking
@@ -264,6 +273,10 @@ impl Service for VerdictPolicyBridge {
     const NAME: &'static str = "prax/verdict-policy";
 }
 
+impl Service for ChildCeilingBridge {
+    const NAME: &'static str = "prax/child-ceiling";
+}
+
 impl Service for ApprovalLedgerBridge {
     const NAME: &'static str = "prax/approval-ledger";
 }
@@ -337,6 +350,8 @@ pub enum ServiceName {
     SubagentManager,
     /// The [`VerdictPolicyBridge`] marker.
     VerdictPolicyBridge,
+    /// The [`ChildCeilingBridge`] marker.
+    ChildCeilingBridge,
     /// The [`ApprovalLedgerBridge`] marker.
     ApprovalLedgerBridge,
     /// The [`EffectLedgerBridge`] marker.
@@ -373,6 +388,7 @@ impl ServiceName {
             Self::McpManager => McpManager::NAME,
             Self::SubagentManager => SubagentManager::NAME,
             Self::VerdictPolicyBridge => VerdictPolicyBridge::NAME,
+            Self::ChildCeilingBridge => ChildCeilingBridge::NAME,
             Self::ApprovalLedgerBridge => ApprovalLedgerBridge::NAME,
             Self::EffectLedgerBridge => EffectLedgerBridge::NAME,
             Self::SandboxPreflightBridge => SandboxPreflightBridge::NAME,
@@ -428,7 +444,7 @@ const CATALOGUE_LEN: usize = CATALOGUE.len();
 /// boot-side list in the composition root project from this table.
 /// Extension plugins may declare their own names; the catalogue is the
 /// required core set the Host's profile validation accepts.
-pub const CATALOGUE: [CatalogueEntry; 24] = [
+pub const CATALOGUE: [CatalogueEntry; 25] = [
     CatalogueEntry::new(ServiceName::AgentRegistry, BootStage::Always),
     CatalogueEntry::new(ServiceName::AgentDriverFactory, BootStage::Always),
     CatalogueEntry::new(ServiceName::SessionStore, BootStage::Always),
@@ -451,6 +467,10 @@ pub const CATALOGUE: [CatalogueEntry; 24] = [
     CatalogueEntry::new(ServiceName::McpManager, BootStage::Always),
     CatalogueEntry::new(ServiceName::SubagentManager, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::VerdictPolicyBridge, BootStage::PostBoot),
+    // Unlike the execute-time seams above, the delegation ceiling is
+    // consumed at BOOT time: the composition root wires it into the
+    // orchestration plugin, and a boot without it is refused.
+    CatalogueEntry::new(ServiceName::ChildCeilingBridge, BootStage::Always),
     CatalogueEntry::new(ServiceName::ApprovalLedgerBridge, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::EffectLedgerBridge, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::SandboxPreflightBridge, BootStage::PostBoot),
@@ -573,7 +593,7 @@ mod tests {
 
     #[test]
     fn service_names_live_in_the_prax_namespace() {
-        assert_eq!(KNOWN_SERVICES.len(), 24, "catalogue drift vs docs §2");
+        assert_eq!(KNOWN_SERVICES.len(), 25, "catalogue drift vs docs §2");
         for name in KNOWN_SERVICES {
             assert!(
                 name.starts_with(PREFIX),
@@ -617,6 +637,7 @@ mod tests {
             ServiceName::McpManager,
             ServiceName::SubagentManager,
             ServiceName::VerdictPolicyBridge,
+            ServiceName::ChildCeilingBridge,
             ServiceName::ApprovalLedgerBridge,
             ServiceName::EffectLedgerBridge,
             ServiceName::SandboxPreflightBridge,
@@ -699,7 +720,7 @@ mod tests {
     /// root's profile) or a documented consumer that resolves it. A row
     /// whose evidence is removed must re-justify itself here or leave
     /// the catalogue — the next collapse is driven by this table.
-    const ROW_EVIDENCE: [(&str, &str); 24] = [
+    const ROW_EVIDENCE: [(&str, &str); 25] = [
         (
             "prax/agent-registry",
             "publisher: agent-registry plugin (boot selection); gateway + subagents resolve",
@@ -779,6 +800,10 @@ mod tests {
         (
             "prax/verdict-policy",
             "publisher: permission plugin, beside its concrete service; command tool resolves",
+        ),
+        (
+            "prax/child-ceiling",
+            "publisher: permission plugin, beside its concrete service; the composition root wires it as the delegation ceiling",
         ),
         (
             "prax/approval-ledger",

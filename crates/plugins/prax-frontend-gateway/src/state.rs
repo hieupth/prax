@@ -275,25 +275,22 @@ impl GatewayState {
     ///
     /// # Errors
     ///
-    /// [`GatewayError::UnknownAgent`] for an unknown agent.
+    /// [`GatewayError::UnknownAgent`] for an unknown agent,
+    /// [`GatewayError::Session`] when the registry's session store
+    /// refuses — the store's own error is carried, never swallowed
+    /// into a 404.
     pub fn submit_message(
         self: &Arc<Self>,
         agent: &AgentId,
         command_id: CommandId,
         text: String,
     ) -> Result<bool, GatewayError> {
-        let entry = self
-            .agents
-            .get(agent)
-            .map_err(|_| GatewayError::UnknownAgent)?;
-        let admission = self
-            .agents
-            .submit(AdmittedCommand {
-                principal: self.principal.clone(),
-                agent: AgentId(agent.0),
-                command: command_id,
-            })
-            .map_err(|_| GatewayError::UnknownAgent)?;
+        let entry = self.agents.get(agent)?;
+        let admission = self.agents.submit(AdmittedCommand {
+            principal: self.principal.clone(),
+            agent: AgentId(agent.0),
+            command: command_id,
+        })?;
         if admission == Admission::Duplicate {
             return Ok(false);
         }
@@ -363,12 +360,12 @@ impl GatewayState {
     ///
     /// # Errors
     ///
-    /// [`GatewayError::UnknownAgent`].
+    /// [`GatewayError::UnknownAgent`] for an unknown agent,
+    /// [`GatewayError::Session`] when the registry's session store
+    /// refuses — the store's own error is carried, never swallowed
+    /// into a 404.
     pub fn agent_session(&self, agent: &AgentId) -> Result<SessionId, GatewayError> {
-        let entry = self
-            .agents
-            .get(agent)
-            .map_err(|_| GatewayError::UnknownAgent)?;
+        let entry = self.agents.get(agent)?;
         Ok(entry.session)
     }
 
@@ -381,7 +378,9 @@ impl GatewayState {
     ///
     /// # Errors
     ///
-    /// [`GatewayError::UnknownAgent`].
+    /// [`GatewayError::UnknownAgent`] for an unknown agent,
+    /// [`GatewayError::Session`] when the registry's session store
+    /// refuses (the session lookup).
     ///
     /// # Panics
     ///
@@ -399,12 +398,12 @@ impl GatewayState {
     ///
     /// # Errors
     ///
-    /// [`GatewayError::UnknownAgent`] or the session store's error.
+    /// [`GatewayError::UnknownAgent`] for an unknown agent,
+    /// [`GatewayError::Session`] when the registry's session store or
+    /// the session itself refuses — the store's own error is carried,
+    /// never swallowed into a 404.
     pub fn agent_busy(&self, agent: &AgentId) -> Result<bool, GatewayError> {
-        let entry = self
-            .agents
-            .get(agent)
-            .map_err(|_| GatewayError::UnknownAgent)?;
+        let entry = self.agents.get(agent)?;
         let session = self.sessions.open(&entry.session)?;
         let mut open = false;
         for event in session.events(None) {

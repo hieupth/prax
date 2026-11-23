@@ -64,7 +64,7 @@ mod run;
 mod search;
 mod view;
 
-pub use files::{EditTool, FileError, ReadTool, WorkspaceRoot, WriteTool, register_all};
+pub use files::{EditTool, FileError, ReadTool, WorkspaceRoot, WriteTool};
 pub use find::FindTool;
 pub use run::{Always, RunTool};
 pub use search::SearchTool;

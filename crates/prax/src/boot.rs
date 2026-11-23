@@ -13,17 +13,20 @@ use std::sync::Arc;
 use cordis_core::{Context, Plugin, Service};
 use prax_agent_registry::AgentRegistryPlugin;
 use prax_approval::ApprovalPlugin;
-use prax_approval::approval::ApprovalService;
 use prax_compaction::CompactionPlugin;
 use prax_compaction::compact::CompactionPolicy;
-use prax_contract::approval::ApprovalDeciderService;
+use prax_contract::approval::{ApprovalDeciderService, ApprovalLedgerSlot};
 use prax_contract::auth::{PrincipalId, WorkspaceId};
+use prax_contract::ledger::EffectLedgerSlot;
 use prax_contract::llm::{ModelClient, ModelClientService, ModelRoute};
 use prax_contract::prompt::SystemPromptSlot;
+use prax_contract::sandbox::SandboxPreflightSlot;
 use prax_contract::service::{ServiceName, required_for_posture};
 use prax_contract::session::{AgentRegistrySlot, SessionStoreSlot};
 use prax_contract::terminal::TerminalExecutorService;
-use prax_contract::tool::{ToolExecutorSlot, ToolRegistrySlot};
+use prax_contract::tool::{
+    ChildCeilingSlot, ToolExecutorSlot, ToolRegistrySlot, VerdictPolicySlot,
+};
 use prax_contract::turn::TurnDriverSlot;
 use prax_core::host::{Host, ReadinessProbe};
 use prax_core::profile::{ProviderSelection, TrustedProfile};
@@ -38,9 +41,6 @@ use prax_llm_openai_provider::{LlmPlugin, LlmPluginError};
 use prax_mcp_manager::McpManagerPlugin;
 use prax_mcp_manager::McpManagerService;
 use prax_permission_policy::PermissionPlugin;
-use prax_permission_policy::PermissionPolicyService;
-use prax_sandbox_linux::SandboxService;
-use prax_sessions::checkpoint::CheckpointPolicyService;
 use prax_sessions::core::SessionPersistenceService;
 use prax_sessions::{CheckpointPolicyPlugin, PersistencePlugin, SessionPlugin};
 use prax_shell::terminal_plugin::TerminalPlugin;
@@ -329,15 +329,17 @@ async fn assemble(
             .await
             .map_err(|error| format!("skill failed: {error:?}"))?;
 
-        // The child ceiling: the policy the permission plugin composed
-        // bounds delegation — children never get more than their parent.
-        let policy = ctx
-            .try_service::<PermissionPolicyService>()
-            .map_err(|error| format!("permission policy unavailable: {error}"))?;
-        let ceiling: Arc<dyn prax_contract::tool::ChildCeiling> = policy;
+        // The child ceiling: the SEAM, never the policy engine's
+        // concrete type — whatever published `prax/child-ceiling` bounds
+        // delegation, so a replacement policy engine implementing the
+        // contract traits boots through `plugin_override` (the terminal
+        // standard, below).
+        let ceiling = ctx
+            .try_service::<ChildCeilingSlot>()
+            .map_err(|error| format!("child ceiling unavailable: {error}"))?;
         let orchestration =
             prax_orchestration::OrchestrationPlugin::new(Arc::clone(&driver.runner))
-                .with_ceiling(ceiling);
+                .with_ceiling(Arc::clone(&ceiling.ceiling));
         let orchestration_input = orchestration
             .prepare(())
             .expect("orchestration prepare is infallible");
@@ -396,8 +398,11 @@ async fn assemble(
     })
 }
 
-/// One readiness probe: the catalogue kind names it, the concrete
-/// service type proves it is visible after the boot.
+/// One readiness probe: the catalogue row names it, the published type
+/// proves the selected provider delivered what its consumers resolve —
+/// the contract SEAM where one exists, the concrete service only where
+/// the thing probed is the deliverable itself (the per-probe comments
+/// in [`readiness`] state which and why).
 fn probe<S: Service>(kind: ServiceName) -> ReadinessProbe {
     ReadinessProbe::published::<S>(kind.name())
 }
@@ -413,20 +418,41 @@ fn selection(kind: ServiceName, plugin: &'static str) -> ProviderSelection {
 /// startup — instead of surfacing later as a tool-mount failure. The
 /// probe names come from the contract catalogue (kind → name); the
 /// drift test pins the probed set to the catalogue's boot requirement.
+/// Each probe demands the CONSUMED SEAM — the contract type the
+/// consumer resolves — never the publishing plugin's concrete engine
+/// type, so an alternative engine publishing only the seam boots
+/// through `plugin_override` (the terminal standard below, carried to
+/// every row with a seam).
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "one private flag selecting the gateway probes"
 )]
 fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
     let mut probes = vec![
+        // prax/session-persistence keeps the concrete probe: its only
+        // consumer is the sibling `session` plugin of the same crate
+        // (durable mode resolves exactly this type) and no contract seam
+        // exists yet — a probe of anything else would demand evidence of
+        // a publication no consumer needs.
         probe::<SessionPersistenceService>(ServiceName::SessionPersistence),
         probe::<SessionStoreSlot>(ServiceName::SessionStore),
         probe::<SystemPromptSlot>(ServiceName::SystemPrompt),
         probe::<ToolRegistrySlot>(ServiceName::ToolRegistry),
         probe::<ToolExecutorSlot>(ServiceName::ToolExecutor),
-        probe::<ApprovalService>(ServiceName::Approval),
-        probe::<CheckpointPolicyService>(ServiceName::CheckpointPolicy),
-        probe::<PermissionPolicyService>(ServiceName::PermissionPolicy),
+        // The approval SEAM, never the approval engine's concrete type:
+        // the asking tool resolves `prax/approval-ledger`; any approval
+        // engine that publishes it is a valid provider.
+        probe::<ApprovalLedgerSlot>(ServiceName::Approval),
+        // The effect-ledger SEAM, never the checkpoint engine's concrete
+        // type: the effectful tools resolve `prax/effect-ledger`.
+        probe::<EffectLedgerSlot>(ServiceName::CheckpointPolicy),
+        // The verdict-policy SEAM, never the policy engine's concrete
+        // type: self-gated tools resolve `prax/verdict-policy`.
+        probe::<VerdictPolicySlot>(ServiceName::PermissionPolicy),
+        // The child-ceiling SEAM the wiring below resolves to bound
+        // delegation: any engine implementing the contract traits is a
+        // valid ceiling, not just the shipped policy.
+        probe::<ChildCeilingSlot>(ServiceName::ChildCeilingBridge),
         probe::<AgentRegistrySlot>(ServiceName::AgentRegistry),
         // The terminal SEAM, never the shell engine's private type: any
         // engine that publishes `prax/terminal-executor` is a valid
@@ -438,10 +464,20 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
         // of a publication no consumer needs.
         probe::<ModelClientService>(ServiceName::ModelClient),
         probe::<TurnDriverSlot>(ServiceName::AgentDriverFactory),
-        probe::<SandboxService>(ServiceName::Sandbox),
+        // The sandbox-preflight SEAM, never the sandbox engine's
+        // concrete type: the command tool preflights through
+        // `prax/sandbox-preflight`, so an alternative confinement engine
+        // publishing only it boots through `plugin_override`.
+        probe::<SandboxPreflightSlot>(ServiceName::Sandbox),
+        // prax/mcp-manager keeps the concrete probe: M1 is zero-server —
+        // no contract seam exists (configure is refused), so the manager
+        // is the deliverable itself, not a seam behind a consumer.
         probe::<McpManagerService>(ServiceName::McpManager),
     ];
     if gateway {
+        // prax/frontend-gateway keeps the concrete probe: the gateway IS
+        // the shipped frontend, not a seam behind a consumer — the
+        // wiring below resolves this exact type to assemble the router.
         probes.push(probe::<GatewayService>(ServiceName::FrontendGateway));
         probes.push(probe::<ApprovalDeciderService>(
             ServiceName::ApprovalDeciderBridge,
@@ -631,6 +667,10 @@ fn profile(gateway: bool) -> TrustedProfile {
         // EXECUTE time from the live runtime, so the gate binds even
         // when this order is wrong.
         selection(ServiceName::PermissionPolicy, "permission-policy"),
+        // The delegation ceiling rides the same plugin: one apply
+        // publishes both, so this selection only names the second
+        // service the entry above spawns.
+        selection(ServiceName::ChildCeilingBridge, "permission-policy"),
         selection(ServiceName::ToolExecutor, "tool-executor"),
         selection(ServiceName::Approval, "approval"),
         selection(ServiceName::CheckpointPolicy, "checkpoint-policy"),

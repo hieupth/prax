@@ -19,14 +19,14 @@ use prax_contract::error::{CancelCause, EffectStatus, Error, PolicyRef, Receipt}
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
 use prax_contract::sandbox::{EnforcementReport, SandboxPreflight};
-use prax_contract::session::{AgentId, SessionId, now_millis};
+use prax_contract::session::{AgentId, now_millis};
 use prax_contract::terminal::{TerminalExecutor, TerminalFailure, TerminalOutput};
 use prax_contract::tool::{
-    Decision as PolicyDecision, NamespacedName, Provenance, Scheduling, ToolContext,
-    ToolDefinition, ToolImpl, ToolOutcome, VerdictPolicy,
+    NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
+    VerdictPolicy,
 };
 
-use crate::effect::{APPROVAL_TTL_MS, Transaction, arguments_hash, round_ask_to_decider, unknown};
+use crate::effect::{APPROVAL_TTL_MS, GuardChain, Transaction, arguments_hash, refused, unknown};
 use crate::invalid;
 
 /// Default per-command budget.
@@ -53,24 +53,14 @@ impl ApprovalDecider for Always {
     }
 }
 
-/// The ledgered approval an `ask` verdict produced. Dispatch rechecks
-/// it right before the effect begins: the decision that authorizes a
-/// command is the one in the ledger, never the decider's in-memory
-/// answer — and the payload binding is established at dispatch by
-/// presenting the RECOMPUTED digest of the command being dispatched
-/// against the hash the ledger recorded, never by echoing this
-/// permit's in-memory copy back to it.
-struct ApprovalPermit {
-    approval: ApprovalId,
-}
-
 /// The `builtin/run` tool.
 pub struct RunTool {
     executor: Arc<dyn TerminalExecutor>,
-    policy: Arc<dyn VerdictPolicy>,
-    approval: Arc<dyn ApprovalLedger>,
+    /// The guard chain (policy → `ask` ⇒ approval → policy-swap
+    /// revalidation) shared with write and edit — ONE implementation in
+    /// [`crate::effect`], never a second inline copy.
+    guard: GuardChain,
     ledger: Arc<dyn EffectLedger>,
-    decider: Mutex<Option<Arc<dyn ApprovalDecider>>>,
     sandbox: Mutex<Option<Arc<dyn SandboxPreflight>>>,
     /// How long one approval request stays answerable. Production uses
     /// [`APPROVAL_TTL_MS`]; this crate's own tests shorten it to prove
@@ -120,10 +110,8 @@ impl RunTool {
     ) -> Self {
         Self {
             executor,
-            policy,
-            approval,
+            guard: GuardChain::new(policy, approval),
             ledger,
-            decider: Mutex::new(None),
             sandbox: Mutex::new(None),
             approval_ttl_ms: APPROVAL_TTL_MS,
         }
@@ -135,10 +123,7 @@ impl RunTool {
     ///
     /// Panics if the decider lock is poisoned.
     pub fn attach_decider(&self, decider: Arc<dyn ApprovalDecider>) {
-        self.decider
-            .lock()
-            .expect("run decider lock poisoned")
-            .replace(decider);
+        self.guard.attach_decider(decider);
     }
 
     /// Mount the sandbox slot every command of this tool must preflight
@@ -217,40 +202,37 @@ impl RunTool {
             }
         };
 
-        // 1. Permission — the policy verdict decides the door. An `ask`
-        //    verdict yields the ledgered approval that dispatch rechecks;
-        //    an outright `allow` carries none.
-        let name = Self::tool_name();
-        let decision = self.policy.decide(&name);
-        let sealed = self.policy.seal(decision.clone());
-        let approval = match &decision {
-            PolicyDecision::Deny { reason } => return refused(reason),
-            PolicyDecision::Ask { reason } => {
-                match self.ask_approval(&ctx.session, command, reason) {
-                    Some(permit) => Some(permit),
-                    None => return refused("run call was rejected by the approver"),
-                }
-            }
-            PolicyDecision::Allow => None,
-            _ => return refused("policy verdict of an unknown kind"),
+        // 1–2. Permission — the verdict leg of the shared guard chain
+        //    (see [`GuardChain::authorize`]): the policy verdict decides
+        //    the door, an `ask` verdict yields the ledgered approval
+        //    dispatch rechecks, and the sealed decision is revalidated
+        //    against a mid-flight policy swap. The payload summary is
+        //    the command itself; the chain prefixes the policy's reason.
+        let approval = match self.guard.authorize(
+            &ctx.session,
+            &Self::tool_name(),
+            &arguments_hash(command),
+            &format!("`{command}`"),
+            self.approval_ttl_ms,
+        ) {
+            Ok(approval) => approval,
+            Err(outcome) => return *outcome,
         };
-
-        // 2. Dispatch-time revalidation: the policy may have swapped
-        //    between the check and this spawn.
-        if !self.policy.still_current(&sealed) {
-            return refused("the permission policy changed mid-flight; retry the call");
-        }
 
         self.dispatch_and_settle(ctx, command, timeout, approval.as_ref())
     }
 
-    /// Open the ledger transaction, run the command, settle it.
+    /// Open the ledger transaction, run the command, settle it. The
+    /// approval id, when the verdict was an `ask`, is rechecked right
+    /// here against the RECOMPUTED digest of the command being
+    /// dispatched: the decision that authorizes a command is the one in
+    /// the ledger, never the decider's in-memory answer.
     fn dispatch_and_settle(
         &self,
         ctx: &ToolContext,
         command: &str,
         timeout: Duration,
-        approval: Option<&ApprovalPermit>,
+        approval: Option<&ApprovalId>,
     ) -> ToolOutcome {
         // Ledger facts are stamped when they are written. The approval
         // may have waited minutes for a human, so the transaction's
@@ -266,10 +248,10 @@ impl RunTool {
         //    own copy back would compare the record with itself and
         //    could never fail on payload grounds. The decider's answer
         //    alone never authorizes anything.
-        if let Some(permit) = approval {
-            match self.approval.recheck(
+        if let Some(approval) = approval {
+            match self.guard.approval().recheck(
                 &ctx.session,
-                &permit.approval,
+                approval,
                 &arguments_hash(command),
                 now,
             ) {
@@ -377,35 +359,6 @@ impl RunTool {
             // outcome stays the unknown a retry must not guess past.
             Err(error) => unknown(transaction.permit(), &error.to_string()),
         }
-    }
-
-    /// Open the approval request and round it to the attached decider
-    /// (the shared chain in [`crate::effect::round_ask_to_decider`]).
-    ///
-    /// `Some` is the ledgered approval every dispatch rechecks; `None`
-    /// means the approver rejected (or could not be asked — no decider
-    /// is deny-by-default).
-    fn ask_approval(
-        &self,
-        session: &SessionId,
-        command: &str,
-        reason: &str,
-    ) -> Option<ApprovalPermit> {
-        let decider = self
-            .decider
-            .lock()
-            .expect("run decider lock poisoned")
-            .clone();
-        let summary = format!("{reason}: `{command}`");
-        round_ask_to_decider(
-            decider,
-            self.approval.as_ref(),
-            self.approval_ttl_ms,
-            session,
-            arguments_hash(command),
-            summary,
-        )
-        .map(|approval| ApprovalPermit { approval })
     }
 }
 
@@ -577,23 +530,12 @@ fn run_provenance(permit: &EffectPermit) -> Provenance {
     }
 }
 
-fn refused(reason: &str) -> ToolOutcome {
-    ToolOutcome::Failed {
-        error: Error::SecurityDenied {
-            policy: PolicyRef(reason.to_owned()),
-        },
-        content: vec![ContentBlock::Text {
-            text: reason.to_owned(),
-        }],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use prax_approval::approval::ApprovalService;
     use prax_contract::approval::ApprovalRequest;
-    use prax_contract::session::SessionStore;
+    use prax_contract::session::{SessionId, SessionStore};
     use prax_contract::terminal::TerminalFailure;
     use prax_contract::tool::CancellationToken;
     use prax_permission_policy::PermissionPolicyService;

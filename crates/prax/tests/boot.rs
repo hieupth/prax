@@ -921,6 +921,379 @@ async fn a_seam_only_terminal_engine_boots_and_serves_runs() {
     stack.host.shutdown().await.expect("clean teardown");
 }
 
+// ---------- the boot requires the sandbox SEAM, not the engine ----------
+
+/// A different confinement engine: not prax-sandbox-linux, meeting only
+/// the CONTRACT seam. Records every command it is asked to preflight and
+/// answers with an honest unconfined report.
+struct FakePreflight {
+    /// The commands preflighted through the seam, in order.
+    asked: Mutex<Vec<String>>,
+}
+
+impl prax::contract::sandbox::SandboxPreflight for FakePreflight {
+    fn preflight_command(
+        &self,
+        command: &str,
+    ) -> Result<prax::contract::sandbox::EnforcementReport, prax::contract::sandbox::SandboxError>
+    {
+        self.asked
+            .lock()
+            .expect("preflight lock")
+            .push(command.to_owned());
+        Ok(prax::contract::sandbox::EnforcementReport {
+            enforced: false,
+            details: "fake engine: nothing enforced".to_owned(),
+            evidence: serde_json::json!({ "command": command }),
+        })
+    }
+}
+
+/// A `sandbox` plugin whose engine is [`FakePreflight`]: it publishes
+/// the `prax/sandbox-preflight` slot and NOTHING else — no
+/// prax-sandbox-linux type.
+#[derive(Clone)]
+struct SeamOnlySandboxPlugin {
+    preflight: Arc<FakePreflight>,
+}
+
+impl std::fmt::Debug for SeamOnlySandboxPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeamOnlySandboxPlugin")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure while publishing the fake engine.
+#[derive(Debug)]
+struct SeamOnlySandboxError(String);
+
+impl std::fmt::Display for SeamOnlySandboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "seam-only sandbox plugin failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for SeamOnlySandboxError {}
+
+impl Plugin for SeamOnlySandboxPlugin {
+    type Config = ();
+    type Input = Arc<FakePreflight>;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = SeamOnlySandboxError;
+
+    fn prepare(&self, (): ()) -> Result<Self::Input, Self::PrepareError> {
+        Ok(Arc::clone(&self.preflight))
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
+    )]
+    async fn apply(
+        &self,
+        ctx: cordis_core::Context,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        // Move-and-coerce: `Arc::clone` would infer T before the unsizing
+        // coercion and fail to typecheck.
+        let preflight = Arc::clone(input);
+        let preflight: Arc<dyn prax::contract::sandbox::SandboxPreflight> = preflight;
+        ctx.provide(Arc::new(prax::contract::sandbox::SandboxPreflightSlot {
+            preflight,
+        }))
+        .map(|_| ())
+        .map_err(|error| SeamOnlySandboxError(error.to_string()))
+    }
+}
+
+/// The boot requires the sandbox SEAM, never the engine's concrete type
+/// — the terminal standard carried to the next probe. The type-keyed
+/// probe under `prax/sandbox` used to close the seam the boot
+/// advertises: an alternative engine publishing ONLY
+/// `prax/sandbox-preflight` was refused with
+/// `Readiness { service: "prax/sandbox" }`. Red on that probe by
+/// construction — this stack publishes no prax-sandbox-linux type at
+/// all. The fake is also the one the real consumer reaches: `builtin/run`,
+/// mounted post-boot through the slot, preflights its command through
+/// it and settles normally.
+#[tokio::test]
+async fn a_seam_only_sandbox_engine_boots() {
+    let dir = boot_dir("seam-only-sandbox");
+    let preflight = Arc::new(FakePreflight {
+        asked: Mutex::new(Vec::new()),
+    });
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .model_client(Arc::new(ScriptedAttempts::with(vec![tool_call_attempt(
+            "builtin/run",
+            r#"{"command":"echo hello"}"#,
+        )])))
+        .plugin_override(
+            "sandbox",
+            SeamOnlySandboxPlugin {
+                preflight: Arc::clone(&preflight),
+            },
+        )
+        .build()
+        .await
+        .expect("a seam-only engine is a valid sandbox provider");
+    let agents = stack
+        .ctx
+        .try_service::<AgentRegistrySlot>()
+        .expect("agent registry resolves after boot");
+    let driver = stack
+        .ctx
+        .try_service::<TurnDriverSlot>()
+        .expect("driver resolves after boot");
+    let agent = agents
+        .registry
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    driver
+        .driver
+        .run_turn(agent.id, &agent.session, "run echo hello")
+        .await
+        .expect("one scripted turn");
+    assert_eq!(
+        *preflight.asked.lock().expect("preflight lock"),
+        vec!["echo hello".to_owned()],
+        "the command tool preflighted through the seam to the fake engine"
+    );
+    let events = ledger(&stack, &agent.session);
+    let outcomes: Vec<&ToolOutcome> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEventData::ToolResult { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "exactly one settled call in the ledger: {outcomes:?}"
+    );
+    assert!(
+        matches!(outcomes[0], ToolOutcome::Succeeded { .. }),
+        "the command ran behind the real terminal after the fake preflight: {:?}",
+        outcomes[0]
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+// ---------- the delegation ceiling follows the swapped policy engine ----------
+
+/// A replacement policy engine over the CONTRACT traits only: the gate
+/// ALLOWS every tool (the executor's pre-dispatch boundary passes the
+/// delegation) while the CEILING refuses it — so whatever refuses the
+/// delegation is the swapped engine's ceiling, never a decoy and never
+/// the shipped policy. Records every ceiling query it answers.
+struct SwappedEngine {
+    /// The tools whose ceiling the engine was asked for, in order.
+    ceilings_asked: Mutex<Vec<String>>,
+}
+
+impl prax::contract::tool::PolicyGate for SwappedEngine {
+    fn gate(
+        &self,
+        _tool: &prax::contract::tool::NamespacedName,
+    ) -> prax::contract::tool::GateVerdict {
+        prax::contract::tool::GateVerdict::Allow
+    }
+}
+
+impl prax::contract::tool::VerdictPolicy for SwappedEngine {
+    fn decide(
+        &self,
+        _tool: &prax::contract::tool::NamespacedName,
+    ) -> prax::contract::tool::Decision {
+        prax::contract::tool::Decision::Allow
+    }
+
+    fn seal(
+        &self,
+        decision: prax::contract::tool::Decision,
+    ) -> prax::contract::tool::SealedDecision {
+        prax::contract::tool::SealedDecision {
+            decision,
+            policy_revision: 0,
+            rule_count: 0,
+        }
+    }
+
+    fn still_current(&self, _sealed: &prax::contract::tool::SealedDecision) -> bool {
+        true
+    }
+}
+
+impl prax::contract::tool::ChildCeiling for SwappedEngine {
+    fn ceiling(
+        &self,
+        tool: &prax::contract::tool::NamespacedName,
+    ) -> prax::contract::tool::GateVerdict {
+        self.ceilings_asked
+            .lock()
+            .expect("ceiling lock")
+            .push(tool.to_string());
+        prax::contract::tool::GateVerdict::Deny {
+            reason: "the swapped engine refuses every delegation".to_owned(),
+        }
+    }
+}
+
+/// Failure while publishing the swapped engine.
+#[derive(Debug)]
+struct SwappedPolicyError(String);
+
+impl std::fmt::Display for SwappedPolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "swapped policy plugin failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for SwappedPolicyError {}
+
+/// A `permission-policy` plugin built ONLY from the contract seams: it
+/// publishes `prax/policy-gate`, `prax/verdict-policy`, and
+/// `prax/child-ceiling` — and NOTHING under `prax/permission-policy`.
+#[derive(Clone)]
+struct SwappedPolicyPlugin {
+    engine: Arc<SwappedEngine>,
+}
+
+impl std::fmt::Debug for SwappedPolicyPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwappedPolicyPlugin")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Plugin for SwappedPolicyPlugin {
+    type Config = ();
+    type Input = Arc<SwappedEngine>;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = SwappedPolicyError;
+
+    fn prepare(&self, (): ()) -> Result<Self::Input, Self::PrepareError> {
+        Ok(Arc::clone(&self.engine))
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
+    )]
+    async fn apply(
+        &self,
+        ctx: cordis_core::Context,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        // Move-and-coerce at every seam: `Arc::clone` would infer T
+        // before the unsizing coercion and fail to typecheck.
+        let gate = Arc::clone(input);
+        let gate: Arc<dyn prax::contract::tool::PolicyGate> = gate;
+        ctx.provide(Arc::new(prax::contract::tool::PolicyGateService { gate }))
+            .map(|_| ())
+            .map_err(|error| SwappedPolicyError(error.to_string()))?;
+        let verdicts = Arc::clone(input);
+        let verdicts: Arc<dyn prax::contract::tool::VerdictPolicy> = verdicts;
+        ctx.provide(Arc::new(prax::contract::tool::VerdictPolicySlot {
+            policy: verdicts,
+        }))
+        .map(|_| ())
+        .map_err(|error| SwappedPolicyError(error.to_string()))?;
+        let ceilings = Arc::clone(input);
+        let ceilings: Arc<dyn prax::contract::tool::ChildCeiling> = ceilings;
+        ctx.provide(Arc::new(prax::contract::tool::ChildCeilingSlot {
+            ceiling: ceilings,
+        }))
+        .map(|_| ())
+        .map_err(|error| SwappedPolicyError(error.to_string()))
+    }
+}
+
+/// The delegation ceiling follows the SWAPPED engine: a replacement
+/// policy plugin (contract seams only, nothing under
+/// `prax/permission-policy`) overrides the shipped one; the boot wires
+/// the orchestration ceiling from the `prax/child-ceiling` slot, so the
+/// task delegation is refused by the FAKE ceiling even though the fake's
+/// executor gate ALLOWS the call. Red on the old boot twice over: the
+/// old probe demanded `PermissionPolicyService` (the swap was refused at
+/// readiness), and the old wiring resolved that concrete type for the
+/// ceiling (a replacement engine could never boot, so the ceiling could
+/// never follow a swap).
+#[tokio::test]
+async fn a_swapped_verdict_engine_keeps_the_ceiling() {
+    let dir = boot_dir("swapped-ceiling");
+    let engine = Arc::new(SwappedEngine {
+        ceilings_asked: Mutex::new(Vec::new()),
+    });
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .model_client(Arc::new(ScriptedAttempts::with(vec![tool_call_attempt(
+            "tool-subagent/task",
+            r#"{"prompt":"delegate me"}"#,
+        )])))
+        .plugin_override(
+            "permission-policy",
+            SwappedPolicyPlugin {
+                engine: Arc::clone(&engine),
+            },
+        )
+        .build()
+        .await
+        .expect("a replacement policy engine implementing the contract seams boots");
+    let agents = stack
+        .ctx
+        .try_service::<AgentRegistrySlot>()
+        .expect("agent registry resolves after boot");
+    let driver = stack
+        .ctx
+        .try_service::<TurnDriverSlot>()
+        .expect("driver resolves after boot");
+    let agent = agents
+        .registry
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    driver
+        .driver
+        .run_turn(agent.id, &agent.session, "delegate a task")
+        .await
+        .expect("one scripted turn");
+    assert_eq!(
+        *engine.ceilings_asked.lock().expect("ceiling lock"),
+        vec!["tool-subagent/task".to_owned()],
+        "the FAKE ceiling was consulted for the delegation"
+    );
+    let events = ledger(&stack, &agent.session);
+    let outcomes: Vec<&ToolOutcome> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEventData::ToolResult { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "exactly one settled call in the ledger: {outcomes:?}"
+    );
+    let ToolOutcome::Failed { error, .. } = outcomes[0] else {
+        panic!("the delegation must be refused: {:?}", outcomes[0]);
+    };
+    let Error::Forbidden { scope } = error else {
+        panic!("the refusal is the ceiling's Forbidden: {error:?}");
+    };
+    assert_eq!(
+        scope.0, "the swapped engine refuses every delegation",
+        "the refusal's reason is the FAKE ceiling's, never a decoy's"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SessionEventData::Subagent(_))),
+        "no child was ever activated: {events:?}"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
 // ---------- the gateway token travels as data through the boot ----------
 
 /// Serve the booted gateway in the background; returns its base URL and

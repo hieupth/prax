@@ -27,17 +27,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use prax_contract::approval::{ApprovalDecider, ApprovalId, ApprovalLedger, Recheck};
+use prax_contract::approval::{ApprovalDecider, ApprovalLedger};
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
-use prax_contract::session::{SessionId, Timestamp, now_millis};
+use prax_contract::session::now_millis;
 use prax_contract::tool::{
-    Decision as PolicyDecision, NamespacedName, Provenance, Scheduling, ToolContext,
-    ToolDefinition, ToolImpl, ToolOutcome, VerdictPolicy,
+    NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
+    VerdictPolicy,
 };
 
-use crate::effect::{APPROVAL_TTL_MS, Transaction, arguments_hash, round_ask_to_decider};
+use crate::effect::{APPROVAL_TTL_MS, GuardChain, Transaction, arguments_hash, refused};
 use crate::invalid;
 
 /// Failure specific to file tools.
@@ -61,7 +61,7 @@ pub struct WorkspaceRoot {
     root: PathBuf,
     /// Serializes mutating effects (write's rename, edit's
     /// read-check-replace) across EVERY tool holding a clone of this
-    /// root — `register_all` clones one root into all three tools — so
+    /// root — registration clones one root into all three tools — so
     /// same-path writes cannot interleave even across batches or direct
     /// entries that bypass the executor barrier.
     write_lock: Arc<Mutex<()>>,
@@ -161,141 +161,6 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// The guard chain write and edit share — the same trio `builtin/run`
-/// carries: the verdict policy decides the door, the approval ledger
-/// records the ask, the decider answers it. One copy in this file, so
-/// the two file tools cannot drift apart on who may mutate what.
-struct GuardChain {
-    policy: Arc<dyn VerdictPolicy>,
-    approval: Arc<dyn ApprovalLedger>,
-    /// Who answers `ask` verdicts; until one is attached, an `ask`
-    /// refuses (deny-by-default, the safe direction — no human-routing
-    /// bridge in the stack).
-    decider: Mutex<Option<Arc<dyn ApprovalDecider>>>,
-}
-
-impl GuardChain {
-    fn new(policy: Arc<dyn VerdictPolicy>, approval: Arc<dyn ApprovalLedger>) -> Self {
-        Self {
-            policy,
-            approval,
-            decider: Mutex::new(None),
-        }
-    }
-
-    /// Set who answers `ask` verdicts.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the decider lock is poisoned.
-    fn attach_decider(&self, decider: Arc<dyn ApprovalDecider>) {
-        self.decider
-            .lock()
-            .expect("file-tool decider lock poisoned")
-            .replace(decider);
-    }
-
-    fn decider(&self) -> Option<Arc<dyn ApprovalDecider>> {
-        self.decider
-            .lock()
-            .expect("file-tool decider lock poisoned")
-            .clone()
-    }
-
-    /// Open the approval request and round it to the attached decider
-    /// (the shared chain in [`crate::effect::round_ask_to_decider`]).
-    /// `Some` is the ledgered approval dispatch rechecks; `None` means
-    /// the approver rejected (or could not be asked).
-    fn ask(
-        &self,
-        session: &SessionId,
-        operation_hash: String,
-        summary: String,
-    ) -> Option<ApprovalId> {
-        round_ask_to_decider(
-            self.decider(),
-            self.approval.as_ref(),
-            APPROVAL_TTL_MS,
-            session,
-            operation_hash,
-            summary,
-        )
-    }
-
-    /// The dispatch-time approval recheck: `Ok(())` dispatches, `Err`
-    /// is the client-safe refusal naming the ledger's verdict.
-    fn recheck(
-        &self,
-        session: &SessionId,
-        approval: &ApprovalId,
-        operation_hash: &str,
-        now: Timestamp,
-    ) -> Result<(), String> {
-        match self
-            .approval
-            .recheck(session, approval, operation_hash, now)
-        {
-            Recheck::Allow => Ok(()),
-            verdict => Err(format!(
-                "the approval no longer permits this mutation at dispatch \
-                 ({verdict:?}); request it again"
-            )),
-        }
-    }
-
-    /// Steps 1–2 of the guard chain `builtin/run` carries: the policy
-    /// verdict decides the door; an `ask` verdict yields the ledgered
-    /// approval dispatch rechecks (nobody to ask is a refusal); an
-    /// outright `allow` carries none. The dispatch-time policy-swap
-    /// revalidation passes here too. `Err` is the settled refusal —
-    /// the call never reaches the mutation.
-    fn authorize(
-        &self,
-        session: &SessionId,
-        tool: &NamespacedName,
-        operation_hash: &str,
-        payload_summary: &str,
-    ) -> Result<Option<ApprovalId>, Box<ToolOutcome>> {
-        let decision = self.policy.decide(tool);
-        let sealed = self.policy.seal(decision.clone());
-        let approval = match &decision {
-            PolicyDecision::Deny { reason } => return Err(Box::new(refused(reason))),
-            PolicyDecision::Ask { reason } => {
-                let summary = format!("{reason}: {payload_summary}");
-                match self.ask(session, operation_hash.to_owned(), summary) {
-                    Some(approval) => Some(approval),
-                    None => {
-                        return Err(Box::new(refused(&format!(
-                            "{tool} call was rejected by the approver"
-                        ))));
-                    }
-                }
-            }
-            PolicyDecision::Allow => None,
-            _ => return Err(Box::new(refused("policy verdict of an unknown kind"))),
-        };
-        if !self.policy.still_current(&sealed) {
-            return Err(Box::new(refused(
-                "the permission policy changed mid-flight; retry the call",
-            )));
-        }
-        Ok(approval)
-    }
-}
-
-/// The guard-chain refusal: the call never reached the mutation, and
-/// the reason is the policy's or the approver's own client-safe wording.
-fn refused(reason: &str) -> ToolOutcome {
-    ToolOutcome::Failed {
-        error: Error::SecurityDenied {
-            policy: PolicyRef(reason.to_owned()),
-        },
-        content: vec![ContentBlock::Text {
-            text: reason.to_owned(),
-        }],
-    }
 }
 
 /// The `builtin/read` tool.
@@ -424,7 +289,7 @@ impl WriteTool {
             );
         }
 
-        // 1–2. Permission — the guard chain `builtin/run` carries (see
+        // 1–2. Permission — the shared guard chain (see
         //      [`GuardChain::authorize`]): the policy verdict, the ask
         //      it yields, and the policy-swap revalidation, all before
         //      anything mutates.
@@ -434,6 +299,7 @@ impl WriteTool {
             &Self::tool_name(),
             &hash,
             &format!("write `{path}` ({} bytes)", content.len()),
+            APPROVAL_TTL_MS,
         ) {
             Ok(approval) => approval,
             Err(outcome) => return *outcome,
@@ -598,7 +464,7 @@ impl EditTool {
             return escape();
         };
 
-        // 1–2. Permission — the guard chain `builtin/run` carries (see
+        // 1–2. Permission — the shared guard chain (see
         //      [`GuardChain::authorize`]), asked OUTSIDE the workspace
         //      write lock: a human thinking must not freeze every other
         //      write.
@@ -608,6 +474,7 @@ impl EditTool {
             &Self::tool_name(),
             &hash,
             &format!("edit `{path}`"),
+            APPROVAL_TTL_MS,
         ) {
             Ok(approval) => approval,
             Err(outcome) => return *outcome,
@@ -968,29 +835,7 @@ fn io_failed(path: &Path, reason: &str) -> ToolOutcome {
     invalid(&format!("{}: {reason}", path.display()))
 }
 
-/// Register read/write/edit into a registry under one workspace root,
-/// with write/edit settling through any implementation of the `ledger`
-/// seam and guarding their mutations through the `policy` + `approval`
-/// seams (an `ask` rounds to `decider`; `None`, a rejection, or no
-/// answer refuses closed). The registry is the CONTRACT seam
-/// (`prax_contract::tool::ToolRegistry`): the built-ins register into
-/// whatever implementation the host mounted.
-///
-/// # Errors
-///
-/// The registry's conflict error when a name is taken.
-pub fn register_all(
-    registry: &dyn prax_contract::tool::ToolRegistry,
-    root: WorkspaceRoot,
-    policy: Arc<dyn VerdictPolicy>,
-    approval: Arc<dyn ApprovalLedger>,
-    ledger: Arc<dyn EffectLedger>,
-    decider: Option<Arc<dyn ApprovalDecider>>,
-) -> Result<(), Error> {
-    register_seams(registry, root, policy, approval, ledger, decider)
-}
-
-/// The same registration over the seam trait object a resolved slot
+/// The registration over the seam trait objects a resolved slot
 /// already carries (the stable-Rust limit [`RunTool::from_seams`]
 /// documents applies here too).
 pub(crate) fn register_seams(

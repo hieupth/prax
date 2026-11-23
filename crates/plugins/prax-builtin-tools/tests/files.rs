@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use prax_approval::approval::ApprovalService;
-use prax_builtin_tools::{
-    Always, EditTool, ReadTool, ViewTool, WorkspaceRoot, WriteTool, register_all,
-};
+use prax_builtin_tools::{Always, EditTool, ReadTool, ViewTool, WorkspaceRoot, WriteTool};
 use prax_contract::approval::Decision as ApprovalDecision;
 use prax_contract::error::{EffectStatus, Error};
 use prax_contract::llm::ContentBlock;
@@ -835,19 +833,28 @@ fn write_dispatch_marker_failure_settles_failed_not_unknown() {
 
 // ---------- registration ----------
 
+/// The three file tools register under their own names through the
+/// CONTRACT registry seam, exactly as the plugin's apply registers
+/// them: built directly from the public constructors, no helper.
 #[test]
-fn register_all_installs_three_tools() {
+fn the_file_tools_register_under_their_own_names() {
     let registry = ToolRegistryService::new();
     let rig = rig();
-    register_all(
-        &registry,
-        temp_root("register"),
-        allow_mutations(),
-        Arc::new(ApprovalService::new(Arc::clone(&rig.sessions))),
-        rig.checkpoint,
-        None,
-    )
-    .expect("registers");
+    let root = temp_root("register");
+    let policy = allow_mutations();
+    let approval = Arc::new(ApprovalService::new(Arc::clone(&rig.sessions)));
+    let read = ReadTool::new(root.clone());
+    let write = WriteTool::new(
+        root.clone(),
+        Arc::clone(&policy),
+        Arc::clone(&approval),
+        Arc::clone(&rig.checkpoint),
+    );
+    let edit = EditTool::new(root, policy, approval, Arc::clone(&rig.checkpoint));
+    let tools: Vec<Arc<dyn ToolImpl>> = vec![Arc::new(read), Arc::new(write), Arc::new(edit)];
+    for tool in tools {
+        registry.register(tool).expect("registers");
+    }
     let names: Vec<String> = registry
         .snapshot()
         .schemas
