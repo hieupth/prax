@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use prax_contract::session::SessionId;
-use prax_contract::tool::{NamespacedName, Scheduling, ToolBatch, ToolCallId, ToolOutcome};
+use prax_contract::tool::{
+    NamespacedName, Scheduling, ToolBatch, ToolCallId, ToolContext, ToolOutcome, ToolRegistry,
+};
 use prax_tools::executor::ToolExecutorService;
 use prax_tools::registry::{ToolDefinition, ToolImpl, ToolRegistryService};
 
@@ -95,7 +97,7 @@ fn batch_with(names: &[(&str, u64)]) -> ToolBatch {
 
 #[test]
 fn results_come_back_in_model_order() {
-    let registry = Arc::new(ToolRegistryService::new());
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     registry
         .register(Arc::new(SlowCounter(AtomicUsize::new(0))))
         .expect("registers");
@@ -114,7 +116,7 @@ fn results_come_back_in_model_order() {
 
 #[test]
 fn stale_snapshot_fails_the_whole_batch() {
-    let registry = Arc::new(ToolRegistryService::new());
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     registry
         .register(Arc::new(SlowCounter(AtomicUsize::new(0))))
         .expect("registers");
@@ -135,7 +137,7 @@ fn stale_snapshot_fails_the_whole_batch() {
 
 #[test]
 fn parallel_calls_all_run() {
-    let registry = Arc::new(ToolRegistryService::new());
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let counter = Arc::new(SlowCounter(AtomicUsize::new(0)));
     let registered: Arc<SlowCounter> = Arc::clone(&counter);
     registry.register(registered).expect("registers");
@@ -153,7 +155,7 @@ fn parallel_calls_all_run() {
 
 #[test]
 fn exclusive_tool_runs_alone() {
-    let registry = Arc::new(ToolRegistryService::new());
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let barrier = Arc::new(Barrier(AtomicUsize::new(0)));
     registry.register(barrier).expect("registers");
     let executor = ToolExecutorService::new(Arc::clone(&registry), 4);
@@ -213,11 +215,11 @@ fn failure_message(outcome: &ToolOutcome) -> String {
 
 #[test]
 fn policy_deny_refuses_the_call_before_its_tool_runs() {
-    let registry = Arc::new(ToolRegistryService::new());
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let counter = Arc::new(SlowCounter(AtomicUsize::new(0)));
-    registry
-        .register(Arc::clone(&counter) as Arc<dyn ToolImpl>)
-        .expect("registers");
+    let concrete: Arc<SlowCounter> = Arc::clone(&counter);
+    let tool: Arc<dyn ToolImpl> = concrete;
+    registry.register(tool).expect("registers");
     let executor = ToolExecutorService::with_gate(
         Arc::clone(&registry),
         2,
@@ -249,11 +251,11 @@ fn policy_deny_refuses_the_call_before_its_tool_runs() {
 
 #[test]
 fn an_ask_verdict_refuses_tools_without_an_approval_path() {
-    let registry = Arc::new(ToolRegistryService::new());
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let counter = Arc::new(SlowCounter(AtomicUsize::new(0)));
-    registry
-        .register(Arc::clone(&counter) as Arc<dyn ToolImpl>)
-        .expect("registers");
+    let concrete: Arc<SlowCounter> = Arc::clone(&counter);
+    let tool: Arc<dyn ToolImpl> = concrete;
+    registry.register(tool).expect("registers");
     let executor = ToolExecutorService::with_gate(
         Arc::clone(&registry),
         2,
@@ -277,11 +279,11 @@ fn an_ask_verdict_refuses_tools_without_an_approval_path() {
 
 #[test]
 fn an_ask_verdict_passes_through_to_self_gated_tools() {
-    let registry = Arc::new(ToolRegistryService::new());
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let gated = Arc::new(Gated(AtomicUsize::new(0)));
-    registry
-        .register(Arc::clone(&gated) as Arc<dyn ToolImpl>)
-        .expect("registers");
+    let concrete: Arc<Gated> = Arc::clone(&gated);
+    let tool: Arc<dyn ToolImpl> = concrete;
+    registry.register(tool).expect("registers");
     let executor = ToolExecutorService::with_gate(
         Arc::clone(&registry),
         2,
@@ -297,4 +299,158 @@ fn an_ask_verdict_passes_through_to_self_gated_tools() {
         settled[0].outcome
     );
     assert_eq!(gated.0.load(Ordering::SeqCst), 1, "it actually ran");
+}
+
+// ---------- the per-call ToolContext carries the batch's own facts ----------
+
+/// A tool that reports the context it was handed, so a test can see
+/// exactly what the executor passed through.
+struct ContextProbe;
+
+impl ToolImpl for ContextProbe {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            NamespacedName {
+                namespace: "t".to_owned(),
+                name: "probe".to_owned(),
+            },
+            "reports its ToolContext",
+            serde_json::json!({ "type": "object" }),
+        )
+    }
+    fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
+        ok("saw no context")
+    }
+    fn invoke_with_session(
+        &self,
+        ctx: &ToolContext,
+        _arguments: &serde_json::Value,
+    ) -> Option<ToolOutcome> {
+        let text = if ctx.cancellation.is_cancelled() {
+            "saw the batch cancellation"
+        } else {
+            "saw a live token"
+        };
+        Some(ok(text))
+    }
+}
+
+fn probe_text(outcome: &ToolOutcome) -> String {
+    match outcome {
+        ToolOutcome::Succeeded { content, .. } => match content.first() {
+            Some(prax_contract::llm::ContentBlock::Text { text }) => text.clone(),
+            other => panic!("no text block, got {other:?}"),
+        },
+        other => panic!("expected success, got {other:?}"),
+    }
+}
+
+/// Regression: a context built with a FRESH token per call would
+/// silently detach every tool from the caller's cancellation — the
+/// batch's token must be the one the tool sees.
+#[test]
+fn executor_passes_batch_cancellation_into_the_tool_context() {
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
+    registry
+        .register(Arc::new(ContextProbe))
+        .expect("registers");
+    let executor = ToolExecutorService::new(Arc::clone(&registry), 1);
+    let mut batch = batch_with(&[("probe", 0)]);
+    batch.snapshot = registry.snapshot();
+    // Cancel BEFORE dispatch: deterministic. If the executor minted its
+    // own token instead of forwarding the batch's, the probe reports a
+    // live one.
+    batch.cancellation.cancel();
+    let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
+    assert_eq!(settled.len(), 1);
+    let text = probe_text(&settled[0].outcome);
+    assert!(
+        text.contains("saw the batch cancellation"),
+        "the tool must see the BATCH's token, got: {text}"
+    );
+}
+
+// ---------- the registry seam (audit V-07, consumer half) ----------
+//
+// The executor consumed the CONCRETE registry type, so a second registry
+// implementation could never sit underneath it. It now consumes the
+// contract trait (`prax_contract::tool::ToolRegistry`); this test drives
+// it over a test-local FAKE — no `ToolRegistryService` anywhere — which
+// is the proof that the dispatch side no longer needs the concrete type.
+
+/// A test-local registry fake implementing ONLY the contract trait.
+struct FakeSeamRegistry;
+
+impl ToolRegistry for FakeSeamRegistry {
+    fn register(
+        &self,
+        _tool: Arc<dyn ToolImpl>,
+    ) -> Result<prax_contract::tool::Registration, prax_contract::error::Error> {
+        Err(prax_contract::error::Error::Conflict {
+            reason: prax_contract::error::SafeString("the fake registers nothing".to_owned()),
+        })
+    }
+
+    fn retire(&self, _token: prax_contract::tool::Registration) {}
+
+    fn snapshot(&self) -> prax_contract::tool::ToolSnapshot {
+        prax_contract::tool::ToolSnapshot {
+            generation: prax_contract::tool::Generation(1),
+            version: 1,
+            schemas: vec![],
+        }
+    }
+
+    fn resolve(
+        &self,
+        _snapshot: &prax_contract::tool::ToolSnapshot,
+        _name: &str,
+    ) -> Result<prax_contract::tool::ResolvedTool, prax_contract::error::Error> {
+        Ok(prax_contract::tool::ResolvedTool {
+            definition: ToolDefinition::new(
+                NamespacedName {
+                    namespace: "fake".to_owned(),
+                    name: "echo".to_owned(),
+                },
+                "served by the fake registry",
+                serde_json::json!({ "type": "object" }),
+            ),
+            implementation: Arc::new(Echo),
+        })
+    }
+}
+
+/// The tool the fake registry serves.
+struct Echo;
+
+impl ToolImpl for Echo {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            NamespacedName {
+                namespace: "fake".to_owned(),
+                name: "echo".to_owned(),
+            },
+            "echoes",
+            serde_json::json!({ "type": "object" }),
+        )
+    }
+    fn invoke(&self, arguments: serde_json::Value) -> ToolOutcome {
+        ok(&arguments.to_string())
+    }
+}
+
+#[test]
+fn the_executor_runs_over_a_fake_contract_registry() {
+    // No concrete registry: the executor is built straight over the
+    // contract trait object.
+    let executor = ToolExecutorService::new(Arc::new(FakeSeamRegistry), 2);
+    let mut batch = batch_with(&[("echo", 0)]);
+    batch.snapshot = Arc::new(FakeSeamRegistry).snapshot();
+    let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
+    assert_eq!(settled.len(), 1, "the fake resolved the call");
+    assert!(
+        matches!(settled[0].outcome, ToolOutcome::Succeeded { .. }),
+        "the fake's tool settled through the seam: {:?}",
+        settled[0].outcome
+    );
 }

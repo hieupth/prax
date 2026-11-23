@@ -14,6 +14,15 @@
 //! deserializes into [`SessionEventData::Unknown`] and keeps its payload
 //! losslessly, so a log written by a newer build still replays; whether an
 //! unknown event may be skipped is the reader's decision via `ignorable`.
+//!
+//! An unknown event never serializes under its inner tag: that line would be
+//! byte-identical to a genuine event of that tag, and a replay would invent
+//! a committed fact from it. It escapes under [`UNKNOWN_VARIANT_TAG`] with
+//! `data` `{"tag","payload","ignorable"}` — plus the `surface` key when the
+//! unknown variant carried one. Replaying an escape line whose flag is
+//! `false` fails with [`WireError::UnknownMandatoryVariant`]; unknown tags
+//! in direct form (lines written by older builds) read back as ignorable.
+//! Known tags never carry a surface outside the message family today.
 
 use crate::session::tags as tag;
 use crate::session::{AttemptId, SessionSeq, StepId, TurnId};
@@ -26,7 +35,8 @@ use crate::session::WireError;
 pub const UNKNOWN_VARIANT_TAG: &str = "prax/unknown-variant";
 
 /// Serialize one committed event as a single JSONL line (no trailing
-/// newline).
+/// newline). An unknown event escapes under [`UNKNOWN_VARIANT_TAG`] (see
+/// the module docs: its inner tag would otherwise spoof a genuine line).
 ///
 /// # Errors
 ///
@@ -34,6 +44,28 @@ pub const UNKNOWN_VARIANT_TAG: &str = "prax/unknown-variant";
 /// represented as JSON (the contract types guard against this, so it
 /// signals a contract violation).
 pub fn to_line(event: &SessionEvent) -> Result<String, WireError> {
+    if let SessionEventData::Unknown {
+        tag,
+        payload,
+        ignorable,
+        surface,
+    } = &event.data
+    {
+        let mut line = serde_json::json!({
+            "seq": event.seq.0,
+            "time": event.time.0,
+            "event": UNKNOWN_VARIANT_TAG,
+            "data": {
+                "tag": tag,
+                "payload": payload,
+                "ignorable": ignorable,
+            },
+        });
+        if let Some(surface) = surface {
+            line["surface"] = surface.clone();
+        }
+        return serde_json::to_string(&line).map_err(|error| not_serializable(&error));
+    }
     let mut line = serde_json::json!({
         "seq": event.seq.0,
         "time": event.time.0,
@@ -47,13 +79,18 @@ pub fn to_line(event: &SessionEvent) -> Result<String, WireError> {
 }
 
 /// Deserialize one JSONL line back into an event. Unknown tags become
-/// [`SessionEventData::Unknown`] with `ignorable: true` (the writer of such
-/// a line opted out of mandatory reconstruction).
+/// [`SessionEventData::Unknown`]: escape lines ([`UNKNOWN_VARIANT_TAG`])
+/// carry the inner tag, payload, and mandatory flag, and a mandatory
+/// (`ignorable: false`) one is refused; unknown tags in direct form (lines
+/// written by older builds, which never recorded a flag) read back as
+/// ignorable.
 ///
 /// # Errors
 ///
 /// Returns [`WireError::BadWire`] when the line is not valid JSON or not
-/// a well-formed event envelope.
+/// a well-formed event envelope, and
+/// [`WireError::UnknownMandatoryVariant`] when an escape line carries
+/// `ignorable: false`.
 pub fn from_line(line: &str) -> Result<SessionEvent, WireError> {
     let value: serde_json::Value =
         serde_json::from_str(line).map_err(|error| WireError::BadWire {
@@ -290,47 +327,133 @@ fn data_from_wire(
                 .map_err(|error| bad(error.to_string()))?,
             surface: serde_json::from_value(surface).map_err(|error| bad(error.to_string()))?,
         },
-        tag::OPERATION_INTENT => family_event::<crate::session::OperationEvent>(data, "Intent")?,
-        tag::OPERATION_DISPATCHED => {
-            family_event::<crate::session::OperationEvent>(data, "Dispatched")?
+        tag::OPERATION_INTENT => {
+            family_event::<crate::session::OperationEvent>(&data, "Intent", None)?
         }
-        tag::OPERATION_SETTLED => family_event::<crate::session::OperationEvent>(data, "Settled")?,
+        tag::OPERATION_DISPATCHED => family_event::<crate::session::OperationEvent>(
+            &data,
+            "Dispatched",
+            Some(flat_operation_dispatched),
+        )?,
+        tag::OPERATION_SETTLED => {
+            family_event::<crate::session::OperationEvent>(&data, "Settled", None)?
+        }
         tag::APPROVAL_REQUESTED => {
-            family_event::<crate::session::ApprovalEvent>(data, "Requested")?
+            family_event::<crate::session::ApprovalEvent>(&data, "Requested", None)?
         }
-        tag::APPROVAL_DECIDED => family_event::<crate::session::ApprovalEvent>(data, "Decided")?,
+        tag::APPROVAL_DECIDED => {
+            family_event::<crate::session::ApprovalEvent>(&data, "Decided", None)?
+        }
         tag::SUBAGENT_ACTIVATED => {
-            family_event::<crate::session::SubagentEvent>(data, "Activated")?
+            family_event::<crate::session::SubagentEvent>(&data, "Activated", None)?
         }
-        tag::SUBAGENT_SETTLED => family_event::<crate::session::SubagentEvent>(data, "Settled")?,
-        tag::WORKFLOW_STARTED => family_event::<crate::session::WorkflowEvent>(data, "Started")?,
+        tag::SUBAGENT_SETTLED => {
+            family_event::<crate::session::SubagentEvent>(&data, "Settled", None)?
+        }
+        tag::WORKFLOW_STARTED => {
+            family_event::<crate::session::WorkflowEvent>(&data, "Started", None)?
+        }
         tag::WORKFLOW_NODE_SETTLED => {
-            family_event::<crate::session::WorkflowEvent>(data, "NodeSettled")?
+            family_event::<crate::session::WorkflowEvent>(&data, "NodeSettled", None)?
         }
-        tag::WORKFLOW_SETTLED => family_event::<crate::session::WorkflowEvent>(data, "Settled")?,
+        tag::WORKFLOW_SETTLED => {
+            family_event::<crate::session::WorkflowEvent>(&data, "Settled", None)?
+        }
+        UNKNOWN_VARIANT_TAG => unknown_event(&data, surface)?,
         other => SessionEventData::Unknown {
             tag: other.to_owned(),
             payload: data,
             ignorable: true,
+            surface: nullable_surface(surface),
         },
     })
+}
+
+/// Parse an escape line ([`UNKNOWN_VARIANT_TAG`]): the inner tag, payload,
+/// and mandatory flag travel inside `data`; the surface, when present,
+/// stays on the envelope. A mandatory (`ignorable: false`) unknown event is
+/// refused — the reader may not silently reconstruct it.
+fn unknown_event(
+    data: &serde_json::Value,
+    surface: serde_json::Value,
+) -> Result<SessionEventData, WireError> {
+    let tag = field(data, "tag")?
+        .as_str()
+        .ok_or_else(|| bad("`tag` must be a string"))?
+        .to_owned();
+    let payload = field(data, "payload")?.clone();
+    // Lines written before the flag existed carry no `ignorable` key;
+    // absent means ignorable.
+    let ignorable = data
+        .get("ignorable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    if !ignorable {
+        return Err(WireError::UnknownMandatoryVariant(tag));
+    }
+    Ok(SessionEventData::Unknown {
+        tag,
+        payload,
+        ignorable: true,
+        surface: nullable_surface(surface),
+    })
+}
+
+/// The line's `surface` envelope key, or `None` when it is absent/null.
+fn nullable_surface(surface: serde_json::Value) -> Option<serde_json::Value> {
+    if surface.is_null() {
+        None
+    } else {
+        Some(surface)
+    }
 }
 
 /// Deserialize a nested family enum from its `data` payload. `to_line`
 /// writes these in their natural externally-tagged shape
 /// (`{"Intent":{..}}`); a flat object is wrapped with `variant` so logs
-/// written either way read back.
-fn family_event<T>(data: serde_json::Value, variant: &str) -> Result<SessionEventData, WireError>
+/// written either way read back. A single-key object whose key is a field
+/// name (not a variant name) fails the natural parse; `flat` may then
+/// recover one documented per-family shape — never a generic guess.
+fn family_event<T>(
+    data: &serde_json::Value,
+    variant: &str,
+    flat: Option<fn(&serde_json::Value) -> Option<T>>,
+) -> Result<SessionEventData, WireError>
 where
     T: serde::de::DeserializeOwned + Into<SessionEventData>,
 {
-    let value = if data.as_object().is_some_and(|map| map.len() == 1) {
-        data
+    if data.as_object().is_some_and(|map| map.len() == 1) {
+        // Used as-is: the single key may already be the variant key. If it
+        // is a field name instead, `flat` may recover one documented
+        // per-family shape — never a generic guess.
+        match <T as serde::Deserialize>::deserialize(data) {
+            Ok(event) => Ok(event.into()),
+            Err(error) => match flat.and_then(|recover| recover(data)) {
+                Some(event) => Ok(event.into()),
+                None => Err(bad(error.to_string())),
+            },
+        }
     } else {
-        serde_json::json!({ variant: data })
-    };
-    let event: T = serde_json::from_value(value).map_err(|error| bad(error.to_string()))?;
-    Ok(event.into())
+        let wrapped = serde_json::json!({ variant: data });
+        serde_json::from_value::<T>(wrapped)
+            .map(Into::into)
+            .map_err(|error| bad(error.to_string()))
+    }
+}
+
+/// The one documented flat shape of the operation family: a bare
+/// `{"operation": "<uuid>"}` object is a Dispatched record (the family's
+/// only single-field variant, whose field name would otherwise be mistaken
+/// for an externally-tagged variant name).
+fn flat_operation_dispatched(data: &serde_json::Value) -> Option<crate::session::OperationEvent> {
+    let operation = data
+        .get("operation")?
+        .as_str()?
+        .parse::<uuid::Uuid>()
+        .ok()?;
+    Some(crate::session::OperationEvent::Dispatched {
+        operation: crate::session::OperationId(operation),
+    })
 }
 
 /// Parse a `user/message` or `system/message` line.
@@ -441,11 +564,169 @@ mod tests {
         let event = from_line(line).expect("reads back");
         assert!(matches!(
             &event.data,
-            SessionEventData::Unknown { tag, payload, ignorable: true }
+            SessionEventData::Unknown { tag, payload, ignorable: true, .. }
                 if tag == "plugin/telemetry" && payload == &serde_json::json!({"v": 2})
         ));
         let written = to_line(&event).expect("serializes");
         assert_eq!(from_line(&written).expect("reads back"), event);
+    }
+
+    #[test]
+    fn round_trip_unknown_preserves_mandatory_flag() {
+        // Canonical serde shape; no `surface` key, so a log written before
+        // that field existed still loads.
+        let event: SessionEvent = serde_json::from_str(
+            r#"{"seq":3,"time":0,"data":{"Unknown":{"tag":"plugin/urgent","payload":{"v":1},"ignorable":false}}}"#,
+        )
+        .expect("canonical unknown deserializes");
+        let line = to_line(&event).expect("serializes");
+        let encoded: serde_json::Value = serde_json::from_str(&line).expect("line is json");
+        assert_eq!(
+            encoded["event"],
+            serde_json::json!(UNKNOWN_VARIANT_TAG),
+            "unknown events escape under the dedicated tag, got {line}"
+        );
+        assert_eq!(
+            encoded["data"]["ignorable"],
+            serde_json::json!(false),
+            "the mandatory flag travels on the line, got {line}"
+        );
+        assert_eq!(
+            encoded["data"]["tag"],
+            serde_json::json!("plugin/urgent"),
+            "the inner tag travels inside the escape payload, got {line}"
+        );
+        // Replay refuses the mandatory unknown event instead of silently
+        // reconstructing it as ignorable.
+        match from_line(&line) {
+            Err(WireError::UnknownMandatoryVariant(tag)) => assert_eq!(tag, "plugin/urgent"),
+            other => panic!("mandatory unknown line must be refused on replay, got {other:?}"),
+        }
+        // An ignorable unknown still round-trips, flag included.
+        let ignorable: SessionEvent = serde_json::from_str(
+            r#"{"seq":4,"time":0,"data":{"Unknown":{"tag":"plugin/telemetry","payload":{"v":2},"ignorable":true}}}"#,
+        )
+        .expect("canonical unknown deserializes");
+        assert_eq!(
+            from_line(&to_line(&ignorable).expect("serializes")).expect("reads back"),
+            ignorable,
+            "ignorable flag survives the round trip"
+        );
+    }
+
+    #[test]
+    fn mandatory_unknown_line_is_refused_on_replay() {
+        let refused = format!(
+            r#"{{"seq":4,"time":0,"event":"{UNKNOWN_VARIANT_TAG}","data":{{"tag":"plugin/urgent","payload":{{"v":1}},"ignorable":false}}}}"#
+        );
+        match from_line(&refused) {
+            Err(WireError::UnknownMandatoryVariant(tag)) => assert_eq!(tag, "plugin/urgent"),
+            other => panic!("mandatory unknown line must be refused on replay, got {other:?}"),
+        }
+        // A `true` flag — explicit, or absent as on lines written before
+        // the flag existed — still reconstructs.
+        let ignorable = format!(
+            r#"{{"seq":5,"time":0,"event":"{UNKNOWN_VARIANT_TAG}","data":{{"tag":"plugin/telemetry","payload":{{"v":2}},"ignorable":true}}}}"#
+        );
+        assert!(matches!(
+            from_line(&ignorable).expect("reads back").data,
+            SessionEventData::Unknown { tag, ignorable: true, .. } if tag == "plugin/telemetry"
+        ));
+        let flag_absent = format!(
+            r#"{{"seq":6,"time":0,"event":"{UNKNOWN_VARIANT_TAG}","data":{{"tag":"plugin/telemetry","payload":{{"v":2}}}}}}"#
+        );
+        assert!(matches!(
+            from_line(&flag_absent).expect("reads back").data,
+            SessionEventData::Unknown { tag, ignorable: true, .. } if tag == "plugin/telemetry"
+        ));
+    }
+
+    #[test]
+    fn flat_operation_dispatched_line_parses() {
+        let operation = uuid::Uuid::new_v4();
+        // Flat shape: a bare `{"operation": "<uuid>"}` payload, whose field
+        // name must not be mistaken for an externally-tagged variant name.
+        let flat = format!(
+            r#"{{"seq":7,"time":0,"event":"operation/dispatched","data":{{"operation":"{operation}"}}}}"#
+        );
+        assert!(matches!(
+            from_line(&flat).expect("flat dispatched line parses").data,
+            SessionEventData::Operation(crate::session::OperationEvent::Dispatched {
+                operation: crate::session::OperationId(id)
+            }) if id == operation
+        ));
+        // The natural externally-tagged shape keeps parsing.
+        let tagged = format!(
+            r#"{{"seq":8,"time":0,"event":"operation/dispatched","data":{{"Dispatched":{{"operation":"{operation}"}}}}}}"#
+        );
+        assert!(matches!(
+            from_line(&tagged)
+                .expect("tagged dispatched line parses")
+                .data,
+            SessionEventData::Operation(crate::session::OperationEvent::Dispatched {
+                operation: crate::session::OperationId(id)
+            }) if id == operation
+        ));
+        // And a dispatched event round-trips through the wire.
+        let committed = SessionEvent {
+            seq: SessionSeq(9),
+            time: crate::session::Timestamp(0),
+            data: SessionEventData::Operation(crate::session::OperationEvent::Dispatched {
+                operation: crate::session::OperationId(operation),
+            }),
+        };
+        assert_eq!(
+            from_line(&to_line(&committed).expect("serializes")).expect("reads back"),
+            committed,
+        );
+    }
+
+    #[test]
+    fn unknown_with_known_tag_does_not_spoof_the_event() {
+        let spoof: SessionEvent = serde_json::from_str(
+            r#"{"seq":10,"time":0,"data":{"Unknown":{"tag":"turn/start","payload":{"turn":99},"ignorable":true}}}"#,
+        )
+        .expect("canonical unknown deserializes");
+        let line = to_line(&spoof).expect("serializes");
+        let encoded: serde_json::Value = serde_json::from_str(&line).expect("line is json");
+        assert_ne!(
+            encoded["event"],
+            serde_json::json!("turn/start"),
+            "an unknown event must not serialize as a genuine turn/start line: {line}"
+        );
+        assert_eq!(
+            from_line(&line).expect("reads back"),
+            spoof,
+            "the escaped unknown reads back as Unknown, not as the spoofed event"
+        );
+    }
+
+    #[test]
+    fn unknown_surface_survives_the_round_trip() {
+        // Canonical shape carrying a surface instruction (the unknown event
+        // was a message-carrying variant for its writer).
+        let event: SessionEvent = serde_json::from_str(
+            r#"{"seq":2,"time":1,"data":{"Unknown":{"tag":"plugin/telemetry","payload":{"v":2},"ignorable":true,"surface":{"op":"Append","source_event_seqs":[]}}}}"#,
+        )
+        .expect("canonical unknown deserializes");
+        let encoded = serde_json::to_value(&event).expect("canonical form");
+        assert_eq!(
+            encoded["data"]["Unknown"]["surface"]["op"],
+            serde_json::json!("Append"),
+            "the in-memory event keeps the surface"
+        );
+        let line = to_line(&event).expect("serializes");
+        let written: serde_json::Value = serde_json::from_str(&line).expect("line is json");
+        assert_eq!(
+            written["surface"],
+            serde_json::json!({"op":"Append","source_event_seqs":[]}),
+            "the escape line re-emits the surface key, got {line}"
+        );
+        assert_eq!(
+            from_line(&line).expect("reads back"),
+            event,
+            "the round trip keeps the whole event"
+        );
     }
 
     #[test]

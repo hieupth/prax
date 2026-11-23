@@ -30,6 +30,7 @@
 //! 6. [`orchestration`] — subagents and workflows: how children spawn and
 //!    stop
 //! 7. [`terminal`] — the terminal-executor seam plugins rendezvous by
+//! 8. [`prompt`] — the system-prompt seam the agent loop rendezvouses by
 //!
 //! Technical modules beside the domains: [`error`] (the one stable error
 //! taxonomy and how effects settle — [`EffectStatus`](error::EffectStatus)
@@ -81,6 +82,7 @@ pub mod auth;
 pub mod error;
 pub mod llm;
 pub mod orchestration;
+pub mod prompt;
 pub mod service;
 pub mod session;
 pub mod terminal;

@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 cordis-core = { workspace = true }
 prax-contract = { workspace = true }
-prax-tools = { workspace = true }
 prax-sessions = { workspace = true }
 prax-approval = { workspace = true }
 prax-permission-policy = { workspace = true }
@@ -24,6 +23,9 @@ proc-macro2 = { workspace = true }
 
 [dev-dependencies]
 prax-shell = { workspace = true }
+# The concrete registry type is a test fixture only — production
+# registers through the contract seam.
+prax-tools = { workspace = true }
 
 [lints]
 workspace = true

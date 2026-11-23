@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use prax_contract::orchestration::SubagentStop;
+use prax_contract::orchestration::{ActivationId, SubagentStop};
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::session::{SessionEventData, SubagentEvent};
 use prax_orchestration::manager::{
-    ActivationRequest, Budget, ChildOutcome, SubagentError, SubagentManagerService, max_depth,
+    ActivationRequest, Budget, ChildOutcome, InterruptReport, SubagentError,
+    SubagentManagerService, max_depth,
 };
 use prax_orchestration::subagents::ChildExecutor;
 use prax_sessions::core::{EventSink, InMemorySink, SessionCore, SessionError, now_millis};
@@ -345,4 +346,313 @@ fn refused_ledger_append_leaves_no_phantom_reservation() {
             &InstantChild { output: "y" },
         )
         .expect("the retry runs");
+}
+
+/// A child that parks on a gate mid-run and records what the job's
+/// cancellation token looked like at entry and just before returning.
+/// `honors_token` decides whether a flipped token makes the child abort
+/// itself (an honoring executor) or race back with its natural stop (an
+/// oblivious one).
+struct InterruptibleChild {
+    gate: Arc<Gate>,
+    entered: Arc<AtomicUsize>,
+    cancelled_at_entry: Arc<AtomicBool>,
+    cancelled_before_return: Arc<AtomicBool>,
+    honors_token: bool,
+}
+
+impl ChildExecutor for InterruptibleChild {
+    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> ChildOutcome {
+        self.cancelled_at_entry
+            .store(job.cancellation.is_cancelled(), Ordering::SeqCst);
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        self.gate.wait();
+        let flipped = job.cancellation.is_cancelled();
+        self.cancelled_before_return
+            .store(flipped, Ordering::SeqCst);
+        let stop = if flipped && self.honors_token {
+            SubagentStop::Aborted
+        } else {
+            SubagentStop::Completed
+        };
+        ChildOutcome {
+            activation: job.activation,
+            stop,
+            output: "child finished".to_owned(),
+        }
+    }
+}
+
+/// Park the test thread until the gated child is inside `run`.
+fn wait_for_entered(entered: &AtomicUsize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while entered.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child never entered its executor"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The activation id the manager ledgered before the child ran — the
+/// same durable record a real owner learns the id from.
+fn live_activation_of(sessions: &SessionCore, session: &SessionId) -> ActivationId {
+    sessions
+        .open(session)
+        .expect("opens")
+        .events(None)
+        .iter()
+        .find_map(|event| match &event.data {
+            SessionEventData::Subagent(SubagentEvent::Activated { activation, .. }) => {
+                Some(ActivationId(activation.0))
+            }
+            _ => None,
+        })
+        .expect("the activation is ledgered before the child runs")
+}
+
+/// Run `start` on a worker thread: the gated child parks mid-run, so the
+/// test can interrupt while the activation is live.
+fn start_parked(
+    manager: Arc<SubagentManagerService>,
+    request: ActivationRequest,
+    executor: Arc<dyn ChildExecutor>,
+) -> std::sync::mpsc::Receiver<Result<ChildOutcome, SubagentError>> {
+    let (results_tx, results_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = manager.start(&request, executor.as_ref());
+        results_tx.send(outcome).expect("results channel open");
+    });
+    results_rx
+}
+
+/// The REAL INTERRUPT contract for owners: the interrupt flips the
+/// activation's token and the settle path honors the flip — the single
+/// terminal records the abort, not the natural stop the oblivious child
+/// raced back with. (`SubagentStop` has no `Interrupted` variant: the
+/// contract's terminal for an interrupted child is `Aborted`.)
+#[test]
+fn owner_interrupt_flips_the_token_and_settles_interrupted() {
+    let (sessions, manager, session) = rig();
+    let manager = Arc::new(manager);
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let mut request = request(&session, 0, Budget::default());
+    request.parent = AgentId(parent.0);
+
+    let gate = Arc::new(Gate::shut());
+    let entered = Arc::new(AtomicUsize::new(0));
+    let cancelled_at_entry = Arc::new(AtomicBool::new(false));
+    let cancelled_before_return = Arc::new(AtomicBool::new(false));
+    // An oblivious child: it ignores the token and reports Completed.
+    let executor: Arc<dyn ChildExecutor> = Arc::new(InterruptibleChild {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+        cancelled_at_entry: Arc::clone(&cancelled_at_entry),
+        cancelled_before_return: Arc::clone(&cancelled_before_return),
+        honors_token: false,
+    });
+
+    let outcomes = start_parked(Arc::clone(&manager), request, executor);
+    wait_for_entered(&entered);
+    assert!(
+        !cancelled_at_entry.load(Ordering::SeqCst),
+        "a fresh activation starts with an unflipped token"
+    );
+
+    // The owner learns the id from the durable ledger, exactly as the
+    // shipped control tools do.
+    let activation = live_activation_of(&sessions, &session);
+    let report = manager
+        .interrupt(&activation, &parent)
+        .expect("the owning agent may interrupt");
+    assert_eq!(report, InterruptReport::Delivered);
+
+    gate.release();
+    let outcome = outcomes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the child settles after the gate opens")
+        .expect("the activation completes");
+    assert_eq!(
+        outcome.stop,
+        SubagentStop::Aborted,
+        "the settle path honors the flipped token over the natural stop"
+    );
+    assert!(
+        cancelled_before_return.load(Ordering::SeqCst),
+        "the executor observed the flipped token"
+    );
+    assert!(manager.is_settled(&activation));
+
+    // The durable ledger records the abort, not the natural stop.
+    let settled = sessions.open(&session).expect("opens").events(None);
+    assert!(matches!(
+        &settled[1].data,
+        SessionEventData::Subagent(SubagentEvent::Settled { stop, .. })
+            if *stop == SubagentStop::Aborted
+    ));
+}
+
+/// Unknown and foreign ids deny IDENTICALLY (no existence leak), the
+/// denial settles and flips nothing, and the owner can still interrupt
+/// afterwards.
+#[test]
+fn foreign_interrupt_denies_identically_to_unknown() {
+    let (sessions, manager, session) = rig();
+    let manager = Arc::new(manager);
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let mut request = request(&session, 0, Budget::default());
+    request.parent = AgentId(parent.0);
+
+    let gate = Arc::new(Gate::shut());
+    let entered = Arc::new(AtomicUsize::new(0));
+    let executor: Arc<dyn ChildExecutor> = Arc::new(InterruptibleChild {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+        cancelled_at_entry: Arc::new(AtomicBool::new(false)),
+        cancelled_before_return: Arc::new(AtomicBool::new(false)),
+        honors_token: false,
+    });
+
+    let outcomes = start_parked(Arc::clone(&manager), request, executor);
+    wait_for_entered(&entered);
+    let activation = live_activation_of(&sessions, &session);
+
+    let stranger = AgentId(uuid::Uuid::new_v4());
+    let foreign = manager
+        .interrupt(&activation, &stranger)
+        .expect_err("a foreign id denies");
+    let unknown = manager
+        .interrupt(&ActivationId(uuid::Uuid::new_v4()), &stranger)
+        .expect_err("an unknown id denies");
+    let unknown_to_owner = manager
+        .interrupt(&ActivationId(uuid::Uuid::new_v4()), &parent)
+        .expect_err("an unknown id denies its owner too");
+    assert!(
+        matches!(foreign, SubagentError::UnknownActivation),
+        "got {foreign:?}"
+    );
+    assert_eq!(
+        foreign, unknown,
+        "foreign and unknown deny identically — no existence leak"
+    );
+    assert_eq!(foreign, unknown_to_owner);
+    assert!(
+        !manager.is_settled(&activation),
+        "the denial must not settle the activation"
+    );
+
+    // The denied probes flipped nothing: the owner can still interrupt.
+    assert_eq!(
+        manager
+            .interrupt(&activation, &parent)
+            .expect("the owning agent may interrupt"),
+        InterruptReport::Delivered
+    );
+    gate.release();
+    let outcome = outcomes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the child settles")
+        .expect("the activation completes");
+    assert_eq!(outcome.stop, SubagentStop::Aborted);
+}
+
+/// Interrupting an already-settled activation is an honest idempotent
+/// no-op: no error, no extra ledger write, the natural stop stands.
+#[test]
+fn settled_interrupt_is_an_idempotent_noop() {
+    let (sessions, manager, session) = rig();
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let mut request = request(&session, 0, Budget::default());
+    request.parent = AgentId(parent.0);
+    let outcome = manager
+        .start(&request, &InstantChild { output: "done" })
+        .expect("completes");
+    let before = sessions.open(&session).expect("opens").events(None);
+
+    assert_eq!(
+        manager
+            .interrupt(&outcome.activation, &parent)
+            .expect("settled is not an error"),
+        InterruptReport::AlreadySettled
+    );
+    assert_eq!(
+        manager
+            .interrupt(&outcome.activation, &parent)
+            .expect("idempotent"),
+        InterruptReport::AlreadySettled
+    );
+
+    let after = sessions.open(&session).expect("opens").events(None);
+    assert_eq!(after.len(), before.len(), "the no-op writes nothing");
+    assert!(matches!(
+        &after[1].data,
+        SessionEventData::Subagent(SubagentEvent::Settled { stop, .. })
+            if *stop == SubagentStop::Completed
+    ));
+}
+
+/// The gated child executor OBSERVES the cancellation token: the job
+/// threads it, so an honoring executor sees the mid-run flip and aborts
+/// itself; its abort is the one settled terminal.
+#[test]
+fn gated_child_executor_observes_the_cancellation_token() {
+    let (sessions, manager, session) = rig();
+    let manager = Arc::new(manager);
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let mut request = request(&session, 0, Budget::default());
+    request.parent = AgentId(parent.0);
+
+    let gate = Arc::new(Gate::shut());
+    let entered = Arc::new(AtomicUsize::new(0));
+    let cancelled_at_entry = Arc::new(AtomicBool::new(false));
+    let cancelled_before_return = Arc::new(AtomicBool::new(false));
+    // An honoring executor: on seeing the flip it abandons its natural
+    // stop and aborts itself.
+    let executor: Arc<dyn ChildExecutor> = Arc::new(InterruptibleChild {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+        cancelled_at_entry: Arc::clone(&cancelled_at_entry),
+        cancelled_before_return: Arc::clone(&cancelled_before_return),
+        honors_token: true,
+    });
+
+    let outcomes = start_parked(Arc::clone(&manager), request, executor);
+    wait_for_entered(&entered);
+    assert!(
+        !cancelled_at_entry.load(Ordering::SeqCst),
+        "the token reaches the executor unflipped at entry"
+    );
+
+    let activation = live_activation_of(&sessions, &session);
+    assert_eq!(
+        manager
+            .interrupt(&activation, &parent)
+            .expect("the owning agent may interrupt"),
+        InterruptReport::Delivered
+    );
+
+    gate.release();
+    let outcome = outcomes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the child settles")
+        .expect("the activation completes");
+    assert!(
+        cancelled_before_return.load(Ordering::SeqCst),
+        "the executor observed the mid-run flip"
+    );
+    assert_eq!(
+        outcome.stop,
+        SubagentStop::Aborted,
+        "the honoring executor's own abort is the terminal"
+    );
+
+    // Exactly one settled event, recorded as the abort.
+    let events = sessions.open(&session).expect("opens").events(None);
+    assert_eq!(events.len(), 2, "activated, then settled — nothing else");
+    assert!(matches!(
+        &events[1].data,
+        SessionEventData::Subagent(SubagentEvent::Settled { stop, .. })
+            if *stop == SubagentStop::Aborted
+    ));
 }

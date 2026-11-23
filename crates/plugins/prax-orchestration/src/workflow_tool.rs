@@ -25,8 +25,8 @@ use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::orchestration::WorkflowStop;
 use prax_contract::session::AgentId;
-use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolOutcome};
-use prax_tools::registry::{ToolDefinition, ToolImpl, ToolRegistryService};
+use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolContext, ToolOutcome};
+use prax_contract::tool::{ToolDefinition, ToolImpl, ToolRegistrySlot};
 
 /// Failure while publishing the service.
 #[derive(Debug, thiserror::Error)]
@@ -90,7 +90,7 @@ impl ToolImpl for WorkflowTool {
 
     fn invoke_with_session(
         &self,
-        session: &prax_contract::session::SessionId,
+        ctx: &ToolContext,
         arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
         let Some(spec_value) = arguments.get("spec") else {
@@ -100,8 +100,10 @@ impl ToolImpl for WorkflowTool {
             Ok(spec) => spec,
             Err(error) => return Some(invalid(&format!("invalid workflow spec: {error}"))),
         };
-        let parent = AgentId(uuid::Uuid::new_v4());
-        match self.engine.execute(&parent, session, &spec) {
+        // The REAL parent agent from the call context: the run's lineage
+        // events must attribute to the caller, not to a throwaway id.
+        let parent = AgentId(ctx.agent.0);
+        match self.engine.execute(&parent, &ctx.session, &spec) {
             Ok(stop) => {
                 let text = match stop {
                     WorkflowStop::Completed => {
@@ -196,7 +198,7 @@ impl Plugin for ToolWorkflowPlugin {
         reason = "Cordis `Plugin::apply` is async; registration is synchronous"
     )]
     async fn apply(&self, ctx: Context, input: &ToolWorkflowInput) -> Result<(), Self::ApplyError> {
-        let registry = ctx.try_service::<ToolRegistryService>().map_err(|error| {
+        let registry = ctx.try_service::<ToolRegistrySlot>().map_err(|error| {
             ToolWorkflowPluginError(format!(
                 "workflow registers into the tool registry; spawn `tools` first: {error}"
             ))
@@ -204,6 +206,7 @@ impl Plugin for ToolWorkflowPlugin {
         let concrete: Arc<WorkflowTool> = Arc::clone(&input.tool);
         let tool: Arc<dyn ToolImpl> = concrete;
         registry
+            .registry
             .register(tool)
             .map_err(|error| ToolWorkflowPluginError(error.to_string()))?;
         Ok(())

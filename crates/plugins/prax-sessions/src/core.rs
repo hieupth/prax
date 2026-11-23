@@ -478,7 +478,9 @@ impl SessionCore {
     ///
     /// [`SessionError::UnknownSession`] when nothing is stored under the
     /// id; [`SessionError::Persistence`] when the stored log cannot be
-    /// replayed — including a log whose seqs are not contiguous from zero.
+    /// replayed — including a log whose header version differs from
+    /// [`SESSION_FORMAT_VERSION`] or whose seqs are not contiguous from
+    /// zero.
     pub fn open(&self, id: &SessionId) -> Result<SessionHandle, SessionError> {
         let key = id.0.to_string();
         if let Some(handle) = self
@@ -511,6 +513,20 @@ impl SessionCore {
         let Some(header) = header else {
             return Err(SessionError::UnknownSession);
         };
+        // [`SESSION_FORMAT_VERSION`] is declared as the single bump
+        // point, so open must enforce it: a log written by a different
+        // schema version would decode its events against the wrong
+        // shapes — refusing, never replaying silently (BUGS-BACKLOG
+        // wire/version).
+        if header.version != SESSION_FORMAT_VERSION {
+            return Err(SessionError::Persistence {
+                detail: format!(
+                    "session log format version {} is not supported: this build expects \
+                     {SESSION_FORMAT_VERSION}",
+                    header.version
+                ),
+            });
+        }
         replay_is_contiguous(&events)?;
         let fresh = SessionHandle {
             append_lock: Arc::new(Mutex::new(())),

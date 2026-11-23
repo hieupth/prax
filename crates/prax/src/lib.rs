@@ -19,7 +19,9 @@
 //! cargo test --workspace
 //! ```
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
@@ -31,8 +33,10 @@ use prax_compaction::compact::{CompactionPolicy, CompactionService};
 use prax_contract::approval::ApprovalDeciderService;
 use prax_contract::llm::ModelClientService;
 use prax_contract::orchestration::ChildTurnRunner;
+use prax_contract::prompt::SystemPromptSlot;
 use prax_contract::session::Summarizer;
 use prax_contract::terminal::TerminalExecutorService;
+use prax_contract::tool::{ToolExecutorSlot, ToolRegistry, ToolRegistrySlot};
 use prax_core::host::{Host, ReadinessProbe};
 use prax_core::profile::{ProviderSelection, TrustedProfile};
 use prax_core::resolver::PluginRegistry;
@@ -63,10 +67,7 @@ use prax_shell::terminal::TerminalService;
 use prax_shell::terminal_plugin::TerminalPlugin;
 use prax_skill::SkillPlugin;
 use prax_system_prompt::SystemPromptPlugin;
-use prax_system_prompt::prompt::SystemPromptService;
 use prax_tools::ToolExecutorPlugin;
-use prax_tools::executor::ToolExecutorService;
-use prax_tools::registry::ToolRegistryService;
 use prax_tools::registry_plugin::ToolsPlugin;
 
 pub use prax_contract as contract;
@@ -169,7 +170,7 @@ pub async fn boot_stack(config: &StackConfig) -> Result<BootedStack, String> {
             .try_service::<ReactDriverService>()
             .map_err(|error| format!("driver unavailable: {error}"))?;
         let tool_registry = ctx
-            .try_service::<ToolRegistryService>()
+            .try_service::<ToolRegistrySlot>()
             .map_err(|error| format!("tool registry unavailable: {error}"))?;
 
         let builtin = prax_builtin_tools::BuiltinToolsPlugin::new(config.workspace.clone());
@@ -188,7 +189,7 @@ pub async fn boot_stack(config: &StackConfig) -> Result<BootedStack, String> {
             .await
             .map_err(|error| format!("skill failed: {error:?}"))?;
 
-        mount_orchestration(&tool_registry, &sessions, &driver.runner)?;
+        mount_orchestration(&tool_registry.registry, &sessions, &driver.runner)?;
 
         let mut bound: (
             Option<std::net::SocketAddr>,
@@ -240,9 +241,9 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
     let mut probes = vec![
         ReadinessProbe::published::<SessionPersistenceService>("prax/session-persistence"),
         ReadinessProbe::published::<SessionCore>("prax/session-store"),
-        ReadinessProbe::published::<SystemPromptService>("prax/system-prompt"),
-        ReadinessProbe::published::<ToolRegistryService>("prax/tool-registry"),
-        ReadinessProbe::published::<ToolExecutorService>("prax/tool-executor"),
+        ReadinessProbe::published::<SystemPromptSlot>("prax/system-prompt"),
+        ReadinessProbe::published::<ToolRegistrySlot>("prax/tool-registry"),
+        ReadinessProbe::published::<ToolExecutorSlot>("prax/tool-executor"),
         ReadinessProbe::published::<ApprovalService>("prax/approval"),
         ReadinessProbe::published::<CheckpointPolicyService>("prax/checkpoint-policy"),
         ReadinessProbe::published::<PermissionPolicyService>("prax/permission-policy"),
@@ -267,9 +268,11 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
 }
 
 /// The `task` and `workflow` delegation tools, built over the live
-/// driver (children run in-process through the shared runner).
+/// driver (children run in-process through the shared runner). The
+/// registry is the CONTRACT seam: delegation registers into whatever
+/// implementation the host mounted.
 fn mount_orchestration(
-    registry: &ToolRegistryService,
+    registry: &Arc<dyn ToolRegistry>,
     sessions: &Arc<SessionCore>,
     child_runner: &Arc<dyn ChildTurnRunner>,
 ) -> Result<(), String> {
@@ -599,95 +602,91 @@ struct LlmSummarizer {
 }
 
 impl Summarizer for LlmSummarizer {
-    fn summarize(&self, events: &[prax_contract::session::SessionEvent]) -> String {
-        use prax_contract::llm::{ContentBlock, RequestMessage};
-        use prax_contract::session::SessionEventData;
+    fn summarize<'a>(
+        &'a self,
+        events: &'a [prax_contract::session::SessionEvent],
+    ) -> Pin<Box<dyn Future<Output = String> + Send + 'a>> {
+        Box::pin(async move {
+            use prax_contract::llm::{ContentBlock, RequestMessage};
+            use prax_contract::session::SessionEventData;
 
-        let mut transcript = String::new();
-        for event in events {
-            match &event.data {
-                SessionEventData::UserMessage {
-                    message: RequestMessage::User { content },
-                    ..
-                } => {
-                    for block in content {
-                        if let ContentBlock::Text { text } = block {
-                            transcript.push_str("USER: ");
-                            transcript.push_str(text);
-                            transcript.push('\n');
-                        }
-                    }
-                }
-                SessionEventData::AssistantMessage { content, .. } => {
-                    for block in content {
-                        if let ContentBlock::Text { text } = block {
-                            transcript.push_str("ASSISTANT: ");
-                            transcript.push_str(text);
-                            transcript.push('\n');
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let bound = 12_000;
-        if transcript.len() > bound {
-            transcript.drain(..transcript.len() - bound);
-        }
-
-        let request = prax_contract::llm::LlmRequest {
-            model_route: self.route.clone(),
-            messages: vec![
-                RequestMessage::System {
-                    text: "Summarize the conversation so far for future context. Keep key \
-                           facts, decisions, file paths, and any codes or numbers verbatim."
-                        .to_owned(),
-                },
-                RequestMessage::User {
-                    content: vec![ContentBlock::Text { text: transcript }],
-                },
-            ],
-            tool_schemas: Vec::new(),
-            generation: prax_contract::tool::Generation(0),
-            timeout: prax_contract::llm::DEFAULT_TIMEOUT,
-            request_id: prax_contract::llm::ProviderRequestId(format!(
-                "compaction-{}",
-                uuid::Uuid::new_v4()
-            )),
-        };
-        // Summarizer is a sync trait; the model call rides block_in_place,
-        // which exists ONLY on a multi-thread runtime (the gateway's). A
-        // current-thread runtime or no runtime at all cannot block, so the
-        // precondition is checked instead of panicking: degrade exactly
-        // like an unreachable model — the deterministic note.
-        let summary = match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .ok()?;
-                    let service = self.ctx.try_service::<ModelClientService>().ok()?;
-                    runtime.block_on(async {
-                        let Ok(attempt) = service.model.complete(&request).await else {
-                            return None;
-                        };
-                        let mut summary = String::new();
-                        for block in &attempt.content {
+            let mut transcript = String::new();
+            for event in events {
+                match &event.data {
+                    SessionEventData::UserMessage {
+                        message: RequestMessage::User { content },
+                        ..
+                    } => {
+                        for block in content {
                             if let ContentBlock::Text { text } = block {
-                                summary.push_str(text);
+                                transcript.push_str("USER: ");
+                                transcript.push_str(text);
+                                transcript.push('\n');
                             }
                         }
-                        Some(summary)
-                    })
-                })
+                    }
+                    SessionEventData::AssistantMessage { content, .. } => {
+                        for block in content {
+                            if let ContentBlock::Text { text } = block {
+                                transcript.push_str("ASSISTANT: ");
+                                transcript.push_str(text);
+                                transcript.push('\n');
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-            _ => None,
-        };
-        match summary {
-            Some(text) if !text.trim().is_empty() => text,
-            _ => "(compaction summary unavailable: the model could not be reached)".to_owned(),
-        }
+            let bound = 12_000;
+            if transcript.len() > bound {
+                transcript.drain(..transcript.len() - bound);
+            }
+
+            let request = prax_contract::llm::LlmRequest {
+                model_route: self.route.clone(),
+                messages: vec![
+                    RequestMessage::System {
+                        text: "Summarize the conversation so far for future context. Keep key \
+                               facts, decisions, file paths, and any codes or numbers verbatim."
+                            .to_owned(),
+                    },
+                    RequestMessage::User {
+                        content: vec![ContentBlock::Text { text: transcript }],
+                    },
+                ],
+                tool_schemas: Vec::new(),
+                generation: prax_contract::tool::Generation(0),
+                timeout: prax_contract::llm::DEFAULT_TIMEOUT,
+                request_id: prax_contract::llm::ProviderRequestId(format!(
+                    "compaction-{}",
+                    uuid::Uuid::new_v4()
+                )),
+            };
+            // The seam is async (mirroring ModelClient): the model call
+            // is awaited on the caller's executor. No block_in_place
+            // (which exists only on a multi-thread runtime) and no
+            // runtime sniffing — a current-thread runtime reaches the
+            // model exactly like the gateway's multi-thread one.
+            let summary = match self.ctx.try_service::<ModelClientService>() {
+                Ok(service) => match service.model.complete(&request).await {
+                    Ok(attempt) => {
+                        let mut text = String::new();
+                        for block in &attempt.content {
+                            if let ContentBlock::Text { text: fragment } = block {
+                                text.push_str(fragment);
+                            }
+                        }
+                        Some(text)
+                    }
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
+            match summary {
+                Some(text) if !text.trim().is_empty() => text,
+                _ => "(compaction summary unavailable: the model could not be reached)".to_owned(),
+            }
+        })
     }
 }
 
@@ -729,18 +728,80 @@ mod tests {
         }
     }
 
+    struct ScriptedSummaryModel;
+
+    impl prax_contract::llm::ModelClient for ScriptedSummaryModel {
+        fn complete<'a>(
+            &'a self,
+            _request: &'a prax_contract::llm::LlmRequest,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            prax_contract::llm::AssembledAttempt,
+                            prax_contract::llm::LlmFailure,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(prax_contract::llm::AssembledAttempt {
+                    content: vec![prax_contract::llm::ContentBlock::Text {
+                        text: "scripted compaction summary".to_owned(),
+                    }],
+                    finish: prax_contract::llm::FinishReason::Stop,
+                    usage: None,
+                    chunks: Vec::new(),
+                })
+            })
+        }
+    }
+
     #[test]
-    fn summarizer_without_a_runtime_degrades_instead_of_panicking() {
-        // This thread runs on no tokio runtime: the old path called
-        // block_in_place unconditionally, which panics here.
+    fn summarizer_without_a_model_degrades_instead_of_panicking() {
+        // Empty context: no prax/model-client service registered. The
+        // summarizer must degrade to the deterministic note, not panic
+        // — and deciding that needs no runtime drivers.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime");
         let summarizer = LlmSummarizer {
             ctx: Context::new(),
             route: route_config().model_route(),
         };
-        let summary = Summarizer::summarize(&summarizer, &[]);
+        let summary = runtime.block_on(Summarizer::summarize(&summarizer, &[]));
         assert!(
             summary.contains("compaction summary unavailable"),
             "degrades to the deterministic note: {summary}"
+        );
+    }
+
+    #[test]
+    fn summarizer_calls_the_model_on_a_current_thread_runtime() {
+        // Regression: the sync Summarizer forced block_in_place, which
+        // exists ONLY on a multi-thread runtime — on a current-thread
+        // runtime the old code sniffed the flavor and degraded even
+        // though the model answers. The async seam awaits the model on
+        // the caller's executor instead.
+        let ctx = Context::new();
+        let _seat = ctx
+            .provide(Arc::new(ModelClientService {
+                model: Arc::new(ScriptedSummaryModel),
+                route: route_config().model_route(),
+            }))
+            .expect("provides the model");
+        let summarizer = LlmSummarizer {
+            ctx,
+            route: route_config().model_route(),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime");
+        let summary = runtime.block_on(Summarizer::summarize(&summarizer, &[]));
+        assert_eq!(
+            summary, "scripted compaction summary",
+            "the model's summary reaches the marker verbatim"
         );
     }
 }

@@ -39,10 +39,9 @@ pub mod driver;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
+use prax_contract::prompt::SystemPromptSlot;
+use prax_contract::tool::{ToolExecutorSlot, ToolRegistrySlot};
 use prax_sessions::core::SessionCore;
-use prax_system_prompt::prompt::SystemPromptService;
-use prax_tools::executor::ToolExecutorService;
-use prax_tools::registry::ToolRegistryService;
 
 use crate::driver::{BackoffPolicy, ReactDriver};
 
@@ -150,14 +149,18 @@ impl Plugin for ReactLoopPlugin {
         let sessions = ctx
             .try_service::<SessionCore>()
             .map_err(|_| missing("a session store"))?;
+        // Registry, executor, and prompt arrive through the CONTRACT
+        // slots (`prax/tool-registry`, `prax/tool-executor`,
+        // `prax/system-prompt`): the loop names no plugin crate — any
+        // implementation of the seams can sit underneath it.
         let registry = ctx
-            .try_service::<ToolRegistryService>()
+            .try_service::<ToolRegistrySlot>()
             .map_err(|_| missing("a tool registry"))?;
         let executor = ctx
-            .try_service::<ToolExecutorService>()
+            .try_service::<ToolExecutorSlot>()
             .map_err(|_| missing("a tool executor"))?;
         let prompt = ctx
-            .try_service::<SystemPromptService>()
+            .try_service::<SystemPromptSlot>()
             .map_err(|_| missing("a system prompt service"))?;
 
         // The model arrives through the contract seam the LLM plugin
@@ -172,9 +175,9 @@ impl Plugin for ReactLoopPlugin {
         let route = model.route.clone();
         let driver = ReactDriver::new(
             sessions,
-            registry,
-            executor,
-            prompt,
+            Arc::clone(&registry.registry),
+            Arc::clone(&executor.executor),
+            Arc::clone(&prompt.prompt),
             std::sync::Arc::clone(&model.model),
             route,
             input.backoff.clone(),

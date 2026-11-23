@@ -48,7 +48,7 @@ use cordis_core::{Context, Plugin};
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolOutcome};
-use prax_tools::registry::{ToolDefinition, ToolImpl, ToolRegistryService};
+use prax_contract::tool::{ToolDefinition, ToolImpl, ToolRegistrySlot};
 
 use crate::discovery::{Skill, SkillError};
 
@@ -305,12 +305,13 @@ impl Plugin for SkillPlugin {
         reason = "Cordis `Plugin::apply` is async; registration is synchronous"
     )]
     async fn apply(&self, ctx: Context, input: &SkillInput) -> Result<(), Self::ApplyError> {
-        let registry = ctx.try_service::<ToolRegistryService>().map_err(|error| {
+        let registry = ctx.try_service::<ToolRegistrySlot>().map_err(|error| {
             SkillPluginError(format!(
                 "skills register into the tool registry; spawn `tools` first: {error}"
             ))
         })?;
         registry
+            .registry
             .register(Arc::new(SkillTool {
                 catalog: Arc::clone(&input.catalog),
             }))

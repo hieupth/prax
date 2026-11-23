@@ -118,8 +118,15 @@ impl Plugin for ToolsPlugin {
         reason = "Cordis `Plugin::apply` is async; publication is synchronous"
     )]
     async fn apply(&self, ctx: Context, input: &ToolsInput) -> Result<(), Self::ApplyError> {
+        // The CONTRACT slot goes into the rendezvous (`prax/tool-registry`):
+        // consumers resolve `prax_contract::tool::ToolRegistrySlot` and see
+        // only the trait — never this crate's concrete registry type.
+        // Move-and-coerce: `Arc::clone` would infer T before the
+        // unsizing coercion and fail to typecheck.
+        let registry = Arc::clone(&input.registry);
+        let registry: Arc<dyn prax_contract::tool::ToolRegistry> = registry;
         let _publication = ctx
-            .provide(Arc::clone(&input.registry))
+            .provide(Arc::new(prax_contract::tool::ToolRegistrySlot { registry }))
             .map_err(|error| ToolsPluginError(error.to_string()))?;
         Ok(())
     }

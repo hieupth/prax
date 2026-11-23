@@ -2,29 +2,29 @@
 
 use std::sync::Arc;
 
-use crate::registry::ToolRegistryService;
 use prax_contract::error::{Error, PolicyRef};
 use prax_contract::llm::ContentBlock;
-use prax_contract::session::{SessionId, Timestamp};
+use prax_contract::session::{AgentId, SessionId, Timestamp};
 use prax_contract::tool::{
-    GateVerdict, PolicyGate, Scheduling, ToolBatch, ToolCallId, ToolImpl, ToolOutcome,
+    GateVerdict, PolicyGate, ResolvedTool, Scheduling, ToolBatch, ToolCallId, ToolContext,
+    ToolExecutor, ToolOutcome, ToolRegistry,
 };
 
-/// One settled call, in model order.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SettledCall {
-    /// The model's call id.
-    pub call: ToolCallId,
-    /// How it settled.
-    pub outcome: ToolOutcome,
-}
+/// One settled call, in model order — CONTRACT-owned so the driver
+/// settles through the executor seam without naming this crate
+/// (`prax_contract::tool::SettledCall`; re-exported here so every
+/// existing import path keeps working).
+pub use prax_contract::tool::SettledCall;
 
 /// The executor service (`prax/tool-executor`): validates every call
 /// through the frozen snapshot, runs parallel-safe calls in a bounded
 /// pool, runs exclusive calls as barriers, and returns results in **model
 /// order** regardless of completion order.
 pub struct ToolExecutorService {
-    registry: Arc<ToolRegistryService>,
+    /// The registry seam the batch resolves through: the CONTRACT
+    /// trait, so this executor accepts any registry implementation,
+    /// not only this crate's concrete one.
+    registry: Arc<dyn ToolRegistry>,
     max_parallel: usize,
     /// The pre-dispatch policy boundary (RED-TEAM HIGH: the policy used
     /// to be enforced only inside `builtin/run`'s own guard chain — any
@@ -47,9 +47,9 @@ impl cordis_core::Service for ToolExecutorService {
 }
 
 impl ToolExecutorService {
-    /// Build over the registry and checkpoint stack.
+    /// Build over the registry seam and parallelism bound.
     #[must_use]
-    pub fn new(registry: Arc<ToolRegistryService>, max_parallel: usize) -> Self {
+    pub fn new(registry: Arc<dyn ToolRegistry>, max_parallel: usize) -> Self {
         Self {
             registry,
             max_parallel: max_parallel.max(1),
@@ -61,7 +61,7 @@ impl ToolExecutorService {
     /// every resolved call is checked against it BEFORE its tool runs.
     #[must_use]
     pub fn with_gate(
-        registry: Arc<ToolRegistryService>,
+        registry: Arc<dyn ToolRegistry>,
         max_parallel: usize,
         gate: Arc<dyn PolicyGate>,
     ) -> Self {
@@ -84,14 +84,14 @@ impl ToolExecutorService {
     /// # Panics
     ///
     /// Panics if an internal lock is poisoned.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one coherent batch flow: resolve, gate, schedule, settle in model order"
+    )]
     pub fn execute(&self, batch: &ToolBatch, now: Timestamp) -> Vec<SettledCall> {
         // Resolve everything first: a stale snapshot fails the whole
         // batch honestly rather than half-dispatching.
-        type Resolved = (
-            ToolCallId,
-            Result<crate::registry::ResolvedTool, prax_contract::error::Error>,
-            serde_json::Value,
-        );
+        type Resolved = (ToolCallId, Result<ResolvedTool, Error>, serde_json::Value);
         let mut resolved: Vec<Resolved> = batch
             .calls
             .iter()
@@ -137,6 +137,14 @@ impl ToolExecutorService {
                         results.push((call.clone(), policy_refused(&reason)));
                         false
                     }
+                    // A verdict kind of an unknown shape refuses closed:
+                    // an unfamiliar policy answer must never open the
+                    // door (same direction as `run`'s own guard chain).
+                    _ => {
+                        let reason = "policy verdict of an unknown kind";
+                        results.push((call.clone(), policy_refused(reason)));
+                        false
+                    }
                 }
             });
         }
@@ -156,16 +164,15 @@ impl ToolExecutorService {
         if mode == Scheduling::Exclusive {
             {
                 // A barrier: nothing else from this batch runs alongside.
-                let session = SessionId(batch.session.0);
                 for (call, tool, arguments) in resolved {
-                    results.push((call, Self::run_one(tool, arguments, &session, now)));
+                    let ctx = Self::context_for(batch);
+                    results.push((call, Self::run_one(tool, arguments, &ctx, now)));
                 }
             }
         } else {
             {
                 // Bounded parallel pool over parallel-safe calls. Threads
-                // get the session id by value, never a batch reference.
-                let session = SessionId(batch.session.0);
+                // get the context by value, never a batch reference.
                 let chunks: Vec<Vec<Resolved>> = resolved
                     .into_iter()
                     .collect::<Vec<_>>()
@@ -176,17 +183,17 @@ impl ToolExecutorService {
                     let handles: Vec<_> = chunk
                         .into_iter()
                         .map(|(call, tool, arguments)| {
-                            let session = session.clone();
                             // RT-3 (red-team): the call id used to move
                             // INTO the thread, so a panic lost it — the
                             // substituted result never matched the
                             // model-order filter and STILL vanished.
                             // The id stays outside; only the inputs
                             // move.
+                            let ctx = Self::context_for(batch);
                             (
                                 call,
                                 std::thread::spawn(move || {
-                                    Self::run_one(tool, arguments, &session, now)
+                                    Self::run_one(tool, arguments, &ctx, now)
                                 }),
                             )
                         })
@@ -246,10 +253,22 @@ impl ToolExecutorService {
         self.registry.snapshot()
     }
 
+    /// The per-call context, built FROM the batch: session, agent and
+    /// cancellation are the batch's own — the context never invents
+    /// them (a fresh token here would silently detach the tool from
+    /// the caller's cancellation).
+    fn context_for(batch: &ToolBatch) -> ToolContext {
+        ToolContext {
+            session: SessionId(batch.session.0),
+            agent: AgentId(batch.agent.0),
+            cancellation: batch.cancellation.clone(),
+        }
+    }
+
     fn run_one(
-        tool: Result<crate::registry::ResolvedTool, prax_contract::error::Error>,
+        tool: Result<ResolvedTool, Error>,
         arguments: serde_json::Value,
-        session: &prax_contract::session::SessionId,
+        ctx: &ToolContext,
         _now: Timestamp,
     ) -> ToolOutcome {
         let tool = match tool {
@@ -265,12 +284,21 @@ impl ToolExecutorService {
                 };
             }
         };
-        // Session-aware tools (bash) own their ledger transaction; plain
-        // tools run directly. Both paths settle exactly once.
-        if let Some(outcome) = tool.implementation.invoke_with_session(session, &arguments) {
+        // Session-aware tools (bash, task) own their ledger transaction;
+        // plain tools run directly. Both paths settle exactly once.
+        if let Some(outcome) = tool.implementation.invoke_with_session(ctx, &arguments) {
             return outcome;
         }
         tool.implementation.invoke(arguments)
+    }
+}
+
+/// The concrete executor AS the contract seam: the driver dispatches
+/// through `prax_contract::tool::ToolExecutor`, so it never names this
+/// type (the plugin publishes the `ToolExecutorSlot` wrapper instead).
+impl ToolExecutor for ToolExecutorService {
+    fn execute(&self, batch: &ToolBatch, now: Timestamp) -> Vec<SettledCall> {
+        ToolExecutorService::execute(self, batch, now)
     }
 }
 

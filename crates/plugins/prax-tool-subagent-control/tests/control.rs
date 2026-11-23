@@ -5,10 +5,10 @@ use std::sync::Arc;
 use prax_contract::error::Error;
 use prax_contract::orchestration::{ActivationId, SubagentStop};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent};
+use prax_contract::tool::ToolImpl;
 use prax_contract::tool::ToolOutcome;
 use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
 use prax_tool_subagent_control::{ControlBoard, InterruptTool, ListTool};
-use prax_tools::registry::ToolImpl;
 
 /// One activation, live in `session`'s durable ledger.
 fn activate_in(sessions: &SessionCore, session: &SessionId) -> ActivationId {
@@ -45,6 +45,16 @@ fn model_text(outcome: &ToolOutcome) -> String {
             _ => None,
         })
         .collect()
+}
+
+/// The executor's per-call context for a direct tool call in these
+/// tests: the given session under a throwaway agent and token.
+fn ctx_for(session: &SessionId) -> prax_contract::tool::ToolContext {
+    prax_contract::tool::ToolContext {
+        session: SessionId(session.0),
+        agent: AgentId(uuid::Uuid::new_v4()),
+        cancellation: prax_contract::tool::CancellationToken::new(),
+    }
 }
 
 #[test]
@@ -162,7 +172,7 @@ fn interrupt_denies_activations_outside_the_callers_session() {
     let arguments = serde_json::json!({ "activation": activation.0.to_string() });
 
     let owned = tool
-        .invoke_with_session(&owner_session, &arguments)
+        .invoke_with_session(&ctx_for(&owner_session), &arguments)
         .expect("session-aware execution");
     assert!(
         matches!(owned, ToolOutcome::Succeeded { .. }),
@@ -170,7 +180,7 @@ fn interrupt_denies_activations_outside_the_callers_session() {
     );
 
     let foreign = tool
-        .invoke_with_session(&stranger_session, &arguments)
+        .invoke_with_session(&ctx_for(&stranger_session), &arguments)
         .expect("session-aware execution");
     assert!(
         matches!(
@@ -185,7 +195,7 @@ fn interrupt_denies_activations_outside_the_callers_session() {
 
     let unknown_arguments = serde_json::json!({ "activation": uuid::Uuid::new_v4().to_string() });
     let unknown = tool
-        .invoke_with_session(&owner_session, &unknown_arguments)
+        .invoke_with_session(&ctx_for(&owner_session), &unknown_arguments)
         .expect("session-aware execution");
     assert!(
         matches!(
@@ -224,7 +234,7 @@ fn interrupt_of_a_settled_activation_is_a_noop_success() {
     let tool = InterruptTool::new(Arc::new(ControlBoard::new(sessions)));
     let arguments = serde_json::json!({ "activation": activation.0.to_string() });
     let settled = tool
-        .invoke_with_session(&session, &arguments)
+        .invoke_with_session(&ctx_for(&session), &arguments)
         .expect("session-aware execution");
     assert!(
         matches!(settled, ToolOutcome::Succeeded { .. }),

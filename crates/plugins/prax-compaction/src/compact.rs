@@ -78,13 +78,14 @@ impl CompactionService {
 
     /// Compact now: verify the boundary is safe, produce the summary,
     /// commit the marker. The log is **never** rewritten — the marker
-    /// is an event.
+    /// is an event. The summary is awaited on the caller's executor
+    /// (the [`Summarizer`] seam is async, mirroring the model client).
     ///
     /// # Errors
     ///
     /// [`CompactionError::UnsafeBoundary`] mid-step; [`CompactionError::TooShort`]
     /// for a short log; the session store's refusal.
-    pub fn compact(&self, session: &SessionHandle) -> Result<CompactionId, CompactionError> {
+    pub async fn compact(&self, session: &SessionHandle) -> Result<CompactionId, CompactionError> {
         let events = session.events(None);
         if events.len() < self.policy.min_events {
             return Err(CompactionError::TooShort);
@@ -97,7 +98,7 @@ impl CompactionService {
             .map_or(prax_contract::session::SessionSeq(0), |event| {
                 prax_contract::session::SessionSeq(event.seq.0)
             });
-        let summary = self.summarizer.summarize(&events);
+        let summary = self.summarizer.summarize(&events).await;
         let compaction = CompactionId(uuid::Uuid::new_v4());
         session.append(
             vec![SessionEventData::Compaction {

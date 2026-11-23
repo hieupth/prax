@@ -314,7 +314,7 @@ impl GatewayState {
                 && let Ok(handle) = gateway.sessions.open(&session)
                 && compaction.should_compact(&handle)
             {
-                let _ = compaction.compact(&handle);
+                let _ = compaction.compact(&handle).await;
             }
         });
         Ok(true)

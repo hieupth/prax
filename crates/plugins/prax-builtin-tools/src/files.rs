@@ -6,7 +6,7 @@ use std::sync::Arc;
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolOutcome};
-use prax_tools::registry::{ToolDefinition, ToolImpl};
+use prax_contract::tool::{ToolDefinition, ToolImpl};
 
 use crate::invalid;
 
@@ -387,12 +387,14 @@ fn io_failed(path: &Path, reason: &str) -> ToolOutcome {
 }
 
 /// Register read/write/edit into a registry under one workspace root.
+/// The registry is the CONTRACT seam (`prax_contract::tool::ToolRegistry`):
+/// the built-ins register into whatever implementation the host mounted.
 ///
 /// # Errors
 ///
 /// The registry's conflict error when a name is taken.
 pub fn register_all(
-    registry: &prax_tools::registry::ToolRegistryService,
+    registry: &dyn prax_contract::tool::ToolRegistry,
     root: WorkspaceRoot,
 ) -> Result<(), Error> {
     registry.register(Arc::new(ReadTool { root: root.clone() }))?;

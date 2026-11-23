@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 cordis-core = { workspace = true }
 prax-contract = { workspace = true }
-prax-tools = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

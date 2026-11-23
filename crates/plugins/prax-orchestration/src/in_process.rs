@@ -17,7 +17,9 @@
 //! single writer), and maps the report to a `ChildOutcome`. A driver
 //! error maps to `SubagentStop::Error` — an infrastructure fault would
 //! panic here, but a model/turn failure is an honest child-level
-//! terminal, never a rejected promise.
+//! terminal, never a rejected promise. A flipped activation token (the
+//! parent interrupted) settles `SubagentStop::Aborted` before any child
+//! turn starts; observing the token mid-turn lands with RT-4.
 //!
 //! # How to check this crate
 //!
@@ -59,6 +61,16 @@ impl InProcessExecutor {
 
 impl ChildExecutor for InProcessExecutor {
     fn run(&self, job: ActivationJob) -> ChildOutcome {
+        // A flipped token is a delivered interrupt: settle aborted
+        // instead of driving a doomed turn. Mid-turn observation of the
+        // token lands with RT-4.
+        if job.cancellation.is_cancelled() {
+            return ChildOutcome {
+                activation: job.activation,
+                stop: SubagentStop::Aborted,
+                output: "interrupted before the child turn started".to_owned(),
+            };
+        }
         // The child's own session, parented to the caller's for lineage.
         let child_session = match self
             .sessions

@@ -205,6 +205,21 @@ pub struct ToolBatch {
     pub cancellation: CancellationToken,
 }
 
+/// Everything one session-aware tool call needs beyond its arguments.
+/// The executor builds one PER CALL straight from the [`ToolBatch`] —
+/// the context never invents a session, an agent, or a cancellation
+/// token of its own.
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    /// The session the call settles through.
+    pub session: SessionId,
+    /// The agent that owns the step — the REAL caller, for audit
+    /// trails and ownership checks.
+    pub agent: AgentId,
+    /// The batch's cancellation token (shared, not a copy).
+    pub cancellation: CancellationToken,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,15 +297,16 @@ pub trait ToolImpl: Send + Sync {
     /// here abort the process — return `ToolOutcome::Failed` instead.
     fn invoke(&self, arguments: serde_json::Value) -> ToolOutcome;
 
-    /// Session-aware execution: tools that own external effects (shells)
-    /// override this to run their ledger transaction; plain tools keep
-    /// the default and the executor falls back to [`invoke`](Self::invoke).
+    /// Session-aware execution: tools that own external effects (shells,
+    /// delegation) override this to run their ledger transaction against
+    /// the call's [`ToolContext`]; plain tools keep the default and the
+    /// executor falls back to [`invoke`](Self::invoke).
     fn invoke_with_session(
         &self,
-        session: &crate::session::SessionId,
+        ctx: &ToolContext,
         arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
-        let _ = (session, arguments);
+        let _ = (ctx, arguments);
         None
     }
 
@@ -308,6 +324,7 @@ pub trait ToolImpl: Send + Sync {
 /// coarse policy boundary enforced for EVERY dispatched call, not just
 /// the tools that carry their own guard chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GateVerdict {
     /// The policy allows this tool outright.
     Allow,
@@ -349,6 +366,119 @@ impl cordis_core::Service for PolicyGateService {
     const NAME: &'static str = <crate::service::PolicyGateBridge as cordis_core::Service>::NAME;
 }
 
+/// A resolved tool: its definition plus the live implementation behind
+/// the registry's current generation.
+#[derive(Clone)]
+pub struct ResolvedTool {
+    /// The model-facing definition.
+    pub definition: ToolDefinition,
+    /// The implementation; call through the executor, not ad hoc.
+    pub implementation: Arc<dyn ToolImpl>,
+}
+
+impl std::fmt::Debug for ResolvedTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedTool")
+            .field("definition", &self.definition)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The registry seam, in the CONTRACT layer so tools register through an
+/// interface: the executor, the built-in collection, the delegation
+/// tools, and any other provider resolve THIS — never the concrete
+/// registry type of one particular plugin (audit V-07 carried to its
+/// end: a second registry implementation must drop in without touching
+/// a consumer).
+pub trait ToolRegistry: Send + Sync {
+    /// Register a tool implementation. Refused when the name is taken
+    /// (retire the old one first); success bumps the generation so older
+    /// snapshots stop resolving.
+    ///
+    /// # Errors
+    ///
+    /// A conflict when the name already exists.
+    fn register(&self, tool: Arc<dyn ToolImpl>) -> Result<Registration, Error>;
+
+    /// Remove exactly the registration this token describes. Unknown or
+    /// already-retired tokens are ignored (idempotent retire), and any
+    /// removal bumps the generation.
+    fn retire(&self, token: Registration);
+
+    /// Freeze the current admitted set into an immutable snapshot.
+    fn snapshot(&self) -> ToolSnapshot;
+
+    /// Resolve one tool through a snapshot: the name must exist **and**
+    /// the snapshot generation must be current. Anything else fails
+    /// closed rather than dispatching what the model never saw.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StaleGeneration`] when the snapshot is out of date or
+    /// the name is unknown.
+    fn resolve(&self, snapshot: &ToolSnapshot, name: &str) -> Result<ResolvedTool, Error>;
+}
+
+/// The publishable wrapper for a [`ToolRegistry`] under the
+/// `prax/tool-registry` slot (a trait object cannot carry the cordis
+/// `Service::NAME`; this newtype does). Named `Slot` because the
+/// concrete plugin type already owns the `…Service` name; consumers
+/// resolve this wrapper and see only the trait.
+pub struct ToolRegistrySlot {
+    /// The registry implementation.
+    pub registry: Arc<dyn ToolRegistry>,
+}
+
+impl std::fmt::Debug for ToolRegistrySlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolRegistrySlot").finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for ToolRegistrySlot {
+    const NAME: &'static str = <crate::service::ToolRegistry as cordis_core::Service>::NAME;
+}
+
+/// One settled call, in model order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettledCall {
+    /// The model's call id.
+    pub call: ToolCallId,
+    /// How it settled.
+    pub outcome: ToolOutcome,
+}
+
+/// The executor seam, in the CONTRACT layer so the agent loop (and any
+/// other driver) dispatches batches through an interface: the native
+/// executor implements it today, a sandboxed or remote executor can
+/// implement it tomorrow, and the driver never names either (audit
+/// V-07's dispatch half).
+pub trait ToolExecutor: Send + Sync {
+    /// Execute one batch: resolve through the frozen snapshot, gate,
+    /// schedule (bounded parallel / exclusive barrier), and settle in
+    /// model order.
+    fn execute(&self, batch: &ToolBatch, now: crate::session::Timestamp) -> Vec<SettledCall>;
+}
+
+/// The publishable wrapper for a [`ToolExecutor`] under the
+/// `prax/tool-executor` slot (a trait object cannot carry the cordis
+/// `Service::NAME`; this newtype does). Named `Slot` because the
+/// concrete plugin type already owns the `…Service` name.
+pub struct ToolExecutorSlot {
+    /// The executor implementation.
+    pub executor: Arc<dyn ToolExecutor>,
+}
+
+impl std::fmt::Debug for ToolExecutorSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolExecutorSlot").finish_non_exhaustive()
+    }
+}
+
+impl cordis_core::Service for ToolExecutorSlot {
+    const NAME: &'static str = <crate::service::ToolExecutor as cordis_core::Service>::NAME;
+}
+
 /// A retire token: dropping it does nothing (tokens are cheap data), but
 /// handing it back to `ToolRegistryService::retire` removes exactly the
 /// registration that produced it.
@@ -379,3 +509,120 @@ pub struct Generation(
     /// Monotone generation counter owned by the registry.
     pub u64,
 );
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+
+    /// A fake registry: proves ANY type satisfying the [`ToolRegistry`]
+    /// trait wraps into the publication slot — a consumer registering
+    /// tools resolves the slot and never needs the concrete registry
+    /// type of the plugin that published it.
+    struct FakeRegistry {
+        tools: std::sync::Mutex<Vec<ToolDefinition>>,
+    }
+
+    impl ToolRegistry for FakeRegistry {
+        fn register(&self, tool: Arc<dyn ToolImpl>) -> Result<Registration, Error> {
+            let definition = tool.definition();
+            self.tools
+                .lock()
+                .expect("fake registry lock")
+                .push(definition);
+            Ok(Registration {
+                name: "fake/tool".to_owned(),
+                generation: Generation(0),
+            })
+        }
+        fn retire(&self, _token: Registration) {}
+        fn snapshot(&self) -> ToolSnapshot {
+            ToolSnapshot {
+                generation: Generation(1),
+                version: 1,
+                schemas: Vec::new(),
+            }
+        }
+        fn resolve(&self, snapshot: &ToolSnapshot, _name: &str) -> Result<ResolvedTool, Error> {
+            Err(Error::StaleGeneration {
+                expected: snapshot.generation,
+            })
+        }
+    }
+
+    /// A fake executor: proves ANY type satisfying the [`ToolExecutor`]
+    /// trait wraps into the publication slot — the driver settles
+    /// batches through the seam without naming the native executor.
+    struct FakeExecutor;
+
+    impl ToolExecutor for FakeExecutor {
+        fn execute(&self, batch: &ToolBatch, _now: crate::session::Timestamp) -> Vec<SettledCall> {
+            batch
+                .calls
+                .iter()
+                .map(|call| SettledCall {
+                    call: call.call_id.clone(),
+                    outcome: ToolOutcome::NotStarted,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn fake_impls_satisfy_the_seams_and_wrap_into_the_slots() {
+        let registry = ToolRegistrySlot {
+            registry: Arc::new(FakeRegistry {
+                tools: std::sync::Mutex::new(Vec::new()),
+            }),
+        };
+        let name = NamespacedName {
+            namespace: "fake".to_owned(),
+            name: "tool".to_owned(),
+        };
+        let token = registry
+            .registry
+            .register(Arc::new(StubTool { name }))
+            .expect("the fake accepts a registration through the seam");
+        assert_eq!(token.name, "fake/tool");
+        let _ = registry.registry.snapshot();
+        registry.registry.retire(token);
+
+        let batch = ToolBatch {
+            agent: AgentId(uuid::Uuid::new_v4()),
+            session: crate::session::SessionId(uuid::Uuid::new_v4()),
+            step: (crate::session::TurnId(1), crate::session::StepId(1)),
+            snapshot: registry.registry.snapshot(),
+            calls: Vec::new(),
+            cancellation: CancellationToken::new(),
+        };
+        let executor = ToolExecutorSlot {
+            executor: Arc::new(FakeExecutor),
+        };
+        let settled = executor
+            .executor
+            .execute(&batch, crate::session::Timestamp(0));
+        assert!(settled.is_empty(), "an empty batch settles empty");
+
+        assert_eq!(
+            <ToolRegistrySlot as cordis_core::Service>::NAME,
+            <crate::service::ToolRegistry as cordis_core::Service>::NAME
+        );
+        assert_eq!(
+            <ToolExecutorSlot as cordis_core::Service>::NAME,
+            <crate::service::ToolExecutor as cordis_core::Service>::NAME
+        );
+    }
+
+    /// Minimal tool impl backing the fake registration.
+    struct StubTool {
+        name: NamespacedName,
+    }
+
+    impl ToolImpl for StubTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(self.name.clone(), "stub", serde_json::json!({}))
+        }
+        fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
+            ToolOutcome::NotStarted
+        }
+    }
+}

@@ -39,10 +39,11 @@ use prax_approval::approval::ApprovalService;
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::terminal::TerminalExecutorService;
-use prax_contract::tool::{NamespacedName, ToolDefinition, ToolImpl, ToolOutcome};
+use prax_contract::tool::{
+    NamespacedName, ToolDefinition, ToolImpl, ToolOutcome, ToolRegistrySlot,
+};
 use prax_permission_policy::PermissionPolicyService;
 use prax_sessions::checkpoint::CheckpointPolicyService;
-use prax_tools::registry::ToolRegistryService;
 
 mod files;
 mod find;
@@ -122,8 +123,11 @@ impl Plugin for BuiltinToolsPlugin {
             ))
         };
         let registry = ctx
-            .try_service::<ToolRegistryService>()
+            .try_service::<ToolRegistrySlot>()
             .map_err(|_| missing("a tool registry"))?;
+        // The registry seam is the CONTRACT trait: whatever implementation
+        // the host mounted under `prax/tool-registry` receives the tools.
+        let registry = Arc::clone(&registry.registry);
         let executor = ctx
             .try_service::<TerminalExecutorService>()
             .map_err(|_| missing("the terminal-executor seam (spawn `terminal` first)"))?;
@@ -144,7 +148,7 @@ impl Plugin for BuiltinToolsPlugin {
             .map(|service| Arc::clone(&service.decider));
 
         let root = WorkspaceRoot::new(input.workspace_root.clone());
-        files::register_all(&registry, root.clone())
+        files::register_all(registry.as_ref(), root.clone())
             .map_err(|error| BuiltinToolsPluginError(error.to_string()))?;
         let run = RunTool::new(Arc::clone(&executor.executor), policy, approval, checkpoint);
         if let Some(decider) = decider {

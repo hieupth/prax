@@ -23,7 +23,6 @@
 
 use std::sync::Arc;
 
-use crate::registry::ToolRegistryService;
 use cordis_core::{Context, Plugin};
 
 use crate::executor::ToolExecutorService;
@@ -74,11 +73,16 @@ impl Plugin for ToolExecutorPlugin {
         reason = "Cordis `Plugin::apply` is async; publication is synchronous"
     )]
     async fn apply(&self, ctx: Context, input: &ToolExecutorInput) -> Result<(), Self::ApplyError> {
-        let registry = ctx.try_service::<ToolRegistryService>().map_err(|error| {
-            ToolExecutorPluginError(format!(
-                "the executor consumes the tool registry; spawn `tools` first: {error}"
-            ))
-        })?;
+        // The registry arrives through the CONTRACT slot (`prax/tool-registry`,
+        // published by the `tools` plugin): this executor consumes the trait,
+        // so any registry implementation can sit underneath it.
+        let registry_slot = ctx
+            .try_service::<prax_contract::tool::ToolRegistrySlot>()
+            .map_err(|error| {
+                ToolExecutorPluginError(format!(
+                    "the executor consumes the tool registry; spawn `tools` first: {error}"
+                ))
+            })?;
         // The policy gate is contract-owned (`prax/policy-gate`,
         // published by the permission plugin): with it, EVERY dispatched
         // call passes the policy boundary; without it (bare test rigs
@@ -89,14 +93,21 @@ impl Plugin for ToolExecutorPlugin {
             .map(|slot| Arc::clone(&slot.gate))
         {
             Some(gate) => Arc::new(ToolExecutorService::with_gate(
-                registry,
+                Arc::clone(&registry_slot.registry),
                 input.max_parallel,
                 gate,
             )),
-            None => Arc::new(ToolExecutorService::new(registry, input.max_parallel)),
+            None => Arc::new(ToolExecutorService::new(
+                Arc::clone(&registry_slot.registry),
+                input.max_parallel,
+            )),
         };
+        // Published as the CONTRACT slot (`prax/tool-executor`): the loop
+        // resolves `prax_contract::tool::ToolExecutorSlot` and never this crate.
         let _publication = ctx
-            .provide(service)
+            .provide(Arc::new(prax_contract::tool::ToolExecutorSlot {
+                executor: service,
+            }))
             .map_err(|error| ToolExecutorPluginError(error.to_string()))?;
         Ok(())
     }

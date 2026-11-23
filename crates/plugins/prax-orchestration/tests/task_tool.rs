@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use prax_contract::orchestration::SubagentStop;
-use prax_contract::session::{AgentId, SessionId};
-use prax_contract::tool::ToolOutcome;
+use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent};
+use prax_contract::tool::ToolImpl;
+use prax_contract::tool::{ToolContext, ToolOutcome};
 use prax_orchestration::manager::{Budget, ChildOutcome, SubagentManagerService};
 use prax_orchestration::subagents::ChildExecutor;
 use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
-use prax_tools::registry::ToolImpl;
 
 struct ScriptedChild {
     output: &'static str,
@@ -43,12 +43,22 @@ fn rig(
     (tool, sessions, session)
 }
 
+/// The executor's per-call context for a direct tool call in these
+/// tests: the given session under the given agent and a fresh token.
+fn ctx_for(session: &SessionId, agent: &AgentId) -> ToolContext {
+    ToolContext {
+        session: SessionId(session.0),
+        agent: AgentId(agent.0),
+        cancellation: prax_contract::tool::CancellationToken::new(),
+    }
+}
+
 #[test]
 fn task_returns_the_child_output_and_ledgers_lineage() {
     let (tool, sessions, session) = rig("the analysis is done");
     let outcome = tool
         .invoke_with_session(
-            &session,
+            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
             &serde_json::json!({ "prompt": "analyze the dataset" }),
         )
         .expect("tool settles");
@@ -86,11 +96,48 @@ fn task_at_max_depth_fails_honestly() {
         Budget::default(),
     );
     let outcome = tool
-        .invoke_with_session(&session, &serde_json::json!({ "prompt": "go deeper" }))
+        .invoke_with_session(
+            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
+            &serde_json::json!({ "prompt": "go deeper" }),
+        )
         .expect("tool settles with a failure");
     assert!(
         matches!(outcome, ToolOutcome::Failed { .. }),
         "depth ceiling is an honest failure"
     );
-    let _ = AgentId(uuid::Uuid::new_v4());
+}
+
+/// The durable delegation event must attribute to the REAL parent agent
+/// from the call context: a fresh random id per call orphaned the
+/// lineage (and silently defeated the manager's per-parent concurrency
+/// cap, since no two calls ever shared a parent).
+#[test]
+fn task_delegation_ledger_records_the_real_parent_agent() {
+    let (tool, sessions, session) = rig("child work");
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let ctx = ctx_for(&session, &parent);
+    for prompt in ["first delegation", "second delegation"] {
+        let outcome = tool
+            .invoke_with_session(&ctx, &serde_json::json!({ "prompt": prompt }))
+            .expect("tool settles");
+        assert!(
+            matches!(outcome, ToolOutcome::Succeeded { .. }),
+            "delegation runs: {outcome:?}"
+        );
+    }
+    let events = sessions.open(&session).expect("opens").events(None);
+    let parents: Vec<AgentId> = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::Subagent(SubagentEvent::Activated { parent, .. }) => {
+                Some(AgentId(parent.0))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parents.len(), 2, "two delegations, two activations");
+    assert!(
+        parents.iter().all(|recorded| recorded == &parent),
+        "every ledger event records the REAL parent {parent:?}, got {parents:?}"
+    );
 }

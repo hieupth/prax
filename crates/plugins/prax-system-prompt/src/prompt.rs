@@ -3,34 +3,12 @@
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use prax_contract::auth::{PrincipalId, WorkspaceId};
-use prax_contract::session::AgentId;
 use prax_contract::tool::ToolSnapshot;
 
-/// Who and what one step is for.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PromptRequest {
-    /// The authenticated caller.
-    pub principal: PrincipalId,
-    /// The workspace the agent works in.
-    pub workspace: WorkspaceId,
-    /// The agent identity.
-    pub agent: AgentId,
-    /// Operator/model-visible extra instructions, appended verbatim in
-    /// order.
-    pub extra_instructions: Vec<String>,
-}
-
-/// An assembled system prompt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Prompt {
-    /// The full prompt text, in stable section order.
-    pub text: String,
-    /// A digest of every input (identity, workspace, snapshot
-    /// generation, tool names, extras). Same digest ⇒ byte-identical
-    /// prompt.
-    pub digest: u64,
-}
+/// The prompt REQUEST and RESULT live in the CONTRACT layer
+/// (`prax_contract::prompt`) — they cross the loop's seam. Re-exported
+/// here so every existing import path keeps working.
+pub use prax_contract::prompt::{Prompt, PromptRequest};
 
 /// The system-prompt service (`prax/system-prompt`). Pure: it holds
 /// only the assistant name.
@@ -48,6 +26,16 @@ impl std::fmt::Debug for SystemPromptService {
 
 impl cordis_core::Service for SystemPromptService {
     const NAME: &'static str = <prax_contract::service::SystemPrompt as cordis_core::Service>::NAME;
+}
+
+/// The concrete assembler AS the contract seam: the loop assembles
+/// prompts through `prax_contract::prompt::SystemPrompt`, so it never
+/// names this type (the plugin publishes the `SystemPromptSlot` wrapper
+/// instead).
+impl prax_contract::prompt::SystemPrompt for SystemPromptService {
+    fn assemble(&self, request: &PromptRequest, snapshot: &ToolSnapshot) -> Prompt {
+        SystemPromptService::assemble(self, request, snapshot)
+    }
 }
 
 impl SystemPromptService {
@@ -117,7 +105,9 @@ impl SystemPromptService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prax_contract::auth::{PrincipalId, WorkspaceId};
     use prax_contract::llm::ToolSchema;
+    use prax_contract::session::AgentId;
     use prax_contract::tool::Generation;
     use prax_contract::tool::NamespacedName;
 

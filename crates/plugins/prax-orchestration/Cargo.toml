@@ -10,7 +10,6 @@ publish.workspace = true
 cordis-core = { workspace = true }
 prax-contract = { workspace = true }
 prax-sessions = { workspace = true }
-prax-tools = { workspace = true }
 # The in-process child executor drives the shared ReAct driver.
 serde = { workspace = true }
 serde_json = { workspace = true }

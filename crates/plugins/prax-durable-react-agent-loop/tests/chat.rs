@@ -9,7 +9,9 @@ use prax_contract::approval::Decision as ApprovalDecision;
 use prax_contract::llm::{
     ContentBlock, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelRoute,
 };
+use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::{AgentId, SessionEventData, SessionId};
+use prax_contract::tool::{ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{
     BackoffPolicy, DriverError, ModelClient, ReactDriver, TurnReport,
 };
@@ -90,7 +92,7 @@ fn rig(model: Arc<dyn ModelClient>) -> (ReactDriver, Arc<SessionCore>, SessionId
     let sessions = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
 
-    let registry = Arc::new(ToolRegistryService::new());
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions)));
     let run = Arc::new(RunTool::new(
         Arc::new(ConcreteTerminalExecutor {
@@ -109,8 +111,9 @@ fn rig(model: Arc<dyn ModelClient>) -> (ReactDriver, Arc<SessionCore>, SessionId
     let run_impl: Arc<dyn prax_tools::registry::ToolImpl> = run;
     registry.register(run_impl).expect("run registers");
 
-    let executor = Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
-    let prompt = Arc::new(SystemPromptService::new("Prax".to_owned()));
+    let executor: Arc<dyn ToolExecutor> =
+        Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+    let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
 
     let driver = ReactDriver::new(
         Arc::clone(&sessions),

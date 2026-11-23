@@ -9,7 +9,9 @@ use prax_builtin_tools::BuiltinToolsPlugin;
 use prax_contract::llm::{
     ContentBlock, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelClient, ModelRoute,
 };
+use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::SessionId;
+use prax_contract::tool::{ToolExecutor, ToolRegistry, ToolRegistrySlot};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ReactDriver};
 use prax_llm_openai_provider::client::AssembledAttempt;
 use prax_permission_policy::PermissionPolicyService;
@@ -150,10 +152,15 @@ impl Sim {
         // Mount the builtin tools through the plugin's real apply: the
         // plugin resolves its seams (registry, executor seam, policy,
         // approval, checkpoint) from a live context — exactly what the
-        // assembler does after boot.
+        // assembler does after boot. The registry rides the CONTRACT
+        // slot (`prax/tool-registry`) over the concrete service.
         let ctx = cordis_core::Context::new();
+        let registry_seam = Arc::clone(&registry);
+        let registry_seam: Arc<dyn ToolRegistry> = registry_seam;
         let _seat_registry = ctx
-            .provide(Arc::clone(&registry))
+            .provide(Arc::new(ToolRegistrySlot {
+                registry: registry_seam,
+            }))
             .expect("provide registry");
         let _seat_executor = ctx
             .provide(Arc::new(prax_contract::terminal::TerminalExecutorService {
@@ -187,13 +194,21 @@ impl Sim {
         });
         let model_handle = Arc::clone(&model);
         // Move-and-coerce: `Arc::clone(&model)` would infer T before
-        // the unsizing coercion and fail to typecheck.
+        // the unsizing coercion and fail to typecheck. The same
+        // discipline wires the concrete registry/executor/prompt into
+        // the driver's CONTRACT seams.
         let model_client: Arc<dyn ModelClient> = model;
+        let driver_registry = Arc::clone(&registry);
+        let driver_registry: Arc<dyn ToolRegistry> = driver_registry;
+        let driver_executor: Arc<dyn ToolExecutor> =
+            Arc::new(ToolExecutorService::new(Arc::clone(&driver_registry), 2));
+        let driver_prompt: Arc<dyn SystemPrompt> =
+            Arc::new(SystemPromptService::new("sim".to_owned()));
         let driver = Arc::new(ReactDriver::new(
             Arc::clone(&sessions),
-            Arc::clone(&registry),
-            Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2)),
-            Arc::new(SystemPromptService::new("sim".to_owned())),
+            driver_registry,
+            driver_executor,
+            driver_prompt,
             model_client,
             ModelRoute {
                 provider: "sim".to_owned(),

@@ -9,15 +9,16 @@ use prax_contract::llm::{
     ContentBlock, FailureKind, FinishReason, LlmRequest, ModelRoute, ProviderRequestId,
     RequestMessage,
 };
+use prax_contract::prompt::{PromptRequest, SystemPrompt};
 use prax_contract::session::{
     AgentId, AssistantSurface, DerivedSurface, SessionEventData, SessionId, StepId, SurfaceOp,
     TurnEndReason, TurnId,
 };
-use prax_contract::tool::{CancellationToken, NamespacedName, ToolBatch, ToolCallId, ToolOutcome};
+use prax_contract::tool::{
+    CancellationToken, NamespacedName, SettledCall, ToolBatch, ToolCallId, ToolExecutor,
+    ToolOutcome, ToolRegistry,
+};
 use prax_sessions::core::{SessionCore, SessionError, SessionHandle, now_millis};
-use prax_system_prompt::prompt::{PromptRequest, SystemPromptService};
-use prax_tools::executor::{SettledCall, ToolExecutorService};
-use prax_tools::registry::ToolRegistryService;
 
 /// How the run-keeper paces retries: exponential from `base`, capped at
 /// `ceiling`, always respecting a server `retry_after` that is larger.
@@ -118,11 +119,14 @@ pub use prax_contract::llm::{AssembledAttempt, ModelClient};
 pub use prax_contract::tool::StepSelector;
 
 /// The durable `ReAct` driver (`prax/agent-driver` service payload).
+/// Its tool and prompt dependencies arrive as the CONTRACT seams
+/// ([`ToolRegistry`], [`ToolExecutor`], [`SystemPrompt`]) — the loop
+/// names no plugin crate; the assembling plugin resolves the slots.
 pub struct ReactDriver {
     sessions: Arc<SessionCore>,
-    registry: Arc<ToolRegistryService>,
-    executor: Arc<ToolExecutorService>,
-    prompt: Arc<SystemPromptService>,
+    registry: Arc<dyn ToolRegistry>,
+    executor: Arc<dyn ToolExecutor>,
+    prompt: Arc<dyn SystemPrompt>,
     model: Arc<dyn ModelClient>,
     route: ModelRoute,
     /// One writer per SESSION — the single-writer rule scopes to one
@@ -158,13 +162,15 @@ impl std::fmt::Debug for ReactDriver {
 }
 
 impl ReactDriver {
-    /// Assemble the driver over its services.
+    /// Assemble the driver over its services: the session store
+    /// (concrete — the handle machinery is still session-plugin-owned)
+    /// plus the contract seams for registry, executor, prompt, model.
     #[must_use]
     pub fn new(
         sessions: Arc<SessionCore>,
-        registry: Arc<ToolRegistryService>,
-        executor: Arc<ToolExecutorService>,
-        prompt: Arc<SystemPromptService>,
+        registry: Arc<dyn ToolRegistry>,
+        executor: Arc<dyn ToolExecutor>,
+        prompt: Arc<dyn SystemPrompt>,
         model: Arc<dyn ModelClient>,
         route: ModelRoute,
         backoff: BackoffPolicy,

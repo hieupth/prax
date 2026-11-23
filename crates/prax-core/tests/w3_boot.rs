@@ -11,6 +11,7 @@ use prax_agent_registry::AgentRegistryPlugin;
 use prax_agent_registry::registry::AgentRegistryService;
 use prax_approval::ApprovalPlugin;
 use prax_approval::approval::ApprovalService;
+use prax_contract::prompt::SystemPromptSlot;
 use prax_core::contract::service::KNOWN_SERVICES;
 use prax_core::error::HostError;
 use prax_core::host::{Host, ReadinessProbe};
@@ -21,7 +22,6 @@ use prax_sessions::checkpoint::CheckpointPolicyService;
 use prax_sessions::checkpoint_plugin::CheckpointPolicyPlugin;
 use prax_sessions::core::{EventSink, SessionCore};
 use prax_system_prompt::SystemPromptPlugin;
-use prax_system_prompt::prompt::SystemPromptService;
 
 fn registry_with_w3_plugins() -> PluginRegistry {
     let mut registry = PluginRegistry::new();
@@ -59,7 +59,7 @@ async fn w1_to_w3_plugins_boot_and_resolve_each_other() {
         KNOWN_SERVICES,
         vec![
             ReadinessProbe::published::<SessionCore>("prax/session-store"),
-            ReadinessProbe::published::<SystemPromptService>("prax/system-prompt"),
+            ReadinessProbe::published::<SystemPromptSlot>("prax/system-prompt"),
             ReadinessProbe::published::<ApprovalService>("prax/approval"),
             ReadinessProbe::published::<CheckpointPolicyService>("prax/checkpoint-policy"),
             ReadinessProbe::published::<AgentRegistryService>("prax/agent-registry"),
@@ -116,5 +116,5 @@ const _: () = {
     assert_send_sync::<ApprovalService>();
     assert_send_sync::<CheckpointPolicyService>();
     assert_send_sync::<AgentRegistryService>();
-    assert_send_sync::<SystemPromptService>();
+    assert_send_sync::<SystemPromptSlot>();
 };

@@ -113,8 +113,17 @@ impl Plugin for SystemPromptPlugin {
         reason = "Cordis `Plugin::apply` is async; publication is synchronous"
     )]
     async fn apply(&self, ctx: Context, input: &SystemPromptInput) -> Result<(), Self::ApplyError> {
+        // The CONTRACT slot goes into the rendezvous (`prax/system-prompt`):
+        // the loop resolves `prax_contract::prompt::SystemPromptSlot` and
+        // sees only the trait — never this crate's concrete assembler.
+        // Move-and-coerce: `Arc::clone` would infer T before the unsizing
+        // coercion and fail to typecheck.
+        let prompt = std::sync::Arc::clone(&input.service);
+        let prompt: std::sync::Arc<dyn prax_contract::prompt::SystemPrompt> = prompt;
         let _publication = ctx
-            .provide(std::sync::Arc::clone(&input.service))
+            .provide(std::sync::Arc::new(
+                prax_contract::prompt::SystemPromptSlot { prompt },
+            ))
             .map_err(|error| SystemPromptPluginError(error.to_string()))?;
         let _ = <SystemPromptName as cordis_core::Service>::NAME;
         Ok(())

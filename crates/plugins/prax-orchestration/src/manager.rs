@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use prax_contract::orchestration::ActivationId;
+use prax_contract::orchestration::{ActivationId, SubagentStop};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent, Timestamp};
+use prax_contract::tool::CancellationToken;
 use prax_sessions::core::{SessionCore, SessionError, now_millis};
 
 /// What a child may spend.
@@ -51,6 +52,11 @@ pub struct ActivationJob {
     pub child: AgentId,
     /// The child's own session log.
     pub child_session: SessionId,
+    /// The activation's cancellation token, minted fresh per activation.
+    /// [`SubagentManagerService::interrupt`] flips it; the settle path
+    /// records the abort for a flipped token (executors observe it at
+    /// entry today — mid-turn observation lands with RT-4).
+    pub cancellation: CancellationToken,
 }
 
 /// A live activation as the parent tool sees it.
@@ -70,7 +76,7 @@ pub struct ChildOutcome {
     /// Which activation settled.
     pub activation: ActivationId,
     /// The terminal state.
-    pub stop: prax_contract::orchestration::SubagentStop,
+    pub stop: SubagentStop,
     /// The child's final text output.
     pub output: String,
 }
@@ -94,9 +100,22 @@ pub enum SubagentError {
         /// The depth that was refused.
         depth: u32,
     },
-    /// The activation does not exist or already settled.
+    /// The activation does not exist, is not the caller's, or already
+    /// settled — the refusals are identical, so probing leaks nothing.
     #[error("unknown or already-settled activation")]
     UnknownActivation,
+}
+
+/// What an interrupt request reported. Interrupting is idempotent: an
+/// already-settled activation reports so instead of erroring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InterruptReport {
+    /// The token flipped; the activation's single terminal settles
+    /// [`SubagentStop::Aborted`].
+    Delivered,
+    /// The activation had already settled; nothing was left to interrupt.
+    AlreadySettled,
 }
 
 /// The maximum delegation depth, period.
@@ -116,6 +135,9 @@ struct LiveActivation {
     parent: AgentId,
     parent_session: SessionId,
     settled: bool,
+    /// Minted with the activation; [`SubagentManagerService::interrupt`]
+    /// flips it and the settle path honors the flip.
+    cancellation: CancellationToken,
 }
 
 impl std::fmt::Debug for SubagentManagerService {
@@ -139,7 +161,10 @@ impl SubagentManagerService {
     /// concurrency slot (check and reservation are ONE atomic decision),
     /// ledger the intent (subagent/activated in the PARENT's log —
     /// durable before the child starts), then hand the job to the
-    /// executor and settle its single terminal (subagent/settled).
+    /// executor and settle its single terminal (subagent/settled). The
+    /// job carries a fresh cancellation token (one per activation):
+    /// [`SubagentManagerService::interrupt`] flips it and the settle
+    /// path then records the abort.
     ///
     /// # Errors
     ///
@@ -163,11 +188,13 @@ impl SubagentManagerService {
         }
 
         // Durable intent in the PARENT's log before the child exists.
+        let cancellation = CancellationToken::new();
         let job = ActivationJob {
             activation: ActivationId(uuid::Uuid::new_v4()),
             child: AgentId(uuid::Uuid::new_v4()),
             child_session: SessionId(uuid::Uuid::new_v4()),
             request: request.clone(),
+            cancellation: cancellation.clone(),
         };
 
         // Check the cap and take the slot in ONE lock scope: racing
@@ -191,6 +218,7 @@ impl SubagentManagerService {
                     parent: AgentId(request.parent.0),
                     parent_session: SessionId(request.parent_session.0),
                     settled: false,
+                    cancellation,
                 },
             );
         }
@@ -234,7 +262,7 @@ impl SubagentManagerService {
         now: Timestamp,
     ) -> Result<ChildOutcome, SubagentError> {
         let key = outcome.activation.0.to_string();
-        let parent_session = {
+        let (parent_session, stop) = {
             let mut inner = self.inner.lock().expect("subagent lock poisoned");
             let Some(live) = inner.get_mut(&key) else {
                 return Err(SubagentError::UnknownActivation);
@@ -243,16 +271,63 @@ impl SubagentManagerService {
                 return Err(SubagentError::UnknownActivation);
             }
             live.settled = true;
-            SessionId(live.parent_session.0)
+            // A flipped token is a delivered interrupt: exactly one
+            // terminal, recorded as the abort it became — never the
+            // natural stop the child raced back with.
+            let stop = if live.cancellation.is_cancelled() {
+                SubagentStop::Aborted
+            } else {
+                outcome.stop
+            };
+            (SessionId(live.parent_session.0), stop)
         };
         self.sessions.open(&parent_session)?.append(
             vec![SessionEventData::Subagent(SubagentEvent::Settled {
                 activation: ActivationId(outcome.activation.0),
-                stop: outcome.stop,
+                stop,
             })],
             now,
         )?;
-        Ok(outcome)
+        Ok(ChildOutcome { stop, ..outcome })
+    }
+
+    /// Interrupt one activation on the caller's behalf.
+    ///
+    /// Ownership follows the parent binding: only the agent that opened
+    /// the activation may interrupt it. Unknown and foreign ids deny
+    /// identically — the same [`SubagentError::UnknownActivation`] — so
+    /// probing ids confirms neither existence nor settledness. On
+    /// success the activation's cancellation token flips; its single
+    /// terminal then settles [`SubagentStop::Aborted`] instead of the
+    /// child's natural stop. Interrupting an activation that already
+    /// settled is an honest idempotent no-op
+    /// ([`InterruptReport::AlreadySettled`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SubagentError::UnknownActivation`] for unknown and foreign ids
+    /// (identically — no existence leak).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the manager lock is poisoned.
+    pub fn interrupt(
+        &self,
+        activation: &ActivationId,
+        by: &AgentId,
+    ) -> Result<InterruptReport, SubagentError> {
+        let mut inner = self.inner.lock().expect("subagent lock poisoned");
+        let Some(live) = inner.get_mut(&activation.0.to_string()) else {
+            return Err(SubagentError::UnknownActivation);
+        };
+        if live.parent != *by {
+            return Err(SubagentError::UnknownActivation);
+        }
+        if live.settled {
+            return Ok(InterruptReport::AlreadySettled);
+        }
+        live.cancellation.cancel();
+        Ok(InterruptReport::Delivered)
     }
 
     /// How many of this parent's activations are live right now.

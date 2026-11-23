@@ -14,6 +14,16 @@ use std::sync::Arc;
 
 use prax_contract::session::SessionId;
 
+/// The executor's per-call context for a direct tool call in these
+/// tests: the given session under a throwaway agent and token.
+fn ctx_for(session: &SessionId) -> prax_contract::tool::ToolContext {
+    prax_contract::tool::ToolContext {
+        session: SessionId(session.0),
+        agent: prax_contract::session::AgentId(uuid::Uuid::new_v4()),
+        cancellation: prax_contract::tool::CancellationToken::new(),
+    }
+}
+
 // ---------- UC1: tool fails mid-turn, the model redirects ----------
 
 /// ATTACKS: a tool error inside a turn (the class that stranded real
@@ -106,7 +116,7 @@ async fn uc2_permission_deny_blocks_execution() {
     );
     let outcome = run
         .invoke_with_session(
-            &sim.session,
+            &ctx_for(&sim.session),
             &serde_json::json!({ "command": "echo should-not-run" }),
         )
         .expect("session-carrying invocation");
@@ -170,7 +180,10 @@ async fn uc3_approval_reject_records_once() {
         ApprovalDecision::Reject,
     )));
     let outcome = run
-        .invoke_with_session(&sim.session, &serde_json::json!({ "command": "echo nope" }))
+        .invoke_with_session(
+            &ctx_for(&sim.session),
+            &serde_json::json!({ "command": "echo nope" }),
+        )
         .expect("session-carrying invocation");
     assert!(
         matches!(outcome, ToolOutcome::Failed { .. }),
@@ -384,13 +397,13 @@ async fn uc8_parallel_agents_have_isolated_shell_contexts() {
     std::fs::create_dir_all(sim_b.workspace.join("src-b")).expect("dir b");
     run_a
         .invoke_with_session(
-            &sim_a.session,
+            &ctx_for(&sim_a.session),
             &serde_json::json!({ "command": "cd src-a" }),
         )
         .expect("a cd");
     run_b
         .invoke_with_session(
-            &sim_b.session,
+            &ctx_for(&sim_b.session),
             &serde_json::json!({ "command": "cd src-b" }),
         )
         .expect("b cd");
@@ -439,7 +452,7 @@ fn run_for(sim: &rig::Sim) -> prax_builtin_tools::RunTool {
 
 fn pwd_of(run: &prax_builtin_tools::RunTool, session: &SessionId) -> String {
     match run
-        .invoke_with_session(session, &serde_json::json!({ "command": "pwd" }))
+        .invoke_with_session(&ctx_for(session), &serde_json::json!({ "command": "pwd" }))
         .expect("pwd")
     {
         ToolOutcome::Succeeded { content, .. } => match content.first() {

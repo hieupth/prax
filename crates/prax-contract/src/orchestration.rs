@@ -26,11 +26,15 @@
 //    stable across restart. Parent/child linkage is recorded in session
 //    events — the log stays the single source of truth for ancestry; the
 //    id itself carries no hierarchy.
-// 2. Each workflow run gets a `WorkflowRunId`; each occurrence of a node
-//    within it gets a `WorkflowNodeId` — so the same logical node,
-//    executed twice by a retry, remains two distinct settlements.
-// 3. All three are random Uuids rather than counters: children run in
-//    parallel, so there is no global sequence to count with.
+// 2. Each workflow run gets a `WorkflowRunId`; each node settlement
+//    records the spec's own DAG node id as `WorkflowNodeId` — any reader
+//    maps a settlement back to its node without parsing prose. The same
+//    logical node executed twice by a retry remains two distinct
+//    settlement EVENTS: the event seq distinguishes the occurrences.
+// 3. `ActivationId` and `WorkflowRunId` are random Uuids rather than
+//    counters: children run in parallel, so there is no global sequence
+//    to count with. `WorkflowNodeId` deliberately is not one: it NAMES
+//    the node from the spec instead of minting an occurrence.
 // ---------------------------------------------------------------------------
 
 use serde::{Deserialize, Serialize};
@@ -152,9 +156,14 @@ pub struct WorkflowRunId(
     pub Uuid,
 );
 
-/// Identity of one node settlement inside a workflow run (contract §7).
+/// Identity of one node settlement inside a workflow run (contract §7):
+/// the DAG node id from the frozen spec, so a reader maps a
+/// `workflow/node-settled` event back to its node without parsing
+/// `detail`. Serde note: logs written by older builds stored a uuid
+/// string here; a uuid string deserializes into the `String` field
+/// unchanged, so old logs still load.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowNodeId(
-    /// Unique node-occurrence identity.
-    pub Uuid,
+    /// The DAG node id this settlement belongs to.
+    pub String,
 );

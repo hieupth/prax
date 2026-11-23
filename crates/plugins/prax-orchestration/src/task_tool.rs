@@ -24,8 +24,8 @@ use cordis_core::{Context, Plugin};
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId};
-use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolOutcome};
-use prax_tools::registry::{ToolDefinition, ToolImpl, ToolRegistryService};
+use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolContext, ToolOutcome};
+use prax_contract::tool::{ToolDefinition, ToolImpl, ToolRegistrySlot};
 
 /// Failure while publishing the service.
 #[derive(Debug, thiserror::Error)]
@@ -85,15 +85,19 @@ impl ToolImpl for TaskTool {
 
     fn invoke_with_session(
         &self,
-        session: &SessionId,
+        ctx: &ToolContext,
         arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
         let Some(prompt) = arguments.get("prompt").and_then(|value| value.as_str()) else {
             return Some(invalid("the `task` tool requires a `prompt` string"));
         };
         let request = ActivationRequest {
-            parent: AgentId(uuid::Uuid::new_v4()),
-            parent_session: SessionId(session.0),
+            // The REAL parent agent from the call context: a fresh random
+            // id here orphaned every durable delegation event from its
+            // actual caller (and defeated the manager's per-parent
+            // concurrency cap).
+            parent: AgentId(ctx.agent.0),
+            parent_session: SessionId(ctx.session.0),
             task: prompt.to_owned(),
             depth: self.depth,
             budget: self.budget,
@@ -208,7 +212,7 @@ impl Plugin for ToolSubagentPlugin {
         reason = "Cordis `Plugin::apply` is async; registration is synchronous"
     )]
     async fn apply(&self, ctx: Context, input: &Arc<TaskTool>) -> Result<(), Self::ApplyError> {
-        let registry = ctx.try_service::<ToolRegistryService>().map_err(|error| {
+        let registry = ctx.try_service::<ToolRegistrySlot>().map_err(|error| {
             ToolSubagentPluginError(format!(
                 "task registers into the tool registry; spawn `tools` first: {error}"
             ))
@@ -216,6 +220,7 @@ impl Plugin for ToolSubagentPlugin {
         let concrete: Arc<TaskTool> = Arc::clone(input);
         let tool: Arc<dyn ToolImpl> = concrete;
         registry
+            .registry
             .register(tool)
             .map_err(|error| ToolSubagentPluginError(error.to_string()))?;
         Ok(())

@@ -23,8 +23,9 @@ use std::sync::{Arc, Mutex};
 
 use prax_contract::orchestration::ActivationId;
 use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent};
+use prax_contract::tool::ToolContext;
+use prax_contract::tool::{ToolDefinition, ToolImpl};
 use prax_sessions::core::SessionCore;
-use prax_tools::registry::{ToolDefinition, ToolImpl};
 
 /// One activation's visible status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,10 +186,10 @@ impl ToolImpl for ListTool {
 
     fn invoke_with_session(
         &self,
-        session: &SessionId,
+        ctx: &ToolContext,
         _arguments: &serde_json::Value,
     ) -> Option<prax_contract::tool::ToolOutcome> {
-        match self.board.list(session) {
+        match self.board.list(&ctx.session) {
             Ok(statuses) => {
                 let lines: Vec<String> = statuses
                     .iter()
@@ -219,7 +220,7 @@ impl ToolImpl for InterruptTool {
 
     fn invoke_with_session(
         &self,
-        session: &SessionId,
+        ctx: &ToolContext,
         arguments: &serde_json::Value,
     ) -> Option<prax_contract::tool::ToolOutcome> {
         let Some(id) = arguments.get("activation").and_then(|value| value.as_str()) else {
@@ -231,7 +232,9 @@ impl ToolImpl for InterruptTool {
         // Ownership reads the caller's real session: an activation belongs
         // to the session whose durable ledger records it. Unknown and
         // foreign ids deny identically — no existence leak either way.
-        let status = match self.board.status_for(&activation, session) {
+        // (The context also carries the real agent id; the owner check
+        // widens to it when the manager's interrupt API lands.)
+        let status = match self.board.status_for(&activation, &ctx.session) {
             Ok(status) => status,
             Err(error) => return Some(invalid(&error.to_string())),
         };

@@ -18,7 +18,7 @@ use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId, Timestamp};
 use prax_contract::terminal::{TerminalExecutor, TerminalOutput};
 use prax_contract::tool::{
-    NamespacedName, Provenance, Scheduling, ToolDefinition, ToolImpl, ToolOutcome,
+    NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
 };
 use prax_permission_policy::PermissionPolicyService;
 use prax_permission_policy::policy::Decision as PolicyDecision;
@@ -296,10 +296,10 @@ impl ToolImpl for RunTool {
 
     fn invoke_with_session(
         &self,
-        session: &SessionId,
+        ctx: &ToolContext,
         arguments: &serde_json::Value,
     ) -> Option<ToolOutcome> {
-        Some(self.invoke_for(session, arguments))
+        Some(self.invoke_for(&ctx.session, arguments))
     }
 
     /// `run` carries its own guard chain (policy → `ask` ⇒ approval →

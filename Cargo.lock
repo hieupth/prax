@@ -1144,6 +1144,7 @@ dependencies = [
  "prax-sessions",
  "serde_json",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 
@@ -1255,7 +1256,6 @@ dependencies = [
  "cordis-core",
  "prax-contract",
  "prax-sessions",
- "prax-tools",
  "serde",
  "serde_json",
  "thiserror",
@@ -1327,7 +1327,6 @@ version = "0.1.0"
 dependencies = [
  "cordis-core",
  "prax-contract",
- "prax-tools",
  "serde",
  "serde_json",
  "thiserror",
@@ -1361,7 +1360,6 @@ dependencies = [
  "cordis-core",
  "prax-contract",
  "prax-sessions",
- "prax-tools",
  "serde_json",
  "thiserror",
  "uuid",

@@ -10,6 +10,8 @@ use prax_agent_registry::registry::AgentRegistryService;
 use prax_approval::approval::ApprovalService;
 use prax_builtin_tools::RunTool;
 use prax_contract::llm::{ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelRoute};
+use prax_contract::prompt::SystemPrompt;
+use prax_contract::tool::{ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
 use prax_frontend_gateway::http::router;
 use prax_frontend_gateway::state::GatewayState;
@@ -111,7 +113,7 @@ async fn spawn_gateway(
     let agents = Arc::new(AgentRegistryService::new(Arc::clone(&sessions)));
     let approvals = Arc::new(ApprovalService::new(Arc::clone(&sessions)));
 
-    let registry = Arc::new(ToolRegistryService::new());
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions)));
     let policy = match policy_mode {
         PolicyMode::AskBash => {
@@ -133,8 +135,9 @@ async fn spawn_gateway(
         Arc::clone(&checkpoint),
     ));
 
-    let executor = Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
-    let prompt = Arc::new(SystemPromptService::new("Prax".to_owned()));
+    let executor: Arc<dyn ToolExecutor> =
+        Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+    let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
     let driver = Arc::new(ReactDriver::new(
         Arc::clone(&sessions),
         Arc::clone(&registry),

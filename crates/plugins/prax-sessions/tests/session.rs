@@ -236,6 +236,7 @@ fn unknown_event_from_older_writer_survives() {
             tag: "plugin/new-feature".to_owned(),
             payload: serde_json::json!({ "x": 1 }),
             ignorable: true,
+            surface: None,
         },
     })
     .expect("serializes");

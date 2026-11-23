@@ -15,8 +15,13 @@ use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
 struct ScriptedSummary;
 
 impl Summarizer for ScriptedSummary {
-    fn summarize(&self, _events: &[prax_contract::session::SessionEvent]) -> String {
-        "structured summary: goals, work done, decisions, open threads".to_owned()
+    fn summarize<'a>(
+        &'a self,
+        _events: &'a [prax_contract::session::SessionEvent],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
+        Box::pin(async move {
+            "structured summary: goals, work done, decisions, open threads".to_owned()
+        })
     }
 }
 
@@ -73,8 +78,8 @@ fn session_with(events: Vec<SessionEventData>) -> prax_sessions::core::SessionHa
     handle
 }
 
-#[test]
-fn threshold_triggers_and_marker_lands_in_the_log() {
+#[tokio::test]
+async fn threshold_triggers_and_marker_lands_in_the_log() {
     let service = service(100, 2);
     let handle = session_with(vec![
         user_event_data("hello"),
@@ -85,7 +90,7 @@ fn threshold_triggers_and_marker_lands_in_the_log() {
         service.should_compact(&handle),
         "110 tokens > 100 threshold"
     );
-    let compaction = service.compact(&handle).expect("compacts");
+    let compaction = service.compact(&handle).await.expect("compacts");
     assert!(!compaction.0.is_nil());
 
     // The marker is the LAST event; the originals are untouched.
@@ -98,12 +103,12 @@ fn threshold_triggers_and_marker_lands_in_the_log() {
     assert_eq!(events.len(), 4, "3 originals + 1 marker, nothing removed");
 }
 
-#[test]
-fn below_threshold_and_too_short_do_not_compact() {
+#[tokio::test]
+async fn below_threshold_and_too_short_do_not_compact() {
     let service = service(100, 2);
     let short = session_with(vec![user_event_data("hi")]);
     assert!(!service.should_compact(&short));
-    let error = service.compact(&short).expect_err("too short");
+    let error = service.compact(&short).await.expect_err("too short");
     assert!(matches!(
         error,
         prax_compaction::compact::CompactionError::TooShort
@@ -118,8 +123,8 @@ fn below_threshold_and_too_short_do_not_compact() {
     assert!(!service.should_compact(&enough_but_low), "20 < 100");
 }
 
-#[test]
-fn mid_step_compaction_is_refused() {
+#[tokio::test]
+async fn mid_step_compaction_is_refused() {
     let service = service(1, 2);
     let handle = session_with(vec![
         user_event_data("go"),
@@ -131,15 +136,15 @@ fn mid_step_compaction_is_refused() {
             arguments: "{}".to_owned(),
         },
     ]);
-    let error = service.compact(&handle).expect_err("open tool call");
+    let error = service.compact(&handle).await.expect_err("open tool call");
     assert!(matches!(
         error,
         prax_compaction::compact::CompactionError::UnsafeBoundary
     ));
 }
 
-#[test]
-fn projection_shrinks_after_compaction() {
+#[tokio::test]
+async fn projection_shrinks_after_compaction() {
     let handle = session_with(vec![
         user_event_data("old question 1"),
         assistant_event_with_usage(TurnId(1), StepId(1), 50),
@@ -150,7 +155,7 @@ fn projection_shrinks_after_compaction() {
     assert_eq!(before.messages.len(), 4, "full log visible before");
 
     let service = service(100, 2);
-    service.compact(&handle).expect("compacts");
+    service.compact(&handle).await.expect("compacts");
     handle
         .append(vec![user_event_data("new question")], now_millis())
         .expect("appends");
@@ -166,14 +171,14 @@ fn projection_shrinks_after_compaction() {
     assert_eq!(after.cutoff, Some(3));
 }
 
-#[test]
-fn replay_through_marker_is_deterministic() {
+#[tokio::test]
+async fn replay_through_marker_is_deterministic() {
     let handle = session_with(vec![
         user_event_data("q1"),
         assistant_event_with_usage(TurnId(1), StepId(1), 80),
     ]);
     let service = service(50, 2);
-    service.compact(&handle).expect("compacts");
+    service.compact(&handle).await.expect("compacts");
     handle
         .append(vec![user_event_data("q2")], now_millis())
         .expect("appends");

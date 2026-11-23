@@ -181,56 +181,7 @@ impl TerminalService {
                 .clone()
         };
 
-        // `exec 2>&1` merges stderr into stdout (the model sees one
-        // stream); prefix exports for tracked variables; run the
-        // command; then sentinels carry the final directory, the whole
-        // exported environment (base64, single line), and the command's
-        // own exit code — which becomes the script's exit code, so the
-        // process status IS the command's status (the sentinel printfs
-        // must not swallow it).
-        //
-        // ATTACKS fixed here (hunt): (a) env values were re-injected
-        // with Rust Debug quoting, which leaves `$()` and backticks
-        // LIVE inside double quotes — values are now single-quoted
-        // with proper escaping; (b) a command ending in `&` produced
-        // the bash syntax error `&;` — the command is followed by a
-        // newline so `&` terminates cleanly; (c) env_clear stripped
-        // bash's own default PATH — the parent's PATH is inherited
-        // unless the tracked env overrides it.
-        let mut script = String::from("exec 2>&1; ");
-        if !shell.env.contains_key("PATH")
-            && let Some(path) = std::env::var_os("PATH")
-        {
-            let quoted = single_quoted(&path.to_string_lossy());
-            let _ = write!(script, "export PATH={quoted}; ");
-        }
-        for (key, value) in &shell.env {
-            // PWD/OLDPWD are the SHELL's own variables: `printenv`
-            // captures them into tracked state, but re-exporting a
-            // captured PWD poisons the next command (`pwd` prints the
-            // stale value, and after a deleted cwd the stale value is a
-            // lie about where the process actually runs). The shell
-            // derives both from its real cwd; never override them.
-            if key == "PWD" || key == "OLDPWD" {
-                continue;
-            }
-            let quoted = single_quoted(value);
-            let _ = write!(script, "export {key}={quoted}; ");
-        }
-        // State travels through a private file (RT-1 fix): stdout is
-        // 100% the command's/model's — a backgrounded child can no
-        // longer interleave anything onto tracked state.
-        let state = shell.state_file.to_string_lossy().into_owned();
-        let state_q = single_quoted(&state);
-        script.push_str("__prax_rc=0; { ");
-        script.push_str(command);
-        // A newline (not `;`) before the rc capture: `&`-terminated
-        // commands stay syntactically valid.
-        script.push_str("\n__prax_rc=$?; }; ");
-        let _ = write!(
-            script,
-            "printf '%s' \"$PWD\" > {state_q}; printf '\n%s' \"$(printenv | base64 -w0)\" >> {state_q}; printf '\n%s' \"$__prax_rc\" >> {state_q}; exit \"$__prax_rc\""
-        );
+        let script = script_for(command, &shell.env, &shell.state_file);
 
         let spawn_in = |cwd: &str| -> Result<std::process::Child, std::io::Error> {
             let mut command = Command::new("bash");
@@ -472,6 +423,65 @@ fn state_file_for(agent: &prax_contract::session::AgentId) -> std::path::PathBuf
     let dir = std::env::temp_dir().join("prax-shell-state");
     let _ = std::fs::create_dir_all(&dir);
     dir.join(format!("{}-{}.state", agent.0.simple(), std::process::id()))
+}
+
+/// Assemble one command's wrapper script.
+///
+/// `exec 2>&1` merges stderr into stdout (the model sees one stream);
+/// prefix exports for tracked variables; run the command; then the
+/// state file carries the final directory, the whole exported
+/// environment (base64, single line), and the command's own exit code —
+/// which becomes the script's exit code, so the process status IS the
+/// command's status.
+///
+/// ATTACKS fixed here (hunt + red-team): (a) env values were re-injected
+/// with Rust Debug quoting, which leaves `$()` and backticks
+/// LIVE inside double quotes — values are now single-quoted
+/// with proper escaping; (b) a command ending in `&` produced
+/// the bash syntax error `&;` — the command is followed by a
+/// newline so `&` terminates cleanly; (c) `env_clear` stripped
+/// bash's own default PATH — the parent's PATH is inherited
+/// unless the tracked env overrides it; (d) re-exporting a captured
+/// `PWD` poisons the next command (see the loop below).
+fn script_for(
+    command: &str,
+    env: &BTreeMap<String, String>,
+    state_file: &std::path::Path,
+) -> String {
+    let mut script = String::from("exec 2>&1; ");
+    if !env.contains_key("PATH")
+        && let Some(path) = std::env::var_os("PATH")
+    {
+        let quoted = single_quoted(&path.to_string_lossy());
+        let _ = write!(script, "export PATH={quoted}; ");
+    }
+    for (key, value) in env {
+        // PWD/OLDPWD are the SHELL's own variables: `printenv`
+        // captures them into tracked state, but re-exporting a
+        // captured PWD poisons the next command (`pwd` prints the
+        // stale value, and after a deleted cwd the stale value is a
+        // lie about where the process actually runs). The shell
+        // derives both from its real cwd; never override them.
+        if key == "PWD" || key == "OLDPWD" {
+            continue;
+        }
+        let quoted = single_quoted(value);
+        let _ = write!(script, "export {key}={quoted}; ");
+    }
+    // State travels through a private file (RT-1 fix): stdout is
+    // 100% the command's/model's — a backgrounded child can no
+    // longer interleave anything onto tracked state.
+    let state_q = single_quoted(&state_file.to_string_lossy());
+    script.push_str("__prax_rc=0; { ");
+    script.push_str(command);
+    // A newline (not `;`) before the rc capture: `&`-terminated
+    // commands stay syntactically valid.
+    script.push_str("\n__prax_rc=$?; }; ");
+    let _ = write!(
+        script,
+        "printf '%s' \"$PWD\" > {state_q}; printf '\n%s' \"$(printenv | base64 -w0)\" >> {state_q}; printf '\n%s' \"$__prax_rc\" >> {state_q}; exit \"$__prax_rc\""
+    );
+    script
 }
 
 /// Single-quote a value for safe bash embedding: every embedded `'`

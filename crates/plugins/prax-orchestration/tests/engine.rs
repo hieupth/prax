@@ -138,12 +138,13 @@ fn resume_refuses_a_different_spec_digest() {
     let _ = sessions;
 }
 
-/// RED-TEAM: a child failure used to collapse to a bare `Failed` — the
-/// ledger event said nothing about WHICH dag node died or WHY, so the
-/// model and the resume path could only guess. The settlement now
-/// names the node id and carries the child's stop reason.
+/// RED-TEAM: a settlement used to carry a freshly minted uuid no reader
+/// could map back to the spec, with the DAG node id smuggled into the
+/// `detail` text (`node `poison`: reason`). `node` now IS the DAG node
+/// id and `detail` keeps only the stop reason. Asserted through the
+/// wire shape, so the uuid shape cannot hide behind the newtype.
 #[test]
-fn a_failed_node_settlement_carries_the_node_id_and_reason() {
+fn a_node_settlement_carries_the_dag_node_id_and_only_the_reason() {
     let executor: Arc<dyn ChildExecutor> = Arc::new(FailsNode {
         fail_on: "poison".to_owned(),
     });
@@ -158,37 +159,39 @@ fn a_failed_node_settlement_carries_the_node_id_and_reason() {
     assert_eq!(stop, WorkflowStop::Failed);
 
     let events = sessions.open(&session).expect("opens").events(None);
-    let failed_settlements: Vec<_> = events
+    let settlements: Vec<serde_json::Value> = events
         .iter()
-        .filter(|event| {
-            matches!(
-                &event.data,
-                prax_contract::session::SessionEventData::Workflow(
-                    prax_contract::session::WorkflowEvent::NodeSettled {
-                        outcome: prax_contract::session::WorkflowNodeOutcome::Failed,
-                        detail: Some(detail),
-                        ..
-                    }
-                ) if detail.contains("poison") && detail.contains("child stopped")
-            )
-        })
+        .filter(|event| prax_contract::wire::tag_of(&event.data) == "workflow/node-settled")
+        .map(|event| serde_json::to_value(&event.data).expect("settlement serializes"))
         .collect();
+    assert_eq!(settlements.len(), 2, "both nodes settled: {settlements:?}");
+
+    let completed = &settlements[0];
     assert_eq!(
-        failed_settlements.len(),
-        1,
-        "exactly one failed settlement, naming node + reason: {events:?}"
+        completed["Workflow"]["NodeSettled"]["node"].as_str(),
+        Some("a"),
+        "the completion names its DAG node: {completed}"
     );
-    let clean_completions = events.iter().all(|event| {
-        !matches!(
-            &event.data,
-            prax_contract::session::SessionEventData::Workflow(
-                prax_contract::session::WorkflowEvent::NodeSettled {
-                    outcome: prax_contract::session::WorkflowNodeOutcome::Completed,
-                    detail: Some(_),
-                    ..
-                }
-            )
-        )
-    });
-    assert!(clean_completions, "completions carry no story");
+    assert!(
+        completed["Workflow"]["NodeSettled"]["detail"].is_null(),
+        "a clean completion carries no story: {completed}"
+    );
+
+    let failed = &settlements[1];
+    assert_eq!(
+        failed["Workflow"]["NodeSettled"]["node"].as_str(),
+        Some("poison"),
+        "the failed settlement names its DAG node: {failed}"
+    );
+    let detail = failed["Workflow"]["NodeSettled"]["detail"]
+        .as_str()
+        .expect("a failed settlement carries a reason");
+    assert!(
+        detail.contains("child stopped"),
+        "the stop reason survives: {detail}"
+    );
+    assert!(
+        !detail.contains("node `"),
+        "the node id is not duplicated into detail: {detail}"
+    );
 }

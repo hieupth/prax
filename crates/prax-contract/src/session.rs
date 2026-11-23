@@ -51,6 +51,9 @@
 // names exactly what it named before, so the whole conversation replays.
 // ---------------------------------------------------------------------------
 
+use std::future::Future;
+use std::pin::Pin;
+
 use serde::{Deserialize, Serialize};
 
 use crate::approval::ApprovalId;
@@ -265,10 +268,9 @@ pub enum WorkflowEvent {
         /// How the node settled.
         outcome: WorkflowNodeOutcome,
         /// Why a non-completed settlement happened (the child's error
-        /// text or stop reason), and which DAG node id it was — the
-        /// model/resume path reads this instead of guessing. `None`
-        /// (or absent, on logs written before the field existed) for
-        /// plain completions.
+        /// text or stop reason) — the reason only; the DAG node id
+        /// travels in `node`. `None` (or absent, on logs written before
+        /// the field existed) for plain completions.
         #[serde(default)]
         detail: Option<String>,
     },
@@ -472,6 +474,12 @@ pub enum SessionEventData {
         payload: serde_json::Value,
         /// Whether a reader may skip this event instead of refusing.
         ignorable: bool,
+        /// The line's `surface` envelope key, when the unknown event was a
+        /// message-carrying variant for its writer. Raw JSON: this build
+        /// cannot type a variant it does not know. Absent (`None`) on
+        /// events reconstructed from lines that carry no surface.
+        #[serde(default)]
+        surface: Option<serde_json::Value>,
     },
 }
 
@@ -559,6 +567,7 @@ mod tests {
                 tag: "plugin/telemetry".to_owned(),
                 payload: serde_json::json!({ "v": 1 }),
                 ignorable: true,
+                surface: None,
             },
         };
         let text = serde_json::to_string(&event).expect("serializes");
@@ -691,8 +700,15 @@ pub struct OperationId(
 );
 
 /// The summary seam: how the structured summary is produced. Production
-/// calls the LLM; tests script it.
+/// calls the LLM; tests script it. Async, mirroring
+/// [`crate::llm::ModelClient`]: compaction awaits the summary on its
+/// caller's executor, so an implementation never has to bridge a sync
+/// trait with `block_in_place` (which exists only on multi-thread
+/// runtimes) or runtime sniffing.
 pub trait Summarizer: Send + Sync {
     /// Produce a structured summary of the compacted prefix.
-    fn summarize(&self, events: &[crate::session::SessionEvent]) -> String;
+    fn summarize<'a>(
+        &'a self,
+        events: &'a [crate::session::SessionEvent],
+    ) -> Pin<Box<dyn Future<Output = String> + Send + 'a>>;
 }

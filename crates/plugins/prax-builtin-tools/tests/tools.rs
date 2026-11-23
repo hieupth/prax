@@ -219,8 +219,14 @@ fn run_with(rig: &Rig, effect: Effect, executor: Arc<StubExecutor>) -> RunTool {
     )
 }
 
-fn session_of(rig: &Rig) -> &SessionId {
-    &rig.session
+/// The executor's per-call context for a direct tool call in these
+/// tests: the given session under a throwaway agent and token.
+fn run_ctx(session: &SessionId) -> prax_contract::tool::ToolContext {
+    prax_contract::tool::ToolContext {
+        session: SessionId(session.0),
+        agent: prax_contract::session::AgentId(uuid::Uuid::new_v4()),
+        cancellation: prax_contract::tool::CancellationToken::new(),
+    }
 }
 
 #[test]
@@ -230,7 +236,7 @@ fn run_allowed_executes_with_session_keyed_context() {
     let tool = run_with(&rig, Effect::Allow, Arc::clone(&executor));
     let outcome = tool
         .invoke_with_session(
-            session_of(&rig),
+            &run_ctx(&rig.session),
             &serde_json::json!({ "command": "echo hello" }),
         )
         .expect("run handles sessions");
@@ -250,7 +256,7 @@ fn run_denied_by_policy_and_ask_without_decider() {
     let tool = run_with(&deny_rig, Effect::Deny, Arc::clone(&executor));
     let outcome = tool
         .invoke_with_session(
-            session_of(&deny_rig),
+            &run_ctx(&deny_rig.session),
             &serde_json::json!({ "command": "rm -rf /" }),
         )
         .expect("run handles sessions");
@@ -273,7 +279,7 @@ fn run_denied_by_policy_and_ask_without_decider() {
     let tool = run_with(&ask_rig, Effect::Ask, Arc::clone(&executor));
     let outcome = tool
         .invoke_with_session(
-            session_of(&ask_rig),
+            &run_ctx(&ask_rig.session),
             &serde_json::json!({ "command": "cargo build" }),
         )
         .expect("run handles sessions");
@@ -299,7 +305,7 @@ fn run_ask_with_decider_allow_once_executes() {
     tool.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
     let outcome = tool
         .invoke_with_session(
-            session_of(&rig),
+            &run_ctx(&rig.session),
             &serde_json::json!({ "command": "cargo build" }),
         )
         .expect("run handles sessions");
@@ -314,7 +320,10 @@ fn run_nonzero_exit_fails_but_shows_output_tail() {
     let executor = stub(1, &long);
     let tool = run_with(&rig, Effect::Allow, Arc::clone(&executor));
     let outcome = tool
-        .invoke_with_session(session_of(&rig), &serde_json::json!({ "command": "false" }))
+        .invoke_with_session(
+            &run_ctx(&rig.session),
+            &serde_json::json!({ "command": "false" }),
+        )
         .expect("run handles sessions");
     assert!(
         matches!(outcome, ToolOutcome::Failed { .. }),
@@ -337,7 +346,10 @@ fn run_rejects_an_empty_command_with_invalid_argument_feedback() {
     let tool = run_with(&rig, Effect::Allow, Arc::clone(&executor));
     for command in ["", "   \t "] {
         let outcome = tool
-            .invoke_with_session(session_of(&rig), &serde_json::json!({ "command": command }))
+            .invoke_with_session(
+                &run_ctx(&rig.session),
+                &serde_json::json!({ "command": command }),
+            )
             .expect("run handles sessions");
         assert!(
             matches!(
@@ -377,7 +389,7 @@ fn run_rejects_malformed_and_over_ceiling_timeouts_with_feedback() {
     ] {
         let outcome = tool
             .invoke_with_session(
-                session_of(&rig),
+                &run_ctx(&rig.session),
                 &serde_json::json!({ "command": "echo hi", "timeout_ms": timeout_ms }),
             )
             .expect("run handles sessions");
@@ -395,7 +407,7 @@ fn run_rejects_malformed_and_over_ceiling_timeouts_with_feedback() {
     // The exact ceiling is legal, and only legal calls reach the shell.
     let ok = tool
         .invoke_with_session(
-            session_of(&rig),
+            &run_ctx(&rig.session),
             &serde_json::json!({ "command": "echo hi", "timeout_ms": 600_000 }),
         )
         .expect("run handles sessions");
@@ -445,7 +457,7 @@ fn run_operation_hash_is_a_stable_published_digest() {
     let observed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     tool.attach_decider(Arc::new(Capture(Arc::clone(&observed))));
     let _ = tool.invoke_with_session(
-        session_of(&rig),
+        &run_ctx(&rig.session),
         &serde_json::json!({ "command": "cargo build" }),
     );
     let seen = observed
@@ -478,7 +490,10 @@ fn run_ledger_refusal_settles_failed_not_unknown() {
         Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions))),
     );
     let outcome = tool
-        .invoke_with_session(&ghost, &serde_json::json!({ "command": "echo hi" }))
+        .invoke_with_session(
+            &run_ctx(&ghost),
+            &serde_json::json!({ "command": "echo hi" }),
+        )
         .expect("run handles sessions");
     match outcome {
         ToolOutcome::Failed {
@@ -615,14 +630,17 @@ fn run_cd_persists_across_calls_of_one_session() {
     );
     let cd = tool
         .invoke_with_session(
-            session_of(&rig),
+            &run_ctx(&rig.session),
             &serde_json::json!({ "command": "cd src" }),
         )
         .expect("run handles sessions");
     assert!(matches!(cd, ToolOutcome::Succeeded { .. }), "cd ran");
     let pwd = succeeded_text(
-        tool.invoke_with_session(session_of(&rig), &serde_json::json!({ "command": "pwd" }))
-            .expect("run handles sessions"),
+        tool.invoke_with_session(
+            &run_ctx(&rig.session),
+            &serde_json::json!({ "command": "pwd" }),
+        )
+        .expect("run handles sessions"),
     );
     assert!(
         pwd.contains("src"),
@@ -714,11 +732,11 @@ fn rig_checkpoint() -> std::sync::Arc<prax_sessions::checkpoint::CheckpointPolic
 
 // ---------- red-team residuals: settlement truth, write bound ----------
 
-/// RED-TEAM: a non-zero exit used to settle as a vacuous InvalidInput
+/// RED-TEAM: a non-zero exit used to settle as a vacuous `InvalidInput`
 /// ("command did not succeed") — a malformed-ARGUMENT verdict for work
 /// whose arguments were legal, which told the model its call shape was
 /// wrong instead of that the work failed. The settlement now carries
-/// the honest ExecutionFailed error with the status code, and the
+/// the honest `ExecutionFailed` error with the status code, and the
 /// visible body still leads with `exit:`.
 #[test]
 fn run_non_zero_exit_is_execution_failed_not_invalid_input() {
@@ -727,7 +745,7 @@ fn run_non_zero_exit_is_execution_failed_not_invalid_input() {
     let tool = run_with(&rig, Effect::Allow, Arc::clone(&executor));
     let outcome = tool
         .invoke_with_session(
-            session_of(&rig),
+            &run_ctx(&rig.session),
             &serde_json::json!({ "command": "exit 7" }),
         )
         .expect("run handles sessions");

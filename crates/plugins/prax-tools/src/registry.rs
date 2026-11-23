@@ -9,11 +9,12 @@ use prax_contract::error::Error;
 use prax_contract::llm::ToolSchema;
 use prax_contract::tool::{Generation, Provenance, ToolSnapshot};
 
-/// The tool seam — definition, implementation trait, retire token —
-/// lives in the CONTRACT layer (`prax_contract::tool`) so tool crates
-/// implement ONE interface and never depend on the tools plugin (audit
-/// V-07). Re-exported here so every existing import path keeps working.
-pub use prax_contract::tool::{Registration, ToolDefinition, ToolImpl};
+/// The tool seam — definition, implementation trait, retire token,
+/// resolved tool, contract registry seam — lives in the CONTRACT layer
+/// (`prax_contract::tool`) so tool crates implement ONE interface and
+/// never depend on the tools plugin (audit V-07). Re-exported here so
+/// every existing import path keeps working.
+pub use prax_contract::tool::{Registration, ResolvedTool, ToolDefinition, ToolImpl};
 
 /// One registered tool: its definition and its implementation.
 struct Registered {
@@ -173,21 +174,26 @@ impl ToolRegistryService {
     }
 }
 
-/// A resolved tool: its definition plus the live implementation behind
-/// the registry's current generation.
-#[derive(Clone)]
-pub struct ResolvedTool {
-    /// The model-facing definition.
-    pub definition: ToolDefinition,
-    /// The implementation; call through the executor, not ad hoc.
-    pub implementation: Arc<dyn ToolImpl>,
-}
+/// The concrete registry AS the contract seam: consumers register,
+/// snapshot, and resolve through `prax_contract::tool::ToolRegistry`,
+/// so they never name this type (the plugin publishes the
+/// `ToolRegistrySlot` wrapper instead). The inherent methods stay —
+/// same-crate tests and the executor build on them directly.
+impl prax_contract::tool::ToolRegistry for ToolRegistryService {
+    fn register(&self, tool: Arc<dyn ToolImpl>) -> Result<Registration, Error> {
+        ToolRegistryService::register(self, tool)
+    }
 
-impl std::fmt::Debug for ResolvedTool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResolvedTool")
-            .field("definition", &self.definition)
-            .finish_non_exhaustive()
+    fn retire(&self, token: Registration) {
+        ToolRegistryService::retire(self, token);
+    }
+
+    fn snapshot(&self) -> ToolSnapshot {
+        ToolRegistryService::snapshot(self)
+    }
+
+    fn resolve(&self, snapshot: &ToolSnapshot, name: &str) -> Result<ResolvedTool, Error> {
+        ToolRegistryService::resolve(self, snapshot, name)
     }
 }
 
