@@ -39,6 +39,9 @@ pub enum TermEvent {
     ScrollUp,
     /// Mouse wheel down.
     ScrollDown,
+    /// The user pasted text (bracketed paste); newlines are still raw —
+    /// the consumer decides how to fold them into its line model.
+    Paste(String),
     /// The terminal was resized to (width, height).
     Resized(u16, u16),
     /// A tick: animations advance, waits re-check.
@@ -92,8 +95,8 @@ impl EventSource for ScriptedEvents {
     }
 }
 
-/// The real crossterm source: raw-mode keys, mouse wheel, resize, and a
-/// 50 ms tick so spinners animate.
+/// The real crossterm source: raw-mode keys, mouse wheel, bracketed
+/// paste, resize, and a 50 ms tick so spinners animate.
 pub struct CrosstermEvents {
     timeout: Duration,
 }
@@ -155,6 +158,7 @@ impl EventSource for CrosstermEvents {
                 crossterm::event::MouseEventKind::ScrollDown => TermEvent::ScrollDown,
                 _ => TermEvent::Tick,
             },
+            Ok(crossterm::event::Event::Paste(text)) => TermEvent::Paste(text),
             Ok(crossterm::event::Event::Resize(w, h)) => TermEvent::Resized(w, h),
             _ => TermEvent::Tick,
         }

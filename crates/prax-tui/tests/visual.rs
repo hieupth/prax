@@ -99,6 +99,7 @@ impl ChatBackend for ScriptedBackend {
             final_text: format!("Đã chạy xong: {text}"),
             steps: 2,
             tools: Vec::new(),
+            usage: None,
         })
     }
     fn cancel(&self) {
@@ -736,6 +737,7 @@ impl ChatBackend for StreamingBackend {
             final_text: "Đã stream xong".to_owned(),
             steps: 2,
             tools: Vec::new(),
+            usage: None,
         })
     }
 
@@ -761,6 +763,7 @@ impl ChatBackend for StreamingBackend {
             final_text: "Đã stream xong".to_owned(),
             steps: 2,
             tools: Vec::new(),
+            usage: None,
         })
     }
 
@@ -856,6 +859,7 @@ fn default_run_turn_streaming_delegates_to_run_turn() {
                 final_text: "delegate".to_owned(),
                 steps: 1,
                 tools: Vec::new(),
+                usage: None,
             })
         }
         fn cancel(&self) {}
@@ -918,6 +922,7 @@ fn settled_report_fills_the_streamed_tool_block_body() {
                 final_text: "xong".to_owned(),
                 steps: 1,
                 tools: Vec::new(),
+                usage: None,
             })
         }
         fn run_turn_streaming(
@@ -935,6 +940,7 @@ fn settled_report_fills_the_streamed_tool_block_body() {
             Ok(TurnOutcome {
                 final_text: "xong".to_owned(),
                 steps: 1,
+                usage: None,
                 tools: vec![SettledTool {
                     name: "builtin/run".to_owned(),
                     body: "exit: 0\n/workspace".to_owned(),

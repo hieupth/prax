@@ -3,6 +3,9 @@
 //! ```text
 //! prax                      serve: full stack + gateway HTTP+SSE on 7481
 //! prax --turn "..."         one headless agent turn (no gateway)
+//! prax -p "..."             one-shot turn; stdout carries only the result
+//! prax -p "..." --output-format json
+//!                           the same, as one JSON object over the report
 //! ```
 //!
 //! Serve posture: `builtin/run` asks the human behind the gateway;
@@ -15,27 +18,53 @@
 #![expect(clippy::print_stdout, reason = "this binary prints on purpose")]
 #![expect(clippy::print_stderr, reason = "CLI errors go to stderr")]
 
+mod print;
+
 use std::time::Duration;
 
-use prax::contract::auth::PrincipalId;
-use prax::contract::session::AgentRegistrySlot;
-use prax::contract::turn::TurnDriverSlot;
 use prax::{BootStackBuilder, PolicyConfig, StackConfig, load_config};
 
-/// How long one `--turn` may take before we give up on it.
-const TURN_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long one `--turn`/`--print` may take before we give up on it.
+pub(crate) const TURN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What the caller asked the CLI to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Serve posture (no prompt given).
+    Serve,
+    /// One headless turn, human-facing narration (`--turn`).
+    Turn,
+    /// One headless turn, stdout carries only the result
+    /// (`-p`/`--print`).
+    Print,
+}
+
+/// One parsed invocation: the posture, its prompt (one-shot modes
+/// only), and the report format.
+struct Invocation {
+    mode: Mode,
+    prompt: Option<String>,
+    format: print::OutputFormat,
+}
+
+/// The usage text; documents both one-shot flags.
+const USAGE: &str = "usage: prax [--turn \"message\" | -p \"message\"] [--output-format text|json]\n\
+                     prax                          serve: full stack + gateway HTTP+SSE\n\
+  --turn TEXT          one headless agent turn (no gateway)\n\
+  -p, --print TEXT     one-shot turn; stdout carries only the result\n\
+  --output-format FMT  text (default) or json — one JSON object over the\n\
+                       settled report: {final_text, steps, turn, usage}";
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let turn = match (args.next().as_deref(), args.next()) {
-        (Some("--turn"), Some(text)) => Some(text),
-        (None, None) => None,
-        _ => {
-            eprintln!("usage: prax [--turn \"message to the agent\"]");
+    let invocation = match parse_args(std::env::args().skip(1)) {
+        Ok(invocation) => invocation,
+        Err(error) => {
+            eprintln!("{error}");
+            eprintln!("{USAGE}");
             std::process::exit(2);
         }
     };
-    let code = match prax_run(turn) {
+    let code = match prax_run(invocation) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("prax: {error}");
@@ -45,13 +74,59 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Parse the CLI flags. Both one-shot flags take exactly one prompt;
+/// `--output-format` applies to the one-shot modes.
+///
+/// # Errors
+///
+/// Unknown flags, missing values, or a value for `--output-format`
+/// that [`print::OutputFormat::parse`] refuses — the usage text rides
+/// along for the caller to print.
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation, String> {
+    let mut mode = Mode::Serve;
+    let mut prompt: Option<String> = None;
+    let mut format = print::OutputFormat::default();
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--turn" | "-p" | "--print" => {
+                if mode != Mode::Serve || prompt.is_some() {
+                    return Err("only one of --turn / --print may be given".to_owned());
+                }
+                let Some(text) = args.next() else {
+                    return Err(format!("{arg} needs a prompt argument"));
+                };
+                mode = if arg == "--turn" {
+                    Mode::Turn
+                } else {
+                    Mode::Print
+                };
+                prompt = Some(text);
+            }
+            "--output-format" => {
+                let Some(value) = args.next() else {
+                    return Err("--output-format needs a value (text|json)".to_owned());
+                };
+                format = print::OutputFormat::parse(&value)?;
+            }
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    Ok(Invocation {
+        mode,
+        prompt,
+        format,
+    })
+}
+
 #[tokio::main(flavor = "multi_thread")]
-async fn prax_run(turn: Option<String>) -> Result<(), String> {
+async fn prax_run(invocation: Invocation) -> Result<(), String> {
+    let headless = invocation.mode != Mode::Serve;
     let file = load_config();
     let token_configured = file.token.is_some();
     let stack_config = StackConfig {
-        gateway: turn.is_none(),
-        permissive: turn.is_some(),
+        gateway: !headless,
+        permissive: headless,
         selector: file.selector,
         workspace: file.workspace.clone(),
         data_dir: file.data_dir.clone(),
@@ -73,53 +148,83 @@ async fn prax_run(turn: Option<String>) -> Result<(), String> {
         .build()
         .await?;
 
-    if let Some(text) = turn {
-        println!(
-            "boot ok: {} plugins, headless turn",
-            stack.host.roster().len()
-        );
-        run_turn(&stack.ctx, &text).await?;
-        stack
-            .host
-            .shutdown()
-            .await
-            .map_err(|error| format!("shutdown failed: {error:?}"))?;
-        println!("teardown ok");
-        return Ok(());
+    // stdout carries only the result whenever a machine reads it —
+    // `--print`, or `--output-format json`; the boot/teardown
+    // narration moves to stderr there. Plain `--turn` keeps its
+    // human-facing stdout narration.
+    let quiet = invocation.mode == Mode::Print || invocation.format == print::OutputFormat::Json;
+    let note = |message: &str| {
+        if quiet {
+            eprintln!("{message}");
+        } else {
+            println!("{message}");
+        }
+    };
+
+    match invocation.mode {
+        Mode::Serve => {
+            let addr = stack.addr.expect("serve mode binds a listener");
+            let listener = stack.listener.expect("serve mode has a listener");
+            let app = stack.app.expect("serve mode assembles a router");
+            println!(
+                "boot ok: {} plugins; gateway on http://{addr} (token auth: {})",
+                stack.host.roster().len(),
+                if token_configured { "on" } else { "off" }
+            );
+            println!("Ctrl-C to stop");
+            axum::serve(listener, app)
+                .await
+                .map_err(|error| format!("gateway stopped: {error}"))?;
+            stack
+                .host
+                .shutdown()
+                .await
+                .map_err(|error| format!("shutdown failed: {error:?}"))?;
+            println!("teardown ok");
+        }
+        Mode::Turn | Mode::Print => {
+            let prompt = invocation.prompt.expect("one-shot modes carry a prompt");
+            note(&format!(
+                "boot ok: {} plugins, headless turn",
+                stack.host.roster().len()
+            ));
+            if invocation.mode == Mode::Turn {
+                // The chatty face prints its own narration and the
+                // framed final text on stdout.
+                run_turn(&stack.ctx, &prompt).await?;
+            } else {
+                // The quiet face narrates on stderr; stdout gets the
+                // rendered report and nothing else.
+                let rendered = print::one_shot(&stack.ctx, &prompt, invocation.format).await?;
+                println!("{rendered}");
+            }
+            stack
+                .host
+                .shutdown()
+                .await
+                .map_err(|error| format!("shutdown failed: {error:?}"))?;
+            note("teardown ok");
+        }
     }
-    let addr = stack.addr.expect("serve mode binds a listener");
-    let listener = stack.listener.expect("serve mode has a listener");
-    let app = stack.app.expect("serve mode assembles a router");
-    println!(
-        "boot ok: {} plugins; gateway on http://{addr} (token auth: {})",
-        stack.host.roster().len(),
-        if token_configured { "on" } else { "off" }
-    );
-    println!("Ctrl-C to stop");
-    axum::serve(listener, app)
-        .await
-        .map_err(|error| format!("gateway stopped: {error}"))?;
-    stack
-        .host
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown failed: {error:?}"))?;
-    println!("teardown ok");
     Ok(())
 }
 
-/// One agent, one session, one user message, driven to settlement.
+/// One agent, one session, one user message, driven to settlement —
+/// the human-facing `--turn` face (stdout narration included).
 async fn run_turn(ctx: &cordis_core::Context, text: &str) -> Result<(), String> {
     let agents = ctx
-        .try_service::<AgentRegistrySlot>()
+        .try_service::<prax::contract::session::AgentRegistrySlot>()
         .map_err(|error| format!("agent registry unavailable: {error}"))?;
     let driver = ctx
-        .try_service::<TurnDriverSlot>()
+        .try_service::<prax::contract::turn::TurnDriverSlot>()
         .map_err(|error| format!("driver unavailable: {error}"))?;
     let now = prax_sessions::core::now_millis();
     let agent = agents
         .registry
-        .create(PrincipalId("operator".to_owned()), now)
+        .create(
+            prax::contract::auth::PrincipalId("operator".to_owned()),
+            now,
+        )
         .map_err(|error| format!("agent creation failed: {error:?}"))?;
     println!("agent {} — turn starts", agent.id.0);
 
@@ -136,4 +241,72 @@ async fn run_turn(ctx: &cordis_core::Context, text: &str) -> Result<(), String> 
     );
     println!("--- final ---\n{}", report.final_text);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, USAGE, parse_args};
+
+    fn args(values: &[&str]) -> impl Iterator<Item = String> {
+        values.iter().map(|value| (*value).to_owned())
+    }
+
+    #[test]
+    fn no_args_is_serve() {
+        let invocation = parse_args(args(&[])).expect("parses");
+        assert_eq!(invocation.mode, Mode::Serve);
+        assert!(invocation.prompt.is_none());
+    }
+
+    #[test]
+    fn turn_print_and_the_output_format_parse() {
+        let invocation = parse_args(args(&["--turn", "hello"])).expect("parses");
+        assert_eq!(invocation.mode, Mode::Turn);
+        assert_eq!(invocation.prompt.as_deref(), Some("hello"));
+
+        for flag in ["-p", "--print"] {
+            let invocation = parse_args(args(&[flag, "hello"])).expect("parses");
+            assert_eq!(invocation.mode, Mode::Print);
+            assert_eq!(invocation.prompt.as_deref(), Some("hello"));
+        }
+
+        // The format flag may sit before or after the prompt.
+        let invocation =
+            parse_args(args(&["-p", "hi", "--output-format", "json"])).expect("parses");
+        assert_eq!(invocation.format, crate::print::OutputFormat::Json);
+        let invocation =
+            parse_args(args(&["--output-format", "json", "-p", "hi"])).expect("parses");
+        assert_eq!(invocation.format, crate::print::OutputFormat::Json);
+    }
+
+    #[test]
+    fn broken_invocations_are_refused() {
+        assert!(parse_args(args(&["--turn"])).is_err(), "missing prompt");
+        assert!(parse_args(args(&["-p"])).is_err(), "missing prompt");
+        assert!(
+            parse_args(args(&["--output-format"])).is_err(),
+            "missing value"
+        );
+        assert!(
+            parse_args(args(&["--output-format", "yaml", "-p", "hi"])).is_err(),
+            "unknown format refused"
+        );
+        assert!(parse_args(args(&["--wat"])).is_err(), "unknown flag");
+        assert!(
+            parse_args(args(&["--turn", "a", "-p", "b"])).is_err(),
+            "two prompts refused"
+        );
+    }
+
+    /// The usage text names both new flags — the operator-facing
+    /// contract of this task.
+    #[test]
+    fn usage_documents_both_flags() {
+        assert!(USAGE.contains("--print"), "usage names --print: {USAGE}");
+        assert!(
+            USAGE.contains("--output-format"),
+            "usage names --output-format: {USAGE}"
+        );
+        assert!(USAGE.contains("--turn"), "usage keeps --turn: {USAGE}");
+    }
 }

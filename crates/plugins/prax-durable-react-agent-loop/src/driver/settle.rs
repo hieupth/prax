@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use prax_contract::error::{Error, SafeString};
-use prax_contract::llm::{AssembledAttempt, ContentBlock, LlmFailure};
+use prax_contract::llm::{AssembledAttempt, ContentBlock, LlmFailure, TokenUsage};
 use prax_contract::session::{
     AgentId, AssistantSurface, DerivedSurface, OperationEvent, OperationId, SessionEventData,
     SessionSeq, StepId, SubagentEvent, SurfaceOp, TurnEndReason, TurnId, WorkflowEvent,
@@ -252,6 +252,7 @@ impl ReactDriver {
         turn: TurnId,
         open_step: Option<StepId>,
         steps: usize,
+        usage: Option<TokenUsage>,
     ) -> Result<TurnReport, DriverError> {
         let mut events = Vec::new();
         if let Some(step) = open_step {
@@ -274,6 +275,7 @@ impl ReactDriver {
             steps,
             final_text: String::new(),
             hit_step_limit: false,
+            usage,
         })
     }
 
@@ -285,6 +287,7 @@ impl ReactDriver {
         steps: usize,
         attempt: &AssembledAttempt,
         sink: &mut TurnSink<'_>,
+        usage: Option<TokenUsage>,
     ) -> Result<TurnReport, DriverError> {
         let final_text = text_of(&attempt.content);
         handle
@@ -324,6 +327,7 @@ impl ReactDriver {
             steps,
             final_text,
             hit_step_limit: false,
+            usage,
         })
     }
 
@@ -337,6 +341,7 @@ impl ReactDriver {
         step: StepId,
         steps: usize,
         fatal: &prax_contract::llm::FinishReason,
+        usage: Option<TokenUsage>,
     ) -> Result<TurnReport, DriverError> {
         handle
             .append(
@@ -373,6 +378,7 @@ impl ReactDriver {
             steps,
             final_text: String::new(),
             hit_step_limit: false,
+            usage,
         })
     }
 

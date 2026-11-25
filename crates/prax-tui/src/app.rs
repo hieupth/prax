@@ -278,6 +278,12 @@ pub struct App {
     /// Prompts queued while a turn was running (Enter in `Working`);
     /// the front one auto-submits when that turn settles.
     pub queue: std::collections::VecDeque<String>,
+    /// INPUT AFFORDANCES (p0b-input-affordances): submitted prompts for
+    /// Up/Down recall on the input line, newest last (in memory only; a
+    /// persistent history file is roadmap).
+    history: Vec<String>,
+    /// Where history recall is browsing: `None` = the live draft.
+    history_pos: Option<usize>,
     /// The final text already streamed in as its own Assistant block
     /// this turn (`run_turn_streaming`): `Done` then finalizes without
     /// appending the same text a second time.
@@ -295,6 +301,9 @@ pub struct Status {
     pub dir: String,
     /// The last settled turn number and its step count.
     pub last_turn: Option<(u64, usize)>,
+    /// The last settled turn's token usage, summed over its attempts
+    /// (prompt + completion); `None` when the provider sent none.
+    pub last_usage: Option<prax_contract::llm::TokenUsage>,
 }
 
 impl App {
@@ -314,11 +323,14 @@ impl App {
                 model,
                 dir,
                 last_turn: None,
+                last_usage: None,
             },
             quit: false,
             session: None,
             turns: None,
             queue: std::collections::VecDeque::new(),
+            history: Vec::new(),
+            history_pos: None,
             streamed_final: None,
             render_cache: crate::render::RenderCache::new(),
         }
@@ -344,6 +356,7 @@ impl App {
             }
             TermEvent::ScrollUp => self.transcript.scroll_up(),
             TermEvent::ScrollDown => self.transcript.scroll_down(),
+            TermEvent::Paste(text) => self.on_paste(&text),
             TermEvent::Resized(..) => {}
             TermEvent::Key(key) => self.on_key(key),
         }
@@ -402,6 +415,7 @@ impl App {
                     self.fill_settled_tool_bodies(&settled.tools);
                     let next = self.status.last_turn.map_or(1, |(t, _)| t + 1);
                     self.status.last_turn = Some((next, settled.steps));
+                    self.status.last_usage = settled.usage;
                     self.mode = Mode::Input;
                 }
                 TurnUpdate::Done(Err(error)) => {
@@ -457,6 +471,13 @@ impl App {
 
     fn on_key(&mut self, key: crate::events::KeyEvent) {
         use crate::events::KeyEvent as K;
+        // INPUT AFFORDANCES (p0b-input-affordances): Up/Down on the
+        // input line recall submitted prompts — that key range is this
+        // task's; dispatched here so the match below stays the sibling's
+        // slash-handler territory.
+        if self.mode == Mode::Input && matches!(key, K::Named("up" | "down")) {
+            return self.on_key_input_extra(&key);
+        }
         match (&self.mode, key) {
             (_, K::Ctrl('c')) => self.quit = true,
             (_, K::Ctrl('o')) => self.transcript.toggle_last_tool(),
@@ -476,6 +497,7 @@ impl App {
             (Mode::Input, K::Esc) => {
                 self.input.clear();
                 self.cursor = 0;
+                self.history_pos = None; // editing leaves history browsing
             }
             // LEDGER (round 3): arrows moved nothing — the cursor was
             // reachable only by typing and backspace. Char-index steps,
@@ -529,6 +551,7 @@ impl App {
                 chars.insert(self.cursor.min(chars.len()), c);
                 self.input = chars.into_iter().collect();
                 self.cursor += 1;
+                self.history_pos = None; // editing leaves history browsing
             }
             (Mode::Input | Mode::Working, K::Backspace) => {
                 if self.cursor > 0 {
@@ -538,6 +561,7 @@ impl App {
                         chars.remove(self.cursor);
                     }
                     self.input = chars.into_iter().collect();
+                    self.history_pos = None; // editing leaves history browsing
                 }
             }
             (Mode::Input, K::Enter) if !self.input.is_empty() => {
@@ -551,6 +575,76 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    // ----- INPUT AFFORDANCES (p0b-input-affordances) -----
+    //
+    // The key arms this task adds live in `on_key_input_extra` (only
+    // Up/Down in `Input` are dispatched there — the sibling's slash
+    // handler keeps its keys inside the main match), plus the paste
+    // handler and the history they browse.
+
+    /// INPUT AFFORDANCES: the key arms this task owns — prompt-history
+    /// recall on the input line.
+    fn on_key_input_extra(&mut self, key: &crate::events::KeyEvent) {
+        use crate::events::KeyEvent as K;
+        match key {
+            K::Named("up") => self.recall_older(),
+            K::Named("down") => self.recall_newer(),
+            _ => {}
+        }
+    }
+
+    /// Load the previous (older) submitted prompt; saturates at the
+    /// oldest and does nothing on an empty history.
+    fn recall_older(&mut self) {
+        let target = match self.history_pos {
+            None => self.history.len().checked_sub(1),
+            Some(pos) => pos.checked_sub(1),
+        };
+        let Some(target) = target else { return };
+        self.history_pos = Some(target);
+        self.input = self.history[target].clone();
+        self.cursor = self.input.chars().count();
+    }
+
+    /// Load the next (newer) submitted prompt; past the newest returns
+    /// to the (empty) draft; already on the draft does nothing — a
+    /// typed draft is never clobbered.
+    fn recall_newer(&mut self) {
+        let Some(pos) = self.history_pos else { return };
+        let Some(entry) = self.history.get(pos + 1) else {
+            // Past the newest entry: back to the live draft (empty).
+            self.history_pos = None;
+            self.input.clear();
+            self.cursor = 0;
+            return;
+        };
+        self.history_pos = Some(pos + 1);
+        self.input = entry.clone();
+        self.cursor = self.input.chars().count();
+    }
+
+    /// INPUT AFFORDANCES: bracketed paste into the single-line input —
+    /// newlines flatten to spaces (`str::lines` swallows `\r\n` too).
+    /// Chosen over a synthetic "(dán N dòng)" marker: every pasted
+    /// character stays visible and editable, and nothing the user never
+    /// typed gets submitted.
+    fn on_paste(&mut self, text: &str) {
+        if !matches!(self.mode, Mode::Input | Mode::Working) {
+            return;
+        }
+        let flat = text.lines().collect::<Vec<_>>().join(" ");
+        if flat.is_empty() {
+            return;
+        }
+        let mut chars: Vec<char> = self.input.chars().collect();
+        let at = self.cursor.min(chars.len());
+        let pasted = flat.chars().count();
+        chars.splice(at..at, flat.chars());
+        self.input = chars.into_iter().collect();
+        self.cursor = at + pasted;
+        self.history_pos = None; // editing leaves history browsing
     }
 
     fn submit(&mut self) {
@@ -581,10 +675,13 @@ impl App {
             self.mode = Mode::Input;
             return;
         }
-        // A real turn: hand it to the worker and show the spinner —
-        // this key handler returns immediately, so frames keep
-        // drawing. The session id comes from the backend: the worker
-        // mints one when the app has none cached.
+        // A real prompt (slash commands returned above): record it for
+        // Up/Down recall, then hand it to the worker and show the
+        // spinner — this key handler returns immediately, so frames
+        // keep drawing. The session id comes from the backend: the
+        // worker mints one when the app has none cached.
+        self.history.push(text.clone());
+        self.history_pos = None;
         self.transcript.user(text.clone());
         self.mode = Mode::Working;
         self.spinner = crate::spinner::Spinner::new();
@@ -715,6 +812,7 @@ mod tests {
             Ok(crate::backend::TurnOutcome {
                 final_text: "done".to_owned(),
                 steps: 3,
+                usage: None,
                 tools: vec![
                     crate::backend::SettledTool {
                         name: "builtin/run".to_owned(),
@@ -783,5 +881,118 @@ mod tests {
             ],
             "each header carries its own settled body: {calls:?}"
         );
+    }
+
+    // ---------- INPUT AFFORDANCES (p0b-input-affordances) ----------
+
+    /// Up/Down on the input line cycle through SUBMITTED prompts: Up
+    /// walks newest → oldest, Down walks back and past the newest
+    /// returns to the empty draft. Red on old code: Input-mode Up/Down
+    /// fell to `_ => {}`.
+    #[test]
+    fn up_down_recall_submitted_prompts() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        for text in ["a", "b"] {
+            for c in text.chars() {
+                app.on_event(TermEvent::Key(K::Char(c)));
+            }
+            app.on_event(TermEvent::Key(K::Enter));
+            assert_eq!(app.mode, Mode::Input, "no worker: submit settles at once");
+        }
+
+        app.on_event(TermEvent::Key(K::Named("up")));
+        assert_eq!(app.input, "b", "Up recalls the newest submitted prompt");
+        app.on_event(TermEvent::Key(K::Named("up")));
+        assert_eq!(app.input, "a", "Up again recalls the older prompt");
+        app.on_event(TermEvent::Key(K::Named("down")));
+        assert_eq!(app.input, "b", "Down walks back toward the newest");
+        app.on_event(TermEvent::Key(K::Named("down")));
+        assert!(
+            app.input.is_empty(),
+            "Down past the newest returns to the empty draft"
+        );
+    }
+
+    /// Only real prompts enter the history: slash commands and empty
+    /// lines do not, and editing a recalled entry returns to the live
+    /// draft so a following Down cannot clobber the typed characters.
+    #[test]
+    fn history_skips_slash_and_edits_return_to_the_draft() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+
+        // No history yet: Up does nothing.
+        app.on_event(TermEvent::Key(K::Named("up")));
+        assert!(app.input.is_empty(), "Up with empty history does nothing");
+
+        // A slash command is submitted but is not a prompt.
+        app.on_event(TermEvent::Key(K::Char('/')));
+        assert_eq!(app.mode, Mode::SlashMenu, "the empty line opened the menu");
+        app.on_event(TermEvent::Key(K::Enter));
+        assert_eq!(app.mode, Mode::Help, "the menu picked /help");
+        app.on_event(TermEvent::Key(K::Char('?')));
+        assert_eq!(app.mode, Mode::Input, "help closed");
+        app.on_event(TermEvent::Key(K::Named("up")));
+        assert!(app.input.is_empty(), "the slash command was not recorded");
+
+        // One real prompt, then edit the recalled entry.
+        app.on_event(TermEvent::Key(K::Char('x')));
+        app.on_event(TermEvent::Key(K::Enter));
+        app.on_event(TermEvent::Key(K::Named("up")));
+        assert_eq!(app.input, "x", "the prompt was recorded");
+        app.on_event(TermEvent::Key(K::Char('y')));
+        assert_eq!(app.input, "xy", "typing edits the recalled entry");
+        app.on_event(TermEvent::Key(K::Named("down")));
+        assert_eq!(app.input, "xy", "Down on an edited draft keeps the draft");
+        app.on_event(TermEvent::Key(K::Named("up")));
+        assert_eq!(app.input, "x", "Up recalls again from the newest");
+    }
+
+    /// Bracketed paste lands in the input with newlines flattened to
+    /// spaces (the input is single-line); the cursor follows the pasted
+    /// text. Chosen over a synthetic "(dán N dòng)" marker: every
+    /// pasted character stays visible and editable, and nothing the
+    /// user never typed gets submitted.
+    #[test]
+    fn bracketed_paste_flattens_newlines_into_the_input() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.on_event(TermEvent::Key(K::Char('h')));
+        app.on_event(TermEvent::Paste("ello\nworld\r\n!".to_owned()));
+        assert_eq!(app.input, "hello world !", "newlines flattened to spaces");
+        assert_eq!(app.cursor, 13, "cursor after the pasted text");
+
+        // An empty paste changes nothing.
+        app.on_event(TermEvent::Paste(String::new()));
+        assert_eq!(app.input, "hello world !", "empty paste is a no-op");
+
+        // Paste composes the next prompt while a turn runs, like typing.
+        app.mode = Mode::Working;
+        app.on_event(TermEvent::Paste("\nmột\n".to_owned()));
+        assert_eq!(app.input, "hello world ! một", "paste works while Working");
+    }
+
+    /// The wheel's `TermEvents` (what a captured mouse event maps to)
+    /// scroll the transcript in EVERY mode — the transcript stays
+    /// viewable while idle, working, or in the help dialog. Pins the
+    /// app-side contract the `RawModeGuard` mouse capture feeds; the
+    /// capture itself is terminal-only and exercised by hand.
+    #[test]
+    fn wheel_scroll_events_reach_the_transcript_in_any_mode() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.transcript.note("một");
+
+        app.on_event(TermEvent::ScrollUp);
+        assert_eq!(app.transcript.scroll, 3, "wheel up while idle");
+        app.on_event(TermEvent::ScrollDown);
+        assert_eq!(app.transcript.scroll, 0, "wheel down while idle");
+
+        app.mode = Mode::Working;
+        app.on_event(TermEvent::ScrollUp);
+        assert_eq!(app.transcript.scroll, 3, "wheel up while working");
+
+        app.mode = Mode::Help;
+        app.on_event(TermEvent::ScrollUp);
+        assert_eq!(app.transcript.scroll, 6, "wheel up in the help dialog");
+        app.on_event(TermEvent::ScrollDown);
+        assert_eq!(app.transcript.scroll, 3, "wheel down in the help dialog");
     }
 }

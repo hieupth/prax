@@ -68,6 +68,7 @@ impl ChatBackend for FakeBackend {
             final_text,
             steps: 2,
             tools: Vec::new(),
+            usage: None,
         })
     }
 
@@ -114,6 +115,16 @@ fn interactive(dir: String) -> Result<(), String> {
 
     crossterm::terminal::enable_raw_mode().map_err(|e| e.to_string())?;
     let _guard = RawModeGuard;
+    // INPUT AFFORDANCES (p0b-input-affordances): mouse capture (the
+    // wheel scrolls the transcript) and bracketed paste (multi-line
+    // paste reaches the input). Best-effort: a terminal that refuses
+    // them still works, just without wheel/paste. Undone in the
+    // guard's Drop.
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::EnableMouseCapture,
+        crossterm::event::EnableBracketedPaste,
+    );
     let mut terminal = ratatui::init();
 
     loop {
@@ -143,6 +154,13 @@ fn interactive(dir: String) -> Result<(), String> {
 struct RawModeGuard;
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
+        // INPUT AFFORDANCES (p0b-input-affordances): undo the enables
+        // above, best-effort, before raw mode goes.
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::DisableBracketedPaste,
+            crossterm::event::DisableMouseCapture,
+        );
         let _ = crossterm::terminal::disable_raw_mode();
     }
 }

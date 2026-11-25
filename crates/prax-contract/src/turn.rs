@@ -12,7 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::llm::LlmFailure;
+use crate::llm::{LlmFailure, TokenUsage};
 use crate::orchestration::ChildTurnRunner;
 use crate::session::{AgentId, SessionId, TurnId};
 
@@ -28,6 +28,11 @@ pub struct TurnReport {
     /// True when the step budget ended the turn (not a natural stop) —
     /// delegation maps this to a step-limit stop, not "completed".
     pub hit_step_limit: bool,
+    /// The turn attempts' reported token usage, summed (prompt and
+    /// completion over every completed attempt). `None` when the
+    /// provider sent no usage at all — additive field: reports from
+    /// before it existed read as `None` too.
+    pub usage: Option<TokenUsage>,
 }
 
 /// What a running turn tells a live observer through
@@ -237,6 +242,7 @@ mod seam_tests {
                 steps: 1,
                 final_text: format!("answered: {text}"),
                 hit_step_limit: false,
+                usage: None,
             })
         }
     }

@@ -26,6 +26,9 @@ pub struct TurnOutcome {
     /// order. Streamed tool blocks fill their empty bodies from this
     /// list when the turn settles.
     pub tools: Vec<SettledTool>,
+    /// The settled turn's token usage, summed over its attempts
+    /// (prompt + completion). `None` when the provider sent no usage.
+    pub usage: Option<prax_contract::llm::TokenUsage>,
 }
 
 /// Where turns run. The in-process backend boots the full stack like
@@ -261,6 +264,7 @@ impl ChatBackend for LocalBackend {
                         final_text: report.final_text,
                         steps: report.steps,
                         tools: Vec::new(),
+                        usage: report.usage,
                     })
                 })
                 .inspect(|_| {
@@ -317,6 +321,7 @@ impl ChatBackend for LocalBackend {
                     final_text: report.final_text,
                     steps: report.steps,
                     tools,
+                    usage: report.usage,
                 })
             })
         })
@@ -646,5 +651,92 @@ mod tests {
             "the executor's model-visible text is the body: {:?}",
             outcome.tools[0].body
         );
+    }
+
+    /// The settled outcome carries the turn's summed token usage (the
+    /// report's own total, prompt + completion over both attempts).
+    /// Red on the old code: the outcome carried no usage at all.
+    #[test]
+    fn settled_outcome_carries_the_turns_usage() {
+        let mut tool_step = tool_step_attempt();
+        tool_step.usage = Some(prax_contract::llm::TokenUsage {
+            input: 100,
+            output: 20,
+            ..prax_contract::llm::TokenUsage::default()
+        });
+        let mut final_step = final_step_attempt();
+        final_step.usage = Some(prax_contract::llm::TokenUsage {
+            input: 50,
+            output: 10,
+            ..prax_contract::llm::TokenUsage::default()
+        });
+        let (slot, sessions) = scripted_rig(vec![Ok(final_step), Ok(tool_step)]);
+        let backend = LocalBackend::for_test(
+            slot,
+            Arc::new(AgentRegistryService::new(std::sync::Arc::clone(&sessions))),
+            std::sync::Arc::clone(&sessions),
+        );
+        let session = backend.new_session().expect("session mints");
+
+        let outcome = backend
+            .run_turn_streaming(&session, "run pwd", &mut |_: crate::blocks::Block| {})
+            .expect("turn settles");
+        assert_eq!(
+            outcome.usage,
+            Some(prax_contract::llm::TokenUsage {
+                input: 150,
+                output: 30,
+                ..prax_contract::llm::TokenUsage::default()
+            }),
+            "the outcome carries the report's summed usage: {:?}",
+            outcome.usage
+        );
+    }
+
+    /// A provider that reported no usage settles a usage-less outcome.
+    #[test]
+    fn an_unreported_usage_settles_none_in_the_outcome() {
+        let (slot, sessions) =
+            scripted_rig(vec![Ok(final_step_attempt()), Ok(tool_step_attempt())]);
+        let backend = LocalBackend::for_test(
+            slot,
+            Arc::new(AgentRegistryService::new(std::sync::Arc::clone(&sessions))),
+            std::sync::Arc::clone(&sessions),
+        );
+        let session = backend.new_session().expect("session mints");
+
+        let outcome = backend
+            .run_turn_streaming(&session, "run pwd", &mut |_: crate::blocks::Block| {})
+            .expect("turn settles");
+        assert_eq!(
+            outcome.usage, None,
+            "no reported usage stays None, never zero"
+        );
+    }
+
+    /// One tool-call attempt (the scripted model's first replay).
+    fn tool_step_attempt() -> AssembledAttempt {
+        AssembledAttempt {
+            content: vec![ContentBlock::ToolCall {
+                id: prax_contract::tool::ToolCallId("call-1".to_owned()),
+                name: "builtin/run".to_owned(),
+                arguments: r#"{"command":"pwd"}"#.to_owned(),
+            }],
+            finish: FinishReason::ToolCalls,
+            usage: None,
+            chunks: Vec::new(),
+        }
+    }
+
+    /// One final-answer attempt (the scripted model's last replay).
+    fn final_step_attempt() -> AssembledAttempt {
+        AssembledAttempt {
+            content: vec![ContentBlock::Text {
+                text: "all done".to_owned(),
+            }],
+            finish: FinishReason::Stop,
+            usage: None,
+            chunks: Vec::new(),
+        }
     }
 }

@@ -33,10 +33,10 @@ prax-llm-openai-provider = { workspace = true }
 prax-durable-react-agent-loop = { workspace = true }
 prax-agent-registry = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 reqwest = { workspace = true }
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

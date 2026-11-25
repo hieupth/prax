@@ -7,7 +7,7 @@ use prax_approval::approval::ApprovalService;
 use prax_builtin_tools::{Always, RunTool};
 use prax_contract::approval::Decision as ApprovalDecision;
 use prax_contract::llm::{
-    ContentBlock, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelRoute,
+    ContentBlock, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelRoute, TokenUsage,
 };
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::SessionStore;
@@ -477,5 +477,74 @@ async fn sink_gets_no_settled_event_when_the_model_dies() {
     assert!(
         events.is_empty(),
         "a failed turn emits nothing, Settled included: {events:?}"
+    );
+}
+
+// ---------- the settled report carries the turn's token usage ----------
+
+/// The settled report sums the attempts' usage over the whole turn:
+/// prompt and completion add up across the tool step and the final
+/// answer, and an optional field stays `None` only while no attempt
+/// ever reported it. Red on the old code: the report carried no usage
+/// at all.
+#[tokio::test]
+async fn the_settled_report_sums_the_attempts_usage() {
+    let mut tool_step = tool_attempt("echo usage");
+    tool_step.usage = Some(TokenUsage {
+        input: 100,
+        output: 20,
+        cache_read: Some(30),
+        cache_write: None,
+        reasoning: Some(5),
+    });
+    let mut final_step = text_attempt("answer", FinishReason::Stop);
+    final_step.usage = Some(TokenUsage {
+        input: 50,
+        output: 10,
+        cache_read: None,
+        cache_write: Some(7),
+        reasoning: None,
+    });
+    let (driver, _sessions, session) = rig(Arc::new(ScriptedModel {
+        // The script pops from the BACK: the tool step plays first.
+        responses: Mutex::new(vec![Ok(final_step), Ok(tool_step)]),
+    }));
+
+    let report = driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "run and answer")
+        .await
+        .expect("turn completes");
+
+    assert_eq!(
+        report.usage,
+        Some(TokenUsage {
+            input: 150,
+            output: 30,
+            cache_read: Some(30),
+            cache_write: Some(7),
+            reasoning: Some(5),
+        }),
+        "prompt and completion sum over both attempts; optional fields \
+         sum where reported and stay None only when never reported"
+    );
+}
+
+/// A provider that reports no usage settles a usage-less report:
+/// `None`, not a zeroed usage (a zero would fabricate a measurement
+/// the provider never sent).
+#[tokio::test]
+async fn a_turn_without_reported_usage_settles_none() {
+    let (driver, _sessions, session) = rig(Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![Ok(text_attempt("done", FinishReason::Stop))]),
+    }));
+
+    let report = driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "hi")
+        .await
+        .expect("turn completes");
+
+    assert_eq!(
+        report.usage, None,
+        "no reported usage stays None, never zero"
     );
 }

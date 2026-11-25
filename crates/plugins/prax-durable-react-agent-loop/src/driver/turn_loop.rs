@@ -6,6 +6,7 @@ use std::time::Duration;
 use prax_contract::auth::WorkspaceId;
 use prax_contract::llm::{
     AssembledAttempt, FailureKind, FinishReason, LlmRequest, ProviderRequestId, RequestMessage,
+    TokenUsage,
 };
 use prax_contract::prompt::{PromptRequest, SkillSummary};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, StepId, TurnEndReason, TurnId};
@@ -416,6 +417,10 @@ impl ReactDriver {
         max_steps: usize,
     ) -> Result<TurnReport, DriverError> {
         let final_text = String::new();
+        // The turn's reported token usage, summed over every completed
+        // attempt (prompt + completion across the whole turn); `None`
+        // while the provider has sent nothing.
+        let mut usage: Option<TokenUsage> = None;
         // The step counter continues from the ledger: a resumed turn has
         // already ledgered steps, and restarting at 1 would duplicate
         // `step/start{turn, step}` inside one turn. The budget counts the
@@ -427,7 +432,7 @@ impl ReactDriver {
             // honest settle without an open step to repair — the loop
             // never starts a new step for a cancelled turn.
             if token.is_cancelled() {
-                return Self::close_interrupted(handle, turn, None, steps);
+                return Self::close_interrupted(handle, turn, None, steps, usage);
             }
             steps += 1;
             if steps > max_steps {
@@ -445,6 +450,7 @@ impl ReactDriver {
                     steps: steps - 1,
                     final_text,
                     hit_step_limit: true,
+                    usage,
                 });
             }
             let step = StepId(u64::try_from(steps).expect("step fits u64"));
@@ -475,13 +481,16 @@ impl ReactDriver {
             let attempt = match self.run_keeper(&request, &on_chunk, token).await {
                 Ok(attempt) => attempt,
                 Err(StepFailure::Cancelled) => {
-                    return Self::close_interrupted(handle, turn, Some(step), steps);
+                    return Self::close_interrupted(handle, turn, Some(step), steps, usage);
                 }
                 Err(StepFailure::Model(error)) => {
                     return Self::close_turn_on_model_death(handle, turn, step, error);
                 }
             };
 
+            // Every completed attempt's usage feeds the turn total before
+            // the finish reason routes — all settle paths report it.
+            accumulate_usage(&mut usage, attempt.usage);
             match attempt.finish.clone() {
                 FinishReason::ToolCalls => {
                     let batch_calls = super::settle::speak_and_ledger_calls(
@@ -504,10 +513,12 @@ impl ReactDriver {
                         .map_err(|error| session_failure(&error))?;
                 }
                 FinishReason::Stop => {
-                    return Self::finish_stop(handle, turn, step, steps, &attempt, sink);
+                    return Self::finish_stop(handle, turn, step, steps, &attempt, sink, usage);
                 }
                 fatal => {
-                    return Self::finish_on_unsupported_finish(handle, turn, step, steps, &fatal);
+                    return Self::finish_on_unsupported_finish(
+                        handle, turn, step, steps, &fatal, usage,
+                    );
                 }
             }
         }
@@ -663,6 +674,33 @@ impl ReactDriver {
             None => Vec::new(),
         }
     }
+}
+
+/// Fold one attempt's reported usage into the turn total: prompt and
+/// completion (and the optional provider fields where reported) sum
+/// across attempts; a `None` attempt changes nothing, and the total
+/// stays `None` until some attempt reports usage.
+fn accumulate_usage(total: &mut Option<TokenUsage>, next: Option<TokenUsage>) {
+    let Some(next) = next else { return };
+    let Some(t) = total.as_mut() else {
+        *total = Some(next);
+        return;
+    };
+    t.input += next.input;
+    t.output += next.output;
+    add_optional_field(&mut t.cache_read, next.cache_read);
+    add_optional_field(&mut t.cache_write, next.cache_write);
+    add_optional_field(&mut t.reasoning, next.reasoning);
+}
+
+/// Sum one optional usage field: every reported value adds up; the
+/// field stays `None` only while no attempt ever reported it.
+fn add_optional_field(total: &mut Option<u64>, next: Option<u64>) {
+    *total = match (*total, next) {
+        (Some(sum), Some(value)) => Some(sum + value),
+        (Some(sum), None) => Some(sum),
+        (None, value) => value,
+    };
 }
 
 /// Publishes a model stream's text fragments onto a session handle's

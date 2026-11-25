@@ -549,8 +549,9 @@ fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
     }
 }
 
-/// The status line: model · dir · turn/step, the spinner sentence
-/// while a turn runs, the queued count when prompts are waiting.
+/// The status line: model · dir · turn/step · tok total, the spinner
+/// sentence while a turn runs, the queued count when prompts are
+/// waiting.
 fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
     let theme = app.theme;
     let turn = app
@@ -559,6 +560,11 @@ fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
         .as_ref()
         .map_or_else(|| "—".to_owned(), |(t, s)| format!("turn {t}/{s} bước"));
     let mut text = format!(" {} · {} · {}", app.status.model, app.status.dir, turn);
+    // The last settled turn's token total (prompt + completion); the
+    // segment stays off until a provider reports usage.
+    if let Some(usage) = app.status.last_usage {
+        text = format!("{text} · tok ~{}", usage.input + usage.output);
+    }
     if app.mode == Mode::Working {
         let glyph = app.spinner.glyph();
         let sentence = app.spinner.sentence();
@@ -820,6 +826,27 @@ mod tests {
         assert_eq!(app.render_cache.built, 1, "stale entries were trimmed");
     }
 
+    /// The help dialog lists every slash command from the same table
+    /// the menu offers — one source, so /help cannot drift from the
+    /// menu (P1 slash surface: compact/session/exit are advertised).
+    #[test]
+    fn help_dialog_lists_every_slash_command_from_the_table() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.mode = Mode::Help;
+        let term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+        let buffer = render(&mut app.clone_buffer_hack(), (80, 24));
+        let text: Vec<String> = (0..24).map(|y| row_text(&buffer, y)).collect();
+        for command in SLASH_COMMANDS {
+            assert!(
+                text.iter().any(|row| row.contains(command.name)),
+                "/{} is advertised in the help dialog: {text:?}",
+                command.name
+            );
+        }
+        let _ = term;
+    }
+
     /// `/clear` followed by new content renders ONLY the new content.
     /// The key handler replaces the transcript without touching the
     /// cache; `draw_transcript` is the one place that keeps the cache
@@ -950,6 +977,42 @@ mod tests {
             input_row.matches('中').count(),
             38,
             "the window holds whole wide chars only: {input_row}"
+        );
+    }
+
+    /// The status line renders the settled turn's token total (prompt
+    /// plus completion) as `tok ~N` once usage was reported. Red on
+    /// the old code: the status line carried no token segment.
+    #[test]
+    fn status_line_renders_the_turns_token_total_when_present() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.status.last_usage = Some(prax_contract::llm::TokenUsage {
+            input: 120,
+            output: 30,
+            ..prax_contract::llm::TokenUsage::default()
+        });
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let screen: Vec<String> = (0..24).map(|y| buffer_row(&term, y)).collect();
+        assert!(
+            screen.iter().any(|row| row.contains("tok ~150")),
+            "the status line shows the summed total: {screen:?}"
+        );
+    }
+
+    /// No usage reported — no token segment: the line must not
+    /// fabricate a `tok ~0` for providers that send nothing.
+    #[test]
+    fn status_line_omits_the_token_segment_without_usage() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let screen: Vec<String> = (0..24).map(|y| buffer_row(&term, y)).collect();
+        assert!(
+            !screen.iter().any(|row| row.contains("tok ~")),
+            "no token segment without reported usage: {screen:?}"
         );
     }
 }
