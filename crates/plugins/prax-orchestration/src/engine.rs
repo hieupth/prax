@@ -406,6 +406,10 @@ impl WorkflowEngine {
                     task: node.task.clone(),
                     depth: 1,
                     budget,
+                    // Workflow waves carry no per-node route or tool
+                    // override — nodes run on the shared defaults.
+                    route: None,
+                    allowed_tools: None,
                 })
                 .collect();
             let outcomes = self.run_wave(&requests);

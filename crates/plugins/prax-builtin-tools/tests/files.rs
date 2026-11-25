@@ -520,6 +520,70 @@ fn edit_settles_the_checkpoint_ledger() {
     }
 }
 
+/// RED (pc2-rewind): a write's ledger intent must carry the file's
+/// BEFORE-state, so `builtin/rewind` can restore it. A prior file
+/// snapshots its content; a first write to a NEW file snapshots its
+/// absence (`inline: None`), not an empty file.
+#[test]
+fn write_captures_a_before_snapshot_in_the_intent() {
+    use prax_contract::session::FileSnapshot;
+    // planted_root: the seed file needs the directory first.
+    let root = planted_root("snapshot-write");
+    std::fs::write(root.as_path().join("seed.txt"), "before content").expect("seed file");
+    let seeded = rig();
+    let outcome = call(
+        &write_of(&root, &seeded),
+        &seeded,
+        &serde_json::json!({ "path": "seed.txt", "content": "after content" }),
+    );
+    assert!(
+        matches!(outcome, ToolOutcome::Succeeded { .. }),
+        "the write succeeded, got {outcome:?}"
+    );
+    let intents: Vec<Option<FileSnapshot>> = operation_events(&seeded)
+        .into_iter()
+        .filter_map(|event| match event {
+            OperationEvent::Intent { before, .. } => Some(before),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(intents.len(), 1, "one write, one intent: {intents:?}");
+    assert_eq!(
+        intents[0],
+        Some(FileSnapshot {
+            path: "seed.txt".to_owned(),
+            inline: Some("before content".to_owned()),
+            truncated: false,
+        }),
+        "the intent carries the file's prior content verbatim"
+    );
+
+    // A first write to a file that did NOT exist records the absence.
+    let fresh = rig();
+    let outcome = call(
+        &write_of(&root, &fresh),
+        &fresh,
+        &serde_json::json!({ "path": "fresh.txt", "content": "first" }),
+    );
+    assert!(matches!(outcome, ToolOutcome::Succeeded { .. }));
+    let intents: Vec<Option<FileSnapshot>> = operation_events(&fresh)
+        .into_iter()
+        .filter_map(|event| match event {
+            OperationEvent::Intent { before, .. } => Some(before),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        intents[0],
+        Some(FileSnapshot {
+            path: "fresh.txt".to_owned(),
+            inline: None,
+            truncated: false,
+        }),
+        "an absent prior file snapshots as None, never as empty content"
+    );
+}
+
 /// RED-TEAM: the ledger intent attributed write (and edit) effects to
 /// `(AgentId(session.0), session)` — a FABRICATED agent equal to the
 /// session — instead of the real caller. The intent must carry the

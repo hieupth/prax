@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use crate::core::SessionError;
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
-use prax_contract::session::{AgentId, OperationId, SessionId};
+use prax_contract::session::{AgentId, FileSnapshot, OperationId, SessionId};
 use prax_contract::session::{OperationEvent, SessionEventData, SessionStore, Timestamp};
 
 /// Failure of a checkpoint step.
@@ -82,11 +82,19 @@ impl CheckpointPolicyService {
 
     /// Record the intent durably (the append fsyncs with the JSONL
     /// backend — that fsync *is* the barrier) and hand out the dispatch
-    /// permit. Nothing external may run before this returns.
+    /// permit. Nothing external may run before this returns. A file
+    /// write/edit passes the file's state BEFORE the mutation in `before`
+    /// (recorded ON the intent, for rewind); every other effect passes
+    /// `None`.
     ///
     /// # Errors
     ///
     /// [`CheckpointError::Session`] when the intent append is refused.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each parameter is one fact the durable intent must \
+                  record; it mirrors the `EffectLedger` seam signature"
+    )]
     pub fn begin_effect(
         &self,
         session: &SessionId,
@@ -94,6 +102,7 @@ impl CheckpointPolicyService {
         actor: PrincipalId,
         policy: PolicyRef,
         parent: (AgentId, SessionId),
+        before: Option<&FileSnapshot>,
         now: Timestamp,
     ) -> Result<EffectPermit, CheckpointError> {
         let operation = OperationId(uuid::Uuid::new_v4());
@@ -104,6 +113,7 @@ impl CheckpointPolicyService {
                 actor,
                 policy,
                 parent,
+                before: before.cloned(),
             })],
             now,
         )?;
@@ -226,9 +236,10 @@ impl prax_contract::ledger::EffectLedger for CheckpointPolicyService {
         actor: PrincipalId,
         policy: PolicyRef,
         parent: (AgentId, SessionId),
+        before: Option<&FileSnapshot>,
         now: Timestamp,
     ) -> std::result::Result<EffectPermit, String> {
-        self.begin_effect(session, input_hash, actor, policy, parent, now)
+        self.begin_effect(session, input_hash, actor, policy, parent, before, now)
             .map_err(|error| error.to_string())
     }
 

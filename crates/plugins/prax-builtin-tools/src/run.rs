@@ -15,6 +15,7 @@ use std::time::Duration;
 use prax_contract::approval::{
     ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, Decision as ApprovalDecision, Recheck,
 };
+use prax_contract::background::BackgroundRegistry;
 use prax_contract::error::{CancelCause, EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
@@ -28,6 +29,7 @@ use prax_contract::tool::{
 
 use crate::effect::{APPROVAL_TTL_MS, GuardChain, Transaction, arguments_hash, refused, unknown};
 use crate::invalid;
+use crate::redact::Redactor;
 
 /// Default per-command budget.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -37,6 +39,17 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Maximum characters of output returned.
 pub(crate) const RUN_MAX_CHARS: usize = 4000;
+
+/// How one dispatched command runs: foreground through the executor
+/// seam (bounded by the timeout, cancellable), or as a tracked
+/// background task through the registry seam (returns its task id
+/// immediately, no timeout, ignores the batch token — surviving the
+/// call is the point).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchMode {
+    Foreground,
+    BackgroundTask,
+}
 
 /// A decider that always answers one way (tests, operator presets).
 pub struct Always(pub ApprovalDecision);
@@ -62,6 +75,18 @@ pub struct RunTool {
     guard: GuardChain,
     ledger: Arc<dyn EffectLedger>,
     sandbox: Mutex<Option<Arc<dyn SandboxPreflight>>>,
+    /// The background-task registry ([`BackgroundRegistry`]): where
+    /// `run_in_background` spawns and what `builtin/task_output` reads.
+    /// Optional like the sandbox — a stack without the seam (the bwrap
+    /// terminal composition, an alternative engine) has no background
+    /// execution, and a backgrounded call refuses honestly instead of
+    /// silently running in the foreground.
+    background: Mutex<Option<Arc<dyn BackgroundRegistry>>>,
+    /// The secret redactor ([`crate::redact`]): masks captured
+    /// secret-shaped values from the output text and the ledgered ask
+    /// summary. `None` until attached — an empty redactor masks nothing,
+    /// so tests never redact by accident.
+    redactor: Mutex<Option<Arc<Redactor>>>,
     /// How long one approval request stays answerable. Production uses
     /// [`APPROVAL_TTL_MS`]; this crate's own tests shorten it to prove
     /// that an allow granted after the expiry never dispatches.
@@ -113,8 +138,33 @@ impl RunTool {
             guard: GuardChain::new(policy, approval),
             ledger,
             sandbox: Mutex::new(None),
+            background: Mutex::new(None),
+            redactor: Mutex::new(None),
             approval_ttl_ms: APPROVAL_TTL_MS,
         }
+    }
+
+    /// Mount the secret redactor whose captured values are masked from
+    /// this tool's output text and ask summaries. Without one, nothing is
+    /// captured and nothing is masked (see [`crate::redact`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the redactor lock is poisoned.
+    pub fn attach_redactor(&self, redactor: Arc<Redactor>) {
+        self.redactor
+            .lock()
+            .expect("run redactor lock poisoned")
+            .replace(redactor);
+    }
+
+    /// The mounted redactor, or an empty one that masks nothing.
+    fn redactor(&self) -> Arc<Redactor> {
+        self.redactor
+            .lock()
+            .expect("run redactor lock poisoned")
+            .clone()
+            .unwrap_or_else(|| Arc::new(Redactor::empty()))
     }
 
     /// Set who answers `ask` verdicts.
@@ -144,6 +194,29 @@ impl RunTool {
         self.sandbox
             .lock()
             .expect("run sandbox lock poisoned")
+            .clone()
+    }
+
+    /// Mount the background-task registry `run_in_background` spawns
+    /// through, exactly like the optional sandbox. Without it, a
+    /// backgrounded call refuses before dispatch — it must never
+    /// silently degrade into a foreground run the caller expects to
+    /// return immediately.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the background lock is poisoned.
+    pub fn attach_background(&self, registry: Arc<dyn BackgroundRegistry>) {
+        self.background
+            .lock()
+            .expect("run background lock poisoned")
+            .replace(registry);
+    }
+
+    fn background_slot(&self) -> Option<Arc<dyn BackgroundRegistry>> {
+        self.background
+            .lock()
+            .expect("run background lock poisoned")
             .clone()
     }
 
@@ -181,6 +254,13 @@ impl RunTool {
         // the executor slot forever. A malformed or over-ceiling value
         // is invalid-argument feedback, never a silent fallback that
         // looks like the caller's request was honored.
+        //
+        // `run_in_background: true` changes the timeout's SEMANTICS, not
+        // its parsing: a background task is meant to outlive every
+        // budget (a dev server dies at the default 120 s otherwise), so
+        // NO timeout applies to it — `timeout_ms` is parsed (honest
+        // feedback on a malformed value) and then ignored, which the
+        // schema says.
         let timeout = match arguments.get("timeout_ms") {
             None | Some(serde_json::Value::Null) => DEFAULT_TIMEOUT,
             Some(value) => {
@@ -201,6 +281,26 @@ impl RunTool {
                 requested
             }
         };
+        let background = match arguments.get("run_in_background") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(value) => {
+                let Some(flag) = value.as_bool() else {
+                    return invalid(&format!(
+                        "run: `run_in_background` must be a boolean, got {value}"
+                    ));
+                };
+                flag
+            }
+        };
+
+        // 0. Secret redaction capture: a secret-shaped `export KEY=value`
+        //    literal in this command is remembered for THIS session, so a
+        //    later `echo $KEY` (whose OUTPUT carries the value) redacts.
+        //    The policy verdict itself still sees the REAL command (an
+        //    allowlist must match what actually runs); only the
+        //    ledgered ask summary below is masked.
+        let redactor = self.redactor();
+        redactor.capture_command(&ctx.session, command);
 
         // 1–2. Permission — the ARGUMENT-AWARE verdict leg of the shared
         //    guard chain (see [`GuardChain::authorize_call`]): the policy
@@ -208,21 +308,59 @@ impl RunTool {
         //    config runs those ask-free), an `ask` verdict yields the
         //    ledgered approval dispatch rechecks, and the sealed decision
         //    is revalidated against a mid-flight policy swap. The payload
-        //    summary is the command itself; the chain prefixes the
+        //    summary is the command, with captured secret values masked
+        //    before it is ledgered for a human; the chain prefixes the
         //    policy's reason.
         let approval = match self.guard.authorize_call(
             &ctx.session,
             &Self::tool_name(),
             command,
             &arguments_hash(command),
-            &format!("`{command}`"),
+            &format!("`{}`", redactor.redact(Some(&ctx.session), command)),
             self.approval_ttl_ms,
         ) {
             Ok(approval) => approval,
             Err(outcome) => return *outcome,
         };
 
-        self.dispatch_and_settle(ctx, command, timeout, approval.as_ref())
+        let mode = if background {
+            DispatchMode::BackgroundTask
+        } else {
+            DispatchMode::Foreground
+        };
+        self.dispatch_and_settle(ctx, command, timeout, mode, approval.as_ref())
+    }
+
+    /// Step 3, the dispatch-time approval recheck (contract §6): the
+    /// ledgered decision must be a terminal allow for the payload being
+    /// dispatched, still unexpired, at the moment of dispatch. The
+    /// presented digest is RECOMPUTED from the command about to run —
+    /// the ledger compares it against the hash it recorded durably
+    /// (`HashMismatch` otherwise); echoing the permit's own copy back
+    /// would compare the record with itself and could never fail on
+    /// payload grounds. The decider's answer alone never authorizes
+    /// anything.
+    fn recheck_at_dispatch(
+        &self,
+        session: &prax_contract::session::SessionId,
+        command: &str,
+        approval: Option<&ApprovalId>,
+        now: prax_contract::session::Timestamp,
+    ) -> Result<(), Box<ToolOutcome>> {
+        let Some(approval) = approval else {
+            return Ok(());
+        };
+        match self
+            .guard
+            .approval()
+            .recheck(session, approval, &arguments_hash(command), now)
+        {
+            Recheck::Allow => Ok(()),
+            verdict => Err(Box::new(refused(&format!(
+                "the approval no longer permits this command at \
+                 dispatch ({verdict:?}); request it again"
+            )))),
+        }
     }
 
     /// Open the ledger transaction, run the command, settle it. The
@@ -235,6 +373,7 @@ impl RunTool {
         ctx: &ToolContext,
         command: &str,
         timeout: Duration,
+        mode: DispatchMode,
         approval: Option<&ApprovalId>,
     ) -> ToolOutcome {
         // Ledger facts are stamped when they are written. The approval
@@ -242,30 +381,11 @@ impl RunTool {
         // clock starts here, not at the call's start.
         let now = now_millis();
 
-        // 3. Dispatch-time approval recheck (contract §6): the ledgered
-        //    decision must be a terminal allow for the payload being
-        //    dispatched, still unexpired, at the moment of dispatch. The
-        //    presented digest is RECOMPUTED from the command about to
-        //    run — the ledger compares it against the hash it recorded
-        //    durably (`HashMismatch` otherwise); echoing the permit's
-        //    own copy back would compare the record with itself and
-        //    could never fail on payload grounds. The decider's answer
-        //    alone never authorizes anything.
-        if let Some(approval) = approval {
-            match self.guard.approval().recheck(
-                &ctx.session,
-                approval,
-                &arguments_hash(command),
-                now,
-            ) {
-                Recheck::Allow => {}
-                verdict => {
-                    return refused(&format!(
-                        "the approval no longer permits this command at \
-                         dispatch ({verdict:?}); request it again"
-                    ));
-                }
-            }
+        // 3. Dispatch-time approval recheck (contract §6): see
+        //    [`Self::recheck_at_dispatch`] for what binds the ledgered
+        //    decision to the payload about to run.
+        if let Err(outcome) = self.recheck_at_dispatch(&ctx.session, command, approval, now) {
+            return *outcome;
         }
 
         // 4. Checkpoint transaction around the real effect. A refused
@@ -278,6 +398,7 @@ impl RunTool {
             &ctx.agent,
             &arguments_hash(command),
             "builtin/run",
+            None,
             now,
         ) {
             Ok(transaction) => transaction,
@@ -311,17 +432,43 @@ impl RunTool {
                 }
             },
         };
+        // 4.6 Background capability check, BEFORE the dispatch marker:
+        //    a backgrounded call without the seam refuses like the
+        //    sandbox — nothing executed, one honest failed settlement,
+        //    and NEVER a silent foreground fallback (the caller asked
+        //    for a call that returns immediately; running the command
+        //    here would hang the turn and mislead the model).
+        let registry = match mode {
+            DispatchMode::Foreground => None,
+            DispatchMode::BackgroundTask => match self.background_seam(&transaction) {
+                Ok(registry) => Some(registry),
+                Err(outcome) => return *outcome,
+            },
+        };
         if let Err(outcome) = transaction.mark_dispatched() {
             return *outcome;
         }
 
         // 5. The effect itself. The shell context is keyed by the
-        //    SESSION: cwd and exports persist across this conversation's
-        //    calls, and a fresh random key would throw that away. The
-        //    batch token rides along: a mid-command flip kills the
-        //    process group (an OBSERVED kill, so the settlement below is
-        //    an honest Cancelled — never an UnknownEffect).
+        //    SESSION (cwd/exports persist across the conversation's
+        //    calls). On the foreground path the batch token rides
+        //    along: a mid-command flip kills the process group (an
+        //    OBSERVED kill, so the settlement is an honest Cancelled).
+        //    A background task deliberately ignores the token —
+        //    surviving its call is the point; its kill paths are
+        //    `task_output`'s kill and the engine's lifetime.
         let shell_key = AgentId(ctx.session.0);
+        if let DispatchMode::BackgroundTask = mode {
+            let registry = registry.expect("checked above: background implies a registry");
+            return self.dispatch_background(
+                ctx,
+                &transaction,
+                &shell_key,
+                command,
+                &registry,
+                preflight.as_ref(),
+            );
+        }
         match self
             .executor
             .run_cancellable(&shell_key, command, timeout, &ctx.cancellation)
@@ -337,7 +484,14 @@ impl RunTool {
                 if let Err(outcome) = transaction.settle(settled) {
                     return *outcome;
                 }
-                present(&outcome, transaction.permit(), &status, self.absence_note())
+                present(
+                    &outcome,
+                    transaction.permit(),
+                    &status,
+                    self.absence_note(),
+                    &self.redactor(),
+                    &ctx.session,
+                )
             }
             Err(TerminalFailure::Spawn(reason)) => {
                 // A spawn that never started is observed-not-dispatched:
@@ -361,6 +515,90 @@ impl RunTool {
             // dispatch really may have taken effect, so the honest
             // outcome stays the unknown a retry must not guess past.
             Err(error) => unknown(transaction.permit(), &error.to_string()),
+        }
+    }
+
+    /// The `run_in_background` branch: spawn through the registry seam
+    /// and settle the SPAWN as the observed effect. The process keeps
+    /// RUNNING when this returns — the honest settlement is a Succeeded
+    /// whose receipt carries evidence kind `background` and the task id
+    /// (the spawn was observed; an `UnknownEffect` would forbid work
+    /// the caller can in fact safely continue), and the presentation
+    /// names the task id the model polls `builtin/task_output` with.
+    /// No timeout applies to a background task; it lives for the
+    /// engine's lifetime unless killed.
+    fn dispatch_background(
+        &self,
+        ctx: &ToolContext,
+        transaction: &Transaction<'_>,
+        shell_key: &AgentId,
+        command: &str,
+        registry: &Arc<dyn BackgroundRegistry>,
+        preflight: Option<&EnforcementReport>,
+    ) -> ToolOutcome {
+        match registry.spawn(shell_key, command) {
+            Ok(task_id) => {
+                let status = EffectStatus::Succeeded {
+                    receipt: Receipt {
+                        kind: "background".to_owned(),
+                        evidence: background_evidence(&task_id, preflight),
+                    },
+                };
+                // ATTACK (hunt): a refused settlement after a SUCCESSFUL
+                // spawn is the honest unknown — the process runs, the
+                // ledger cannot prove it, a retry would double it.
+                if let Err(outcome) = transaction.settle(status) {
+                    return *outcome;
+                }
+                present_background(
+                    &task_id,
+                    transaction.permit(),
+                    self.absence_note(),
+                    &self.redactor(),
+                    &ctx.session,
+                )
+            }
+            Err(reason) => {
+                // The task never started (spawn failure or a full
+                // registry): nothing executed, so the honest settlement
+                // is Failed and a retry is safe — never the unknown.
+                transaction.settle_before_dispatch(
+                    Error::Internal {
+                        cause: Arc::new(std::io::Error::other(reason.to_string())),
+                    },
+                    format!("the task could not start, so nothing was executed ({reason})"),
+                    "the background-spawn-failure settlement could not be recorded",
+                )
+            }
+        }
+    }
+
+    /// The resolved background seam, or the honest pre-dispatch
+    /// refusal when the stack mounted none: the caller asked for a call
+    /// that returns immediately, so silently running the command in
+    /// the foreground would hang the turn and mislead the model.
+    fn background_seam(
+        &self,
+        transaction: &Transaction<'_>,
+    ) -> Result<Arc<dyn BackgroundRegistry>, Box<ToolOutcome>> {
+        match self.background_slot() {
+            Some(registry) => Ok(registry),
+            None => Err(Box::new(
+                transaction.settle_before_dispatch(
+                    Error::InvalidInput {
+                        detail: prax_contract::error::SafeString(
+                            "background execution is not available: no background registry \
+                         is mounted"
+                                .to_owned(),
+                        ),
+                    },
+                    "background execution is not available: no background registry is \
+                 mounted, so nothing was executed; run the command in the \
+                 foreground (leave `run_in_background` unset)"
+                        .to_owned(),
+                    "the background-unavailability settlement could not be recorded",
+                ),
+            )),
         }
     }
 }
@@ -394,6 +632,47 @@ impl ToolImpl for RunTool {
     /// IT instead of refusing the call closed.
     fn self_gated(&self) -> bool {
         true
+    }
+}
+
+/// The background spawn's receipt evidence: the task id (what the model
+/// and the ledger both key on) plus the sandbox's report when one
+/// answered — the enforcement proof rides in the same receipt the
+/// foreground path stamps, under its own key.
+fn background_evidence(task_id: &str, report: Option<&EnforcementReport>) -> serde_json::Value {
+    let mut evidence = serde_json::json!({ "task_id": task_id });
+    if let Some(report) = report {
+        evidence["sandbox"] = serde_json::to_value(report).unwrap_or(serde_json::Value::Null);
+    }
+    evidence
+}
+
+/// The backgrounded call's presentation: the task id is the headline
+/// fact (the model polls `builtin/task_output` with it), then the one
+/// line that says NO timeout applies, then — when no sandbox is
+/// mounted — the same honesty line the foreground path appends.
+fn present_background(
+    task_id: &str,
+    permit: &EffectPermit,
+    note: Option<&str>,
+    redactor: &Redactor,
+    session: &prax_contract::session::SessionId,
+) -> ToolOutcome {
+    let mut body = format!(
+        "exit: backgrounded\ntask: {task_id}\n(the command runs with NO timeout; \
+         poll builtin/task_output with this task id — its `kill: true` stops it)"
+    );
+    if let Some(note) = note {
+        body.push('\n');
+        body.push_str(note);
+    }
+    let body = redactor.redact(Some(session), &body);
+    ToolOutcome::Succeeded {
+        value: serde_json::json!({ "backgrounded": true, "task_id": task_id }),
+        content: vec![ContentBlock::Text {
+            text: body.into_owned(),
+        }],
+        provenance: run_provenance(permit),
     }
 }
 
@@ -456,13 +735,16 @@ fn settle_status(outcome: &TerminalOutput, timeout: Duration) -> EffectStatus {
 }
 
 /// The agent-shaped presentation: exit code first (the most
-/// decision-relevant fact), then a bounded tail of the output, then —
-/// when no sandbox is mounted — the one-line statement of that absence.
+/// decision-relevant fact), then a bounded tail of the output — with any
+/// captured secret value masked before it reaches the transcript — then,
+/// when no sandbox is mounted, the one-line statement of that absence.
 fn present(
     outcome: &TerminalOutput,
     permit: &EffectPermit,
     status: &EffectStatus,
     note: Option<&str>,
+    redactor: &Redactor,
+    session: &prax_contract::session::SessionId,
 ) -> ToolOutcome {
     // A cancellation is an OBSERVED kill: the header names it, because
     // the model reads the header to decide what happened. A bare
@@ -497,13 +779,18 @@ fn present(
         body.push('\n');
         body.push_str(note);
     }
+    // Secret redaction (pattern-based — see [`crate::redact`]): captured
+    // values never reach the transcript, in successes and failures alike.
+    let body = redactor.redact(Some(session), &body);
     match status {
         EffectStatus::Succeeded { .. } => ToolOutcome::Succeeded {
             value: serde_json::json!({
                 "exit_code": outcome.exit_code,
                 "timed_out": outcome.timed_out,
             }),
-            content: vec![ContentBlock::Text { text: body }],
+            content: vec![ContentBlock::Text {
+                text: body.into_owned(),
+            }],
             provenance: run_provenance(permit),
         },
         // RED-TEAM: the failure used to collapse into a vacuous
@@ -512,7 +799,9 @@ fn present(
         // ExecutionFailed with the code, Internal) is the honest one.
         EffectStatus::Failed { error } => ToolOutcome::Failed {
             error: error.clone(),
-            content: vec![ContentBlock::Text { text: body }],
+            content: vec![ContentBlock::Text {
+                text: body.into_owned(),
+            }],
         },
         // `settle_status` never produces anything else today; a future
         // status kind settles as an internal failure rather than lying.
@@ -520,7 +809,9 @@ fn present(
             error: Error::Internal {
                 cause: Arc::new(std::io::Error::other("unmapped settlement status")),
             },
-            content: vec![ContentBlock::Text { text: body }],
+            content: vec![ContentBlock::Text {
+                text: body.into_owned(),
+            }],
         },
     }
 }

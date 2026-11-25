@@ -23,7 +23,19 @@
 //! separate calls stays the semantic; each write is atomic and
 //! complete. The workspace root itself is not a file: a path that
 //! resolves onto it is refused before anything mutates.
+//!
+//! Every write and edit records the file's state BEFORE the mutation on
+//! its ledger intent (a [`FileSnapshot`], capped at
+//! [`FILE_SNAPSHOT_CAP_BYTES`]) — that is what `builtin/rewind` restores
+//! from. A prior file that is not UTF-8 text or exceeds the cap cannot
+//! be snapshotted faithfully, so the mutation is REFUSED before the
+//! intent opens (a snapshot that could not be restored honestly must not
+//! exist; shell commands can still overwrite such files, snapshotless).
+//! Read output passes through the secret redactor ([`crate::redact`]):
+//! captured secret-shaped values in a served file never reach the
+//! transcript.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -31,7 +43,7 @@ use prax_contract::approval::{ApprovalDecider, ApprovalLedger};
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
-use prax_contract::session::now_millis;
+use prax_contract::session::{FILE_SNAPSHOT_CAP_BYTES, FileSnapshot, now_millis};
 use prax_contract::tool::{
     NamespacedName, Provenance, Scheduling, ToolContext, ToolDefinition, ToolImpl, ToolOutcome,
     VerdictPolicy,
@@ -39,6 +51,7 @@ use prax_contract::tool::{
 
 use crate::effect::{APPROVAL_TTL_MS, GuardChain, Transaction, arguments_hash, refused};
 use crate::invalid;
+use crate::redact::Redactor;
 
 /// Failure specific to file tools.
 #[derive(Debug, thiserror::Error)]
@@ -167,13 +180,28 @@ fn normalize(path: &Path) -> PathBuf {
 #[derive(Debug)]
 pub struct ReadTool {
     root: WorkspaceRoot,
+    /// The secret redactor ([`crate::redact`]) for served file text;
+    /// `None` (nothing captured, nothing masked) until attached.
+    redactor: Option<Arc<Redactor>>,
 }
 
 impl ReadTool {
     /// Confine to `root`.
     #[must_use]
     pub fn new(root: WorkspaceRoot) -> Self {
-        Self { root }
+        Self {
+            root,
+            redactor: None,
+        }
+    }
+
+    /// Mount the secret redactor whose captured values are masked from
+    /// served file text. Without one, nothing is captured and nothing is
+    /// masked (see [`crate::redact`]).
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
+        self.redactor = Some(redactor);
+        self
     }
 }
 
@@ -312,6 +340,14 @@ impl WriteTool {
         // above waited OUTSIDE the lock: a human thinking must not
         // freeze every other write in the workspace.
         let _write_guard = self.root.write_guard();
+        // The BEFORE-snapshot rides the intent (builtin/rewind restores
+        // from it). A prior file that cannot be snapshotted faithfully
+        // (not UTF-8, or over the snapshot cap) refuses the write before
+        // anything opens or mutates.
+        let before = match FileSnapshot::capture(&resolved, path) {
+            Ok(snapshot) => snapshot,
+            Err(reason) => return invalid(&format!("write refused: {reason}")),
+        };
         let now = now_millis();
         let transaction = match Transaction::open(
             self.ledger.as_ref(),
@@ -319,6 +355,7 @@ impl WriteTool {
             &ctx.agent,
             &hash,
             "builtin/write",
+            Some(&before),
             now,
         ) {
             Ok(transaction) => transaction,
@@ -503,6 +540,13 @@ impl EditTool {
                 updated.push_str(&text[..at]);
                 updated.push_str(new);
                 updated.push_str(&text[at + old.len()..]);
+                // The BEFORE-snapshot rides the intent (a prior file too
+                // big to snapshot faithfully refuses before anything
+                // opens; the read above already refused non-UTF-8).
+                let before = match edit_snapshot(path, &text) {
+                    Ok(snapshot) => snapshot,
+                    Err(outcome) => return *outcome,
+                };
                 let now = now_millis();
                 let transaction = match Transaction::open(
                     self.ledger.as_ref(),
@@ -510,6 +554,7 @@ impl EditTool {
                     &ctx.agent,
                     &hash,
                     "builtin/edit",
+                    Some(&before),
                     now,
                 ) {
                     Ok(transaction) => transaction,
@@ -597,11 +642,24 @@ impl ToolImpl for ReadTool {
             return too_large(size);
         }
         match std::fs::read_to_string(&resolved) {
-            Ok(text) => ToolOutcome::Succeeded {
-                value: serde_json::json!({ "bytes": text.len() }),
-                content: vec![ContentBlock::Text { text }],
-                provenance: file_provenance("read"),
-            },
+            Ok(text) => {
+                // Secret redaction (pattern-based — see [`crate::redact`]):
+                // a captured value inside a served file never reaches the
+                // transcript. The byte count stays the FILE's true size.
+                let served = self
+                    .redactor
+                    .as_ref()
+                    .map_or(Cow::Borrowed(text.as_str()), |redactor| {
+                        redactor.redact(None, &text)
+                    });
+                ToolOutcome::Succeeded {
+                    value: serde_json::json!({ "bytes": text.len() }),
+                    content: vec![ContentBlock::Text {
+                        text: served.into_owned(),
+                    }],
+                    provenance: file_provenance("read"),
+                }
+            }
             Err(error) => io_failed(&resolved, &error.to_string()),
         }
     }
@@ -754,6 +812,27 @@ fn settled_provenance(action: &str, permit: &EffectPermit) -> Provenance {
 /// that breaks the syntax is reported with its location immediately, so
 /// the model fixes it in the next call instead of three tool calls
 /// later.
+/// The BEFORE-snapshot of an edit: the file's content as the read saw
+/// it, refusing one too big to snapshot faithfully — writing back a
+/// partial prefix on a rewind would corrupt the file, so the mutation
+/// refuses instead (the read above already refused a non-UTF-8 file).
+fn edit_snapshot(path: &str, text: &str) -> Result<FileSnapshot, Box<ToolOutcome>> {
+    if text.len() > FILE_SNAPSHOT_CAP_BYTES {
+        return Err(Box::new(invalid(&format!(
+            "edit refused: the prior content is {} bytes, over the {} byte \
+             snapshot cap — a faithful rewind would be impossible; the file \
+             was not changed",
+            text.len(),
+            FILE_SNAPSHOT_CAP_BYTES
+        ))));
+    }
+    Ok(FileSnapshot {
+        path: path.to_owned(),
+        inline: Some(text.to_owned()),
+        truncated: false,
+    })
+}
+
 fn edited_outcome(
     path: &str,
     resolved: &Path,
@@ -791,8 +870,9 @@ fn write_atomically(target: &Path, content: &str) -> Result<(), String> {
 }
 
 /// The external effect of one rewrite: unique tmp beside the target,
-/// then an atomic rename over it. `Err` carries the io reason.
-fn replace_atomically(target: &Path, contents: &str) -> Result<(), String> {
+/// then an atomic rename over it. `Err` carries the io reason. Shared
+/// with `builtin/rewind`'s restore (the same atomicity discipline).
+pub(crate) fn replace_atomically(target: &Path, contents: &str) -> Result<(), String> {
     let tmp = unique_tmp(target);
     if let Err(error) = std::fs::write(&tmp, contents) {
         return Err(error.to_string());
@@ -814,7 +894,7 @@ fn unique_tmp(target: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn escape() -> ToolOutcome {
+pub(crate) fn escape() -> ToolOutcome {
     ToolOutcome::Failed {
         error: Error::SecurityDenied {
             policy: prax_contract::error::PolicyRef(FileError::Escape.to_string()),
@@ -837,7 +917,8 @@ fn io_failed(path: &Path, reason: &str) -> ToolOutcome {
 
 /// The registration over the seam trait objects a resolved slot
 /// already carries (the stable-Rust limit [`RunTool::from_seams`]
-/// documents applies here too).
+/// documents applies here too). The read tool carries `redactor` so its
+/// served text masks captured secrets.
 pub(crate) fn register_seams(
     registry: &dyn prax_contract::tool::ToolRegistry,
     root: WorkspaceRoot,
@@ -845,6 +926,7 @@ pub(crate) fn register_seams(
     approval: Arc<dyn ApprovalLedger>,
     ledger: Arc<dyn EffectLedger>,
     decider: Option<Arc<dyn ApprovalDecider>>,
+    redactor: Option<Arc<Redactor>>,
 ) -> Result<(), Error> {
     let write = WriteTool::from_seams(
         root.clone(),
@@ -857,7 +939,11 @@ pub(crate) fn register_seams(
         write.attach_decider(Arc::clone(&decider));
         edit.attach_decider(decider);
     }
-    registry.register(Arc::new(ReadTool { root }))?;
+    let mut read = ReadTool::new(root);
+    if let Some(redactor) = redactor {
+        read = read.with_redactor(redactor);
+    }
+    registry.register(Arc::new(read))?;
     registry.register(Arc::new(write))?;
     registry.register(Arc::new(edit))?;
     Ok(())

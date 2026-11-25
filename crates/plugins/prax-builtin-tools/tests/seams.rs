@@ -15,12 +15,16 @@ use prax_contract::approval::{
     DecisionOutcome, PendingApproval, Recheck,
 };
 use prax_contract::auth::PrincipalId;
+use prax_contract::background::{
+    BackgroundRegistry, BackgroundRegistrySlot, BackgroundSpawnFailure, BackgroundTaskSnapshot,
+    BackgroundTaskStatus,
+};
 use prax_contract::error::{EffectStatus, Error, PolicyRef};
 use prax_contract::ledger::{EffectLedger, EffectLedgerSlot, EffectPermit};
 use prax_contract::sandbox::{
     EnforcementReport, SandboxError, SandboxMode, SandboxPreflight, SandboxPreflightSlot,
 };
-use prax_contract::session::{AgentId, OperationId, SessionId, Timestamp};
+use prax_contract::session::{AgentId, FileSnapshot, OperationId, SessionId, Timestamp};
 use prax_contract::terminal::{
     TerminalExecutor, TerminalExecutorService, TerminalFailure, TerminalOutput,
 };
@@ -58,6 +62,7 @@ impl EffectLedger for RecordingLedger {
         _actor: PrincipalId,
         _policy: PolicyRef,
         _parent: (AgentId, SessionId),
+        _before: Option<&FileSnapshot>,
         _now: Timestamp,
     ) -> Result<EffectPermit, String> {
         self.steps.lock().expect("ledger steps lock").push("begin");
@@ -271,6 +276,31 @@ impl TerminalExecutor for RecordingExecutor {
     }
 }
 
+/// A background registry with the real SHAPE but no processes: it
+/// backgrounds any command as a running task, so the plugin-wiring
+/// test exercises the whole `run_in_background` path without spawning
+/// shells.
+#[derive(Debug, Default)]
+struct RecordingBackground;
+
+impl BackgroundRegistry for RecordingBackground {
+    fn spawn(&self, _agent: &AgentId, _command: &str) -> Result<String, BackgroundSpawnFailure> {
+        Ok("bg-5".to_owned())
+    }
+
+    fn snapshot(&self, _agent: &AgentId, task_id: &str) -> Option<BackgroundTaskSnapshot> {
+        Some(BackgroundTaskSnapshot {
+            task_id: task_id.to_owned(),
+            status: BackgroundTaskStatus::Running,
+            output: String::new(),
+        })
+    }
+
+    fn kill(&self, agent: &AgentId, task_id: &str) -> Option<BackgroundTaskSnapshot> {
+        self.snapshot(agent, task_id)
+    }
+}
+
 fn executor() -> Arc<RecordingExecutor> {
     Arc::new(RecordingExecutor(Mutex::new(Vec::new())))
 }
@@ -331,6 +361,16 @@ struct Mounted {
 }
 
 async fn mount_over_fakes(root: std::path::PathBuf) -> Mounted {
+    mount_over_fakes_with(root, None).await
+}
+
+/// The same stack with an OPTIONAL `prax/background-registry` slot: the
+/// background seam is mounted only where an engine publishes it, and
+/// the tests below pin what the tool surface looks like in both cases.
+async fn mount_over_fakes_with(
+    root: std::path::PathBuf,
+    background: Option<Arc<dyn BackgroundRegistry>>,
+) -> Mounted {
     let ledger = Arc::new(RecordingLedger::default());
     let policy = FlippingPolicy::allowing();
     let approval = ScriptedApproval::answering(Recheck::Allow);
@@ -386,6 +426,22 @@ async fn mount_over_fakes(root: std::path::PathBuf) -> Mounted {
             preflight: sandbox_seam,
         }))
         .expect("provide sandbox");
+    // The session store the todo/rewind tools persist through — the
+    // concrete in-memory store is a fixture, mounted under the contract
+    // slot exactly like the provider plugin would.
+    let store_seam: Arc<dyn prax_contract::session::SessionStore> = Arc::new(
+        prax_sessions::core::SessionCore::new(Arc::new(prax_sessions::core::InMemorySink::new())),
+    );
+    let _seat_store = ctx
+        .provide(Arc::new(prax_contract::session::SessionStoreSlot {
+            store: store_seam,
+        }))
+        .expect("provide session store");
+
+    let _seat_background = background.map(|registry| {
+        ctx.provide(Arc::new(BackgroundRegistrySlot { registry }))
+            .expect("provide background registry")
+    });
 
     let plugin = BuiltinToolsPlugin::new(root);
     let input = plugin.prepare(()).expect("infallible prepare");
@@ -631,8 +687,95 @@ fn an_approval_ledger_fake_that_no_longer_allows_refuses_the_dispatch() {
     assert!(ledger.steps().is_empty(), "no transaction opened");
 }
 
-// ---------- the sandbox-preflight seam: a refusal settles failed and never spawns ----------
+// ---------- the background-registry seam: the task surface mounts only where tasks can ----------
 
+/// RED (pc6): with the seam mounted, `run_in_background` backgrounds
+/// through it and `builtin/task_output` is REGISTERED — the two verbs
+/// of the task door appear together or not at all.
+#[tokio::test]
+async fn the_background_slot_mounts_run_in_background_and_task_output() {
+    let mounted = mount_over_fakes_with(
+        workspace("apply-background"),
+        Some(Arc::new(RecordingBackground)),
+    )
+    .await;
+    // task_output is advertised exactly when the registry is.
+    let snapshot = mounted.registry.snapshot();
+    assert!(
+        mounted
+            .registry
+            .resolve(&snapshot, "builtin/task_output")
+            .is_ok(),
+        "task_output is registered beside the mounted seam"
+    );
+    let outcome = mounted
+        .tool("builtin/run")
+        .invoke_with_session(
+            &tool_ctx(),
+            &serde_json::json!({ "command": "cargo watch", "run_in_background": true }),
+        )
+        .expect("run handles sessions");
+    let ToolOutcome::Succeeded { value, content, .. } = &outcome else {
+        panic!("the backgrounded run succeeds: {outcome:?}");
+    };
+    assert_eq!(value["task_id"], "bg-5");
+    let text = match content.first() {
+        Some(prax_contract::llm::ContentBlock::Text { text }) => text,
+        other => panic!("no text block, got {other:?}"),
+    };
+    assert!(
+        text.contains("exit: backgrounded") && text.contains("task: bg-5"),
+        "the task id is the headline fact: {text}"
+    );
+    // The foreground executor was never touched: the effect went
+    // through the background seam.
+    assert!(
+        commands(&mounted.executor).is_empty(),
+        "the backgrounded run must not reach the foreground executor"
+    );
+}
+
+/// RED (pc6): with NO seam mounted, the tool surface stays exactly as
+/// before — no `builtin/task_output` advertisement, and a backgrounded run
+/// refuses before dispatch instead of silently running in the
+/// foreground.
+#[tokio::test]
+async fn without_the_background_slot_there_is_no_task_surface() {
+    let mounted = mount_over_fakes_with(workspace("apply-no-background"), None).await;
+    let snapshot = mounted.registry.snapshot();
+    assert!(
+        mounted
+            .registry
+            .resolve(&snapshot, "builtin/task_output")
+            .is_err(),
+        "task_output is not advertised without the seam"
+    );
+    let outcome = mounted
+        .tool("builtin/run")
+        .invoke_with_session(
+            &tool_ctx(),
+            &serde_json::json!({ "command": "echo never", "run_in_background": true }),
+        )
+        .expect("run handles sessions");
+    match &outcome {
+        ToolOutcome::Failed {
+            error: Error::InvalidInput { .. },
+            ..
+        } => {}
+        other => panic!("expected the honest unavailability refusal, got {other:?}"),
+    }
+    assert!(
+        commands(&mounted.executor).is_empty(),
+        "the refused call never reached the foreground shell"
+    );
+    assert_eq!(
+        mounted.ledger.steps(),
+        vec!["begin", "settle"],
+        "refused before dispatch: no marker, one failure settlement"
+    );
+}
+
+// ---------- the sandbox-preflight seam: a refusal settles failed and never spawns ----------
 #[test]
 fn a_refusing_sandbox_fake_settles_failed_and_never_spawns() {
     let ledger = Arc::new(RecordingLedger::default());

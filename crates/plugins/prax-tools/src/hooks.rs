@@ -6,6 +6,7 @@
 //! never alter the settlement. No hooks configured means the dispatch
 //! path is untouched.
 
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -88,8 +89,7 @@ pub(crate) fn run_post(hooks: &Hooks, facts: &HookFacts<'_>) {
 /// `{args_json}` expands LAST: an argument value that happens to
 /// contain a placeholder token must not be re-expanded.
 fn expand(template: &str, facts: &HookFacts<'_>) -> String {
-    let single_quoted =
-        |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let single_quoted = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
     template
         .replace("{tool}", &single_quoted(facts.tool))
         .replace("{session}", &single_quoted(facts.session))
@@ -106,6 +106,10 @@ fn run_hook(command: &str) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // Own process group: the budget kill must reach the hook's
+        // whole tree — a `sleep` under the shell would otherwise
+        // survive the shell's death and hold the output pipes open.
+        .process_group(0)
         .spawn()
         .map_err(|error| format!("the hook could not spawn: {error}"))?;
     // Dedicated readers drain the pipes while the wait loop polls: a
@@ -124,6 +128,21 @@ fn run_hook(command: &str) -> Result<(), String> {
             Err(error) => return Err(format!("waiting on the hook failed: {error}")),
         }
     };
+    // The budget kill lands BEFORE the drain joins: the shell's
+    // descendants hold the pipe write-ends, so joining first would wait
+    // them out and the kill would come too late to matter. The killer
+    // runs OUTSIDE the hook's group (`kill -9 -- -<pgid>`), so it
+    // survives to deliver the signal; a hook that exited in the
+    // meantime just makes it a harmless no-op.
+    if status.is_none() {
+        let _ = Command::new("bash")
+            .arg("-c")
+            .arg(format!("kill -9 -- -{}", child.id()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let output = cap(&format!(
         "{}{}",
         String::from_utf8_lossy(&stdout.join().unwrap_or_default()),
@@ -132,10 +151,9 @@ fn run_hook(command: &str) -> Result<(), String> {
     match status {
         Some(status) if status.success() => Ok(()),
         Some(status) => Err(format!("the hook failed ({status}); output: {output}")),
-        // The budget kill: reap the child, refuse (pre) or log (post)
-        // with whatever the hook managed to say first.
+        // The budget kill: reap the shell, then refuse (pre) or log
+        // (post) with whatever the hook managed to say first.
         None => {
-            let _ = child.kill();
             let _ = child.wait();
             Err(format!(
                 "the hook timed out at the {HOOK_BUDGET:?} budget and was killed; \
@@ -161,7 +179,7 @@ fn cap(raw: &str) -> String {
         return trimmed.to_owned();
     }
     let mut capped = trimmed.chars().take(REASON_LIMIT).collect::<String>();
-    capped.push(" …[truncated]");
+    capped.push_str(" …[truncated]");
     capped
 }
 
@@ -205,8 +223,7 @@ mod tests {
         };
         let expanded = expand("log {tool} {session} {args_json}", &facts);
         assert_eq!(
-            expanded,
-            "log 'builtin/run' '0195-1' '{\"cmd\":\"ls\"}'",
+            expanded, "log 'builtin/run' '0195-1' '{\"cmd\":\"ls\"}'",
             "every placeholder becomes one quoted argument"
         );
     }
@@ -216,8 +233,8 @@ mod tests {
     #[test]
     fn a_zero_exit_passes_and_a_non_zero_exit_names_the_output() {
         assert!(run_hook("true").is_ok(), "a zero exit is not a failure");
-        let failure = run_hook("echo veto-reason >&2; exit 3")
-            .expect_err("a non-zero exit is a failure");
+        let failure =
+            run_hook("echo veto-reason >&2; exit 3").expect_err("a non-zero exit is a failure");
         assert!(
             failure.contains("exit status: 3") && failure.contains("veto-reason"),
             "the failure carries the status and the hook's output: {failure}"

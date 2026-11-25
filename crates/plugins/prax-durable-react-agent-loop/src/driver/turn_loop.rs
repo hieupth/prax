@@ -12,7 +12,7 @@ use prax_contract::orchestration::ChildTurnLimits;
 use prax_contract::prompt::{PromptRequest, SkillSummary};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, StepId, TurnEndReason, TurnId};
 use prax_contract::session::{SessionHandle, now_millis};
-use prax_contract::tool::{CancellationToken, ToolCall, ToolSnapshot};
+use prax_contract::tool::{CancellationToken, ToolSnapshot};
 
 use super::{DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink, session_failure};
 
@@ -167,8 +167,14 @@ impl ReactDriver {
         session: &SessionId,
         user_text: &str,
     ) -> Result<TurnReport, DriverError> {
-        self.run_turn_inner(agent, session, user_text, &mut None, turn_limits(MAX_STEPS_PER_TURN))
-            .await
+        self.run_turn_inner(
+            agent,
+            session,
+            user_text,
+            &mut None,
+            turn_limits(MAX_STEPS_PER_TURN),
+        )
+        .await
     }
 
     /// Run one full turn capped at `max_steps` steps (the child-turn
@@ -302,7 +308,12 @@ impl ReactDriver {
         session: &SessionId,
         user_text: &str,
     ) -> Result<TurnReport, DriverError> {
-        self.run_turn_blocking_with_limits(agent, session, user_text, turn_limits(MAX_STEPS_PER_TURN))
+        self.run_turn_blocking_with_limits(
+            agent,
+            session,
+            user_text,
+            turn_limits(MAX_STEPS_PER_TURN),
+        )
     }
 
     /// [`run_turn_blocking`](Self::run_turn_blocking) under the child
@@ -331,13 +342,7 @@ impl ReactDriver {
                     .map_err(|error| DriverError::Infrastructure {
                         detail: format!("the blocking bridge runtime could not be built: {error}"),
                     })?;
-                runtime.block_on(self.run_turn_inner(
-                    agent,
-                    session,
-                    user_text,
-                    &mut None,
-                    limits,
-                ))
+                runtime.block_on(self.run_turn_inner(agent, session, user_text, &mut None, limits))
             }
             // Multi-threaded runtime: `block_in_place` parks this worker
             // while a fresh runtime drives the turn.
@@ -351,13 +356,8 @@ impl ReactDriver {
                                 "the blocking bridge runtime could not be built: {error}"
                             ),
                         })?;
-                    runtime.block_on(self.run_turn_inner(
-                        agent,
-                        session,
-                        user_text,
-                        &mut None,
-                        limits,
-                    ))
+                    runtime
+                        .block_on(self.run_turn_inner(agent, session, user_text, &mut None, limits))
                 })
             }
             // Current-thread runtime: blocking here deadlocks the only
@@ -476,8 +476,7 @@ impl ReactDriver {
         sink: &mut TurnSink<'_>,
         limits: ChildTurnLimits,
     ) -> Result<TurnReport, DriverError> {
-        let max_steps =
-            usize::try_from(limits.max_steps).expect("step budget fits usize");
+        let max_steps = usize::try_from(limits.max_steps).expect("step budget fits usize");
         let final_text = String::new();
         // The turn's reported token usage, summed over every completed
         // attempt (prompt + completion across the whole turn); `None`
@@ -682,7 +681,8 @@ impl ReactDriver {
         step: StepId,
         limits: &ChildTurnLimits,
     ) -> (ToolSnapshot, LlmRequest) {
-        let snapshot = restrict_to_allowed(self.registry.snapshot(), limits.allowed_tools.as_deref());
+        let snapshot =
+            restrict_to_allowed(self.registry.snapshot(), limits.allowed_tools.as_deref());
         let query = super::projection::last_user_query(handle);
         let advertised = match &self.step_selector {
             None => snapshot.clone(),

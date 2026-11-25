@@ -25,7 +25,7 @@ use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::tool::{
-    ChildCeiling, GateVerdict, NamespacedName, Provenance, Scheduling, ToolContext, ToolOutcome,
+    ChildCeiling, GateVerdict, NamespacedName, Provenance, ToolContext, ToolOutcome,
 };
 use prax_contract::tool::{ToolDefinition, ToolImpl};
 
@@ -95,11 +95,19 @@ impl ToolImpl for TaskTool {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string" },
+                    "model": { "type": "object" },
+                    "allowed_tools": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                    },
                 },
                 "required": ["prompt"],
             }),
         )
-        .with_scheduling(Scheduling::Exclusive)
+        // No explicit scheduling: the executor's default is `Parallel`,
+        // so a multi-call batch runs its delegations on separate worker
+        // threads — subagents are independent by construction, and
+        // `Exclusive` would serialize them behind their own barriers.
     }
 
     fn invoke_with_session(
@@ -109,6 +117,32 @@ impl ToolImpl for TaskTool {
     ) -> Option<ToolOutcome> {
         let Some(prompt) = arguments.get("prompt").and_then(|value| value.as_str()) else {
             return Some(invalid("the `task` tool requires a `prompt` string"));
+        };
+        // Per-child overrides, parsed at the argument boundary — a
+        // malformed one refuses the delegation instead of silently
+        // running the child on a configuration the delegator believes it
+        // requested.
+        let route = match arguments.get("model") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                match serde_json::from_value::<prax_contract::llm::ModelRoute>(value.clone()) {
+                    Ok(route) => Some(route),
+                    Err(_) => {
+                        return Some(invalid("`model` must be a {provider, model} route object"));
+                    }
+                }
+            }
+        };
+        let allowed_tools = match arguments.get("allowed_tools") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match serde_json::from_value::<Vec<String>>(value.clone()) {
+                Ok(tools) => Some(tools),
+                Err(_) => {
+                    return Some(invalid(
+                        "`allowed_tools` must be an array of tool-name strings",
+                    ));
+                }
+            },
         };
         // Children never get more than their parent (contract §6): the
         // child turn is admitted only under the ceiling the policy
@@ -135,6 +169,8 @@ impl ToolImpl for TaskTool {
             task: prompt.to_owned(),
             depth: self.depth,
             budget: self.budget,
+            route,
+            allowed_tools,
         };
         match self.manager.start(&request, self.executor.as_ref()) {
             Ok(outcome) => Some(ToolOutcome::Succeeded {

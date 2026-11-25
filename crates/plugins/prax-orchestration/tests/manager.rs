@@ -53,6 +53,8 @@ fn request(parent_session: &SessionId, depth: u32, budget: Budget) -> Activation
         task: "analyze the data".to_owned(),
         depth,
         budget,
+        route: None,
+        allowed_tools: None,
     }
 }
 
@@ -243,6 +245,8 @@ fn concurrent_starts_never_exceed_the_concurrency_cap() {
                 task: "analyze".to_owned(),
                 depth: 0,
                 budget,
+                route: None,
+                allowed_tools: None,
             };
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
@@ -399,6 +403,8 @@ fn refused_ledger_append_leaves_no_phantom_reservation() {
                 task: "analyze".to_owned(),
                 depth: 0,
                 budget: Budget::default(),
+                route: None,
+                allowed_tools: None,
             },
             &InstantChild { output: "x" },
         )
@@ -419,6 +425,8 @@ fn refused_ledger_append_leaves_no_phantom_reservation() {
                 task: "analyze".to_owned(),
                 depth: 0,
                 budget: Budget::default(),
+                route: None,
+                allowed_tools: None,
             },
             &InstantChild { output: "y" },
         )
@@ -763,6 +771,8 @@ fn child_delegation(parent: &AgentId, session: &SessionId, task: &str) -> Activa
         task: task.to_owned(),
         depth: 1,
         budget: Budget::default(),
+        route: None,
+        allowed_tools: None,
     }
 }
 

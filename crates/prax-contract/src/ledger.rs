@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::auth::PrincipalId;
 use crate::error::{EffectStatus, PolicyRef};
-use crate::session::{AgentId, OperationId, SessionId, Timestamp};
+use crate::session::{AgentId, FileSnapshot, OperationId, SessionId, Timestamp};
 
 /// A permit to dispatch one effect: the intent is durable, the barrier
 /// passed; `mark_dispatched` and `settle` accept exactly this operation.
@@ -35,12 +35,21 @@ pub struct EffectPermit {
 /// the call, and exactly one terminal settlement after it.
 pub trait EffectLedger: Send + Sync {
     /// Record the intent durably and hand out the dispatch permit.
-    /// Nothing external may run before this returns.
+    /// Nothing external may run before this returns. A file write/edit
+    /// passes the file's state BEFORE the mutation in `before`, recorded
+    /// ON the intent so a rewind can restore it; every other effect
+    /// passes `None`.
     ///
     /// # Errors
     ///
     /// The ledger's refusal, in its own words; nothing was dispatched,
     /// so the caller settles the call as a plain failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each parameter is one fact the durable intent must \
+                  record; grouping them would trade the flat seam \
+                  signature for a wrapper type with one construction site"
+    )]
     fn begin_effect(
         &self,
         session: &SessionId,
@@ -48,6 +57,7 @@ pub trait EffectLedger: Send + Sync {
         actor: PrincipalId,
         policy: PolicyRef,
         parent: (AgentId, SessionId),
+        before: Option<&FileSnapshot>,
         now: Timestamp,
     ) -> Result<EffectPermit, String>;
 
@@ -119,6 +129,7 @@ mod tests {
             _actor: PrincipalId,
             _policy: PolicyRef,
             _parent: (AgentId, SessionId),
+            _before: Option<&FileSnapshot>,
             _now: Timestamp,
         ) -> Result<EffectPermit, String> {
             Ok(EffectPermit {
@@ -160,6 +171,7 @@ mod tests {
                 PrincipalId("agent".to_owned()),
                 PolicyRef("builtin/run".to_owned()),
                 (AgentId(session.0), session.clone()),
+                None,
                 Timestamp(0),
             )
             .expect("the fake opens the transaction through the seam");

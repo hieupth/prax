@@ -27,6 +27,7 @@ use std::sync::Arc;
 use cordis_core::{Context, Plugin};
 
 use crate::executor::ToolExecutorService;
+use crate::hooks::Hooks;
 
 /// Failure while publishing the service.
 #[derive(Debug, thiserror::Error)]
@@ -37,19 +38,36 @@ pub struct ToolExecutorPluginError(pub String);
 #[derive(Debug, Clone, Default)]
 pub struct ToolExecutorPlugin {
     max_parallel: usize,
+    /// The operator's hooks (`prax.toml [hooks]`); `None` = the
+    /// hook-less executor this plugin always published.
+    hooks: Option<Hooks>,
 }
 
-/// Prepared input: the sealed parallelism bound.
+/// Prepared input: the sealed parallelism bound and hook config.
 #[derive(Debug)]
 pub struct ToolExecutorInput {
     max_parallel: usize,
+    hooks: Option<Hooks>,
 }
 
 impl ToolExecutorPlugin {
     /// Publish with an explicit parallelism bound.
     #[must_use]
     pub fn new(max_parallel: usize) -> Self {
-        Self { max_parallel }
+        Self {
+            max_parallel,
+            hooks: None,
+        }
+    }
+
+    /// Carry the operator's hooks onto the published executor: `pre_tool`
+    /// vetoes before every dispatch, `post_tool` observes after every
+    /// settlement. An empty [`Hooks`] normalizes to none — the published
+    /// executor stays byte-identical to the hook-less one.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Hooks) -> Self {
+        self.hooks = if hooks.is_empty() { None } else { Some(hooks) };
+        self
     }
 }
 
@@ -66,6 +84,7 @@ impl Plugin for ToolExecutorPlugin {
             } else {
                 self.max_parallel
             },
+            hooks: self.hooks.clone(),
         })
     }
 
@@ -92,11 +111,19 @@ impl Plugin for ToolExecutorPlugin {
         // case also fell back to an ungated executor). The plugin never
         // publishes an ungated executor: a boot that mounts no policy
         // refuses every call CLOSED.
-        let service = Arc::new(ToolExecutorService::with_context_gate(
+        let service = ToolExecutorService::with_context_gate(
             Arc::clone(&registry_slot.registry),
             input.max_parallel,
             ctx.clone(),
-        ));
+        );
+        // The operator's hooks ride the same publication: the plugin
+        // normalized empty to `None` at construction, so a hook-less
+        // boot publishes exactly the executor it always did.
+        let service = match &input.hooks {
+            Some(hooks) => service.with_hooks(hooks.clone()),
+            None => service,
+        };
+        let service = Arc::new(service);
         // Published as the CONTRACT slot (`prax/tool-executor`): the loop
         // resolves `prax_contract::tool::ToolExecutorSlot` and never this crate.
         let _publication = ctx

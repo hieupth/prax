@@ -10,7 +10,8 @@ use prax_contract::llm::ContentBlock;
 use prax_contract::orchestration::{ChildTurnLimits, ChildTurnReport, ChildTurnRunner};
 use prax_contract::session::{AgentId, SessionId, SessionStore, StepId, TurnId};
 use prax_contract::tool::{
-    CancellationToken, NamespacedName, ToolBatch, ToolCall, ToolCallId, ToolContext, ToolOutcome,
+    CancellationToken, NamespacedName, ToolBatch, ToolCall, ToolCallId, ToolContext, ToolImpl,
+    ToolOutcome,
 };
 use prax_orchestration::manager::{Budget, SubagentManagerService};
 use prax_orchestration::subagents::ChildExecutor;
@@ -45,7 +46,10 @@ impl OverlapProbe {
 }
 
 impl ChildExecutor for OverlapProbe {
-    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> prax_orchestration::manager::ChildOutcome {
+    fn run(
+        &self,
+        job: prax_orchestration::manager::ActivationJob,
+    ) -> prax_orchestration::manager::ChildOutcome {
         let deadline = Instant::now() + Duration::from_secs(5);
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(now, Ordering::SeqCst);
@@ -97,7 +101,7 @@ fn two_task_calls_in_one_batch_overlap() {
     let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let probe = Arc::new(OverlapProbe::new(2));
-    let executor: Arc<dyn ChildExecutor> = Arc::clone(&probe);
+    let executor: Arc<dyn ChildExecutor> = Arc::<OverlapProbe>::clone(&probe);
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
     let task = TaskTool::new(
         manager,
@@ -118,7 +122,10 @@ fn two_task_calls_in_one_batch_overlap() {
         session: SessionId(session.0),
         step: (TurnId(1), StepId(1)),
         snapshot: executor_service.snapshot_for_tests(),
-        calls: vec![task_call("left", "left task"), task_call("right", "right task")],
+        calls: vec![
+            task_call("left", "left task"),
+            task_call("right", "right task"),
+        ],
         cancellation: CancellationToken::new(),
     };
 
@@ -174,9 +181,7 @@ impl ChildTurnRunner for LimitsRecorder {
 
 /// One delegation through the REAL in-process executor, observed at the
 /// runner seam: `TaskTool → manager → executor → ChildTurnLimits`.
-fn delegate_with(
-    arguments: serde_json::Value,
-) -> (Option<ToolOutcome>, Option<ChildTurnLimits>) {
+fn delegate_with(arguments: &serde_json::Value) -> (Option<ToolOutcome>, Option<ChildTurnLimits>) {
     let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let seen = Arc::new(std::sync::Mutex::new(None));
@@ -186,7 +191,7 @@ fn delegate_with(
             seen: Arc::clone(&seen),
         }),
     );
-    let executor: Arc<dyn ChildExecutor> = child_executor;
+    let executor: Arc<dyn ChildExecutor> = Arc::new(child_executor);
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
     let task = TaskTool::new(
         manager,
@@ -202,7 +207,7 @@ fn delegate_with(
         agent: AgentId(uuid::Uuid::new_v4()),
         cancellation: CancellationToken::new(),
     };
-    let outcome = task.invoke_with_session(&ctx, &arguments);
+    let outcome = task.invoke_with_session(&ctx, arguments);
     let captured = seen.lock().expect("capture lock poisoned").clone();
     (outcome, captured)
 }
@@ -215,7 +220,7 @@ fn delegate_with(
 #[test]
 fn the_delegators_model_and_allowed_tools_reach_the_child_turn() {
     let route = serde_json::json!({ "provider": "scripted", "model": "cheap" });
-    let (outcome, captured) = delegate_with(serde_json::json!({
+    let (outcome, captured) = delegate_with(&serde_json::json!({
         "prompt": "write it up",
         "model": route,
         "allowed_tools": ["builtin/read", "builtin/grep"],
@@ -238,7 +243,7 @@ fn the_delegators_model_and_allowed_tools_reach_the_child_turn() {
     );
 
     // Absent arguments restrict nothing — the default child.
-    let (_outcome, captured) = delegate_with(serde_json::json!({ "prompt": "plain" }));
+    let (_outcome, captured) = delegate_with(&serde_json::json!({ "prompt": "plain" }));
     assert_eq!(
         captured,
         Some(ChildTurnLimits {
@@ -255,7 +260,7 @@ fn the_delegators_model_and_allowed_tools_reach_the_child_turn() {
 /// configuration the delegator believes it requested).
 #[test]
 fn a_malformed_model_argument_is_refused_honestly() {
-    let (outcome, captured) = delegate_with(serde_json::json!({
+    let (outcome, captured) = delegate_with(&serde_json::json!({
         "prompt": "write it up",
         "model": "cheap",
     }));

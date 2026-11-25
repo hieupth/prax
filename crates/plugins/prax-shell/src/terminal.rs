@@ -362,6 +362,25 @@ impl TerminalService {
         std::env::var("HOME").unwrap_or_else(|_| ".".to_owned())
     }
 
+    /// A read-only snapshot of the agent's shell context — the working
+    /// directory and the tracked delta — for a spawn that must start
+    /// where the agent is (a background task) but must never write the
+    /// tracked state back: its completion is out of band, and adopting
+    /// it would race whatever the foreground runs next.
+    pub(crate) fn background_context(
+        &self,
+        agent: &AgentId,
+    ) -> (String, BTreeMap<String, String>, BTreeSet<String>) {
+        self.agents
+            .lock()
+            .expect("terminal lock poisoned")
+            .get(&agent.0.to_string())
+            .map_or_else(
+                || (self.initial_cwd(), BTreeMap::new(), BTreeSet::new()),
+                |shell| (shell.cwd.clone(), shell.env.clone(), shell.removes.clone()),
+            )
+    }
+
     /// Spawn the wrapper script in the agent's stored directory, falling
     /// back to the baseline when that directory no longer exists (RED-
     /// TEAM: a deleted cwd, `rm -rf` of the working directory or a tmp
@@ -403,7 +422,7 @@ impl TerminalService {
 /// # Errors
 ///
 /// The underlying `spawn` failure, verbatim.
-fn spawn_shell(
+pub(crate) fn spawn_shell(
     script: &str,
     cwd: &str,
     env: &BTreeMap<String, String>,
@@ -447,7 +466,16 @@ fn spawn_shell(
 /// SIGKILL the child's whole process group. ESRCH (nothing left alive in
 /// the group) is the normal no-op here, not an error.
 fn kill_process_group(child: &std::process::Child) {
-    if let Ok(pid) = i32::try_from(child.id()) {
+    kill_process_group_by_pid(child.id());
+}
+
+/// SIGKILL the process group led by `pid` — the kill handle a tracked
+/// background task carries instead of its `Child` (the reaper thread
+/// owns that). The caller must hold the task's state lock flipped away
+/// from `Running` first: an unreaped leader's pid still names its
+/// group, so the signal cannot land on a recycled pid.
+pub(crate) fn kill_process_group_by_pid(pid: u32) {
+    if let Ok(pid) = i32::try_from(pid) {
         let _ = signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
     }
 }
@@ -482,13 +510,7 @@ fn wait_with_drain(
 ) -> Result<Waited, TerminalError> {
     // The pipe must never block the wait loop: O_NONBLOCK makes drain
     // reads stop at WouldBlock instead of sleeping for more data.
-    if let Some(stdout) = child.stdout.as_ref() {
-        let fd = stdout.as_raw_fd();
-        let _ = nix::fcntl::fcntl(
-            fd,
-            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
-        );
-    }
+    set_stdout_nonblocking(child);
     let started = Instant::now();
     let mut collected: Vec<u8> = Vec::new();
     let mut timed_out = false;
@@ -537,12 +559,25 @@ fn wait_with_drain(
     })
 }
 
+/// Put the child's stdout in nonblocking mode, so a drain read stops at
+/// `WouldBlock` instead of sleeping for more data — the wait loops
+/// (foreground and background reaper) share this.
+pub(crate) fn set_stdout_nonblocking(child: &mut std::process::Child) {
+    if let Some(stdout) = child.stdout.as_ref() {
+        let fd = stdout.as_raw_fd();
+        let _ = nix::fcntl::fcntl(
+            fd,
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        );
+    }
+}
+
 /// Read whatever stdout bytes are available without blocking.
 /// Drain the nonblocking pipe into a sliding window: keep reading (so
 /// the child never blocks on a full pipe) but retain only the last
 /// `bound` bytes — the tail, where the sentinels live. Sets `overflowed`
 /// the first time bytes are dropped.
-fn drain_available(
+pub(crate) fn drain_available(
     child: &mut std::process::Child,
     sink: &mut Vec<u8>,
     bound: usize,
@@ -764,26 +799,7 @@ fn script_for(
     env: &BTreeMap<String, String>,
     state_file: &std::path::Path,
 ) -> String {
-    let mut script = String::from("exec 2>&1; ");
-    if !env.contains_key("PATH")
-        && let Some(path) = std::env::var_os("PATH")
-    {
-        let quoted = single_quoted(&path.to_string_lossy());
-        let _ = write!(script, "export PATH={quoted}; ");
-    }
-    for (key, value) in env {
-        // PWD/OLDPWD are the SHELL's own variables: `printenv`
-        // captures them into tracked state, but re-exporting a
-        // captured PWD poisons the next command (`pwd` prints the
-        // stale value, and after a deleted cwd the stale value is a
-        // lie about where the process actually runs). The shell
-        // derives both from its real cwd; never override them.
-        if key == "PWD" || key == "OLDPWD" {
-            continue;
-        }
-        let quoted = single_quoted(value);
-        let _ = write!(script, "export {key}={quoted}; ");
-    }
+    let mut script = wrapper_preamble(env);
     // State travels through a private file (RT-1 fix): stdout is
     // 100% the command's/model's — a backgrounded child can no
     // longer interleave anything onto tracked state.
@@ -842,6 +858,34 @@ fn script_for(
         script,
         "printf '\\n%s' \"$__prax_rc\" >> {state_q}; exit \"$__prax_rc\""
     );
+    script
+}
+
+/// The shared head of every wrapper script, foreground and background:
+/// merge stderr into stdout (the model sees one stream), fall back to
+/// the operator PATH when the tracked env carries none, then re-apply
+/// the tracked exports.
+pub(crate) fn wrapper_preamble(env: &BTreeMap<String, String>) -> String {
+    let mut script = String::from("exec 2>&1; ");
+    if !env.contains_key("PATH")
+        && let Some(path) = std::env::var_os("PATH")
+    {
+        let quoted = single_quoted(&path.to_string_lossy());
+        let _ = write!(script, "export PATH={quoted}; ");
+    }
+    for (key, value) in env {
+        // PWD/OLDPWD are the SHELL's own variables: `printenv`
+        // captures them into tracked state, but re-exporting a
+        // captured PWD poisons the next command (`pwd` prints the
+        // stale value, and after a deleted cwd the stale value is a
+        // lie about where the process actually runs). The shell
+        // derives both from its real cwd; never override them.
+        if key == "PWD" || key == "OLDPWD" {
+            continue;
+        }
+        let quoted = single_quoted(value);
+        let _ = write!(script, "export {key}={quoted}; ");
+    }
     script
 }
 

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use prax_llm_openai_provider::routes::{RouteConfig, Routes};
 use prax_mcp_manager::ServerSpec;
 use prax_permission_policy::policy::{Effect, Rule};
+use prax_tools::Hooks;
 
 use crate::policy::KNOWN_MODES;
 
@@ -272,9 +273,89 @@ fn server_spec_from(name: &str, entry: &toml::Value) -> Result<ServerSpec, Strin
     })
 }
 
+/// The `[hooks]` section of `prax.toml`, before it lands on
+/// [`FileConfig`]: the pre/post dispatch shell command templates.
+/// Every invalid entry degrades to a warning plus a skip (the
+/// [`parse_toml`] warning pattern) — never a boot failure.
+fn hooks_config_from(table: Option<&toml::Table>) -> (Hooks, Vec<String>) {
+    let mut hooks = Hooks::default();
+    let mut warnings = Vec::new();
+    let Some(section) = table.and_then(|t| t.get("hooks")) else {
+        return (hooks, warnings);
+    };
+    for (key, templates) in [
+        ("pre_tool", &mut hooks.pre_tool),
+        ("post_tool", &mut hooks.post_tool),
+    ] {
+        let Some(rows) = section.get(key).and_then(toml::Value::as_array) else {
+            continue;
+        };
+        for (index, row) in rows.iter().enumerate() {
+            match row.as_str() {
+                Some(template) if !template.is_empty() => templates.push(template.to_owned()),
+                Some(_) => warnings.push(format!(
+                    "prax.toml [hooks] {key}[{index}] is an empty command, \
+                     which could never succeed; it is skipped"
+                )),
+                None => warnings.push(format!(
+                    "prax.toml [hooks] {key}[{index}] is a non-string entry; \
+                     it is skipped"
+                )),
+            }
+        }
+    }
+    (hooks, warnings)
+}
+
+/// The `[sandbox]` section of `prax.toml`, before it lands on
+/// [`FileConfig`]: the confinement engine mode and the network
+/// opt-in under it.
+#[derive(Default)]
+struct SandboxSection {
+    /// `Some(known mode)` when the file named one, else the default.
+    mode: Option<String>,
+    /// `[sandbox] share_net` — the network namespace opt-in.
+    share_net: bool,
+}
+
+/// Parse the `[sandbox]` section of `prax.toml`: `mode`
+/// (`unconfined` | `bwrap`) and `share_net`. An unknown mode degrades
+/// to a warning plus the default (the [`policy_config_from`] pattern)
+/// — never a boot failure.
+fn sandbox_config_from(table: Option<&toml::Table>) -> (SandboxSection, Vec<String>) {
+    const KNOWN_SANDBOX_MODES: [&str; 2] = ["unconfined", "bwrap"];
+    let mut section = SandboxSection::default();
+    let mut warnings = Vec::new();
+    let Some(sandbox) = table.and_then(|t| t.get("sandbox")) else {
+        return (section, warnings);
+    };
+    if let Some(mode) = sandbox.get("mode").and_then(toml::Value::as_str) {
+        if KNOWN_SANDBOX_MODES.contains(&mode) {
+            section.mode = Some(mode.to_owned());
+        } else {
+            warnings.push(format!(
+                "prax.toml [sandbox] mode = \"{mode}\" is not a known mode \
+                 (known: unconfined, bwrap); the unconfined default applies"
+            ));
+        }
+    }
+    match sandbox.get("share_net") {
+        None => {}
+        Some(value) => match value.as_bool() {
+            Some(share_net) => section.share_net = share_net,
+            None => warnings.push(
+                "prax.toml [sandbox] share_net is not a boolean; it is \
+                 skipped and the network stays unshared under bwrap"
+                    .to_owned(),
+            ),
+        },
+    }
+    (section, warnings)
+}
+
 /// The whole file-backed config: `[llm]`, `[server]`, `[workspace]`,
-/// `[selector]`, `[policy]`, `[mcp]` — every field with a default, env
-/// where noted.
+/// `[selector]`, `[policy]`, `[mcp]`, `[hooks]`, `[sandbox]` — every
+/// field with a default, env where noted.
 #[derive(Clone)]
 pub struct FileConfig {
     /// Gateway port (env `PRAX_PORT` wins).
@@ -301,6 +382,17 @@ pub struct FileConfig {
     /// The `[mcp.servers.<name>]` stdio server specs (invalid entries
     /// warned and skipped at load); empty = the zero-server boot.
     pub mcp_servers: Vec<ServerSpec>,
+    /// The `[sandbox] mode` confinement engine: `"unconfined"` (the
+    /// default) or `"bwrap"`. Unknown names are warned and skipped at
+    /// load, so this is always a known mode name.
+    pub sandbox_mode: String,
+    /// The `[sandbox] share_net` opt-in: keep the network namespace
+    /// shared with the host under `bwrap` mode (ignored otherwise).
+    pub sandbox_share_net: bool,
+    /// The `[hooks]` shell command templates around every dispatch
+    /// (invalid entries warned and skipped at load); empty = the
+    /// hook-less boot.
+    pub hooks: Hooks,
 }
 
 impl std::fmt::Debug for FileConfig {
@@ -326,6 +418,10 @@ impl std::fmt::Debug for FileConfig {
                     .map(|spec| spec.name.clone())
                     .collect::<Vec<_>>(),
             )
+            .field("sandbox_mode", &self.sandbox_mode)
+            .field("sandbox_share_net", &self.sandbox_share_net)
+            .field("pre_tool_hooks", &self.hooks.pre_tool.len())
+            .field("post_tool_hooks", &self.hooks.post_tool.len())
             .finish()
     }
 }
@@ -415,6 +511,10 @@ fn load_config_from(
     warnings.extend(policy_warnings);
     let (mcp_servers, mcp_warnings) = mcp_config_from(table);
     warnings.extend(mcp_warnings);
+    let (hooks, hooks_warnings) = hooks_config_from(table);
+    warnings.extend(hooks_warnings);
+    let (sandbox, sandbox_warnings) = sandbox_config_from(table);
+    warnings.extend(sandbox_warnings);
     // `PRAX_MODE` beats the file's `[policy] mode`; an unknown name —
     // from either source — warns and falls back to the posture default.
     let mode = match env("PRAX_MODE").or_else(|| policy.mode.clone()) {
@@ -440,6 +540,9 @@ fn load_config_from(
             policy_rules: policy.rules,
             command_prefixes: policy.command_prefixes,
             mcp_servers,
+            sandbox_mode: sandbox.mode.unwrap_or_else(|| "unconfined".to_owned()),
+            sandbox_share_net: sandbox.share_net,
+            hooks,
         },
         warnings,
     )
@@ -619,6 +722,9 @@ mod tests {
             policy_rules: Vec::new(),
             command_prefixes: Vec::new(),
             mcp_servers: Vec::new(),
+            hooks: Hooks::default(),
+            sandbox_mode: "unconfined".to_owned(),
+            sandbox_share_net: false,
         };
         let rendered = format!("{config:?}");
         assert!(rendered.contains("token: true"), "{rendered}");
@@ -798,6 +904,99 @@ mod tests {
         assert!(
             warnings.is_empty(),
             "an absent [mcp] section warns nothing: {warnings:?}"
+        );
+    }
+
+    /// RED (pc4-hooks): `[hooks]` did not parse at all. Valid
+    /// pre/post templates load verbatim; a non-string entry and an
+    /// empty entry (which could never succeed) warn and are SKIPPED —
+    /// the policy-rule pattern, one bad row never hides the rest; an
+    /// absent section is the normal hook-less boot and warns nothing.
+    #[test]
+    fn hooks_section_parses_and_invalid_entries_warn_and_skip() {
+        let config_table = table(
+            "[hooks]\npre_tool = [\"echo before {tool}\", 42, \"\"]\n\
+             post_tool = [\"logger {session} {args_json}\"]\n",
+        );
+        let (config, warnings) =
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+        assert_eq!(
+            config.hooks.pre_tool,
+            vec!["echo before {tool}".to_owned()],
+            "the valid template loads, the invalid ones are skipped: {:?}",
+            config.hooks.pre_tool
+        );
+        assert_eq!(
+            config.hooks.post_tool,
+            vec!["logger {session} {args_json}".to_owned()],
+            "the post_tool templates load verbatim"
+        );
+        assert_eq!(
+            warnings.len(),
+            2,
+            "the non-string and the empty entry warn: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|warning| warning.contains("[hooks]")),
+            "the warnings name the section: {warnings:?}"
+        );
+
+        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"));
+        assert!(
+            absent.hooks.is_empty(),
+            "no [hooks] section is the normal hook-less boot"
+        );
+        assert!(
+            warnings.is_empty(),
+            "an absent [hooks] section warns nothing: {warnings:?}"
+        );
+    }
+
+    /// RED (pc3): `[sandbox]` did not parse at all. `mode = "bwrap"`
+    /// with `share_net = true` loads; an unknown mode warns and
+    /// degrades to the unconfined default; a non-bool `share_net` warns
+    /// and keeps the default; an absent section warns nothing.
+    #[test]
+    fn sandbox_section_parses_and_unknown_mode_warns() {
+        let config_table = table("[sandbox]\nmode = \"bwrap\"\nshare_net = true\n");
+        let (file_only, warnings) =
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+        assert_eq!(file_only.sandbox_mode, "bwrap");
+        assert!(file_only.sandbox_share_net, "share_net opt-in loads");
+        assert!(
+            warnings.is_empty(),
+            "a known mode warns nothing: {warnings:?}"
+        );
+
+        let (unknown, warnings) =
+            load_config_from(Some(&table("[sandbox]\nmode = \"jail\"\n")), no_env, || {
+                PathBuf::from("/cwd")
+            });
+        assert_eq!(
+            unknown.sandbox_mode, "unconfined",
+            "an unknown mode degrades to the unconfined default"
+        );
+        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+        assert!(
+            warnings[0].contains("jail") && warnings[0].contains("bwrap"),
+            "the warning names the mode and the vocabulary: {warnings:?}"
+        );
+
+        let (bad_bool, warnings) = load_config_from(
+            Some(&table("[sandbox]\nshare_net = \"yes\"\n")),
+            no_env,
+            || PathBuf::from("/cwd"),
+        );
+        assert!(!bad_bool.sandbox_share_net, "the non-bool is skipped");
+        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+        assert!(warnings[0].contains("share_net"), "{warnings:?}");
+
+        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"));
+        assert_eq!(absent.sandbox_mode, "unconfined", "the default mode");
+        assert!(!absent.sandbox_share_net, "the default keeps the net in");
+        assert!(
+            warnings.is_empty(),
+            "an absent [sandbox] warns nothing: {warnings:?}"
         );
     }
 }

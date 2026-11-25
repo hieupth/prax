@@ -107,6 +107,11 @@ impl Policy {
                 Rule::exact("skill/*", Effect::Allow),
                 Rule::exact("tool-subagent/*", Effect::Allow),
                 Rule::exact("tool-workflow/*", Effect::Allow),
+                // The accept-edits posture lets file effects through, so
+                // the undo of one goes through too; the task list is
+                // bookkeeping in the session log only.
+                Rule::exact("builtin/todo", Effect::Allow),
+                Rule::exact("builtin/rewind", Effect::Allow),
                 Rule::exact("builtin/run", Effect::Ask),
             ],
             Effect::Deny,

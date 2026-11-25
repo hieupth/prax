@@ -22,7 +22,9 @@ use prax_contract::auth::PrincipalId;
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
-use prax_contract::session::{AgentId, OperationId, SessionId, Timestamp, now_millis};
+use prax_contract::session::{
+    AgentId, FileSnapshot, OperationId, SessionId, Timestamp, now_millis,
+};
 use prax_contract::tool::{Decision as PolicyDecision, NamespacedName, ToolOutcome, VerdictPolicy};
 
 /// One opened ledger transaction: the intent is durable; the dispatch
@@ -59,13 +61,15 @@ impl<'a> Transaction<'a> {
     /// executed, never `UnknownEffect`. The intent is attributed to the
     /// REAL caller (`agent`) and the session it settles through — in the
     /// gateway flow the two differ, and the audit trail must say which
-    /// agent drove the effect.
+    /// agent drove the effect. A file write/edit passes the file's state
+    /// BEFORE the mutation in `before`; every other effect passes `None`.
     pub(crate) fn open(
         ledger: &'a dyn EffectLedger,
         session: &SessionId,
         agent: &AgentId,
         input_hash: &str,
         policy: &'a str,
+        before: Option<&FileSnapshot>,
         now: Timestamp,
     ) -> Result<Self, Box<ToolOutcome>> {
         let permit = ledger.begin_effect(
@@ -74,6 +78,7 @@ impl<'a> Transaction<'a> {
             PrincipalId("agent".to_owned()),
             PolicyRef(policy.to_owned()),
             (agent.clone(), session.clone()),
+            before,
             now,
         );
         match permit {
@@ -526,6 +531,7 @@ mod tests {
             _actor: PrincipalId,
             _policy: PolicyRef,
             parent: (AgentId, SessionId),
+            _before: Option<&FileSnapshot>,
             _now: Timestamp,
         ) -> Result<EffectPermit, String> {
             self.step("begin", &[Refusal::Begin])?;
@@ -587,6 +593,7 @@ mod tests {
             &agent_a,
             "hash",
             "builtin/run",
+            None,
             Timestamp(1),
         )
         .expect("the first transaction opens");
@@ -596,6 +603,7 @@ mod tests {
             &agent_b,
             "hash",
             "builtin/run",
+            None,
             Timestamp(2),
         )
         .expect("the second transaction opens");
@@ -616,6 +624,7 @@ mod tests {
             &AgentId(session.0),
             "hash",
             "builtin/run",
+            None,
             Timestamp(1),
         )
         .expect("nothing refuses: the transaction opens");
@@ -654,6 +663,7 @@ mod tests {
             &AgentId(session.0),
             "hash",
             "builtin/write",
+            None,
             Timestamp(1),
         )
         .expect_err("the open refuses");
@@ -696,6 +706,7 @@ mod tests {
             &AgentId(session.0),
             "hash",
             "builtin/edit",
+            None,
             Timestamp(1),
         )
         .expect("the intent opens");
@@ -754,6 +765,7 @@ mod tests {
             &AgentId(session.0),
             "hash",
             "builtin/run",
+            None,
             Timestamp(1),
         )
         .expect("the intent opens");
@@ -803,6 +815,7 @@ mod tests {
             &AgentId(session.0),
             "hash",
             "builtin/run",
+            None,
             Timestamp(1),
         )
         .expect("the intent opens");

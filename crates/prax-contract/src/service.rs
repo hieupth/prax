@@ -105,6 +105,14 @@ pub struct PolicyGateBridge;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalExecutorBridge;
 
+/// The background-registry seam (`prax/background-registry`): tracked
+/// long-running shell tasks — spawn with a task id, read status and
+/// output tail, kill the group. The `terminal` plugin publishes it
+/// beside the terminal-executor seam; the built-in command tools
+/// consume it (audit V-12 pattern).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BackgroundRegistryBridge;
+
 /// Mandatory preflight and typed OS enforcement proof (§6). Published by
 /// `sandbox-linux`; consumed by terminal and the workflow engine. Absent
 /// enforcement fails closed.
@@ -277,6 +285,10 @@ impl Service for ChildCeilingBridge {
     const NAME: &'static str = "prax/child-ceiling";
 }
 
+impl Service for BackgroundRegistryBridge {
+    const NAME: &'static str = "prax/background-registry";
+}
+
 impl Service for ApprovalLedgerBridge {
     const NAME: &'static str = "prax/approval-ledger";
 }
@@ -332,6 +344,8 @@ pub enum ServiceName {
     PolicyGateBridge,
     /// The [`TerminalExecutorBridge`] marker.
     TerminalExecutorBridge,
+    /// The [`BackgroundRegistryBridge`] marker.
+    BackgroundRegistryBridge,
     /// The [`Sandbox`] marker.
     Sandbox,
     /// The [`PermissionPolicy`] marker.
@@ -379,6 +393,7 @@ impl ServiceName {
             Self::ApprovalDeciderBridge => ApprovalDeciderBridge::NAME,
             Self::PolicyGateBridge => PolicyGateBridge::NAME,
             Self::TerminalExecutorBridge => TerminalExecutorBridge::NAME,
+            Self::BackgroundRegistryBridge => BackgroundRegistryBridge::NAME,
             Self::Sandbox => Sandbox::NAME,
             Self::PermissionPolicy => PermissionPolicy::NAME,
             Self::Approval => Approval::NAME,
@@ -444,7 +459,7 @@ const CATALOGUE_LEN: usize = CATALOGUE.len();
 /// boot-side list in the composition root project from this table.
 /// Extension plugins may declare their own names; the catalogue is the
 /// required core set the Host's profile validation accepts.
-pub const CATALOGUE: [CatalogueEntry; 25] = [
+pub const CATALOGUE: [CatalogueEntry; 26] = [
     CatalogueEntry::new(ServiceName::AgentRegistry, BootStage::Always),
     CatalogueEntry::new(ServiceName::AgentDriverFactory, BootStage::Always),
     CatalogueEntry::new(ServiceName::SessionStore, BootStage::Always),
@@ -458,6 +473,10 @@ pub const CATALOGUE: [CatalogueEntry; 25] = [
     CatalogueEntry::new(ServiceName::ApprovalDeciderBridge, BootStage::ServeOnly),
     CatalogueEntry::new(ServiceName::PolicyGateBridge, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::TerminalExecutorBridge, BootStage::Always),
+    // Published by the terminal plugin beside the executor seam,
+    // consumed post-boot by the built-in command tools: like the other
+    // execute-time seams, never boot-required.
+    CatalogueEntry::new(ServiceName::BackgroundRegistryBridge, BootStage::PostBoot),
     CatalogueEntry::new(ServiceName::Sandbox, BootStage::Always),
     CatalogueEntry::new(ServiceName::PermissionPolicy, BootStage::Always),
     CatalogueEntry::new(ServiceName::Approval, BootStage::Always),
@@ -593,7 +612,7 @@ mod tests {
 
     #[test]
     fn service_names_live_in_the_prax_namespace() {
-        assert_eq!(KNOWN_SERVICES.len(), 25, "catalogue drift vs docs §2");
+        assert_eq!(KNOWN_SERVICES.len(), 26, "catalogue drift vs docs §2");
         for name in KNOWN_SERVICES {
             assert!(
                 name.starts_with(PREFIX),
@@ -628,6 +647,7 @@ mod tests {
             ServiceName::ApprovalDeciderBridge,
             ServiceName::PolicyGateBridge,
             ServiceName::TerminalExecutorBridge,
+            ServiceName::BackgroundRegistryBridge,
             ServiceName::Sandbox,
             ServiceName::PermissionPolicy,
             ServiceName::Approval,
@@ -699,6 +719,7 @@ mod tests {
             ApprovalLedgerBridge::NAME,
             EffectLedgerBridge::NAME,
             SandboxPreflightBridge::NAME,
+            BackgroundRegistryBridge::NAME,
             Compactor::NAME,
         ] {
             assert!(!headless.contains(&name), "{name} is not boot-required");
@@ -720,7 +741,7 @@ mod tests {
     /// root's profile) or a documented consumer that resolves it. A row
     /// whose evidence is removed must re-justify itself here or leave
     /// the catalogue — the next collapse is driven by this table.
-    const ROW_EVIDENCE: [(&str, &str); 25] = [
+    const ROW_EVIDENCE: [(&str, &str); 26] = [
         (
             "prax/agent-registry",
             "publisher: agent-registry plugin (boot selection); gateway + subagents resolve",
@@ -764,6 +785,10 @@ mod tests {
         (
             "prax/terminal-executor",
             "publisher: terminal plugin (boot selection); the run tool resolves",
+        ),
+        (
+            "prax/background-registry",
+            "publisher: terminal plugin, beside the executor seam; run + task_output tools resolve",
         ),
         (
             "prax/sandbox",

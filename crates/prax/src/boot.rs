@@ -23,7 +23,7 @@ use prax_contract::prompt::SystemPromptSlot;
 use prax_contract::sandbox::SandboxPreflightSlot;
 use prax_contract::service::{ServiceName, required_for_posture};
 use prax_contract::session::{AgentRegistrySlot, SessionStoreSlot};
-use prax_contract::terminal::TerminalExecutorService;
+use prax_contract::terminal::{TerminalExecutor, TerminalExecutorService};
 use prax_contract::tool::{
     ChildCeilingSlot, ToolExecutorSlot, ToolRegistrySlot, VerdictPolicySlot,
 };
@@ -46,9 +46,11 @@ use prax_permission_policy::PermissionPlugin;
 use prax_permission_policy::policy::Rule;
 use prax_sessions::core::SessionPersistenceService;
 use prax_sessions::{CheckpointPolicyPlugin, PersistencePlugin, SessionPlugin};
-use prax_shell::terminal_plugin::TerminalPlugin;
+use prax_shell::terminal::TerminalService;
+use prax_shell::terminal_plugin::{TerminalPlugin, TerminalPluginError};
 use prax_skill::SkillPlugin;
 use prax_system_prompt::SystemPromptPlugin;
+use prax_tools::Hooks;
 use prax_tools::ToolExecutorPlugin;
 use prax_tools::registry_plugin::ToolsPlugin;
 use serde::de::DeserializeOwned;
@@ -151,6 +153,38 @@ pub struct PolicyConfig {
     pub command_prefixes: Vec<String>,
 }
 
+/// Operator-configured sandbox knobs, handed in through
+/// [`BootStackBuilder::with_sandbox_config`]: the `prax.toml
+/// [sandbox]` confinement mode, the network opt-in under `bwrap`, and
+/// the bubblewrap binary the boot probes. `Default` reproduces today's
+/// boot exactly: the honest-unconfined engine.
+#[derive(Clone, Debug)]
+pub struct SandboxConfig {
+    /// `"unconfined"` (the honest report — the default) or `"bwrap"`
+    /// (the bubblewrap engine, refused at boot when the binary is
+    /// absent). Any other name refuses the boot.
+    pub mode: String,
+    /// Keep the network namespace shared under `bwrap` (`[sandbox]
+    /// share_net`); the default confines commands off the network.
+    pub share_net: bool,
+    /// The bubblewrap binary the boot probes. The canonical default is
+    /// [`BWRAP_BIN`]; tests point this at an absent path to prove the
+    /// refusal loudly.
+    pub bwrap_path: PathBuf,
+}
+
+impl Default for SandboxConfig {
+    /// The honest-unconfined boot: `mode = "unconfined"` (where
+    /// `share_net` is moot) over the canonical bubblewrap path.
+    fn default() -> Self {
+        Self {
+            mode: "unconfined".to_owned(),
+            share_net: false,
+            bwrap_path: PathBuf::from(prax_sandbox_linux::BWRAP_BIN),
+        }
+    }
+}
+
 impl std::fmt::Debug for PluginOverride {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PluginOverride").finish_non_exhaustive()
@@ -176,6 +210,12 @@ impl std::fmt::Debug for PluginOverride {
 /// - [`mcp_servers`](BootStackBuilder::with_mcp_servers): carry the
 ///   trusted profile's MCP stdio servers into the boot. Absent or
 ///   empty, the boot is the zero-server boot it always was.
+/// - [`sandbox`](BootStackBuilder::with_sandbox_config): carry the
+///   operator's sandbox knobs (the `[sandbox]` confinement mode) into
+///   the boot. Absent, the boot is the honest-unconfined boot it
+///   always was; `mode = "bwrap"` swaps BOTH the sandbox engine and
+///   the terminal composition, and is refused when the binary is
+///   absent.
 /// - [`plugin_override`](BootStackBuilder::plugin_override): swap ONE
 ///   registered plugin by its registry key before boot (a fake gateway
 ///   in tests, a variant plugin for a scenario). The key must be one
@@ -194,6 +234,11 @@ pub struct BootStackBuilder {
     /// The trusted profile's MCP stdio servers; empty = the
     /// zero-server boot.
     mcp_servers: Vec<ServerSpec>,
+    /// The operator's pre/post dispatch hooks; empty = the hook-less
+    /// boot (the executor dispatches exactly as it always did).
+    hooks: Hooks,
+    /// The operator's sandbox knobs; `Default` = the unconfined boot.
+    sandbox: SandboxConfig,
     /// The caller-supplied model seam, if any.
     model: Option<Arc<dyn ModelClient>>,
     /// Pending single-plugin swaps, keyed by registry key (a repeated
@@ -207,6 +252,11 @@ impl std::fmt::Debug for BootStackBuilder {
             .field("config", &self.config)
             .field("policy", &self.policy)
             .field("mcp_servers", &self.mcp_servers.len())
+            .field(
+                "hooks",
+                &(self.hooks.pre_tool.len(), self.hooks.post_tool.len()),
+            )
+            .field("sandbox", &self.sandbox)
             .field("model_client", &self.model.is_some())
             .field(
                 "plugin_overrides",
@@ -225,9 +275,35 @@ impl BootStackBuilder {
             config,
             policy: PolicyConfig::default(),
             mcp_servers: Vec::new(),
+            hooks: Hooks::default(),
+            sandbox: SandboxConfig::default(),
             model: None,
             overrides: BTreeMap::new(),
         }
+    }
+
+    /// Carry the operator's hooks into the boot: `pre_tool` vetoes
+    /// before every dispatch, `post_tool` observes after every
+    /// settlement (see `prax_tools::Hooks`). An empty [`Hooks`] is
+    /// exactly the hook-less boot.
+    ///
+    /// [`Hooks`]: prax_tools::Hooks
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Hooks) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    /// Carry the operator's sandbox knobs into the boot: the
+    /// `[sandbox]` confinement mode, the network opt-in under `bwrap`,
+    /// and the bubblewrap binary to probe (see [`SandboxConfig`]).
+    /// Without this call the boot is exactly the unconfined boot it
+    /// always was; `mode = "bwrap"` is REFUSED here when the binary is
+    /// absent — loudly, before anything spawns.
+    #[must_use]
+    pub fn with_sandbox_config(mut self, sandbox: SandboxConfig) -> Self {
+        self.sandbox = sandbox;
+        self
     }
 
     /// Carry the trusted profile's MCP stdio servers into the boot:
@@ -319,6 +395,8 @@ impl BootStackBuilder {
             &self.config,
             &self.policy,
             &self.mcp_servers,
+            &self.hooks,
+            &self.sandbox,
             self.model.as_ref(),
             &self.overrides,
             &skill_catalog,
@@ -393,12 +471,26 @@ fn refused_posture(config: &StackConfig, policy: &PolicyConfig) -> Result<(), St
 }
 
 /// The boot transaction, parameterized by the builder's policy config,
-/// MCP servers, model override, and plugin overrides. `boot_stack`
-/// runs it with all defaults.
+/// MCP servers, hooks, model override, and plugin overrides.
+/// `boot_stack` runs it with all defaults.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each parameter is one resolved builder knob passed through \
+              to `build_registry`; grouping them would trade a flat, \
+              documented list for a wrapper type with one construction site"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the fail-closed boot transaction must read as one ordered \
+              sequence — split it and the reverse-order teardown story \
+              loses its single home"
+)]
 async fn assemble(
     config: &StackConfig,
     policy: &PolicyConfig,
     mcp_servers: &[ServerSpec],
+    hooks: &Hooks,
+    sandbox: &SandboxConfig,
     model: Option<&Arc<dyn ModelClient>>,
     overrides: &BTreeMap<String, PluginOverride>,
     skill_catalog: &Arc<prax_skill::SkillCatalog>,
@@ -409,6 +501,8 @@ async fn assemble(
         config,
         policy,
         mcp_servers,
+        hooks,
+        sandbox,
         &ctx,
         model,
         overrides,
@@ -647,10 +741,18 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
     probes
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per resolved builder knob; the registry \
+              registers them in the order they arrive, and a wrapper \
+              type would obscure that mapping"
+)]
 fn build_registry(
     config: &StackConfig,
     policy: &PolicyConfig,
     mcp_servers: &[ServerSpec],
+    hooks: &Hooks,
+    sandbox: &SandboxConfig,
     ctx: &Context,
     model: Option<&Arc<dyn ModelClient>>,
     overrides: &BTreeMap<String, PluginOverride>,
@@ -682,11 +784,13 @@ fn build_registry(
         PermissionPlugin::new_with_command_prefixes(initial, policy.command_prefixes.clone());
     let live_policy: Arc<LivePolicy> = permission.live_policy();
     registry.register_plugin("permission-policy", permission);
-    registry.register_plugin("tool-executor", ToolExecutorPlugin::new(4));
     registry.register_plugin(
-        "sandbox",
-        prax_sandbox_linux::SandboxPlugin::unconfined_by_operator(),
+        "tool-executor",
+        // The operator's hooks ride the executor publication (empty =
+        // the hook-less executor the boot always shipped).
+        ToolExecutorPlugin::new(4).with_hooks(hooks.clone()),
     );
+    wire_sandbox(&mut registry, config, sandbox)?;
     // The `llm` key publishes `prax/llm` AND `prax/model-client` in one
     // apply. With a caller-supplied model seam, a composition-root
     // plugin publishes the same pair over the same routes with the
@@ -774,6 +878,142 @@ fn build_registry(
         (swap.register)(&mut registry);
     }
     Ok(registry)
+}
+
+/// The boot's sandbox wiring, by the operator's selected mode
+/// (`prax.toml [sandbox] mode`, carried in [`SandboxConfig`]):
+/// `unconfined` publishes today's honest-unconfined engine unchanged;
+/// `bwrap` publishes the bubblewrap engine — preflight evidence PROVES
+/// confinement — and re-registers `terminal` with the boot's
+/// composition-root wrapper, so the SAME argv the evidence records
+/// confines the execution (receipt and enforcement cannot drift).
+/// Refusals are loud and pre-spawn: a `bwrap` boot without the binary,
+/// and an unknown mode name, fail the boot before anything spawns.
+///
+/// # Errors
+///
+/// The refused selections: a `bwrap` boot whose bubblewrap binary is
+/// absent, and an unknown mode name.
+fn wire_sandbox(
+    registry: &mut PluginRegistry,
+    config: &StackConfig,
+    sandbox: &SandboxConfig,
+) -> Result<(), String> {
+    match sandbox.mode.as_str() {
+        // The default: exactly the boot that always was.
+        "unconfined" => {
+            registry.register_plugin(
+                "sandbox",
+                prax_sandbox_linux::SandboxPlugin::unconfined_by_operator(),
+            );
+        }
+        "bwrap" => {
+            if !sandbox.bwrap_path.exists() {
+                return Err(format!(
+                    "refused boot: [sandbox] mode = \"bwrap\" needs the \
+                     bubblewrap binary `{}`, which is absent — install \
+                     bubblewrap or keep [sandbox] mode = \"unconfined\"",
+                    sandbox.bwrap_path.display()
+                ));
+            }
+            let engine = prax_sandbox_linux::BwrapConfig {
+                workspace: config.workspace.clone(),
+                data_dir: config.data_dir.clone(),
+                share_net: sandbox.share_net,
+                bwrap_path: sandbox.bwrap_path.clone(),
+            };
+            registry.register_plugin(
+                "sandbox",
+                prax_sandbox_linux::BwrapSandboxPlugin::new(engine.clone()),
+            );
+            // The terminal composition root: plugins never depend on
+            // plugins, so the wrap lives HERE — the confined executor
+            // replaces the shell engine's publication under the same
+            // registry key, and the readiness probes are unchanged.
+            registry.register_plugin("terminal", BwrapTerminalPlugin { engine });
+        }
+        other => {
+            return Err(format!(
+                "refused boot: [sandbox] mode = \"{other}\" is not a known \
+                 mode (known: unconfined, bwrap)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The terminal composition for bwrap mode: the shell engine in its
+/// contract-seam adapter, wrapped in the bubblewrap executor, so every
+/// command it is asked to run executes inside the namespace the
+/// sandbox engine records as preflight evidence. A composition-root
+/// plugin (the [`ModelOverrideLlmPlugin`] pattern): `select` runs in
+/// prepare exactly as the sandbox plugin's does, so the argv this
+/// plugin confines with is THE ONE argv the evidence carries. A
+/// consequence stated rather than hidden: each confined command runs
+/// in a FRESH namespace, so the shell engine's persistent cwd/exports
+/// reset to the workspace baseline between commands — chain state in
+/// one command instead (that freshness is the point).
+#[derive(Clone)]
+struct BwrapTerminalPlugin {
+    /// The engine posture: bind roots, binary, network choice.
+    engine: prax_sandbox_linux::BwrapConfig,
+}
+
+/// Prepared input: the sealed confined executor.
+struct BwrapTerminalInput {
+    executor: Arc<prax_sandbox_linux::BwrapExecutor>,
+}
+
+impl std::fmt::Debug for BwrapTerminalInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BwrapTerminalInput").finish_non_exhaustive()
+    }
+}
+
+impl Plugin for BwrapTerminalPlugin {
+    type Config = ();
+    type Input = BwrapTerminalInput;
+    type PrepareError = prax_sandbox_linux::BwrapSandboxPluginError;
+    type ApplyError = TerminalPluginError;
+
+    fn prepare(&self, (): ()) -> Result<BwrapTerminalInput, Self::PrepareError> {
+        // The same fail-closed selection the sandbox plugin runs:
+        // canonical bind roots and the ONE argv, shared with the
+        // evidence.
+        let service = prax_sandbox_linux::BwrapSandboxService::select(self.engine.clone())
+            .map_err(prax_sandbox_linux::BwrapSandboxPluginError)?;
+        let shell = Arc::new(TerminalService::with_default_cwd(
+            self.engine.workspace.clone(),
+        ));
+        let inner: Arc<dyn TerminalExecutor> =
+            Arc::new(prax_shell::terminal_plugin::ConcreteTerminalExecutor { engine: shell });
+        Ok(BwrapTerminalInput {
+            executor: Arc::new(prax_sandbox_linux::BwrapExecutor::new(
+                inner,
+                service.argv().to_vec(),
+            )),
+        })
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
+    )]
+    async fn apply(
+        &self,
+        ctx: Context,
+        input: &BwrapTerminalInput,
+    ) -> Result<(), Self::ApplyError> {
+        // The contract SEAM the command tools resolve, carrying the
+        // confined executor (move-and-coerce: `Arc::clone` would infer
+        // T before the unsizing coercion and fail to typecheck).
+        let executor = Arc::clone(&input.executor);
+        let executor: Arc<dyn TerminalExecutor> = executor;
+        let _publication = ctx
+            .provide(Arc::new(TerminalExecutorService { executor }))
+            .map_err(|error| TerminalPluginError(error.to_string()))?;
+        Ok(())
+    }
 }
 
 /// The default llm plugin with one difference: the `prax/model-client`

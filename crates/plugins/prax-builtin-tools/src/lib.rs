@@ -25,7 +25,27 @@
 //!   receipt and a refusal fails the run closed; absent ⇒ the output
 //!   says so) → dispatch-time revalidation → checkpoint ledger → the
 //!   contract `terminal-executor` seam. The shell context is keyed by
-//!   session, so `cd`/`export` persist across calls of one conversation
+//!   session, so `cd`/`export` persist across calls of one
+//!   conversation. With `run_in_background: true` the command spawns
+//!   as a tracked background task through the contract
+//!   `prax/background-registry` seam (mounted ⇒ the task id returns
+//!   immediately, NO timeout applies, the ledger settles the observed
+//!   spawn as Succeeded with evidence kind `background`; unmounted ⇒
+//!   the call refuses before dispatch instead of silently running in
+//!   the foreground)
+//! - `builtin/task_output` — status, bounded output tail, and kill for
+//!   a tracked background task (registered only where the registry
+//!   seam is mounted; a task is visible only to the session that
+//!   started it)
+//! - `builtin/todo` — the model's whole-list task list, persisted as an
+//!   additive session event (the newest event IS the list)
+//! - `builtin/rewind` — undo the session's recent file mutations: every
+//!   write/edit intent carries a BEFORE-snapshot, and the rewind lists
+//!   and restores those snapshots (an already-rewound operation is
+//!   refused on its durable `file/rewound` marker)
+//! - secret redaction ([`redact`]) — a pattern-based heuristic masking
+//!   operator-env and tracked-export values from `run` output, served
+//!   file text, and the ledgered ask summaries
 //! - `builtin/find` / `builtin/search` — glob and content search over
 //!   the workspace (gitignore-aware, bounded, `X of Y` counts)
 //!
@@ -60,14 +80,22 @@ use prax_contract::tool::{
 mod effect;
 mod files;
 mod find;
+mod redact;
+mod rewind;
 mod run;
 mod search;
+mod task_output;
+mod todo;
 mod view;
 
 pub use files::{EditTool, FileError, ReadTool, WorkspaceRoot, WriteTool};
 pub use find::FindTool;
+pub use redact::Redactor;
+pub use rewind::RewindTool;
 pub use run::{Always, RunTool};
 pub use search::SearchTool;
+pub use task_output::TaskOutputTool;
+pub use todo::TodoTool;
 pub use view::ViewTool;
 
 /// Failure while applying the plugin.
@@ -166,8 +194,29 @@ impl Plugin for BuiltinToolsPlugin {
         // mounted cannot preflight — `run` states that absence in its
         // output instead of silently enforcing nothing.
         let sandbox = ctx.try_service::<SandboxPreflightSlot>().ok();
+        // Optional the same way again: the background-task registry
+        // beside the terminal engine. Without it `run` refuses
+        // `run_in_background` honestly and `task_output` is not
+        // advertised — there are no tasks to read or kill. (The bwrap
+        // terminal composition publishes no registry: a confined
+        // foreground engine must never grow an unconfined background
+        // door as a side effect.)
+        let background = ctx
+            .try_service::<prax_contract::background::BackgroundRegistrySlot>()
+            .ok();
+        // The session store: the todo tool's durable state and the
+        // rewind tool's ledger to read and mark. Required — the
+        // checkpoint ledger below already lives in the session log, so
+        // any stack that booted the other seams has one.
+        let sessions = ctx
+            .try_service::<prax_contract::session::SessionStoreSlot>()
+            .map_err(|_| missing("a session store (`prax/session-store`)"))?;
 
         let root = WorkspaceRoot::new(input.workspace_root.clone());
+        // The secret redactor: the operator environment's secret-shaped
+        // values, captured once at apply time (pattern-based heuristic —
+        // see `redact`).
+        let redactor = Arc::new(redact::Redactor::from_operator_env());
         // Write and edit guard their mutations through the SAME seams
         // run carries: in the serve posture their `ask` verdicts round
         // to the decider, and with none attached they refuse closed.
@@ -178,6 +227,7 @@ impl Plugin for BuiltinToolsPlugin {
             Arc::clone(&approval.ledger),
             Arc::clone(&ledger.ledger),
             decider.clone(),
+            Some(Arc::clone(&redactor)),
         )
         .map_err(|error| BuiltinToolsPluginError(error.to_string()))?;
         let run = RunTool::from_seams(
@@ -192,12 +242,30 @@ impl Plugin for BuiltinToolsPlugin {
         if let Some(sandbox) = sandbox {
             run.attach_sandbox(Arc::clone(&sandbox.preflight));
         }
-        let tools: Vec<Arc<dyn ToolImpl>> = vec![
+        if let Some(background) = &background {
+            run.attach_background(Arc::clone(&background.registry));
+        }
+        run.attach_redactor(Arc::clone(&redactor));
+        let mut tools: Vec<Arc<dyn ToolImpl>> = vec![
             Arc::new(ViewTool::new(input.workspace_root.clone())),
             Arc::new(FindTool::new(root.clone())),
-            Arc::new(SearchTool::new(root)),
+            Arc::new(SearchTool::new(root.clone())),
             Arc::new(run),
+            Arc::new(todo::TodoTool::new(Arc::clone(&sessions.store))),
+            Arc::new(rewind::RewindTool::new(
+                Arc::clone(&sessions.store),
+                root,
+                Arc::clone(&ledger.ledger),
+            )),
         ];
+        // The task door exists only where tasks can: advertising
+        // `task_output` beside no registry would bait the model into a
+        // tool that can never answer.
+        if let Some(background) = &background {
+            tools.push(Arc::new(task_output::TaskOutputTool::new(Arc::clone(
+                &background.registry,
+            ))));
+        }
         for tool in tools {
             registry
                 .register(tool)
@@ -280,10 +348,46 @@ pub(crate) fn run_definition() -> ToolDefinition {
                 "timeout_ms",
                 "integer",
                 "Optional kill-after budget in MILLISECONDS (max 600000; \
-                 default 120000)",
+                 default 120000; NOT applied when run_in_background is true)",
+            ),
+            (
+                "run_in_background",
+                "boolean",
+                "Optional; true runs the command as a TRACKED BACKGROUND \
+                 TASK: returns its task id immediately, no timeout ever \
+                 applies, the task keeps running for the session's \
+                 engine lifetime — read its status/output (and kill it) \
+                 with builtin/task_output",
             ),
         ],
         &["command"],
+    )
+}
+
+/// `builtin/task_output`: status and bounded output of a background
+/// task, plus its kill switch.
+pub(crate) fn task_output_definition() -> ToolDefinition {
+    named_tool(
+        "task_output",
+        "Read a background task's status (running/completed/killed with \
+         exit code) and output tail — task ids come from `run` with \
+         run_in_background: true; `kill: true` stops the task's whole \
+         process group",
+        &[
+            (
+                "task_id",
+                "string",
+                "The task id `run` returned (e.g. `bg-1`)",
+            ),
+            (
+                "kill",
+                "boolean",
+                "Optional; true stops the task's whole process group and \
+                 reports its final status (a finished task kills as a \
+                 no-op)",
+            ),
+        ],
+        &["task_id"],
     )
 }
 

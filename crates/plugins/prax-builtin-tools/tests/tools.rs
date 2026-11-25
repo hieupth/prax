@@ -257,6 +257,75 @@ fn run_allowed_executes_with_session_keyed_context() {
     assert_eq!(calls[0].0, rig.session.0.to_string(), "session-keyed shell");
 }
 
+/// RED (pc2-redaction): a secret-shaped value the session exported (or
+/// the operator environment carried) must never reach the transcript
+/// verbatim — the output text masks it with `[redacted]`. The policy
+/// verdict still sees the REAL command (the allowlist matches what
+/// runs); only what is presented is masked.
+#[test]
+fn secrets_are_redacted_from_run_output() {
+    let tracked = rig();
+    // ONE redactor shared by every call of the session, exactly like
+    // the plugin mounts one at apply time: the first call's tracked
+    // export must be visible to the second call's output masking.
+    let redactor = Arc::new(prax_builtin_tools::Redactor::empty());
+    let executor = stub(0, "");
+    let tool = run_with(&tracked, Effect::Allow, executor);
+    tool.attach_redactor(Arc::clone(&redactor));
+    // The tracked export: a secret-shaped literal the session ran.
+    let outcome = tool
+        .invoke_with_session(
+            &run_ctx(&tracked.session),
+            &serde_json::json!({ "command": "export FOO_TOKEN=abc123" }),
+        )
+        .expect("run handles sessions");
+    assert!(matches!(outcome, ToolOutcome::Succeeded { .. }));
+    // A later command's output carries the value — the transcript must
+    // not.
+    let executor = stub(0, "token is abc123\n");
+    let tool = run_with(&tracked, Effect::Allow, executor);
+    tool.attach_redactor(Arc::clone(&redactor));
+    let outcome = tool
+        .invoke_with_session(
+            &run_ctx(&tracked.session),
+            &serde_json::json!({ "command": "echo $FOO_TOKEN" }),
+        )
+        .expect("run handles sessions");
+    let text = succeeded_text(outcome);
+    assert!(
+        text.contains("token is [redacted]"),
+        "the captured value is masked: {text}"
+    );
+    assert!(
+        !text.contains("abc123"),
+        "the raw value never appears: {text}"
+    );
+
+    // The operator-level capture masks in EVERY session: a value the
+    // operator environment carried at capture time, without any
+    // session-tracked export.
+    let redactor = Arc::new(prax_builtin_tools::Redactor::with_secrets(&["abc123"]));
+    let fresh = rig();
+    let executor = stub(0, "key=abc123\n");
+    let tool = run_with(&fresh, Effect::Allow, executor);
+    tool.attach_redactor(Arc::clone(&redactor));
+    let text = succeeded_text(
+        tool.invoke_with_session(
+            &run_ctx(&fresh.session),
+            &serde_json::json!({ "command": "printenv FOO_TOKEN" }),
+        )
+        .expect("run handles sessions"),
+    );
+    assert!(
+        text.contains("exit: 0") && text.contains("key=[redacted]"),
+        "operator-level masks: {text}"
+    );
+    assert!(
+        !text.contains("abc123"),
+        "the raw value never appears: {text}"
+    );
+}
+
 #[test]
 fn run_denied_by_policy_and_ask_without_decider() {
     let deny_rig = rig();

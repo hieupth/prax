@@ -101,6 +101,7 @@ impl ChatBackend for FakeBackend {
             steps: 2,
             tools: Vec::new(),
             usage: None,
+            todo: None,
         })
     }
 
@@ -171,6 +172,7 @@ fn interactive(dir: String, start: Start) -> Result<(), String> {
         let session = start_session(start, &data_dir)?;
         let replayed = rt.block_on(backend.reopen(&session))?;
         app.replay_history(replayed.blocks, replayed.turns);
+        app.status.todo = replayed.todo;
     }
     // The turn worker owns turn execution off the UI thread; the event
     // loop drains its Block updates on ticks, so frames keep drawing

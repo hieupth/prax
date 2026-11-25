@@ -53,6 +53,8 @@ use prax_contract::session::AgentId;
 use prax_contract::terminal::{TerminalExecutor, TerminalFailure, TerminalOutput};
 use prax_contract::tool::CancellationToken;
 
+use crate::SandboxPluginError;
+
 /// The canonical bubblewrap binary this engine probes.
 pub const BWRAP_BIN: &str = "/usr/bin/bwrap";
 
@@ -68,6 +70,7 @@ pub const ENFORCED_MODE: &str = "workspace-write";
 /// names it: `"unconfined"` (the default — today's honest report) or
 /// `"bwrap"` (this module's engine).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SandboxEngine {
     /// The honest-unconfined engine: every report says OS isolation is
     /// NOT enforced, and the operator opted in explicitly.
@@ -134,12 +137,22 @@ pub fn bwrap_argv(config: &BwrapConfig) -> Vec<String> {
     let data_dir = config.data_dir.display().to_string();
     let mut argv = Vec::with_capacity(20);
     argv.push(config.bwrap_path.display().to_string());
-    argv.extend(["--ro-bind", "/", "/"]);
-    argv.extend(["--dev-bind", "/dev", "/dev"]);
-    argv.extend(["--proc", "/proc"]);
-    argv.extend(["--tmpfs", "/tmp"]);
-    argv.extend(["--bind", workspace.as_str(), workspace.as_str()]);
-    argv.extend(["--bind", data_dir.as_str(), data_dir.as_str()]);
+    let flag_words: [&[&str]; 4] = [
+        &["--ro-bind", "/", "/"],
+        &["--dev-bind", "/dev", "/dev"],
+        &["--proc", "/proc"],
+        &["--tmpfs", "/tmp"],
+    ];
+    for words in flag_words {
+        argv.extend(words.iter().map(|word| (*word).to_owned()));
+    }
+    for root in [workspace, data_dir] {
+        argv.extend(
+            ["--bind", root.as_str(), root.as_str()]
+                .into_iter()
+                .map(String::from),
+        );
+    }
     argv.push("--die-with-parent".to_owned());
     argv.push("--unshare-pid".to_owned());
     argv.push("--unshare-ipc".to_owned());
@@ -158,6 +171,7 @@ pub fn bwrap_argv(config: &BwrapConfig) -> Vec<String> {
 /// fail-closed moment: an engine that cannot prove its binary exists —
 /// or cannot prepare the directories it will bind — is never selected.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum BwrapSelectError {
     /// The bubblewrap binary is absent: the engine refuses instead of
     /// confining nothing.
@@ -193,6 +207,10 @@ impl std::fmt::Debug for BwrapSandboxService {
     }
 }
 
+impl cordis_core::Service for BwrapSandboxService {
+    const NAME: &'static str = <prax_contract::service::Sandbox as cordis_core::Service>::NAME;
+}
+
 impl BwrapSandboxService {
     /// Select the engine: probe the binary, prepare and canonicalize
     /// the bind roots. This is the fail-closed moment — absent binary
@@ -205,25 +223,27 @@ impl BwrapSandboxService {
     /// does not exist; [`BwrapSelectError::BindRoots`] when the
     /// workspace or data dir cannot be created or canonicalized.
     pub fn select(config: BwrapConfig) -> Result<Self, BwrapSelectError> {
-        if !config.bwrap_path.exists() {
-            return Err(BwrapSelectError::BinaryAbsent {
-                path: config.bwrap_path.clone(),
-            });
+        let BwrapConfig {
+            workspace,
+            data_dir,
+            share_net,
+            bwrap_path,
+        } = config;
+        if !bwrap_path.exists() {
+            return Err(BwrapSelectError::BinaryAbsent { path: bwrap_path });
         }
         // bwrap's `--bind` needs its source paths to exist; the roots
         // are created here, at selection, so the failure is loud at
         // boot instead of on the first confined command.
-        std::fs::create_dir_all(&config.workspace).map_err(BwrapSelectError::BindRoots)?;
-        std::fs::create_dir_all(&config.data_dir).map_err(BwrapSelectError::BindRoots)?;
-        let workspace = std::fs::canonicalize(&config.workspace)
-            .map_err(BwrapSelectError::BindRoots)?;
-        let data_dir =
-            std::fs::canonicalize(&config.data_dir).map_err(BwrapSelectError::BindRoots)?;
+        std::fs::create_dir_all(&workspace).map_err(BwrapSelectError::BindRoots)?;
+        std::fs::create_dir_all(&data_dir).map_err(BwrapSelectError::BindRoots)?;
+        let workspace = std::fs::canonicalize(workspace).map_err(BwrapSelectError::BindRoots)?;
+        let data_dir = std::fs::canonicalize(data_dir).map_err(BwrapSelectError::BindRoots)?;
         let config = BwrapConfig {
             workspace,
             data_dir,
-            share_net: config.share_net,
-            bwrap_path: config.bwrap_path,
+            share_net,
+            bwrap_path,
         };
         Ok(Self {
             argv: bwrap_argv(&config),
@@ -351,10 +371,12 @@ pub struct BwrapExecutor {
 
 impl std::fmt::Debug for BwrapExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The inner executor is a trait object (no Debug); its identity
+        // is not diagnosable here, so the struct finishes non-exhaustive
+        // after the argv it composes.
         f.debug_struct("BwrapExecutor")
-            .field("inner", &self.inner)
             .field("argv", &self.argv)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -425,7 +447,7 @@ pub struct BwrapSandboxInput {
 /// Failure while selecting the engine at prepare.
 #[derive(Debug, thiserror::Error)]
 #[error("bubblewrap sandbox plugin failed: {0}")]
-pub struct BwrapSandboxPluginError(#[source] BwrapSelectError);
+pub struct BwrapSandboxPluginError(pub BwrapSelectError);
 
 impl BwrapSandboxPlugin {
     /// Publish the bubblewrap engine for `config`.
@@ -442,8 +464,8 @@ impl cordis_core::Plugin for BwrapSandboxPlugin {
     type ApplyError = SandboxPluginError;
 
     fn prepare(&self, (): ()) -> Result<BwrapSandboxInput, Self::PrepareError> {
-        let service = BwrapSandboxService::select(self.config.clone())
-            .map_err(BwrapSandboxPluginError)?;
+        let service =
+            BwrapSandboxService::select(self.config.clone()).map_err(BwrapSandboxPluginError)?;
         Ok(BwrapSandboxInput {
             service: Arc::new(service),
         })
@@ -468,9 +490,9 @@ impl cordis_core::Plugin for BwrapSandboxPlugin {
         let preflight = Arc::clone(&input.service);
         let preflight: Arc<dyn SandboxPreflight> = preflight;
         let _preflight_publication = ctx
-            .provide(Arc::new(
-                prax_contract::sandbox::SandboxPreflightSlot { preflight },
-            ))
+            .provide(Arc::new(prax_contract::sandbox::SandboxPreflightSlot {
+                preflight,
+            }))
             .map_err(|error| SandboxPluginError(error.to_string()))?;
         Ok(())
     }
@@ -635,7 +657,7 @@ mod tests {
         };
         let argv = bwrap_argv(&config);
         let inner = Arc::new(RecordingExecutor::new());
-        let executor = BwrapExecutor::new(Arc::<RecordingExecutor>::clone(&inner), argv.clone());
+        let executor = BwrapExecutor::new(Arc::<RecordingExecutor>::clone(&inner), argv);
 
         let sneaky = "echo 'it isn'; $(touch /etc/owned) `id`";
         let composed = executor.wrap_command(sneaky);
@@ -648,15 +670,13 @@ mod tests {
             "die-with-parent rides the composed line: {composed}"
         );
         assert!(
-            composed.ends_with(
-                "-- bash -c 'echo '\\''it isn'\\''; $(touch /etc/owned) `id`'",
-            ),
+            composed.ends_with("-- bash -c 'echo '\\''it isn'\\''; $(touch /etc/owned) `id`'",),
             "the command rides bash -c, quote-escaped inert: {composed}"
         );
 
         let agent = AgentId(uuid::Uuid::new_v4());
         executor
-            .run(&agent, "echo hi", std::time::Duration::from_secs(1))
+            .run(&agent, sneaky, std::time::Duration::from_secs(1))
             .expect("the fake answers");
         executor
             .run_cancellable(
@@ -668,10 +688,7 @@ mod tests {
             .expect("the fake answers the cancellable path too");
         assert_eq!(
             inner.received(),
-            vec![
-                composed.clone(),
-                executor.wrap_command("echo ho"),
-            ],
+            vec![composed, executor.wrap_command("echo ho")],
             "both paths compose through the ONE argv"
         );
     }
@@ -716,7 +733,8 @@ mod tests {
         );
         assert!(
             report.details.contains("bubblewrap"),
-            "the details name the mechanism: {}", report.details
+            "the details name the mechanism: {}",
+            report.details
         );
 
         // Fail closed on everything the engine does not enforce.
@@ -776,22 +794,23 @@ mod tests {
         }
         let service = BwrapSandboxService::select(config_with(PathBuf::from(BWRAP_BIN)))
             .expect("the canonical binary selects");
-        let executor = BwrapExecutor::new(
-            Arc::new(BareBashExecutor),
-            service.argv().to_vec(),
-        );
+        let executor = BwrapExecutor::new(Arc::new(BareBashExecutor), service.argv().to_vec());
         let agent = AgentId(uuid::Uuid::new_v4());
         let config = service.config();
 
         // Outside the two rw roots (and outside the private tmpfs):
         // the write must fail visibly and leave NOTHING on the host.
         let blocked = executor
-            .run(&agent, "printf blocked > /etc/prax-bwrap-confinement-probe", std::time::Duration::from_secs(30))
+            .run(
+                &agent,
+                "printf blocked > /etc/prax-bwrap-confinement-probe",
+                std::time::Duration::from_secs(30),
+            )
             .expect("the confined command spawns");
         assert_ne!(
             blocked.exit_code,
             Some(0),
-            "a write outside the workspace must fail: {:?}", blocked
+            "a write outside the workspace must fail: {blocked:?}"
         );
         assert!(
             !std::path::Path::new("/etc/prax-bwrap-confinement-probe").exists(),
@@ -813,7 +832,7 @@ mod tests {
         assert_eq!(
             allowed.exit_code,
             Some(0),
-            "a write inside the workspace must succeed: {:?}", allowed
+            "a write inside the workspace must succeed: {allowed:?}"
         );
         assert_eq!(
             std::fs::read_to_string(&in_workspace).ok().as_deref(),
@@ -826,7 +845,10 @@ mod tests {
         let data_write = executor
             .run(
                 &agent,
-                &format!("printf d > {}", shell_quoted(&in_data.display().to_string())),
+                &format!(
+                    "printf d > {}",
+                    shell_quoted(&in_data.display().to_string())
+                ),
                 std::time::Duration::from_secs(30),
             )
             .expect("the confined command spawns");
@@ -835,9 +857,6 @@ mod tests {
             Some(0),
             "a write inside the data dir must succeed: {data_write:?}"
         );
-        assert!(
-            in_data.exists(),
-            "the data dir write is host-visible"
-        );
+        assert!(in_data.exists(), "the data dir write is host-visible");
     }
 }

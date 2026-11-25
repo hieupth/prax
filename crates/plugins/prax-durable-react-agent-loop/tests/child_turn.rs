@@ -166,7 +166,9 @@ impl SystemPrompt for FakePrompt {
     }
 }
 
-fn child_turn_rig(model: Arc<dyn ModelClient>) -> (
+fn child_turn_rig(
+    model: Arc<dyn ModelClient>,
+) -> (
     Arc<ReactDriver>,
     Arc<dyn SessionStore>,
     prax_contract::session::SessionId,
@@ -216,7 +218,11 @@ async fn a_child_turn_stops_at_its_step_limit() {
             agent,
             &session,
             "loop until the budget cuts you off",
-            ChildTurnLimits { max_steps: 2 },
+            ChildTurnLimits {
+                max_steps: 2,
+                allowed_tools: None,
+                route: None,
+            },
         )
         .expect("the child turn settles on its budget");
 
@@ -300,7 +306,7 @@ impl ModelClient for RecordingModel {
                         .collect(),
                 });
             let next = self.script.lock().expect("script lock poisoned").pop();
-            next.unwrap_or_else(|| text_attempt("done", FinishReason::Stop))
+            Ok(next.unwrap_or_else(|| text_attempt("done", FinishReason::Stop)))
         })
     }
 }
@@ -362,7 +368,9 @@ async fn a_child_turn_uses_the_requested_route() {
     assert!(
         seen.iter().all(|request| request.route == requested),
         "every step rode the requested route: {:?}",
-        seen.iter().map(|request| request.route.clone()).collect::<Vec<_>>()
+        seen.iter()
+            .map(|request| request.route.clone())
+            .collect::<Vec<_>>()
     );
 }
 
@@ -373,7 +381,9 @@ async fn a_child_turn_uses_the_requested_route() {
 /// restriction, so the child saw and ran every tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allowed_tools_filter_what_the_child_sees_and_may_call() {
-    let model = Arc::new(RecordingModel::scripted(vec![tool_call_attempt("fake/secret")]));
+    let model = Arc::new(RecordingModel::scripted(vec![tool_call_attempt(
+        "fake/secret",
+    )]));
     let seen = Arc::clone(&model);
     let (driver, sessions, session) = child_turn_rig(model);
     let agent = prax_contract::session::AgentId(session.0);
@@ -398,26 +408,29 @@ async fn allowed_tools_filter_what_the_child_sees_and_may_call() {
         seen.iter()
             .all(|request| request.tools == vec!["fake/tool".to_owned()]),
         "only the allowed tool was advertised, every step: {:?}",
-        seen.iter().map(|request| request.tools.clone()).collect::<Vec<_>>()
+        seen.iter()
+            .map(|request| request.tools.clone())
+            .collect::<Vec<_>>()
     );
     // The dispatch side: the disallowed call settled an honest refusal,
     // never a dispatch, and the turn lived on to answer.
-    assert_eq!(report.final_text, "done", "the turn continued past the refusal");
+    assert_eq!(
+        report.final_text, "done",
+        "the turn continued past the refusal"
+    );
     let refusals: Vec<String> = sessions
         .open(&session)
         .expect("opens")
         .events(None)
         .iter()
         .filter_map(|event| match &event.data {
-            SessionEventData::ToolResult { outcome, .. } => match outcome {
-                prax_contract::tool::ToolOutcome::Failed { content, .. } => content
-                    .iter()
-                    .find_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.clone()),
-                        _ => None,
-                    }),
+            SessionEventData::ToolResult {
+                outcome: prax_contract::tool::ToolOutcome::Failed { content, .. },
+                ..
+            } => content.iter().find_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
                 _ => None,
-            },
+            }),
             _ => None,
         })
         .collect();

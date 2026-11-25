@@ -74,6 +74,123 @@ pub struct Timestamp(
     pub u64,
 );
 
+/// Cap on the inline prior content of a [`FileSnapshot`] (256 KiB). Larger
+/// prior files are NOT stored — `truncated` says so — because a faithful
+/// restore must never write back a partial prefix as if it were the whole
+/// file.
+pub const FILE_SNAPSHOT_CAP_BYTES: usize = 256 * 1024;
+
+/// The state of a file BEFORE one write/edit operation, recorded on the
+/// operation's intent so a rewind can restore it.
+///
+/// Encoding, honest by construction:
+/// - `inline: None` — the file did NOT exist before the operation; a
+///   rewind removes it (never writes an empty file over the absence);
+/// - `inline: Some(text)` — the file existed with exactly `text` (possibly
+///   empty) as its content;
+/// - `truncated: true` — the prior content exceeded
+///   [`FILE_SNAPSHOT_CAP_BYTES`] and is NOT stored; a faithful restore is
+///   impossible, so a rewind of that operation refuses instead of writing
+///   back a partial prefix.
+///
+/// The heuristic boundary, stated: a snapshot covers the file tools'
+/// own writes and edits only — shell commands and external processes
+/// mutate files no intent ever snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSnapshot {
+    /// The workspace-relative path of the file, exactly as the tool call
+    /// named it.
+    pub path: String,
+    /// The content BEFORE the operation, when it existed and fit the cap.
+    #[serde(default)]
+    pub inline: Option<String>,
+    /// Whether the prior content exceeded [`FILE_SNAPSHOT_CAP_BYTES`] and
+    /// was therefore not stored.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl FileSnapshot {
+    /// Capture the state of `resolved` (named `path` in the call) before
+    /// a mutation: prior text when the file exists and reads as UTF-8
+    /// within the cap, absence as `None`, an over-cap file as a refusal.
+    ///
+    /// # Errors
+    ///
+    /// The prior content is larger than [`FILE_SNAPSHOT_CAP_BYTES`] — it
+    /// cannot be represented, and the caller should refuse the mutation
+    /// rather than record an unrestorable snapshot.
+    pub fn capture(resolved: &std::path::Path, path: &str) -> Result<Self, String> {
+        match std::fs::read_to_string(resolved) {
+            Ok(text) => {
+                if text.len() > FILE_SNAPSHOT_CAP_BYTES {
+                    return Err(format!(
+                        "the prior content is {} bytes, over the {} byte \
+                         snapshot cap — a faithful rewind would be \
+                         impossible; the file was not changed",
+                        text.len(),
+                        FILE_SNAPSHOT_CAP_BYTES
+                    ));
+                }
+                Ok(Self {
+                    path: path.to_owned(),
+                    inline: Some(text),
+                    truncated: false,
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                path: path.to_owned(),
+                inline: None,
+                truncated: false,
+            }),
+            // A file that exists but is not UTF-8 text cannot be snapshotted
+            // losslessly; the caller refuses the mutation rather than record
+            // an unrestorable (or corrupting) snapshot.
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+/// One item of the agent's task list ([`SessionEventData::Todo`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    /// What the task is, in the model's own words.
+    pub content: String,
+    /// Where the task stands.
+    pub status: TodoStatus,
+}
+
+/// The status of one [`TodoItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a CLOSED status set: the todo tool's schema pins exactly \
+              these three, and its parser already refuses anything else"
+)]
+pub enum TodoStatus {
+    /// Not started.
+    Pending,
+    /// Under way (at most one at a time, by convention of the writer).
+    InProgress,
+    /// Done.
+    Completed,
+}
+
+/// The whole task list, replaced wholesale by each `todo` event: every
+/// event of this kind carries the FULL list, never a delta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoList {
+    /// The tasks, in the order the model maintains them.
+    pub items: Vec<TodoItem>,
+}
+
+impl From<TodoList> for SessionEventData {
+    fn from(list: TodoList) -> Self {
+        Self::Todo(list)
+    }
+}
+
 /// Format version of the session log schema (contract §4: payload schemas are
 /// versioned before implementation; this constant is the single bump point).
 pub const SESSION_FORMAT_VERSION: u32 = 1;
@@ -168,6 +285,12 @@ pub enum OperationEvent {
         policy: crate::error::PolicyRef,
         /// Parent agent and session the effect belongs to.
         parent: (AgentId, SessionId),
+        /// The file's state BEFORE the operation, when the effect is a
+        /// write/edit that captured one; `None` for every other effect
+        /// (and for intents recorded before the field existed — the
+        /// default keeps old ledgers loading unchanged).
+        #[serde(default)]
+        before: Option<FileSnapshot>,
     },
     /// The effect was dispatched.
     Dispatched {
@@ -465,6 +588,17 @@ pub enum SessionEventData {
     },
     /// Prax external-effect ledger entry.
     Operation(OperationEvent),
+    /// The agent's whole task list, replaced by this event (the `todo`
+    /// tool's durable state; the newest event of this kind is the list).
+    Todo(TodoList),
+    /// A file operation recorded in the ledger was undone (rewound): the
+    /// file's content was restored to the state its intent snapshot
+    /// captured. Rewinding the same operation twice is refused by the
+    /// rewind tool on this marker.
+    Rewound {
+        /// The undone operation.
+        operation: OperationId,
+    },
     /// Approval request/decision record.
     Approval(ApprovalEvent),
     /// Subagent lineage record.
@@ -536,6 +670,11 @@ pub mod tags {
     pub const WORKFLOW_NODE_SETTLED: &str = "workflow/node-settled";
     /// `workflow/settled`.
     pub const WORKFLOW_SETTLED: &str = "workflow/settled";
+    /// `todo/state` — the agent's whole task list (additive: readers older
+    /// than the field replay it as an ignorable unknown event).
+    pub const TODO_STATE: &str = "todo/state";
+    /// `file/rewound` — a ledgered file operation was undone (additive).
+    pub const FILE_REWOUND: &str = "file/rewound";
     /// `compaction`.
     pub const COMPACTION: &str = "compaction";
 }

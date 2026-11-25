@@ -21,6 +21,12 @@ pub(crate) fn serve_policy() -> Policy {
             Rule::exact("skill/*", Effect::Allow),
             Rule::exact("tool-subagent/*", Effect::Allow),
             Rule::exact("tool-workflow/*", Effect::Allow),
+            // Bookkeeping with no external effect: the list lives in the
+            // session log only.
+            Rule::exact("builtin/todo", Effect::Allow),
+            // A rewind restores workspace files, so it asks like the
+            // write/edit it undoes.
+            Rule::exact("builtin/rewind", Effect::Ask),
             Rule::exact("builtin/run", Effect::Ask),
             Rule::exact("builtin/write", Effect::Ask),
             Rule::exact("builtin/edit", Effect::Ask),
@@ -51,10 +57,12 @@ pub(crate) const KNOWN_MODES: [&str; 4] = ["default", "permissive", "plan", "acc
 /// Why plan mode refuses the effectful built-ins.
 const PLAN_MODE_DENY_REASON: &str = "plan mode: read-only until the plan is approved";
 
-/// The plan posture: reads, searches, skills, and delegation allowed;
-/// every effectful builtin (`builtin/write`, `builtin/edit`,
-/// `builtin/run`) refused until the plan is approved; everything else
-/// denied by the default.
+/// The plan posture: reads, searches, and skills allowed; delegation
+/// and workflows refused with everything else that can act — a
+/// delegated agent can mutate, and the plan holds until it is
+/// approved — so `builtin/write`, `builtin/edit`, `builtin/run`,
+/// `tool-subagent/*`, and `tool-workflow/*` all refuse with the plan's
+/// own reason; unmatched tools fall to the default deny.
 pub(crate) fn plan_policy() -> Policy {
     Policy::from_rules(
         vec![
@@ -63,10 +71,16 @@ pub(crate) fn plan_policy() -> Policy {
             Rule::exact("builtin/find", Effect::Allow),
             Rule::exact("builtin/search", Effect::Allow),
             Rule::exact("skill/*", Effect::Allow),
-            Rule::exact("tool-subagent/*", Effect::Allow),
+            Rule::exact("tool-subagent/*", Effect::Deny).with_reason(PLAN_MODE_DENY_REASON),
+            Rule::exact("tool-workflow/*", Effect::Deny).with_reason(PLAN_MODE_DENY_REASON),
             Rule::exact("builtin/write", Effect::Deny).with_reason(PLAN_MODE_DENY_REASON),
             Rule::exact("builtin/edit", Effect::Deny).with_reason(PLAN_MODE_DENY_REASON),
             Rule::exact("builtin/run", Effect::Deny).with_reason(PLAN_MODE_DENY_REASON),
+            // The list itself is bookkeeping (no external effect); a
+            // rewind restores files, which plan mode refuses like any
+            // other mutation.
+            Rule::exact("builtin/todo", Effect::Allow),
+            Rule::exact("builtin/rewind", Effect::Deny).with_reason(PLAN_MODE_DENY_REASON),
         ],
         Effect::Deny,
     )
@@ -173,6 +187,17 @@ mod tests {
             matches!(policy.decide(&tool("builtin/run")), Decision::Ask { .. }),
             "serve mode routes builtin/run to a human"
         );
+        // RED (pc2): the todo list is session-log bookkeeping (no
+        // external effect), so it never asks; a rewind restores
+        // workspace files, so it asks like the write it undoes.
+        assert!(
+            matches!(policy.decide(&tool("builtin/todo")), Decision::Allow),
+            "serve mode lets the todo bookkeeping through"
+        );
+        assert!(
+            matches!(policy.decide(&tool("builtin/rewind")), Decision::Ask { .. }),
+            "serve mode routes the file-restore to a human"
+        );
         assert!(
             matches!(
                 policy.decide(&tool("mcp-server/exec")),
@@ -226,8 +251,51 @@ mod tests {
         );
     }
 
+    /// RED (pc1-plan-mode): plan mode explored with delegation allowed
+    /// while the spec judged delegation a mutation path — a delegated
+    /// agent can write, so plan mode must refuse `tool-subagent/*` and
+    /// `tool-workflow/*` with the plan's own reason, not wave them
+    /// through or deny them wordlessly. Red on the resumed tree: the
+    /// factory allowed `tool-subagent/*`.
+    #[test]
+    fn plan_mode_denies_writes_allows_reads() {
+        let plan = plan_policy();
+        for target in [
+            "builtin/read",
+            "builtin/view",
+            "builtin/find",
+            "builtin/search",
+            "skill/docs",
+        ] {
+            assert!(
+                matches!(plan.decide(&tool(target)), Decision::Allow),
+                "plan mode allows the read-only {target}"
+            );
+        }
+        for target in [
+            "builtin/write",
+            "builtin/edit",
+            "builtin/run",
+            "builtin/rewind",
+            "tool-subagent/task",
+            "tool-workflow/workflow",
+        ] {
+            match plan.decide(&tool(target)) {
+                Decision::Deny { reason } => assert!(
+                    reason.contains("plan mode"),
+                    "plan mode refuses {target} with its own reason: {reason}"
+                ),
+                other => panic!("plan mode must refuse {target}: {other:?}"),
+            }
+        }
+        assert!(
+            matches!(plan.decide(&tool("builtin/todo")), Decision::Allow),
+            "plan mode lets the todo bookkeeping through"
+        );
+    }
+
     /// The four known modes resolve to distinct, honest postures: plan
-    /// refuses the effectful builtins with the plan's own reason;
+    /// refuses everything that can act with the plan's own reason;
     /// accept-edits allows the file effects and still asks for
     /// commands; an unknown name resolves to nothing.
     #[test]
@@ -241,18 +309,19 @@ mod tests {
         assert!(mode_policy("yolo").is_none(), "an unknown mode is nothing");
 
         let plan = plan_policy();
-        for target in [
-            "builtin/read",
-            "builtin/view",
-            "skill/docs",
-            "tool-subagent/spawn",
-        ] {
+        for target in ["builtin/read", "builtin/view", "skill/docs"] {
             assert!(
                 matches!(plan.decide(&tool(target)), Decision::Allow),
                 "plan mode allows the read-only {target}"
             );
         }
-        for target in ["builtin/write", "builtin/edit", "builtin/run"] {
+        for target in [
+            "builtin/write",
+            "builtin/edit",
+            "builtin/run",
+            "tool-subagent/task",
+            "tool-workflow/workflow",
+        ] {
             match plan.decide(&tool(target)) {
                 Decision::Deny { reason } => assert!(
                     reason.contains("plan mode"),
@@ -261,16 +330,14 @@ mod tests {
                 other => panic!("plan mode must refuse {target}: {other:?}"),
             }
         }
-        assert!(
-            matches!(
-                plan.decide(&tool("tool-workflow/workflow")),
-                Decision::Deny { .. }
-            ),
-            "plan mode does not ship workflows (unmatched = default deny)"
-        );
 
         let accept_edits = accept_edits_policy();
-        for target in ["builtin/write", "builtin/edit"] {
+        for target in [
+            "builtin/write",
+            "builtin/edit",
+            "builtin/rewind",
+            "builtin/todo",
+        ] {
             assert!(
                 matches!(accept_edits.decide(&tool(target)), Decision::Allow),
                 "accept-edits allows {target} outright"
@@ -295,7 +362,8 @@ mod tests {
 
         let ctx = cordis_core::Context::new();
         let live = std::sync::Arc::new(LivePolicy::new(serve_policy()));
-        ctx.provide(std::sync::Arc::clone(&live))
+        let _publication = ctx
+            .provide(std::sync::Arc::clone(&live))
             .expect("the live policy seats into an empty context");
 
         switch_mode(&ctx, "plan").expect("plan is a known mode");

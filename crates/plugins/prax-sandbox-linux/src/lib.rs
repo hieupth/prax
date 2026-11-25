@@ -17,11 +17,12 @@
 //!   refused with `SecurityDenied` — **no silent downgrade** to
 //!   unconfined ever happens.
 //!
-//! Real confinement (bubblewrap namespaces) arrives post-M1; when it
-//! does, it lands behind the same [`SandboxService::preflight`] call with
-//! `enforced: true` and machine-checked evidence, so callers cannot tell
-//! the difference between claimed and proven confinement — the report
-//! carries the proof.
+//! Real confinement is the [`bwrap`] engine beside this one: selected
+//! explicitly (`[sandbox] mode = "bwrap"`), it answers the same
+//! [`SandboxService::preflight`] seam with `enforced: true` and
+//! machine-checked evidence, so callers cannot tell the difference
+//! between claimed and proven confinement — the report carries the
+//! proof.
 //!
 //! # Quick tour
 //!
@@ -47,6 +48,15 @@
 /// The preflight vocabulary is contract-owned (the sandbox-preflight seam
 /// carries it); re-exported so existing paths keep working.
 pub use prax_contract::sandbox::{EnforcementReport, SandboxError, SandboxMode};
+
+/// The bubblewrap engine: real OS-level confinement beside the
+/// honest-unconfined engine. Selected explicitly, never by default.
+pub mod bwrap;
+
+pub use bwrap::{
+    BWRAP_BIN, BwrapConfig, BwrapExecutor, BwrapSandboxInput, BwrapSandboxPlugin,
+    BwrapSandboxPluginError, BwrapSandboxService, BwrapSelectError, SandboxEngine, bwrap_argv,
+};
 
 /// The sandbox service (`prax/sandbox`). Constructed by the plugin from
 /// the trusted profile's explicit unconfined opt-in.

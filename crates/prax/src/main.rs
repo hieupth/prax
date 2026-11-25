@@ -22,7 +22,7 @@ mod print;
 
 use std::time::Duration;
 
-use prax::{BootStackBuilder, PolicyConfig, StackConfig, load_config};
+use prax::{BootStackBuilder, PolicyConfig, SandboxConfig, StackConfig, load_config};
 
 /// How long one `--turn`/`--print` may take before we give up on it.
 pub(crate) const TURN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -137,7 +137,9 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
     // boot: the initial permission mode, the `[policy]` rule rows, and
     // the command-prefix allowlist (the load has warned about and
     // skipped every invalid entry already), plus the `[mcp.servers]`
-    // stdio servers the boot spawns and registers.
+    // stdio servers the boot spawns and registers, the `[hooks]`
+    // templates around every dispatch, and the `[sandbox]` confinement
+    // mode.
     let stack = BootStackBuilder::new(stack_config)
         .with_policy_config(PolicyConfig {
             initial_mode: file.mode.clone(),
@@ -145,6 +147,12 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
             command_prefixes: file.command_prefixes.clone(),
         })
         .with_mcp_servers(file.mcp_servers)
+        .with_hooks(file.hooks)
+        .with_sandbox_config(SandboxConfig {
+            mode: file.sandbox_mode.clone(),
+            share_net: file.sandbox_share_net,
+            ..SandboxConfig::default()
+        })
         .build()
         .await?;
 

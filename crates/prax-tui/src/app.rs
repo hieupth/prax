@@ -28,7 +28,7 @@ pub type SlashAction = fn(&mut App);
 /// The slash-command table: one source for the menu, the help dialog,
 /// AND the submit dispatch — a new command is one row here plus its
 /// action fn, nowhere else.
-pub const SLASH_COMMANDS: [(&str, &str, SlashAction); 7] = [
+pub const SLASH_COMMANDS: [(&str, &str, SlashAction); 8] = [
     ("help", "mở phần hướng dẫn", slash_help),
     ("clear", "xoá transcript (chỉ hiển thị)", slash_clear),
     ("theme", "đổi bảng màu (dark/warm)", slash_theme),
@@ -39,6 +39,11 @@ pub const SLASH_COMMANDS: [(&str, &str, SlashAction); 7] = [
         "mode",
         "vòng chế độ quyền (default → plan → accept-edits)",
         slash_mode,
+    ),
+    (
+        "rewind",
+        "hoàn tác lần sửa file gần nhất (builtin/rewind)",
+        slash_rewind,
     ),
 ];
 
@@ -116,6 +121,29 @@ fn slash_session(app: &mut App) {
 
 fn slash_exit(app: &mut App) {
     app.quit = true;
+}
+
+/// `/rewind`: undo the session's most recent file mutation through the
+/// SAME `builtin/rewind` invoke path a model call takes — one command,
+/// no interactive picker. The outcome (or the refusal) lands in the
+/// transcript as a note.
+fn slash_rewind(app: &mut App) {
+    app.mode = Mode::Input;
+    let Some(session) = app.session.clone() else {
+        app.transcript
+            .note("chưa có phiên để hoàn tác — hãy chạy một turn trước".to_owned());
+        return;
+    };
+    let Some(link) = &app.turns else {
+        app.transcript.note("no turn worker attached".to_owned());
+        return;
+    };
+    // Runs on this thread like every other slash command; it never
+    // overlaps a turn (the queue only drains while the app is idle).
+    match link.rewind_latest(&session) {
+        Ok(outcome) => app.transcript.note(outcome),
+        Err(error) => app.transcript.note(format!("hoàn tác lỗi: {error}")),
+    }
 }
 
 fn slash_mode(app: &mut App) {
@@ -227,6 +255,20 @@ impl TurnLink {
     /// unknown mode name) — human-readable.
     pub fn set_mode(&self, mode: &str) -> Result<String, String> {
         self.backend.set_mode(mode)
+    }
+
+    /// Undo the session's most recent file mutation through the
+    /// `builtin/rewind` tool's own invoke path (the `/rewind` path).
+    ///
+    /// # Errors
+    ///
+    /// The backend refused — no executor in the stack, nothing
+    /// rewritable, or the tool refused — human-readable.
+    pub fn rewind_latest(
+        &self,
+        session: &prax_contract::session::SessionId,
+    ) -> Result<String, String> {
+        self.backend.rewind_latest(session)
     }
 }
 
@@ -452,6 +494,9 @@ pub struct Status {
     /// until a backend is attached. This is the policy posture, not the
     /// UI's `Mode`.
     pub mode: Option<String>,
+    /// The agent's task list (completed/total of the newest `todo`
+    /// session event); `None` while the session never made a list.
+    pub todo: Option<(usize, usize)>,
 }
 
 impl App {
@@ -473,6 +518,7 @@ impl App {
                 last_turn: None,
                 last_usage: None,
                 mode: None,
+                todo: None,
             },
             quit: false,
             session: None,
@@ -592,6 +638,7 @@ impl App {
                     let next = self.status.last_turn.map_or(1, |(t, _)| t + 1);
                     self.status.last_turn = Some((next, settled.steps));
                     self.status.last_usage = settled.usage;
+                    self.status.todo = settled.todo;
                     self.mode = Mode::Input;
                 }
                 TurnUpdate::Done(Err(error)) => {
@@ -977,6 +1024,7 @@ mod tests {
                 final_text: "done".to_owned(),
                 steps: 3,
                 usage: None,
+                todo: None,
                 tools: vec![
                     crate::backend::SettledTool {
                         name: "builtin/run".to_owned(),

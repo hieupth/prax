@@ -29,6 +29,10 @@ pub struct TurnOutcome {
     /// The settled turn's token usage, summed over its attempts
     /// (prompt + completion). `None` when the provider sent no usage.
     pub usage: Option<prax_contract::llm::TokenUsage>,
+    /// The agent's task list after the turn (completed/total from the
+    /// newest `todo` session event) — the status line shows it; `None`
+    /// while the session never made a list.
+    pub todo: Option<(usize, usize)>,
 }
 
 /// Where turns run. The in-process backend boots the full stack like
@@ -95,6 +99,21 @@ pub trait ChatBackend: Send + Sync + 'static {
     /// mode name — human-readable, and nothing changed.
     fn set_mode(&self, _mode: &str) -> Result<String, String> {
         Err("backend này không có công tắc chế độ".to_owned())
+    }
+
+    /// Undo the session's MOST RECENT rewritable file mutation through
+    /// the `builtin/rewind` tool — the SAME executor invoke path the
+    /// model's calls take (list, pick the latest operation, restore).
+    /// One command, no interactive picker (the `/rewind` path); the
+    /// human-readable outcome lands in the transcript as a note.
+    ///
+    /// # Errors
+    ///
+    /// No tool executor in this stack, no minted conversation, nothing
+    /// rewritable, or the tool refused — human-readable, and nothing
+    /// changed.
+    fn rewind_latest(&self, _session: &SessionId) -> Result<String, String> {
+        Err("backend này không có công cụ hoàn tác".to_owned())
     }
 
     /// Run one user message to settlement, streaming interim facts into
@@ -361,9 +380,11 @@ impl LocalBackend {
                 .count(),
         )
         .unwrap_or(u64::MAX);
+        let todo = todo_state(self.sessions.as_ref(), session);
         Ok(ReplayedConversation {
             blocks: replay_blocks(&events),
             turns,
+            todo,
         })
     }
 }
@@ -377,6 +398,9 @@ pub struct ReplayedConversation {
     /// The number of turns the log holds — the ordinal the next
     /// settled turn continues from.
     pub turns: u64,
+    /// The session's task list (completed/total) as the log's newest
+    /// `todo` event holds it; `None` when the session never made one.
+    pub todo: Option<(usize, usize)>,
 }
 
 impl std::fmt::Debug for LocalBackend {
@@ -467,8 +491,97 @@ impl ChatBackend for LocalBackend {
         // refuses unknown names and stacks without a live policy
         // without touching the current posture.
         prax::switch_mode(&self.ctx, mode)?;
-        *self.mode_name.lock().expect("mode-name lock poisoned") = mode.to_owned();
+        mode.clone_into(&mut self.mode_name.lock().expect("mode-name lock poisoned"));
         Ok(format!("đã chuyển chế độ quyền: {mode}"))
+    }
+
+    fn rewind_latest(&self, session: &SessionId) -> Result<String, String> {
+        use prax_contract::session::{StepId, TurnId, now_millis};
+        use prax_contract::tool::{NamespacedName, ToolBatch, ToolCall, ToolCallId, ToolOutcome};
+        // The executor and registry this stack boots — the same seams a
+        // model-driven call flows through, gate included.
+        let executor_slot = self
+            .ctx
+            .try_service::<prax_contract::tool::ToolExecutorSlot>()
+            .map_err(|error| format!("no tool executor in this stack: {error}"))?;
+        let executor = std::sync::Arc::clone(&executor_slot.executor);
+        let registry_slot = self
+            .ctx
+            .try_service::<prax_contract::tool::ToolRegistrySlot>()
+            .map_err(|error| format!("no tool registry in this stack: {error}"))?;
+        let registry = std::sync::Arc::clone(&registry_slot.registry);
+        let agent = self
+            .conversation()?
+            .map(|c| c.agent)
+            .ok_or_else(|| "no conversation: the backend has no minted session".to_owned())?;
+        let snapshot = registry.snapshot();
+        // One rewind call, through the model's exact invoke path —
+        // resolve, gate, dispatch, settle. Step (0, 0) is the slash's
+        // own: the executor does not ledger results, so nothing fake
+        // reaches the log.
+        let call = |operation: Option<String>| ToolCall {
+            call_id: ToolCallId("rewind-slash".to_owned()),
+            name: NamespacedName {
+                namespace: "builtin".to_owned(),
+                name: "rewind".to_owned(),
+            },
+            arguments: match operation {
+                Some(operation) => serde_json::json!({ "operation": operation }),
+                None => serde_json::json!({}),
+            },
+        };
+        let run = |calls: Vec<ToolCall>| -> Result<ToolOutcome, String> {
+            let batch = ToolBatch {
+                agent: agent.clone(),
+                session: session.clone(),
+                step: (TurnId(0), StepId(0)),
+                snapshot: snapshot.clone(),
+                calls,
+                cancellation: prax_contract::tool::CancellationToken::new(),
+            };
+            executor
+                .execute(&batch, now_millis())
+                .into_iter()
+                .next()
+                .map(|settled| settled.outcome)
+                .ok_or_else(|| "the executor returned no settlement".to_owned())
+        };
+        let body = |outcome: &ToolOutcome| match outcome {
+            ToolOutcome::Succeeded { content, .. } | ToolOutcome::Failed { content, .. } => content
+                .iter()
+                .filter_map(|block| match block {
+                    prax_contract::llm::ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        // 1. List: the tool names its rewritable operations, most
+        //    recent first, and mirrors them in the structured value.
+        let listed = run(vec![call(None)])?;
+        if !matches!(listed, ToolOutcome::Succeeded { .. }) {
+            return Err(format!("rewind refused: {}", body(&listed)));
+        }
+        let ToolOutcome::Succeeded { value, .. } = &listed else {
+            return Err("rewind listing was not a success".to_owned());
+        };
+        let latest = value
+            .get("entries")
+            .and_then(|entries| entries.get(0))
+            .and_then(|entry| entry.get("operation"))
+            .and_then(|operation| operation.as_str().map(str::to_owned));
+        let Some(latest) = latest else {
+            return Err("không có gì để hoàn tác: phiên chưa sửa file nào".to_owned());
+        };
+        // 2. Restore the latest operation (one command, no picker).
+        let restored = run(vec![call(Some(latest))])?;
+        let text = body(&restored);
+        match restored {
+            ToolOutcome::Succeeded { .. } => Ok(text),
+            ToolOutcome::Failed { .. } => Err(format!("rewind lỗi: {text}")),
+            other => Err(format!("rewind settled unsettled: {other:?}")),
+        }
     }
 
     fn run_turn(
@@ -487,6 +600,7 @@ impl ChatBackend for LocalBackend {
         // under block_in_place — the turn worker is a plain thread, and
         // blocking outside any runtime is a passthrough there.
         let driver = std::sync::Arc::clone(&self.driver.driver);
+        let sessions = std::sync::Arc::clone(&self.sessions);
         let agent = conversation.agent;
         tokio::task::block_in_place(|| {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -499,11 +613,13 @@ impl ChatBackend for LocalBackend {
                         .run_turn(agent, session, text)
                         .await
                         .map_err(|error| format!("turn failed: {error:?}"))?;
+                    let todo = todo_state(sessions.as_ref(), session);
                     Ok(TurnOutcome {
                         final_text: report.final_text,
                         steps: report.steps,
                         tools: Vec::new(),
                         usage: report.usage,
+                        todo,
                     })
                 })
                 .inspect(|_| {
@@ -556,11 +672,13 @@ impl ChatBackend for LocalBackend {
                     .await
                     .map_err(|error| format!("turn failed: {error:?}"))?;
                 let tools = settled_tools(sessions.as_ref(), &session, report.turn);
+                let todo = todo_state(sessions.as_ref(), &session);
                 Ok(TurnOutcome {
                     final_text: report.final_text,
                     steps: report.steps,
                     tools,
                     usage: report.usage,
+                    todo,
                 })
             })
         })
@@ -571,6 +689,34 @@ impl ChatBackend for LocalBackend {
 /// 20 lines when a block expands, so anything past this is cut with a
 /// marker.
 const MAX_TOOL_BODY_CHARS: usize = 2_000;
+
+/// The session's task list (completed, total) from the NEWEST `todo`
+/// session event — the whole-list replacement the `builtin/todo` tool
+/// writes. `None` while the session never made a list; a log that
+/// cannot open reports no list rather than failing a settled turn.
+fn todo_state(
+    sessions: &dyn prax_contract::session::SessionStore,
+    session: &SessionId,
+) -> Option<(usize, usize)> {
+    use prax_contract::session::SessionEventData as Event;
+    let handle = sessions.open(session).ok()?;
+    handle
+        .events(None)
+        .into_iter()
+        .filter_map(|event| match event.data {
+            Event::Todo(list) => Some(list.items),
+            _ => None,
+        })
+        .next_back()
+        .map(|items| {
+            let total = items.len();
+            let done = items
+                .iter()
+                .filter(|item| item.status == prax_contract::session::TodoStatus::Completed)
+                .count();
+            (done, total)
+        })
+}
 
 /// The turn's settled tool calls, read back from the session log
 /// (name + bounded body, in ledger order). The driver streams a tool
@@ -1339,7 +1485,7 @@ mod tests {
             Effect::Deny,
         )));
         let seat = Arc::clone(&live);
-        backend
+        let _publication = backend
             .context()
             .provide(seat)
             .expect("the live policy seats into the backend context");

@@ -142,6 +142,8 @@ pub fn tag_of(data: &SessionEventData) -> String {
         SessionEventData::ToolCall { .. } => tag::TOOL_CALL,
         SessionEventData::ToolResult { .. } => tag::TOOL_RESULT,
         SessionEventData::Compaction { .. } => tag::COMPACTION,
+        SessionEventData::Todo(_) => tag::TODO_STATE,
+        SessionEventData::Rewound { .. } => tag::FILE_REWOUND,
         SessionEventData::Operation(event) => match event {
             crate::session::OperationEvent::Intent { .. } => tag::OPERATION_INTENT,
             crate::session::OperationEvent::Dispatched { .. } => tag::OPERATION_DISPATCHED,
@@ -228,6 +230,14 @@ fn payload_of(data: &SessionEventData) -> Result<serde_json::Value, WireError> {
         SessionEventData::Operation(event) => {
             serde_json::to_value(event).map_err(|error| not_serializable(&error))?
         }
+        SessionEventData::Todo(items) => {
+            serde_json::to_value(items).map_err(|error| not_serializable(&error))?
+        }
+        // Externally tagged, like every `Operation` family payload: the
+        // family codec (`family_event`) parses the variant key back.
+        SessionEventData::Rewound { operation } => serde_json::json!({
+            "Rewound": { "operation": operation.0 }
+        }),
         SessionEventData::Approval(event) => {
             serde_json::to_value(event).map_err(|error| not_serializable(&error))?
         }
@@ -318,6 +328,10 @@ fn data_from_wire(
             surface: serde_json::from_value(surface).map_err(|error| bad(error.to_string()))?,
         },
         tag::COMPACTION => compaction_event(&data)?,
+        tag::TODO_STATE => family_event::<crate::session::TodoList>(&data, "Todo", None)?,
+        tag::FILE_REWOUND => {
+            family_event::<crate::session::OperationEvent>(&data, "Rewound", None)?
+        }
         tag::OPERATION_INTENT => {
             family_event::<crate::session::OperationEvent>(&data, "Intent", None)?
         }
@@ -798,6 +812,7 @@ mod tests {
                     AgentId(uuid::Uuid::new_v4()),
                     crate::session::SessionId(uuid::Uuid::new_v4()),
                 ),
+                before: None,
             }),
         ];
         for (seq, data) in events.into_iter().enumerate() {
@@ -813,5 +828,41 @@ mod tests {
                 "line was {line}"
             );
         }
+    }
+
+    /// RED (pc2-rewind): the `before` snapshot was added to
+    /// `OperationEvent::Intent` for the rewind feature. A ledger line
+    /// written by an OLDER build carries no `before` key at all — the
+    /// additive serde default must keep it loading (as `None`), never
+    /// refuse the whole log.
+    #[test]
+    fn an_intent_line_without_before_loads_from_an_old_ledger() {
+        // The externally-tagged family payload an OLD build wrote: no
+        // `before` key exists in it at all.
+        let line = serde_json::json!({
+            "seq": 7,
+            "time": 1,
+            "event": tag::OPERATION_INTENT,
+            "data": {
+                "Intent": {
+                    "operation": uuid::Uuid::new_v4(),
+                    "input_hash": "deadbeef",
+                    "actor": "alice",
+                    "policy": "policy:1",
+                    "parent": [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()],
+                },
+            },
+        })
+        .to_string();
+        let event = from_line(&line).expect("an old ledger line (no `before`) must still load");
+        let SessionEventData::Operation(crate::session::OperationEvent::Intent { before, .. }) =
+            event.data
+        else {
+            panic!("an intent line replays as an intent, got {event:?}");
+        };
+        assert_eq!(
+            before, None,
+            "the defaulted snapshot is None: no state was recorded"
+        );
     }
 }

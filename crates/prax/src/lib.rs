@@ -30,7 +30,9 @@ mod config;
 mod policy;
 mod summarizer;
 
-pub use boot::{BootStackBuilder, BootedStack, PolicyConfig, StackConfig, boot_stack};
+pub use boot::{
+    BootStackBuilder, BootedStack, PolicyConfig, SandboxConfig, StackConfig, boot_stack,
+};
 pub use config::{FileConfig, load_config, route, route_config};
 pub use policy::switch_mode;
 pub use prax_contract as contract;

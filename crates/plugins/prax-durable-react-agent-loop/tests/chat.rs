@@ -578,7 +578,8 @@ async fn server_errors_are_retried_and_the_turn_completes() {
             Err(server_error(FailureKind::Other, 500)),
         ]),
     });
-    let (driver, _sessions, session) = rig(model);
+    let scripted: Arc<dyn ModelClient> = Arc::<ScriptedModel>::clone(&model);
+    let (driver, _sessions, session) = rig(scripted);
     let report = driver
         .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "hi")
         .await

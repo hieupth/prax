@@ -100,6 +100,7 @@ impl ChatBackend for ScriptedBackend {
             steps: 2,
             tools: Vec::new(),
             usage: None,
+            todo: None,
         })
     }
     fn cancel(&self) {
@@ -738,6 +739,7 @@ impl ChatBackend for StreamingBackend {
             steps: 2,
             tools: Vec::new(),
             usage: None,
+            todo: None,
         })
     }
 
@@ -764,6 +766,7 @@ impl ChatBackend for StreamingBackend {
             steps: 2,
             tools: Vec::new(),
             usage: None,
+            todo: None,
         })
     }
 
@@ -860,6 +863,7 @@ fn default_run_turn_streaming_delegates_to_run_turn() {
                 steps: 1,
                 tools: Vec::new(),
                 usage: None,
+                todo: None,
             })
         }
         fn cancel(&self) {}
@@ -923,6 +927,7 @@ fn settled_report_fills_the_streamed_tool_block_body() {
                 steps: 1,
                 tools: Vec::new(),
                 usage: None,
+                todo: None,
             })
         }
         fn run_turn_streaming(
@@ -941,6 +946,7 @@ fn settled_report_fills_the_streamed_tool_block_body() {
                 final_text: "xong".to_owned(),
                 steps: 1,
                 usage: None,
+                todo: None,
                 tools: vec![SettledTool {
                     name: "builtin/run".to_owned(),
                     body: "exit: 0\n/workspace".to_owned(),

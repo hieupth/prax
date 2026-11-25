@@ -53,6 +53,7 @@
 //!         PrincipalId("alice".to_owned()),
 //!         PolicyRef("policy:1".to_owned()),
 //!         (AgentId(uuid::Uuid::new_v4()), session.id()),
+//!         None,
 //!         now_millis(),
 //!     )
 //!     .expect("intent recorded");

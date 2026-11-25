@@ -190,6 +190,21 @@ impl Plugin for TerminalPlugin {
         let _contract_slot = ctx
             .provide(Arc::new(executor))
             .map_err(|error| TerminalPluginError(error.to_string()))?;
+        // The tracked background-task registry, published beside the
+        // executor under its own seam: builtin/run backgrounds through
+        // it, builtin/task_output reads and stops tasks through it.
+        // Consumers resolve the slot OPTIONALLY — a stack without this
+        // publication (the bwrap terminal composition, an alternative
+        // engine) simply has no background execution, and the tools
+        // say so instead of failing the boot.
+        let background = prax_contract::background::BackgroundRegistrySlot {
+            registry: Arc::new(crate::background::BackgroundTaskRegistry::new(Arc::clone(
+                &input.service,
+            ))),
+        };
+        let _background_slot = ctx
+            .provide(Arc::new(background))
+            .map_err(|error| TerminalPluginError(error.to_string()))?;
         Ok(())
     }
 }

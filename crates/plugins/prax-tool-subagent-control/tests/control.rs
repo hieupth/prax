@@ -382,6 +382,8 @@ fn parked_rig() -> ParkedRig {
             task: "a long task".to_owned(),
             depth: 0,
             budget: Budget::default(),
+            route: None,
+            allowed_tools: None,
         },
         executor,
     );

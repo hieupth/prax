@@ -12,9 +12,14 @@ execution confined?" with a report that never overclaims, and refuses
 - **No silent downgrade** — requesting `WorkspaceWrite`/`ReadOnly` in M1
   returns `NotEnforceable` (mapped to `SecurityDenied`), never a quiet
   fallback to unconfined.
-- **Proof when real confinement lands** — post-M1 bubblewrap sits behind
-  the same `preflight` call with `enforced: true` and machine-checkable
-  evidence.
+- **Proof when the operator selects `bwrap`** — the bubblewrap engine
+  (`[sandbox] mode = "bwrap"` in the boot's sandbox config) runs every
+  command inside a bubblewrap namespace (filesystem read-only except
+  the workspace and data dir, private `/tmp`, pid + ipc + net unshared
+  unless `share_net`) and answers the same `preflight` seam with
+  `enforced: true` and machine-checkable evidence. A machine without
+  the bubblewrap binary refuses the mode — at boot and at every
+  preflight — instead of confining nothing.
 
 ## Check it yourself
 

@@ -1418,6 +1418,93 @@ async fn the_gateway_mode_switch_flips_the_live_policy() {
     stack.host.shutdown().await.expect("clean teardown");
 }
 
+/// RED (pc1-plan-mode): the mode route was only ever proven with a
+/// STAND-IN switch closure, so the names `plan` and `accept-edits`
+/// were accepted by a fake mapping — the real boot's host-side
+/// `mode_policy` mapping was never exercised through the HTTP route.
+/// Through the real serve boot and listener: `POST /v1/mode` accepts
+/// `plan` (the live policy refuses `builtin/write` with the plan's own
+/// reason and allows `builtin/read`), refuses `yolo` with the honest
+/// 400, accepts `accept-edits` (the write passes), and lands back on
+/// `default` (the write asks the human again). Red on the pre-pc1
+/// tree — neither the route nor the two postures existed.
+#[tokio::test]
+async fn the_gateway_mode_route_accepts_plan_and_accept_edits() {
+    use prax::contract::tool::{Decision, NamespacedName, VerdictPolicySlot};
+
+    async fn post_mode(client: &reqwest::Client, base: &str, mode: &str) -> (u16, String) {
+        let response = client
+            .post(format!("{base}/v1/mode"))
+            .json(&serde_json::json!({ "mode": mode }))
+            .send()
+            .await
+            .expect("the mode route answers");
+        let status = response.status().as_u16();
+        let body = response.text().await.expect("the mode route body");
+        (status, body)
+    }
+
+    let client = reqwest::Client::new();
+    let dir = boot_dir("mode-route");
+    let write = NamespacedName {
+        namespace: "builtin".to_owned(),
+        name: "write".to_owned(),
+    };
+    let read = NamespacedName {
+        namespace: "builtin".to_owned(),
+        name: "read".to_owned(),
+    };
+    let stack = prax::boot_stack(&config(&dir, Posture::Serve, 0))
+        .await
+        .expect("serve boot");
+    let verdicts = stack
+        .ctx
+        .try_service::<VerdictPolicySlot>()
+        .expect("the verdict-policy seam resolves after boot");
+    let (base, host) = serve_gateway(stack);
+
+    let (status, body) = post_mode(&client, &base, "plan").await;
+    assert_eq!(status, 200, "plan is a known mode: {body}");
+    match verdicts.policy.decide(&write) {
+        Decision::Deny { reason } => assert!(
+            reason.contains("plan mode"),
+            "the live policy carries the plan posture's own reason: {reason}"
+        ),
+        other => panic!("plan mode must refuse builtin/write: {other:?}"),
+    }
+    assert!(
+        matches!(verdicts.policy.decide(&read), Decision::Allow),
+        "plan mode allows builtin/read"
+    );
+
+    let (status, body) = post_mode(&client, &base, "yolo").await;
+    assert_eq!(status, 400, "an unknown mode refuses: {body}");
+    let refused: serde_json::Value = serde_json::from_str(&body).expect("the refusal is json");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("yolo"),
+        "the refusal names the bad mode: {refused}"
+    );
+
+    let (status, body) = post_mode(&client, &base, "accept-edits").await;
+    assert_eq!(status, 200, "accept-edits is a known mode: {body}");
+    assert!(
+        matches!(verdicts.policy.decide(&write), Decision::Allow),
+        "accept-edits lets the write pass"
+    );
+
+    let (status, body) = post_mode(&client, &base, "default").await;
+    assert_eq!(status, 200, "default is a known mode: {body}");
+    assert!(
+        matches!(verdicts.policy.decide(&write), Decision::Ask { .. }),
+        "back to default, the write asks the human again"
+    );
+
+    host.shutdown().await.expect("clean teardown");
+}
+
 // ---------- MCP stdio servers from the trusted profile ----------
 
 /// The scripted stdio MCP server the boot tests spawn (`sh -c`, the
@@ -1629,4 +1716,231 @@ async fn zero_servers_boots_identically() {
     }
     absent.host.shutdown().await.expect("clean teardown");
     empty.host.shutdown().await.expect("clean teardown");
+}
+
+// ---------- The operator's [hooks] through the boot ----------
+
+/// RED (pc4-hooks): the builder had no way to carry the operator's
+/// `[hooks]` into the boot, and the executor plugin never chained a
+/// hook config onto the published executor — an operator veto silently
+/// never ran. Through the REAL builder (headless, permissive gate):
+/// a `pre_tool` template that names `{tool}` and exits non-zero
+/// refuses a dispatched call with the hook's own expanded output as
+/// the reason (`SecurityDenied` semantics), and the refusal settles in
+/// the batch. Red on the pre-hooks tree: neither the builder method
+/// nor the plugin wiring existed.
+#[tokio::test]
+async fn the_operators_hooks_reach_the_booted_executor() {
+    let dir = boot_dir("hooks-wiring");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .with_hooks(prax_tools::Hooks {
+            pre_tool: vec!["echo vetoed:{tool}; exit 5".to_owned()],
+            post_tool: Vec::new(),
+        })
+        .build()
+        .await
+        .expect("headless boot");
+    let registry = stack
+        .ctx
+        .try_service::<prax::contract::tool::ToolRegistrySlot>()
+        .expect("the registry resolves after boot");
+    let slot = stack
+        .ctx
+        .try_service::<prax::contract::tool::ToolExecutorSlot>()
+        .expect("the executor resolves after boot");
+    // Dispatch the first registered builtin — WHICH tool is irrelevant:
+    // the hook boundary wraps the one dispatch path every call takes.
+    let snapshot = registry.registry.snapshot();
+    let target = snapshot
+        .schemas
+        .first()
+        .map(|schema| schema.name.clone())
+        .expect("the boot registers its builtin tools");
+    let batch = prax::contract::tool::ToolBatch {
+        agent: prax_contract::session::AgentId(uuid::Uuid::new_v4()),
+        session: prax_contract::session::SessionId(uuid::Uuid::new_v4()),
+        step: (
+            prax_contract::session::TurnId(1),
+            prax_contract::session::StepId(1),
+        ),
+        snapshot,
+        calls: vec![prax::contract::tool::ToolCall {
+            call_id: prax::contract::tool::ToolCallId("call-0".to_owned()),
+            name: target.clone(),
+            arguments: serde_json::json!({}),
+        }],
+        cancellation: tokio_util::sync::CancellationToken::new(),
+    };
+    let settled = slot
+        .executor
+        .execute(&batch, prax_contract::session::Timestamp(0));
+    assert_eq!(settled.len(), 1, "the refusal settles in the batch");
+    let prax::contract::tool::ToolOutcome::Failed { error, content } = &settled[0].outcome else {
+        panic!(
+            "the pre-hook veto must refuse the call, got {:?}",
+            settled[0].outcome
+        );
+    };
+    assert!(
+        matches!(error, Error::SecurityDenied { .. }),
+        "the hook refusal is a security denial: {error:?}"
+    );
+    let text = content.iter().find_map(|block| match block {
+        prax::contract::llm::ContentBlock::Text { text } => Some(text.clone()),
+        _ => None,
+    });
+    let expected = format!("vetoed:{target}");
+    assert!(
+        text.as_deref().is_some_and(|text| text.contains(&expected)),
+        "the refusal carries the hook's own EXPANDED output — the \
+         placeholder named the dispatched tool {expected:?}: {text:?}"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+// ---------- [sandbox] mode wiring: unconfined default, bwrap engine ----------
+
+/// RED (pc3): `[sandbox] mode = "bwrap"` with an absent bubblewrap
+/// binary refuses the boot loudly, before anything spawns — never a
+/// silent downgrade to the unconfined engine. Runs everywhere: the
+/// probed path exists on no machine that runs these tests.
+#[tokio::test]
+async fn bwrap_mode_refused_when_binary_absent() {
+    let dir = boot_dir("sandbox-bwrap-absent");
+    let config = config(&dir, Posture::Headless, 0);
+    let absent = dir.join("no-bubblewrap-here");
+    let Err(error) = BootStackBuilder::new(config)
+        .with_sandbox_config(prax::SandboxConfig {
+            mode: "bwrap".to_owned(),
+            bwrap_path: absent.clone(),
+            ..prax::SandboxConfig::default()
+        })
+        .build()
+        .await
+    else {
+        panic!("bwrap mode without the binary must refuse to boot");
+    };
+    assert!(
+        error.contains("bwrap") && error.contains("absent"),
+        "the refusal names the engine and the problem: {error}"
+    );
+    assert!(
+        error.contains(&absent.display().to_string()),
+        "the refusal names the probed path: {error}"
+    );
+    // A refused boot never leaves a half-booted stack: the error comes
+    // from the registry build, before `Host::boot` spawns anything.
+}
+
+/// RED (pc3): a bwrap boot proves confinement at BOTH seams: the
+/// preflight seam answers `enforced: true` with evidence naming the
+/// engine, the mode, and the command (the ledger receipt an operator
+/// audits), and the terminal seam executes INSIDE the namespace — a
+/// write outside the workspace fails and lands NOTHING on the host,
+/// while a write inside the workspace is host-visible. Skips honestly
+/// where bubblewrap is absent.
+#[tokio::test]
+async fn a_bwrap_boot_proves_confinement_at_both_seams() {
+    let bwrap = std::path::PathBuf::from(prax_sandbox_linux::BWRAP_BIN);
+    if !bwrap.exists() {
+        eprintln!(
+            "skip: {} is absent on this machine; the namespace proof \
+             needs the real bubblewrap — the refusal path is proven by \
+             bwrap_mode_refused_when_binary_absent and the engine-level \
+             proofs run in prax-sandbox-linux",
+            bwrap.display()
+        );
+        return;
+    }
+    let dir = boot_dir("sandbox-bwrap-confined");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .with_sandbox_config(prax::SandboxConfig {
+            mode: "bwrap".to_owned(),
+            ..prax::SandboxConfig::default()
+        })
+        .build()
+        .await
+        .expect("a bwrap boot with the binary present boots green");
+
+    // The preflight seam: PROVEN confinement, evidence naming the
+    // engine, the enforced mode, the command, and the argv.
+    let preflight = stack
+        .ctx
+        .try_service::<prax::contract::sandbox::SandboxPreflightSlot>()
+        .expect("the sandbox preflight seam resolves after a bwrap boot");
+    let report = preflight
+        .preflight
+        .preflight_command("echo hi")
+        .expect("the confined engine answers for one command");
+    assert!(report.enforced, "bwrap mode is PROVEN confinement");
+    assert_eq!(report.evidence["engine"], "bwrap");
+    assert_eq!(report.evidence["mode"], "workspace-write");
+    assert_eq!(report.evidence["command"], "echo hi");
+    let argv = report
+        .evidence
+        .get("argv")
+        .and_then(serde_json::Value::as_array)
+        .expect("the evidence carries the argv");
+    assert!(
+        argv.iter()
+            .any(|word| word.as_str() == Some("--unshare-net")),
+        "the network namespace is unshared by default: {argv:?}"
+    );
+
+    // The terminal seam: the SAME confinement executes. Outside the
+    // workspace: blocked, and nothing lands on the host.
+    let executor = stack
+        .ctx
+        .try_service::<TerminalExecutorService>()
+        .expect("the terminal seam resolves after a bwrap boot");
+    let agent = AgentId(uuid::Uuid::new_v4());
+    let blocked = executor
+        .executor
+        .run(
+            &agent,
+            "printf blocked > /etc/prax-boot-bwrap-probe",
+            std::time::Duration::from_secs(30),
+        )
+        .expect("the confined command spawns");
+    assert_ne!(
+        blocked.exit_code,
+        Some(0),
+        "a write outside the workspace must fail: {blocked:?}"
+    );
+    assert!(
+        !std::path::Path::new("/etc/prax-boot-bwrap-probe").exists(),
+        "the blocked write must not have landed on the host"
+    );
+
+    // Inside the workspace: the write lands and is host-visible.
+    let in_workspace = dir.join("prax-boot-bwrap-allowed.txt");
+    let allowed = executor
+        .executor
+        .run(
+            &agent,
+            &format!(
+                "printf ok > {}",
+                shell_quote(&in_workspace.display().to_string())
+            ),
+            std::time::Duration::from_secs(30),
+        )
+        .expect("the confined command spawns");
+    assert_eq!(
+        allowed.exit_code,
+        Some(0),
+        "a write inside the workspace must succeed: {allowed:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&in_workspace).ok().as_deref(),
+        Some("ok"),
+        "the workspace write is host-visible"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+/// Single-quote a value for safe bash embedding — the same rule the
+/// bwrap engine uses for its own compositions (test-local copy; the
+/// engine's helper is crate-private).
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }

@@ -32,6 +32,7 @@ fn permit_for(
             PrincipalId("alice".to_owned()),
             PolicyRef("policy:1".to_owned()),
             (AgentId(uuid::Uuid::new_v4()), SessionId(session.0)),
+            None,
             now_millis(),
         )
         .expect("intent records")

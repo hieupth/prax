@@ -565,6 +565,11 @@ fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
     if let Some(usage) = app.status.last_usage {
         text = format!("{text} · tok ~{}", usage.input + usage.output);
     }
+    // The agent's task list (the todo tool's newest session event):
+    // done/total. Off until a list exists.
+    if let Some((done, total)) = app.status.todo {
+        text = format!("{text} · todo {done}/{total}");
+    }
     // The ACTIVE permission mode (the backend's posture, `/mode`
     // steps it); off until a backend is attached.
     if let Some(mode) = &app.status.mode {

@@ -166,6 +166,8 @@ impl ChildExecutor for InProcessExecutor {
         // bridge); a full async bridge lands with the workflow engine.
         let limits = prax_contract::orchestration::ChildTurnLimits {
             max_steps: job.request.budget.max_steps,
+            route: job.request.route,
+            allowed_tools: job.request.allowed_tools,
         };
         match self.runner.run_child_turn(
             child_agent,

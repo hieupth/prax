@@ -59,9 +59,11 @@ fn job(parent_session: SessionId, cancellation: CancellationToken) -> Activation
         request: ActivationRequest {
             parent: AgentId(uuid::Uuid::new_v4()),
             parent_session,
-            task: "child work".to_owned(),
+            task: "probe".to_owned(),
             depth: 0,
             budget: Budget::default(),
+            allowed_tools: None,
+            route: None,
         },
         activation: ActivationId(uuid::Uuid::new_v4()),
         child: AgentId(uuid::Uuid::new_v4()),
@@ -265,9 +267,11 @@ fn ledgered_child_session_is_the_real_child_session() {
             &ActivationRequest {
                 parent: AgentId(uuid::Uuid::new_v4()),
                 parent_session: SessionId(parent_session.0),
-                task: "child work".to_owned(),
-                depth: 1,
+                task: "lineage".to_owned(),
+                depth: 0,
                 budget: Budget::default(),
+                allowed_tools: None,
+                route: None,
             },
             executor.as_ref(),
         )
@@ -354,7 +358,11 @@ fn the_delegation_budget_travels_to_the_runner_seam() {
     let captured = seen.lock().expect("capture lock poisoned");
     assert_eq!(
         *captured,
-        Some(ChildTurnLimits { max_steps: 7 }),
+        Some(ChildTurnLimits {
+            max_steps: 7,
+            route: None,
+            allowed_tools: None,
+        }),
         "the job's budget.max_steps reaches the seam, not a default"
     );
 }

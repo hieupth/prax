@@ -15,6 +15,12 @@
 //! (`builtin/run`) — the engine stays swappable precisely because the
 //! tool does not live in its pocket.
 //!
+//! [`background`] is the tracked background-task registry beside the
+//! engine: long-running commands (dev servers, watchers) spawn with a
+//! task id, stream a bounded output tail, and stop on demand — the
+//! contract `prax/background-registry` seam, published beside the
+//! terminal-executor slot.
+//!
 //! # How to check this crate
 //!
 //! ```text
@@ -22,5 +28,6 @@
 //! cargo clippy -p prax-shell --all-targets -- -D warnings
 //! ```
 
+pub mod background;
 pub mod terminal;
 pub mod terminal_plugin;

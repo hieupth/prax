@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use prax_contract::error::Error;
 use prax_contract::session::SessionId;
 use prax_contract::tool::{NamespacedName, ToolBatch, ToolCallId, ToolOutcome, ToolRegistry};
+use prax_tools::Hooks;
 use prax_tools::executor::ToolExecutorService;
 use prax_tools::registry::{ToolDefinition, ToolImpl, ToolRegistryService};
-use prax_tools::Hooks;
 
 /// A plain tool that counts every run, so a test can prove a refused
 /// call never dispatched.
@@ -49,10 +49,7 @@ fn ok(text: &str) -> ToolOutcome {
 }
 
 /// One batch with a single `count` call carrying `arguments`.
-fn counting_batch(
-    registry: &Arc<dyn ToolRegistry>,
-    arguments: serde_json::Value,
-) -> ToolBatch {
+fn counting_batch(registry: &Arc<dyn ToolRegistry>, arguments: serde_json::Value) -> ToolBatch {
     ToolBatch {
         agent: prax_contract::session::AgentId(uuid::Uuid::new_v4()),
         session: SessionId(uuid::Uuid::new_v4()),
@@ -94,7 +91,7 @@ fn content_text(outcome: &ToolOutcome) -> String {
 
 /// RED (pc4-hooks): hooks did not exist at all. A non-zero `pre_tool`
 /// exit REFUSES the call with the hook's output as the reason
-/// (SecurityDenied semantics), and the tool never runs.
+/// (`SecurityDenied` semantics), and the tool never runs.
 #[test]
 fn pre_hook_refusal_blocks_the_tool_with_the_reason() {
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
@@ -114,7 +111,10 @@ fn pre_hook_refusal_blocks_the_tool_with_the_reason() {
         "the refusal settles IN the batch — the model must see it"
     );
     let ToolOutcome::Failed { error, .. } = &settled[0].outcome else {
-        panic!("a refused call must settle Failed, got {:?}", settled[0].outcome);
+        panic!(
+            "a refused call must settle Failed, got {:?}",
+            settled[0].outcome
+        );
     };
     assert!(
         matches!(error, Error::SecurityDenied { .. }),
@@ -167,7 +167,11 @@ fn post_hook_failure_does_not_change_the_settlement() {
 #[test]
 fn hook_placeholders_expand_and_quoting_stays_inert() {
     let args = serde_json::json!({ "path": "it's here" });
-    let tag = format!("prax-hook-probe-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    let tag = format!(
+        "prax-hook-probe-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
     let args_probe = std::env::temp_dir().join(format!("{tag}-args"));
     let ids_probe = std::env::temp_dir().join(format!("{tag}-ids"));
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());

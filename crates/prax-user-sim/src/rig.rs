@@ -201,6 +201,14 @@ impl Sim {
                 ledger: ledger_seam,
             }))
             .expect("provide checkpoint");
+        // The session store the todo/rewind tools persist through —
+        // builtin-tools requires it at apply time (the same log the
+        // checkpoint ledger above already writes).
+        let _seat_sessions = ctx
+            .provide(Arc::new(SessionStoreSlot {
+                store: Arc::clone(&sessions),
+            }))
+            .expect("provide session store");
 
         let builtin = BuiltinToolsPlugin::new(workspace.clone());
         let builtin_input = builtin.prepare(()).expect("infallible prepare");

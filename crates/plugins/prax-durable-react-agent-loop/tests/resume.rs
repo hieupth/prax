@@ -1169,6 +1169,7 @@ fn dispatch_operation(handle: &prax_contract::session::SessionHandle) -> Operati
                         AgentId(uuid::Uuid::new_v4()),
                         SessionId(uuid::Uuid::new_v4()),
                     ),
+                    before: None,
                 }),
                 SessionEventData::Operation(OperationEvent::Dispatched {
                     operation: operation.clone(),
@@ -1211,6 +1212,7 @@ fn settled_dispatched_turn(
                         AgentId(uuid::Uuid::new_v4()),
                         SessionId(uuid::Uuid::new_v4()),
                     ),
+                    before: None,
                 }),
                 SessionEventData::Operation(OperationEvent::Dispatched { operation }),
                 SessionEventData::ToolResult {

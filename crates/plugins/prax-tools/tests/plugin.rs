@@ -14,6 +14,7 @@ use prax_contract::tool::{
     GateVerdict, NamespacedName, PolicyGate, PolicyGateService, ToolBatch, ToolCallId,
     ToolExecutorSlot, ToolOutcome, ToolRegistry, ToolRegistrySlot,
 };
+use prax_tools::Hooks;
 use prax_tools::executor_plugin::ToolExecutorPlugin;
 use prax_tools::registry::{ToolDefinition, ToolImpl, ToolRegistryService};
 
@@ -59,6 +60,16 @@ impl PolicyGate for AlwaysDeny {
     }
 }
 
+/// A gate that allows everything — the hook boundary must sit ON TOP
+/// of an allowed dispatch, never behind it.
+struct AlwaysAllow;
+
+impl PolicyGate for AlwaysAllow {
+    fn gate(&self, _tool: &NamespacedName) -> GateVerdict {
+        GateVerdict::Allow
+    }
+}
+
 /// One batch with a single call to the counting tool.
 fn counting_batch(registry: &Arc<dyn ToolRegistry>) -> ToolBatch {
     ToolBatch {
@@ -85,6 +96,7 @@ fn counting_batch(registry: &Arc<dyn ToolRegistry>) -> ToolBatch {
 /// slot — no policy in the picture — plus the tool registered.
 async fn plugin_applied_with(
     gate: Option<PolicyGateService>,
+    hooks: Option<Hooks>,
 ) -> (Context, Arc<Counting>, Arc<dyn ToolRegistry>) {
     let ctx = Context::new();
     let counter = Arc::new(Counting(AtomicUsize::new(0)));
@@ -102,7 +114,10 @@ async fn plugin_applied_with(
     if let Some(gate) = gate {
         let _seat = ctx.provide(Arc::new(gate)).expect("provide gate");
     }
-    let plugin = ToolExecutorPlugin::new(2);
+    let mut plugin = ToolExecutorPlugin::new(2);
+    if let Some(hooks) = hooks {
+        plugin = plugin.with_hooks(hooks);
+    }
     let input = plugin.prepare(()).expect("infallible prepare");
     plugin
         .apply(ctx.clone(), &input)
@@ -117,7 +132,7 @@ async fn plugin_applied_with(
 /// it; the executor must resolve at EXECUTE time instead.
 #[tokio::test]
 async fn a_gate_published_after_the_executor_still_gates_dispatch() {
-    let (ctx, counter, registry) = plugin_applied_with(None).await;
+    let (ctx, counter, registry) = plugin_applied_with(None, None).await;
     // The permission plugin's turn: publish the gate now, after the
     // executor is already mounted.
     let _gate = ctx
@@ -163,7 +178,7 @@ async fn a_gate_published_after_the_executor_still_gates_dispatch() {
 /// its absence is a refusal, never an ungated mode.
 #[tokio::test]
 async fn executor_without_gate_refuses_closed_through_the_plugin_path() {
-    let (ctx, counter, registry) = plugin_applied_with(None).await;
+    let (ctx, counter, registry) = plugin_applied_with(None, None).await;
     let slot = ctx
         .try_service::<ToolExecutorSlot>()
         .expect("executor slot resolves");
@@ -194,5 +209,57 @@ async fn executor_without_gate_refuses_closed_through_the_plugin_path() {
         counter.0.load(Ordering::SeqCst),
         0,
         "nothing ran without a policy"
+    );
+}
+
+/// RED (pc4-hooks): the plugin accepted a hook config but `prepare`
+/// never carried it into the input and `apply` never chained it onto
+/// the service — the published executor stayed hook-less, so an
+/// operator veto silently never ran. Through the plugin path
+/// (prepare → apply → resolve the CONTRACT slot) under an allowing
+/// gate: a `pre_tool` veto refuses the call and the tool never
+/// dispatches. Red on the resumed tree: the call succeeded.
+#[tokio::test]
+async fn the_plugin_carries_the_operators_hooks_onto_the_executor() {
+    let (ctx, counter, registry) = plugin_applied_with(
+        Some(PolicyGateService {
+            gate: Arc::new(AlwaysAllow),
+        }),
+        Some(Hooks {
+            pre_tool: vec!["echo operator-veto >&2; exit 7".to_owned()],
+            post_tool: Vec::new(),
+        }),
+    )
+    .await;
+    let slot = ctx
+        .try_service::<ToolExecutorSlot>()
+        .expect("executor slot resolves");
+    let batch = counting_batch(&registry);
+    let settled = slot
+        .executor
+        .execute(&batch, prax_contract::session::Timestamp(0));
+    assert_eq!(settled.len(), 1, "the refusal settles in the batch");
+    match &settled[0].outcome {
+        ToolOutcome::Failed { error, content } => {
+            assert!(
+                matches!(error, Error::SecurityDenied { .. }),
+                "the hook refusal is a security denial: {error:?}"
+            );
+            assert!(
+                content.iter().any(|block| match block {
+                    prax_contract::llm::ContentBlock::Text { text } => {
+                        text.contains("operator-veto")
+                    }
+                    _ => false,
+                }),
+                "the hook's own output is the refusal reason: {content:?}"
+            );
+        }
+        other => panic!("the pre-hook veto must refuse the call, got {other:?}"),
+    }
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        0,
+        "the vetoed tool never dispatched"
     );
 }

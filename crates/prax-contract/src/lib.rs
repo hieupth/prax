@@ -86,6 +86,7 @@
 
 pub mod approval;
 pub mod auth;
+pub mod background;
 pub mod error;
 pub mod ledger;
 pub mod llm;
