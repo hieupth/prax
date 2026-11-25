@@ -512,4 +512,78 @@ mod tests {
         assert_eq!(truncate("héllo", 64), "héllo");
         assert_eq!(truncate("", 8), "");
     }
+
+    /// Prompt caching (P2): OpenAI-compatible prefix caching is IMPLICIT —
+    /// the provider ships no explicit cache-marker field (strict
+    /// gateways reject unknown fields outright), so the whole contract is
+    /// that consecutive requests of one turn share a byte-identical wire
+    /// prefix up to the newest entry. The provider's half of that
+    /// contract: messages travel in the given order (the loop's system
+    /// prompt first — identity, workspace instructions, and the skill
+    /// catalogue all live INSIDE that one system text), the newest
+    /// history entries only ever APPEND, and the serialization is
+    /// deterministic (key-sorted, no volatile field on the wire — the
+    /// request id never leaves this process). Pinned here on the real
+    /// two-step shape: system + first user turn, then the same prefix
+    /// plus the assistant's tool call, its result, and nothing else
+    /// moved.
+    #[test]
+    fn consecutive_requests_share_a_byte_identical_prefix_up_to_the_newest_entry() {
+        let first_step = request_with(vec![
+            RequestMessage::System {
+                text: "system prompt: identity, instructions, skills".to_owned(),
+            },
+            RequestMessage::User {
+                content: vec![ContentBlock::Text {
+                    text: "hello".to_owned(),
+                }],
+            },
+        ]);
+        let second_step = request_with(vec![
+            RequestMessage::System {
+                text: "system prompt: identity, instructions, skills".to_owned(),
+            },
+            RequestMessage::User {
+                content: vec![ContentBlock::Text {
+                    text: "hello".to_owned(),
+                }],
+            },
+            RequestMessage::Assistant {
+                content: vec![ContentBlock::ToolCall {
+                    id: ToolCallId("call-1".to_owned()),
+                    name: "builtin/write".to_owned(),
+                    arguments: "{\"path\":\"a.txt\"}".to_owned(),
+                }],
+            },
+            RequestMessage::ToolResult {
+                call: ToolCallId("call-1".to_owned()),
+                content: vec![ContentBlock::Text {
+                    text: "wrote a.txt".to_owned(),
+                }],
+                is_error: false,
+            },
+        ]);
+
+        let first = request_body(&first_step, "mock-model");
+        let second = request_body(&second_step, "mock-model");
+        let first_messages = first["messages"].as_array().expect("messages");
+        let second_messages = second["messages"].as_array().expect("messages");
+
+        // The provider preserves the caller's order: the system prompt is
+        // message 0 in every request — the prefix caching rides on it.
+        assert_eq!(first_messages[0]["role"], "system");
+        assert_eq!(second_messages[0]["role"], "system");
+
+        // Byte-identical prefix: everything of the first request's
+        // message array reappears unchanged at the head of the second
+        // request's, and only APPENDED entries differ.
+        let prefix = serde_json::to_vec(first_messages).expect("serializes");
+        let head_of_second =
+            serde_json::to_vec(&second_messages[..first_messages.len()]).expect("serializes");
+        assert_eq!(
+            prefix, head_of_second,
+            "the shared history must serialize to the same bytes"
+        );
+        assert_eq!(second_messages.len(), first_messages.len() + 2);
+    }
 }

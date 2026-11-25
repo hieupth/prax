@@ -210,13 +210,11 @@ impl cordis_core::Plugin for SandboxPlugin {
         ctx: cordis_core::Context,
         input: &SandboxInput,
     ) -> Result<(), Self::ApplyError> {
-        let _publication = ctx
-            .provide(std::sync::Arc::clone(&input.service))
-            .map_err(|error| SandboxPluginError(error.to_string()))?;
-        // The CONTRACT seam goes beside the concrete service
-        // (`prax/sandbox-preflight`): the command tool resolves
-        // `SandboxPreflightSlot` and sees only the trait — never this
-        // crate's concrete engine. Move-and-coerce: `Arc::clone` would
+        // Seam-only publication: the slot carries the legacy rendezvous
+        // `prax/sandbox` (its `Service::NAME` derives from the contract
+        // `Sandbox` marker); the concrete engine is not a publication —
+        // the command tool resolves `SandboxPreflightSlot` and sees
+        // only the trait. Move-and-coerce: `Arc::clone` would
         // infer T before the unsizing coercion and fail to typecheck.
         let preflight = std::sync::Arc::clone(&input.service);
         let preflight: std::sync::Arc<dyn prax_contract::sandbox::SandboxPreflight> = preflight;

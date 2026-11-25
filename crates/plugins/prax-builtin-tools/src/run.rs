@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use prax_contract::approval::{
-    ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, Decision as ApprovalDecision, Recheck,
+    ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, Decision as ApprovalDecision,
+    Recheck, Risk,
 };
 use prax_contract::background::BackgroundRegistry;
 use prax_contract::error::{CancelCause, EffectStatus, Error, PolicyRef, Receipt};
@@ -27,7 +28,9 @@ use prax_contract::tool::{
     VerdictPolicy,
 };
 
-use crate::effect::{APPROVAL_TTL_MS, GuardChain, Transaction, arguments_hash, refused, unknown};
+use crate::effect::{
+    APPROVAL_TTL_MS, AskSpec, GuardChain, Transaction, arguments_hash, refused, unknown,
+};
 use crate::invalid;
 use crate::redact::Redactor;
 
@@ -310,14 +313,22 @@ impl RunTool {
         //    is revalidated against a mid-flight policy swap. The payload
         //    summary is the command, with captured secret values masked
         //    before it is ledgered for a human; the chain prefixes the
-        //    policy's reason.
+        //    policy's reason. The FE-A5 ask disclosure names what the
+        //    call touches (the command's program head, directories
+        //    stripped) and rates it with the shipped prefix heuristic.
+        let head = command.split_whitespace().next().unwrap_or("");
+        let scope = head.rsplit(['/', '\\']).next().unwrap_or(head);
         let approval = match self.guard.authorize_call(
             &ctx.session,
             &Self::tool_name(),
             command,
-            &arguments_hash(command),
-            &format!("`{}`", redactor.redact(Some(&ctx.session), command)),
-            self.approval_ttl_ms,
+            AskSpec {
+                operation_hash: arguments_hash(command),
+                payload_summary: format!("`{}`", redactor.redact(Some(&ctx.session), command)),
+                scope: scope.to_owned(),
+                risk: Risk::for_command(command),
+                ttl_ms: self.approval_ttl_ms,
+            },
         ) {
             Ok(approval) => approval,
             Err(outcome) => return *outcome,
@@ -1193,5 +1204,60 @@ mod tests {
             ask.summary, ledgered,
             "the decider saw exactly the ledgered summary"
         );
+    }
+
+    /// FE-A5 ask disclosure: the ask a `run` call carries names what it
+    /// touches (the command's program head, directories stripped) and
+    /// rates it with the shipped prefix heuristic — `rm` High, an
+    /// ordinary build Low. Red on old code: `scope`/`risk` did not
+    /// exist, and the ask path could not even compile with them.
+    #[test]
+    fn the_run_ask_carries_scope_and_risk() {
+        let recorder = Arc::new(RecordingExecutor(Mutex::new(Vec::new())));
+        let executor: Arc<dyn TerminalExecutor> = Arc::<RecordingExecutor>::clone(&recorder);
+        let sessions: Arc<dyn SessionStore> =
+            Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+        let session = sessions
+            .create(None, prax_sessions::core::now_millis())
+            .expect("session")
+            .id();
+        let tool = RunTool::new(
+            executor,
+            Arc::new(PermissionPolicyService {
+                policy: Arc::new(Policy::from_rules(
+                    vec![Rule::exact("builtin/run", Effect::Ask)],
+                    Effect::Deny,
+                )),
+            }),
+            Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+            Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions))),
+        );
+        let seen: Arc<Mutex<Option<ApprovalAsk>>> = Arc::new(Mutex::new(None));
+        tool.attach_decider(Arc::new(RecordingDecider(Arc::clone(&seen))));
+        let ctx = ToolContext {
+            session: SessionId(session.0),
+            agent: AgentId(session.0),
+            cancellation: CancellationToken::new(),
+        };
+        tool.invoke_ctx(&ctx, &serde_json::json!({ "command": "rm -rf ./build" }));
+        let ask = seen
+            .lock()
+            .expect("recording decider lock poisoned")
+            .clone();
+        let ask = ask.expect("the destructive command asked");
+        assert_eq!(ask.scope, "rm", "the scope is the program head: {ask:?}");
+        assert_eq!(ask.risk, Risk::High, "rm rates High: {ask:?}");
+
+        tool.invoke_ctx(&ctx, &serde_json::json!({ "command": "/usr/bin/ls -la" }));
+        let ask = seen
+            .lock()
+            .expect("recording decider lock poisoned")
+            .clone();
+        let ask = ask.expect("the ordinary command asked");
+        assert_eq!(
+            ask.scope, "ls",
+            "a directory component does not hide in the scope: {ask:?}"
+        );
+        assert_eq!(ask.risk, Risk::Low, "ls carries no prefix warning: {ask:?}");
     }
 }

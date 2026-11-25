@@ -331,11 +331,39 @@ impl ReactDriver {
         })
     }
 
+    /// Close the turn when the step budget is spent: the loop cannot
+    /// start another step, so the log closes with the explicit
+    /// `max_tokens` reason and the report says the budget — not a
+    /// natural stop — ended the turn.
+    pub(super) fn close_step_budget(
+        handle: &SessionHandle,
+        turn: TurnId,
+        steps: usize,
+        usage: Option<TokenUsage>,
+    ) -> Result<TurnReport, DriverError> {
+        handle
+            .append(
+                vec![SessionEventData::TurnEnd {
+                    turn,
+                    reason: TurnEndReason::MaxTokens,
+                }],
+                now_millis(),
+            )
+            .map_err(|error| session_failure(&error))?;
+        Ok(TurnReport {
+            turn,
+            steps,
+            final_text: String::new(),
+            hit_step_limit: true,
+            usage,
+        })
+    }
+
     /// Close the turn on a finish reason the loop cannot drive on
     /// (neither tool calls nor a natural stop): record the attempt as
     /// `assistant/attempt` (never user-visible history), close every
     /// bracket, and settle honestly with an error turn/end.
-    pub(super) fn finish_on_unsupported_finish(
+    pub(super) fn close_on_unexpected_finish(
         handle: &SessionHandle,
         turn: TurnId,
         step: StepId,
@@ -384,8 +412,17 @@ impl ReactDriver {
 
     /// Settle one tool step's execution half: run the ledgered batch
     /// (which may block for minutes on a human approval — the blocking
-    /// pool, never a runtime worker) and append every settled result.
-    /// The speak-and-ledger half is [`speak_and_ledger_calls`].
+    /// pool, never a runtime worker), append every settled result, then
+    /// tell the live sink what settled — one [`TurnEvent::ToolResult`]
+    /// per call, AFTER its ledger append (the log is the truth; the
+    /// stream follows it). The speak-and-ledger half is
+    /// [`speak_and_ledger_calls`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each parameter is a distinct settlement input (agent, session handle, \
+                  turn/step, snapshot, ledgered calls, cancel token, live sink); grouping \
+                  them would hide the ToolBatch assembly"
+    )]
     pub(super) async fn run_tool_batch(
         &self,
         agent: AgentId,
@@ -394,6 +431,7 @@ impl ReactDriver {
         snapshot: &prax_contract::tool::ToolSnapshot,
         batch_calls: Vec<prax_contract::tool::ToolCall>,
         token: &CancellationToken,
+        sink: &mut TurnSink<'_>,
     ) -> Result<(), DriverError> {
         let batch = ToolBatch {
             agent,
@@ -413,9 +451,11 @@ impl ReactDriver {
                 detail: format!("tool execution task panicked: {error}"),
             })?;
         let mut result_events = Vec::new();
+        let mut settled_tails: Vec<(ToolCallId, String)> = Vec::new();
         let mut call_ids: Vec<String> = Vec::new();
         for SettledCall { call, outcome } in settled {
             call_ids.push(call.0.clone());
+            settled_tails.push((call.clone(), result_body_tail(&outcome)));
             result_events.push(SessionEventData::ToolResult {
                 turn,
                 step,
@@ -449,6 +489,12 @@ impl ReactDriver {
                 &failure,
             ));
         }
+        // Landed (committed) — tell the live observer in landing order,
+        // one event per settled call. The ledger append came first: a
+        // stream that shows a result the log refuses would lie.
+        for (call, body_tail) in settled_tails {
+            emit_turn_event(sink, TurnEvent::ToolResult { call, body_tail });
+        }
         Ok(())
     }
 }
@@ -458,7 +504,10 @@ impl ReactDriver {
 /// model reads on the next request, and return the dispatchable
 /// remainder in model order. `None` allows everything — the
 /// unrestricted default passes the batch through untouched,
-/// byte-identical to the pre-restriction behavior.
+/// byte-identical to the pre-restriction behavior. Each refusal also
+/// tells the live sink ([`TurnEvent::ToolResult`]) once its ledger
+/// append lands — the call's `ToolCall` already streamed, so the block
+/// must settle too.
 ///
 /// # Errors
 ///
@@ -469,6 +518,7 @@ pub(super) fn settle_disallowed_calls(
     (turn, step): (TurnId, StepId),
     batch_calls: Vec<ToolCall>,
     allowed: Option<&[String]>,
+    sink: &mut TurnSink<'_>,
 ) -> Result<Vec<ToolCall>, DriverError> {
     let Some(allowed) = allowed else {
         return Ok(batch_calls);
@@ -479,30 +529,35 @@ pub(super) fn settle_disallowed_calls(
     if refused.is_empty() {
         return Ok(dispatchable);
     }
-    let refusals: Vec<SessionEventData> = refused
-        .into_iter()
-        .map(|call| {
-            let name = call.name.to_string();
-            let refusal = format!("tool `{name}` is not allowed for this child turn");
-            SessionEventData::ToolResult {
-                turn,
-                step,
-                call: call.call_id,
-                outcome: ToolOutcome::Failed {
-                    error: Error::Forbidden {
-                        scope: prax_contract::error::Scope(refusal.clone()),
-                    },
-                    content: vec![ContentBlock::Text { text: refusal }],
-                },
-                surface: DerivedSurface {
-                    op: SurfaceOp::Append,
-                },
-            }
-        })
-        .collect();
+    let mut refusals = Vec::new();
+    let mut refusal_tails: Vec<(ToolCallId, String)> = Vec::new();
+    for call in refused {
+        let name = call.name.to_string();
+        let refusal = format!("tool `{name}` is not allowed for this child turn");
+        let outcome = ToolOutcome::Failed {
+            error: Error::Forbidden {
+                scope: prax_contract::error::Scope(refusal.clone()),
+            },
+            content: vec![ContentBlock::Text { text: refusal }],
+        };
+        refusal_tails.push((call.call_id.clone(), result_body_tail(&outcome)));
+        refusals.push(SessionEventData::ToolResult {
+            turn,
+            step,
+            call: call.call_id,
+            outcome,
+            surface: DerivedSurface {
+                op: SurfaceOp::Append,
+            },
+        });
+    }
     handle
         .append(refusals, now_millis())
         .map_err(|error| session_failure(&error))?;
+    // Landed (committed) — settle the streamed blocks in landing order.
+    for (call, body_tail) in refusal_tails {
+        emit_turn_event(sink, TurnEvent::ToolResult { call, body_tail });
+    }
     Ok(dispatchable)
 }
 
@@ -640,23 +695,25 @@ pub(super) fn speak_and_ledger_calls(
             let parsed = match serde_json::from_str::<serde_json::Value>(arguments) {
                 Ok(value) => value,
                 Err(error) => {
+                    let outcome = ToolOutcome::Failed {
+                        error: Error::InvalidInput {
+                            detail: SafeString(format!(
+                                "model tool arguments were not valid JSON: {error}"
+                            )),
+                        },
+                        content: vec![ContentBlock::Text {
+                            text: format!(
+                                "tool `{name}` was called with invalid JSON arguments; \
+                                 re-issue the call with well-formed JSON"
+                            ),
+                        }],
+                    };
+                    let body_tail = result_body_tail(&outcome);
                     let failed = vec![SessionEventData::ToolResult {
                         turn,
                         step,
                         call: ToolCallId(id.0.clone()),
-                        outcome: ToolOutcome::Failed {
-                            error: Error::InvalidInput {
-                                detail: SafeString(format!(
-                                    "model tool arguments were not valid JSON: {error}"
-                                )),
-                            },
-                            content: vec![ContentBlock::Text {
-                                text: format!(
-                                    "tool `{name}` was called with invalid JSON arguments; \
-                                     re-issue the call with well-formed JSON"
-                                ),
-                            }],
-                        },
+                        outcome,
                         surface: DerivedSurface {
                             op: SurfaceOp::Append,
                         },
@@ -670,6 +727,14 @@ pub(super) fn speak_and_ledger_calls(
                             handle, turn, step, &id.0, &failure,
                         ));
                     }
+                    // Landed (committed) — the streamed block settles too.
+                    emit_turn_event(
+                        sink,
+                        TurnEvent::ToolResult {
+                            call: ToolCallId(id.0.clone()),
+                            body_tail,
+                        },
+                    );
                     continue;
                 }
             };
@@ -691,6 +756,41 @@ fn text_of(content: &[ContentBlock]) -> String {
         }
     }
     text
+}
+
+/// The byte cap of a streamed tool result's body tail: a huge output
+/// must not flood the live stream, so only the tail travels (the full
+/// body stays in the ledger).
+const TOOL_RESULT_TAIL_BYTES: usize = 2 * 1024;
+
+/// Cut `text` to at most `cap` trailing bytes without splitting a
+/// UTF-8 character (a boundary exists at 0, so the scan always
+/// terminates).
+pub(super) fn char_safe_tail(text: &str, cap: usize) -> &str {
+    if text.len() <= cap {
+        return text;
+    }
+    let mut start = text.len() - cap;
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    &text[start..]
+}
+
+/// The streamed tail of one settled outcome's model-visible body: its
+/// text blocks joined, cut to [`TOOL_RESULT_TAIL_BYTES`] at a character
+/// boundary; empty when the outcome carries no text.
+fn result_body_tail(outcome: &ToolOutcome) -> String {
+    let body = match outcome {
+        ToolOutcome::Succeeded { content, .. } | ToolOutcome::Failed { content, .. } => {
+            text_of(content)
+        }
+        // `NotStarted`, `UnknownEffect`, and anything the
+        // `#[non_exhaustive]` outcome set adds later carry no
+        // model-visible body to stream.
+        _ => String::new(),
+    };
+    char_safe_tail(&body, TOOL_RESULT_TAIL_BYTES).to_owned()
 }
 
 /// A bounded one-line summary of a tool call's raw arguments for live

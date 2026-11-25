@@ -122,15 +122,13 @@ impl Plugin for ApprovalPlugin {
             ))
         })?;
         let service = Arc::new(ApprovalService::new(Arc::clone(&sessions.store)));
-        let _publication = ctx
-            .provide(Arc::clone(&service))
-            .map_err(|error| ApprovalPluginError(error.to_string()))?;
-        // The CONTRACT seam goes beside the concrete service
-        // (`prax/approval-ledger`): the asking tool resolves
-        // `ApprovalLedgerSlot` and sees only the trait — never this
-        // crate's concrete engine. Move-and-coerce: `Arc::clone` would
+        // Seam-only publication: the slot carries the legacy rendezvous
+        // `prax/approval` (its `Service::NAME` derives from the contract
+        // `Approval` marker); the concrete engine is not a publication —
+        // the asking tool resolves `ApprovalLedgerSlot` and sees only
+        // the trait. Move-and-coerce: `Arc::clone` would
         // infer T before the unsizing coercion and fail to typecheck.
-        let ledger = Arc::clone(&service);
+        let ledger = service;
         let ledger: Arc<dyn prax_contract::approval::ApprovalLedger> = ledger;
         let _ledger_publication = ctx
             .provide(Arc::new(prax_contract::approval::ApprovalLedgerSlot {

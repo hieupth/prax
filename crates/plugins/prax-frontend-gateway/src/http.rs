@@ -515,11 +515,11 @@ async fn cancel_agent_turn(
 /// overruns its buffer it says so with an `approval/gap` frame that
 /// points back here).
 ///
-/// FE-A5 note: each notice carries `approval`, `summary`, `expires_at`
-/// and the `operation_hash` the decision binds to. `scope`, risk tier
-/// and a decision token have NO server source yet — see
-/// `ApprovalNotice` in `state.rs` and the parity doc's FE-A5 note; do
-/// not fabricate them client-side.
+/// FE-A5 note: each notice carries `approval`, `summary`, `expires_at`,
+/// the `operation_hash` the decision binds to, and the asker's `scope`
+/// and `risk` disclosure. A decision token still has NO server source —
+/// see `ApprovalNotice` in `state.rs` and the parity doc's FE-A5 note;
+/// do not fabricate it client-side.
 async fn pending_approvals(State(state): State<Arc<GatewayState>>) -> Json<serde_json::Value> {
     Json(json!({ "pending": state.pending_approvals() }))
 }
@@ -612,6 +612,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use prax_contract::approval::Risk;
     use prax_contract::session::{SessionEventData, TurnId};
 
     fn turn_start(turn: u64) -> prax_contract::session::SessionEvent {
@@ -849,6 +850,8 @@ mod tests {
             summary: "run echo".to_owned(),
             expires_at: 1,
             operation_hash: "0123456789abcdef".to_owned(),
+            scope: "echo".to_owned(),
+            risk: Risk::Low,
         };
 
         assert_eq!(

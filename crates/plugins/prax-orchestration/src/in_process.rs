@@ -48,7 +48,10 @@ use crate::manager::{ActivationJob, ChildOutcome};
 use crate::subagents::ChildExecutor;
 use prax_contract::orchestration::{ChildTurnReport, SubagentStop};
 use prax_contract::session::{AgentId, now_millis};
-use prax_contract::session::{SessionEventData, SessionId, SessionStore, TurnEndReason};
+use prax_contract::session::{
+    DerivedSurface, SessionError, SessionEventData, SessionId, SessionStore, SurfaceOp,
+    TurnEndReason,
+};
 
 /// The in-process child executor over the shared driver — consumed as
 /// the CONTRACT `ChildTurnRunner` seam, never the agent-loop plugin's
@@ -126,6 +129,17 @@ fn honest_child_stop(
     }
 }
 
+/// Operator-facing note when a progress note cannot be ledgered: the
+/// delegation still settles on the child's own terminal, but the lost
+/// note warns on stderr instead of vanishing silently.
+#[expect(
+    clippy::print_stderr,
+    reason = "a lost progress note must warn the operator, never vanish silently"
+)]
+fn note_failure(error: &SessionError) {
+    eprintln!("child progress note could not be ledgered: {error}");
+}
+
 impl ChildExecutor for InProcessExecutor {
     fn run(&self, job: ActivationJob) -> ChildOutcome {
         // A flipped token is a delivered interrupt: settle Interrupted
@@ -144,6 +158,7 @@ impl ChildExecutor for InProcessExecutor {
         // (see the module's crash boundary: nothing consumes it after a
         // crash today); minting a different one would leave the ledger
         // pointing at a session that never existed.
+        let parent = job.request.parent_session.clone();
         let child_session = match self.sessions.create_with_id(
             job.child_session,
             Some(job.request.parent_session),
@@ -169,11 +184,32 @@ impl ChildExecutor for InProcessExecutor {
             route: job.request.route,
             allowed_tools: job.request.allowed_tools,
         };
-        match self.runner.run_child_turn(
+        // The child's progress reaches the PARENT ledger mid-delegation:
+        // each compact note is a durable SystemMessage on the parent
+        // session, written while the child turn runs. Best-effort — a
+        // refused note warns and moves on, it never fails the
+        // delegation (the child's own settlement is the truth).
+        let notes = std::sync::Arc::clone(&self.sessions);
+        let mut note_parent = move |note: String| match notes.open(&parent) {
+            Ok(handle) => {
+                let event = SessionEventData::SystemMessage {
+                    message: note,
+                    surface: DerivedSurface {
+                        op: SurfaceOp::Append,
+                    },
+                };
+                if let Err(failure) = handle.append(vec![event], now_millis()) {
+                    note_failure(&failure);
+                }
+            }
+            Err(failure) => note_failure(&failure),
+        };
+        match self.runner.run_child_turn_with_progress(
             child_agent,
             &child_session.id(),
             &job.request.task,
             limits,
+            &mut note_parent,
         ) {
             Ok(report) => {
                 let (stop, reason) =

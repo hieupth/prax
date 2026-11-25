@@ -113,20 +113,24 @@ pub struct TerminalExecutorBridge;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BackgroundRegistryBridge;
 
-/// Mandatory preflight and typed OS enforcement proof (§6). Published by
-/// `sandbox-linux`; consumed by terminal and the workflow engine. Absent
-/// enforcement fails closed.
+/// Mandatory preflight and typed OS enforcement proof (§6). The name of
+/// the `sandbox-linux` publication — which since the seam collapse is
+/// the [`crate::sandbox::SandboxPreflightSlot`] alone (the engine is an
+/// implementation detail; absent enforcement fails closed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sandbox;
 
 /// Effective permission ceilings for principal, workspace, lineage, tool and
-/// exact args (§6). Published by `permission-policy`; consumed by tools,
-/// terminal, MCP, delegation and the gateway.
+/// exact args (§6). The name of the `permission-policy` publication, which
+/// stays CONCRETE by exception: the host's mode switch resolves the live
+/// policy handle under this name, so the verdict-policy seam keeps its own
+/// [`VerdictPolicyBridge`] row beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PermissionPolicy;
 
 /// Durable exact-operation approval records, decided at most once (§6).
-/// Published by the `approval` plugin; consumed by tools and the gateway.
+/// The name of the `approval` plugin's publication — which since the seam
+/// collapse is the [`crate::approval::ApprovalLedgerSlot`] alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Approval;
 
@@ -135,8 +139,10 @@ pub struct Approval;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionPersistence;
 
-/// Dispatch barriers and resume decisions for loop/executor/workflow (§4).
-/// Published by `session-checkpoint-policy`.
+/// The effect-transaction rules (§4): durable intent, dispatch barrier,
+/// one settlement. The name of the checkpoint plugin's publication —
+/// which since the seam collapse is the [`crate::ledger::EffectLedgerSlot`]
+/// alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CheckpointPolicy;
 
@@ -158,41 +164,14 @@ pub struct SubagentManager;
 
 /// The verdict-policy seam (`prax/verdict-policy`): decide, seal, and
 /// recheck the decision a self-gated tool runs its own guard chain on.
-/// The permission plugin publishes it beside its concrete service; the
-/// built-in command tool consumes it. Contract-owned so the tool never
-/// depends on the policy plugin.
+/// The permission plugin publishes the [`crate::tool::VerdictPolicySlot`]
+/// under this name. It keeps a row of its own — the one seam that did
+/// NOT collapse into its plugin's legacy name — because that legacy name
+/// (`prax/permission-policy`) must keep carrying the concrete live
+/// policy handle the host's mode switch resolves. Contract-owned so the
+/// tool never depends on the policy plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VerdictPolicyBridge;
-
-/// The child-ceiling seam (`prax/child-ceiling`): the delegation
-/// ceiling — the effective verdict for admitting a child at one tool.
-/// The permission plugin publishes it beside its concrete service; the
-/// composition root wires it as the orchestration ceiling at boot.
-/// Contract-owned so the orchestration crate never depends on the
-/// policy plugin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ChildCeilingBridge;
-
-/// The approval-ledger seam (`prax/approval-ledger`): durable approval
-/// records — request, decide at most once, dispatch-time recheck. The
-/// approval plugin publishes it beside its concrete service; the asking
-/// tool consumes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ApprovalLedgerBridge;
-
-/// The effect-ledger seam (`prax/effect-ledger`): the intent → dispatch →
-/// settlement transaction every external effect settles through. The
-/// checkpoint-policy plugin publishes it beside its concrete service;
-/// the effectful built-in tools consume it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct EffectLedgerBridge;
-
-/// The sandbox-preflight seam (`prax/sandbox-preflight`): the preflight
-/// answer for one command, or its refusal. The sandbox plugin publishes
-/// it beside its concrete service; the command tool consumes it
-/// optionally and states its absence when nothing is mounted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SandboxPreflightBridge;
 
 /// The compactor seam (`prax/compactor`): decide whether a session
 /// crossed the threshold, and compact it now. The `compaction` plugin
@@ -281,24 +260,8 @@ impl Service for VerdictPolicyBridge {
     const NAME: &'static str = "prax/verdict-policy";
 }
 
-impl Service for ChildCeilingBridge {
-    const NAME: &'static str = "prax/child-ceiling";
-}
-
 impl Service for BackgroundRegistryBridge {
     const NAME: &'static str = "prax/background-registry";
-}
-
-impl Service for ApprovalLedgerBridge {
-    const NAME: &'static str = "prax/approval-ledger";
-}
-
-impl Service for EffectLedgerBridge {
-    const NAME: &'static str = "prax/effect-ledger";
-}
-
-impl Service for SandboxPreflightBridge {
-    const NAME: &'static str = "prax/sandbox-preflight";
 }
 
 impl Service for Compactor {
@@ -364,14 +327,9 @@ pub enum ServiceName {
     SubagentManager,
     /// The [`VerdictPolicyBridge`] marker.
     VerdictPolicyBridge,
-    /// The [`ChildCeilingBridge`] marker.
-    ChildCeilingBridge,
-    /// The [`ApprovalLedgerBridge`] marker.
-    ApprovalLedgerBridge,
-    /// The [`EffectLedgerBridge`] marker.
-    EffectLedgerBridge,
-    /// The [`SandboxPreflightBridge`] marker.
-    SandboxPreflightBridge,
+    /// The [`crate::tool::ChildCeilingSlot`] marker (the seam owns the
+    /// `prax/child-ceiling` name; it never had a legacy duplicate).
+    ChildCeiling,
     /// The [`Compactor`] marker.
     Compactor,
 }
@@ -403,10 +361,7 @@ impl ServiceName {
             Self::McpManager => McpManager::NAME,
             Self::SubagentManager => SubagentManager::NAME,
             Self::VerdictPolicyBridge => VerdictPolicyBridge::NAME,
-            Self::ChildCeilingBridge => ChildCeilingBridge::NAME,
-            Self::ApprovalLedgerBridge => ApprovalLedgerBridge::NAME,
-            Self::EffectLedgerBridge => EffectLedgerBridge::NAME,
-            Self::SandboxPreflightBridge => SandboxPreflightBridge::NAME,
+            Self::ChildCeiling => <crate::tool::ChildCeilingSlot as Service>::NAME,
             Self::Compactor => Compactor::NAME,
         }
     }
@@ -459,7 +414,7 @@ const CATALOGUE_LEN: usize = CATALOGUE.len();
 /// boot-side list in the composition root project from this table.
 /// Extension plugins may declare their own names; the catalogue is the
 /// required core set the Host's profile validation accepts.
-pub const CATALOGUE: [CatalogueEntry; 26] = [
+pub const CATALOGUE: [CatalogueEntry; 23] = [
     CatalogueEntry::new(ServiceName::AgentRegistry, BootStage::Always),
     CatalogueEntry::new(ServiceName::AgentDriverFactory, BootStage::Always),
     CatalogueEntry::new(ServiceName::SessionStore, BootStage::Always),
@@ -489,10 +444,7 @@ pub const CATALOGUE: [CatalogueEntry; 26] = [
     // Unlike the execute-time seams above, the delegation ceiling is
     // consumed at BOOT time: the composition root wires it into the
     // orchestration plugin, and a boot without it is refused.
-    CatalogueEntry::new(ServiceName::ChildCeilingBridge, BootStage::Always),
-    CatalogueEntry::new(ServiceName::ApprovalLedgerBridge, BootStage::PostBoot),
-    CatalogueEntry::new(ServiceName::EffectLedgerBridge, BootStage::PostBoot),
-    CatalogueEntry::new(ServiceName::SandboxPreflightBridge, BootStage::PostBoot),
+    CatalogueEntry::new(ServiceName::ChildCeiling, BootStage::Always),
     CatalogueEntry::new(ServiceName::Compactor, BootStage::PostBoot),
 ];
 
@@ -612,7 +564,13 @@ mod tests {
 
     #[test]
     fn service_names_live_in_the_prax_namespace() {
-        assert_eq!(KNOWN_SERVICES.len(), 26, "catalogue drift vs docs §2");
+        // 23 rows: the seam collapse removed the approval-ledger,
+        // effect-ledger, and sandbox-preflight bridge rows (each slot
+        // now publishes under its plugin's legacy name); the
+        // verdict-policy row resists (the legacy permission-policy name
+        // keeps the concrete live-policy handle), and the child-ceiling
+        // row never had a legacy duplicate.
+        assert_eq!(KNOWN_SERVICES.len(), 23, "catalogue drift vs docs §2");
         for name in KNOWN_SERVICES {
             assert!(
                 name.starts_with(PREFIX),
@@ -627,6 +585,30 @@ mod tests {
             KNOWN_SERVICES.len(),
             "duplicate service names"
         );
+    }
+
+    /// RED (pd4-D4 catalogue collapse): a bridge row whose slot now
+    /// publishes under the plugin's legacy name must be GONE — the
+    /// duplicate rendezvous is the drift this collapse removes.
+    #[test]
+    fn the_collapsed_bridge_rows_left_the_catalogue() {
+        for gone in [
+            "prax/approval-ledger",
+            "prax/effect-ledger",
+            "prax/sandbox-preflight",
+        ] {
+            assert!(
+                !KNOWN_SERVICES.contains(&gone),
+                "{gone} collapsed into its plugin's legacy name"
+            );
+        }
+        // The legacy names themselves stay, carried by the seam slots.
+        for kept in ["prax/approval", "prax/checkpoint-policy", "prax/sandbox"] {
+            assert!(
+                KNOWN_SERVICES.contains(&kept),
+                "the legacy name {kept} is still a catalogue row"
+            );
+        }
     }
 
     #[test]
@@ -657,10 +639,7 @@ mod tests {
             ServiceName::McpManager,
             ServiceName::SubagentManager,
             ServiceName::VerdictPolicyBridge,
-            ServiceName::ChildCeilingBridge,
-            ServiceName::ApprovalLedgerBridge,
-            ServiceName::EffectLedgerBridge,
-            ServiceName::SandboxPreflightBridge,
+            ServiceName::ChildCeiling,
             ServiceName::Compactor,
         ] {
             let rows: Vec<_> = CATALOGUE
@@ -716,9 +695,6 @@ mod tests {
             PolicyGateBridge::NAME,
             SubagentManager::NAME,
             VerdictPolicyBridge::NAME,
-            ApprovalLedgerBridge::NAME,
-            EffectLedgerBridge::NAME,
-            SandboxPreflightBridge::NAME,
             BackgroundRegistryBridge::NAME,
             Compactor::NAME,
         ] {
@@ -741,7 +717,7 @@ mod tests {
     /// root's profile) or a documented consumer that resolves it. A row
     /// whose evidence is removed must re-justify itself here or leave
     /// the catalogue — the next collapse is driven by this table.
-    const ROW_EVIDENCE: [(&str, &str); 26] = [
+    const ROW_EVIDENCE: [(&str, &str); 23] = [
         (
             "prax/agent-registry",
             "publisher: agent-registry plugin (boot selection); gateway + subagents resolve",
@@ -792,15 +768,15 @@ mod tests {
         ),
         (
             "prax/sandbox",
-            "publisher: sandbox plugin (boot selection); enforcement proof for consumers",
+            "publisher: sandbox plugin (boot selection) — publishes ONLY the SandboxPreflightSlot seam under this legacy name (collapsed round 5); the command tool resolves the slot",
         ),
         (
             "prax/permission-policy",
-            "publisher: permission-policy plugin (boot selection); tools + gateway resolve",
+            "publisher: permission-policy plugin (boot selection) — RESISTED collapse: the host's mode switch resolves the concrete LivePolicy handle under this name, so the legacy concrete publication stays",
         ),
         (
             "prax/approval",
-            "publisher: approval plugin (boot selection); tools + gateway resolve",
+            "publisher: approval plugin (boot selection) — publishes ONLY the ApprovalLedgerSlot seam under this legacy name (collapsed round 5); the gateway and the asking tool resolve the slot",
         ),
         (
             "prax/session-persistence",
@@ -808,7 +784,7 @@ mod tests {
         ),
         (
             "prax/checkpoint-policy",
-            "publisher: checkpoint-policy plugin (boot selection); resume decisions",
+            "publisher: checkpoint-policy plugin (boot selection) — publishes ONLY the EffectLedgerSlot seam under this legacy name (collapsed round 5); effectful tools resolve the slot",
         ),
         (
             "prax/frontend-gateway",
@@ -824,23 +800,11 @@ mod tests {
         ),
         (
             "prax/verdict-policy",
-            "publisher: permission plugin, beside its concrete service; command tool resolves",
+            "publisher: permission plugin — the VerdictPolicySlot under its own name, kept beside the legacy concrete service the mode switch still resolves; the command tool resolves the slot",
         ),
         (
             "prax/child-ceiling",
-            "publisher: permission plugin, beside its concrete service; the composition root wires it as the delegation ceiling",
-        ),
-        (
-            "prax/approval-ledger",
-            "publisher: approval plugin, beside its concrete service; asking tool resolves",
-        ),
-        (
-            "prax/effect-ledger",
-            "publisher: checkpoint-policy plugin, beside its concrete service; effectful tools resolve",
-        ),
-        (
-            "prax/sandbox-preflight",
-            "publisher: sandbox plugin, beside its concrete service; command tool resolves",
+            "publisher: permission plugin — the ChildCeilingSlot (the seam owns the name; no legacy duplicate ever existed); the composition root wires it as the delegation ceiling",
         ),
         (
             "prax/compactor",

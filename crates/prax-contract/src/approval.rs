@@ -161,6 +161,45 @@ pub trait ApprovalLedger: Send + Sync {
     ) -> Recheck;
 }
 
+/// How risky the asked operation is, as the asking tool honestly rates
+/// it for the human who decides. Presentation, never authorization: the
+/// decision still binds to the operation digest, and `Low` says nothing
+/// more than "the tool found no reason to warn".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Risk {
+    /// No reason to warn: reads, builds, lookups.
+    #[default]
+    Low,
+    /// A persistent mutation — a file write or edit.
+    Medium,
+    /// A destructive or far-reaching effect (`rm`, `git push`).
+    High,
+}
+
+impl Risk {
+    /// The shipped prefix heuristic for a shell command: `rm` and
+    /// `git push` (the program head, any directory component stripped)
+    /// rate [`Risk::High`], everything else [`Risk::Low`]. A prefix
+    /// heuristic on purpose — `git -C x push` reads Low, and the
+    /// operator's policy, not this rating, is what gates dispatch.
+    /// File effects rate themselves [`Risk::Medium`] at their own ask.
+    #[must_use]
+    pub fn for_command(command: &str) -> Self {
+        let mut words = command.split_whitespace();
+        let Some(head) = words.next() else {
+            return Self::Low;
+        };
+        let program = head.rsplit(['/', '\\']).next().unwrap_or(head);
+        match program {
+            "rm" => Self::High,
+            "git" if words.next() == Some("push") => Self::High,
+            _ => Self::Low,
+        }
+    }
+}
+
 /// One pending ask, carrying what the asking tool honestly knows: where
 /// the approval ledger lives, which exact operation wants authority,
 /// what it does, and until when a human may answer. The digest is what
@@ -177,6 +216,12 @@ pub struct ApprovalAsk {
     pub summary: String,
     /// Epoch millis when the ask stops being answerable; expiry is deny.
     pub expires_at: u64,
+    /// What the call touches, in one string: the command head for
+    /// `run`, the path for write/edit. Presentation for the deciding
+    /// human — the digest stays the binding.
+    pub scope: String,
+    /// The asking tool's own risk tier for this operation.
+    pub risk: Risk,
 }
 
 /// How an `ask` verdict gets answered. Tests decide instantly; a
@@ -208,11 +253,11 @@ impl cordis_core::Service for ApprovalDeciderService {
         <crate::service::ApprovalDeciderBridge as cordis_core::Service>::NAME;
 }
 
-/// The publishable wrapper for an [`ApprovalLedger`] under the
-/// `prax/approval-ledger` slot (a trait object cannot carry the cordis
-/// `Service::NAME`; this newtype does). The approval plugin publishes it
-/// beside its concrete service; the asking tool resolves it and sees
-/// only the trait.
+/// The publishable wrapper for an [`ApprovalLedger`] under the legacy
+/// rendezvous `prax/approval` (a trait object cannot carry the cordis
+/// `Service::NAME`; this newtype does). The approval plugin publishes
+/// ONLY this slot — the concrete engine is not a publication; the
+/// asking tool resolves it and sees only the trait.
 pub struct ApprovalLedgerSlot {
     /// The approval-ledger implementation.
     pub ledger: Arc<dyn ApprovalLedger>,
@@ -225,7 +270,7 @@ impl std::fmt::Debug for ApprovalLedgerSlot {
 }
 
 impl cordis_core::Service for ApprovalLedgerSlot {
-    const NAME: &'static str = <crate::service::ApprovalLedgerBridge as cordis_core::Service>::NAME;
+    const NAME: &'static str = <crate::service::Approval as cordis_core::Service>::NAME;
 }
 
 /// Identity of one policy decision request. Bound to an operation hash,
@@ -328,8 +373,63 @@ mod tests {
         );
         assert_eq!(
             <ApprovalLedgerSlot as cordis_core::Service>::NAME,
-            <crate::service::ApprovalLedgerBridge as cordis_core::Service>::NAME,
-            "the slot publishes under the catalogue's rendezvous name"
+            <crate::service::Approval as cordis_core::Service>::NAME,
+            "the slot publishes under the plugin's legacy rendezvous name"
         );
+    }
+
+    /// The shipped prefix heuristic: destructive and far-reaching
+    /// command heads rate High, everything else Low — and a directory
+    /// path in front of the program (`/bin/rm`) does not hide it.
+    /// Red on old code: `Risk` did not exist.
+    #[test]
+    fn the_command_risk_heuristic_names_rm_and_git_push_high() {
+        for command in [
+            "rm -rf ./build",
+            "rm x",
+            "/bin/rm -rf /",
+            "git push origin main",
+        ] {
+            assert_eq!(
+                Risk::for_command(command),
+                Risk::High,
+                "`{command}` is a destructive or far-reaching ask"
+            );
+        }
+        for command in [
+            "git status",
+            "git commit -m x",
+            "cargo build",
+            "echo hi",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                Risk::for_command(command),
+                Risk::Low,
+                "`{command}` carries no prefix warning"
+            );
+        }
+    }
+
+    /// The ask's disclosure fields are additive on the wire vocabulary:
+    /// scope names what the call touches, risk the tool's own tier.
+    /// Red on old code: the fields did not exist.
+    #[test]
+    fn an_ask_carries_scope_and_risk_alongside_the_digest() {
+        let ask = ApprovalAsk {
+            session: SessionId(uuid::Uuid::new_v4()),
+            operation_hash: "0123456789abcdef".to_owned(),
+            summary: "policy: `rm -rf ./build`".to_owned(),
+            expires_at: 1_000,
+            scope: "rm".to_owned(),
+            risk: Risk::High,
+        };
+        assert_eq!(ask.scope, "rm");
+        assert_eq!(ask.risk, Risk::High);
+        // The risk vocabulary is lowercase on the wire, so a frontend
+        // reads `"high"` and not a Rust variant name.
+        assert_eq!(serde_json::to_value(Risk::High).unwrap(), "high");
+        assert_eq!(Risk::default(), Risk::Low, "no warning is the default");
     }
 }

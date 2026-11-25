@@ -1,4 +1,5 @@
-//! The effect-ledger seam (`prax/effect-ledger`): the transaction every
+//! The effect-ledger seam (published under the legacy rendezvous
+//! `prax/checkpoint-policy`): the transaction every
 //! external effect settles through, as the CONTRACT sees it — durable
 //! intent, dispatch marker, one terminal settlement.
 //!
@@ -86,11 +87,11 @@ pub trait EffectLedger: Send + Sync {
     ) -> Result<(), String>;
 }
 
-/// The publishable wrapper for an [`EffectLedger`] under the
-/// `prax/effect-ledger` slot (a trait object cannot carry the cordis
-/// `Service::NAME`; this newtype does). The checkpoint plugin publishes
-/// it beside its concrete service; effectful tools resolve it and see
-/// only the trait.
+/// The publishable wrapper for an [`EffectLedger`] under the legacy
+/// rendezvous `prax/checkpoint-policy` (a trait object cannot carry the
+/// cordis `Service::NAME`; this newtype does). The checkpoint plugin
+/// publishes ONLY this slot — the concrete engine is not a publication;
+/// effectful tools resolve it and see only the trait.
 pub struct EffectLedgerSlot {
     /// The ledger implementation.
     pub ledger: Arc<dyn EffectLedger>,
@@ -103,7 +104,7 @@ impl std::fmt::Debug for EffectLedgerSlot {
 }
 
 impl cordis_core::Service for EffectLedgerSlot {
-    const NAME: &'static str = <crate::service::EffectLedgerBridge as cordis_core::Service>::NAME;
+    const NAME: &'static str = <crate::service::CheckpointPolicy as cordis_core::Service>::NAME;
 }
 
 #[cfg(test)]
@@ -194,8 +195,8 @@ mod tests {
         );
         assert_eq!(
             <EffectLedgerSlot as cordis_core::Service>::NAME,
-            <crate::service::EffectLedgerBridge as cordis_core::Service>::NAME,
-            "the slot publishes under the catalogue's rendezvous name"
+            <crate::service::CheckpointPolicy as cordis_core::Service>::NAME,
+            "the slot publishes under the plugin's legacy rendezvous name"
         );
     }
 }

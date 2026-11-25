@@ -55,8 +55,8 @@ use prax_tools::ToolExecutorPlugin;
 use prax_tools::registry_plugin::ToolsPlugin;
 use serde::de::DeserializeOwned;
 
-use crate::config::route_config;
-use crate::policy::{KNOWN_MODES, initial_policy, mode_policy};
+use crate::config::{fallback_model, route_config};
+use crate::policy::{KNOWN_MODES, boot_policy, mode_policy};
 use crate::summarizer::LlmSummarizer;
 
 /// What to boot. The CLI serves the full stack; `--turn`, the TUI, and
@@ -135,8 +135,8 @@ struct PluginOverride {
 /// The config load (`load_config`) has already warned about and
 /// skipped every invalid entry, and validated the mode against the
 /// known vocabulary. `Default` reproduces today's boot exactly: the
-/// posture default policy, no file rules, no allowlist.
-#[derive(Clone, Debug, Default)]
+/// posture default policy, no file rules, no allowlist, trusted.
+#[derive(Clone, Debug)]
 pub struct PolicyConfig {
     /// The initial mode (one of [`KNOWN_MODES`]); `None` = the posture
     /// default — `permissive` for headless boots, `default` (serve)
@@ -151,6 +151,39 @@ pub struct PolicyConfig {
     /// the mode would ask (`prax.toml [policy.allow]
     /// command_prefixes`). A deny is never widened.
     pub command_prefixes: Vec<String>,
+    /// Whether the workspace is trusted for full-posture effects
+    /// (`<workspace>/.prax/trusted`, or `PRAX_TRUST=1` for CI — the
+    /// caller computes it with [`crate::config::workspace_trusted`]).
+    /// `false` boots the RESTRICTED posture (the plan shape with the
+    /// trust's own refusal reason) regardless of the initial mode.
+    /// `Default` is `true`: every boot that does not opt into the
+    /// trust check behaves exactly as before.
+    pub trusted: bool,
+}
+
+impl Default for PolicyConfig {
+    /// The trusted default: boots that never heard of the trust marker
+    /// keep today's behavior bit for bit.
+    fn default() -> Self {
+        Self {
+            initial_mode: None,
+            file_rules: Vec::new(),
+            command_prefixes: Vec::new(),
+            trusted: true,
+        }
+    }
+}
+
+impl PolicyConfig {
+    /// The boot's [`WorkspaceTrust`] from the operator's flag: the
+    /// named posture the boot call site hands to [`boot_policy`].
+    fn trust(&self) -> crate::policy::WorkspaceTrust {
+        if self.trusted {
+            crate::policy::WorkspaceTrust::Trusted
+        } else {
+            crate::policy::WorkspaceTrust::Untrusted
+        }
+    }
 }
 
 /// Operator-configured sandbox knobs, handed in through
@@ -694,11 +727,13 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
         probe::<ToolRegistrySlot>(ServiceName::ToolRegistry),
         probe::<ToolExecutorSlot>(ServiceName::ToolExecutor),
         // The approval SEAM, never the approval engine's concrete type:
-        // the asking tool resolves `prax/approval-ledger`; any approval
-        // engine that publishes it is a valid provider.
+        // the asking tool resolves the slot under the legacy rendezvous
+        // `prax/approval`; any approval engine that publishes it is a
+        // valid provider.
         probe::<ApprovalLedgerSlot>(ServiceName::Approval),
         // The effect-ledger SEAM, never the checkpoint engine's concrete
-        // type: the effectful tools resolve `prax/effect-ledger`.
+        // type: the effectful tools resolve the slot under the legacy
+        // rendezvous `prax/checkpoint-policy`.
         probe::<EffectLedgerSlot>(ServiceName::CheckpointPolicy),
         // The verdict-policy SEAM, never the policy engine's concrete
         // type: self-gated tools resolve `prax/verdict-policy`.
@@ -706,7 +741,7 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
         // The child-ceiling SEAM the wiring below resolves to bound
         // delegation: any engine implementing the contract traits is a
         // valid ceiling, not just the shipped policy.
-        probe::<ChildCeilingSlot>(ServiceName::ChildCeilingBridge),
+        probe::<ChildCeilingSlot>(ServiceName::ChildCeiling),
         probe::<AgentRegistrySlot>(ServiceName::AgentRegistry),
         // The terminal SEAM, never the shell engine's private type: any
         // engine that publishes `prax/terminal-executor` is a valid
@@ -719,9 +754,10 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
         probe::<ModelClientService>(ServiceName::ModelClient),
         probe::<TurnDriverSlot>(ServiceName::AgentDriverFactory),
         // The sandbox-preflight SEAM, never the sandbox engine's
-        // concrete type: the command tool preflights through
-        // `prax/sandbox-preflight`, so an alternative confinement engine
-        // publishing only it boots through `plugin_override`.
+        // concrete type: the command tool preflights through the slot
+        // under the legacy rendezvous `prax/sandbox`, so an alternative
+        // confinement engine publishing only it boots through
+        // `plugin_override`.
         probe::<SandboxPreflightSlot>(ServiceName::Sandbox),
         // prax/mcp-manager keeps the concrete probe: the boot itself
         // resolves this exact type to emit its warnings and mount its
@@ -739,6 +775,20 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
         ));
     }
     probes
+}
+
+/// The `llm` plugin over the resolved route table, with the operator's
+/// configured `[llm] fallback_model` behind the model seam when one is
+/// set: the published `prax/model-client` becomes the retrying
+/// `FallbackModelClient` (same endpoint, the fallback model id — see
+/// the provider crate). `None` is the normal single-route boot. The
+/// caller-supplied model override (`ModelOverrideLlmPlugin`) keeps its
+/// own seam untouched — a caller-supplied model owns its fallback.
+fn llm_plugin(routes: Routes, fallback: Option<String>) -> LlmPlugin {
+    match fallback {
+        Some(model) => LlmPlugin::new(routes).with_fallback_model(model),
+        None => LlmPlugin::new(routes),
+    }
 }
 
 #[expect(
@@ -777,9 +827,16 @@ fn build_registry(
     );
     // The permission engine boots from the resolved initial mode with
     // the operator's file rules layered first, and carries the
-    // command-prefix allowlist. The plugin keeps the live handle: the
-    // gateway's mode switch below swaps THIS policy at runtime.
-    let initial = initial_policy(resolved_initial_mode(config, policy), &policy.file_rules);
+    // command-prefix allowlist. An UNTRUSTED workspace (no `.prax/
+    // trusted` marker, `PRAX_TRUST` not `1`) boots the restricted
+    // posture instead — `boot_policy` handles both. The plugin keeps
+    // the live handle: the gateway's mode switch below swaps THIS
+    // policy at runtime.
+    let initial = boot_policy(
+        policy.trust(),
+        resolved_initial_mode(config, policy),
+        &policy.file_rules,
+    );
     let permission =
         PermissionPlugin::new_with_command_prefixes(initial, policy.command_prefixes.clone());
     let live_policy: Arc<LivePolicy> = permission.live_policy();
@@ -806,7 +863,7 @@ fn build_registry(
             },
         );
     } else {
-        registry.register_plugin("llm", LlmPlugin::new(route));
+        registry.register_plugin("llm", llm_plugin(route, fallback_model()));
     }
     // The prompt presents the stack's REAL identity: the principal every
     // admission runs under and the configured workspace directory.
@@ -1100,7 +1157,7 @@ fn profile(gateway: bool) -> TrustedProfile {
         // The delegation ceiling rides the same plugin: one apply
         // publishes both, so this selection only names the second
         // service the entry above spawns.
-        selection(ServiceName::ChildCeilingBridge, "permission-policy"),
+        selection(ServiceName::ChildCeiling, "permission-policy"),
         selection(ServiceName::ToolExecutor, "tool-executor"),
         selection(ServiceName::Approval, "approval"),
         selection(ServiceName::CheckpointPolicy, "checkpoint-policy"),
@@ -1130,6 +1187,35 @@ fn profile(gateway: bool) -> TrustedProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RED (Wave D composition gap): `[llm] fallback_model` parsed and
+    /// the provider wire-tested the retry chain at its own seam, but
+    /// the boot registered `LlmPlugin::new` WITHOUT the configured
+    /// fallback — the feature was dead at the only composition root.
+    /// The wiring must hand a configured fallback to the plugin (the
+    /// plugin then publishes the retrying `FallbackModelClient` under
+    /// `prax/model-client`; the provider's own wire tests prove that
+    /// behavior) and leave the plugin untouched when none is set.
+    #[test]
+    fn a_configured_fallback_model_reaches_the_llm_plugin() {
+        let routes = Routes::new(vec![prax_llm_openai_provider::routes::RouteConfig {
+            name: "boot-test".to_owned(),
+            base_url: "http://127.0.0.1:9".to_owned(),
+            api_key_env: "PRAX_BOOT_TEST_KEY".to_owned(),
+            model: "boot-test-model".to_owned(),
+            flavor: prax_llm_openai_provider::routes::Flavor::OpenAi,
+        }]);
+        let wired = llm_plugin(routes.clone(), Some("glm-4.6".to_owned()));
+        assert!(
+            format!("{wired:?}").contains(r#"fallback_model: Some("glm-4.6")"#),
+            "the boot wires the configured fallback into the llm plugin: {wired:?}"
+        );
+        let plain = llm_plugin(routes, None);
+        assert!(
+            format!("{plain:?}").contains("fallback_model: None"),
+            "no configured fallback is the normal single-route boot: {plain:?}"
+        );
+    }
 
     #[test]
     fn readiness_probes_cover_every_required_service() {
@@ -1198,5 +1284,76 @@ mod tests {
             panic!("gateway + permissive INITIAL mode must refuse to boot");
         };
         assert!(error.contains("permissive"), "names the refusal: {error}");
+    }
+
+    /// RED (pd6-trust): an untrusted workspace booted the operator's
+    /// full posture — nothing read the `.prax/trusted` marker. A boot
+    /// with `PolicyConfig::trusted = false` (what the composition root
+    /// computes for a marker-less workspace) carries the RESTRICTED
+    /// policy: writes refuse with the trust reason. The trusted boot —
+    /// the `Default`, and what a second boot over a `/trust`ed
+    /// workspace computes — is unrestricted, exactly as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_untrusted_boot_is_restricted_and_a_trusted_one_is_not() {
+        use prax_contract::tool::NamespacedName;
+        use prax_permission_policy::policy::Decision;
+
+        let root = std::env::temp_dir().join(format!("prax-trust-boot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("boot dir");
+        let headless = |data: &str| StackConfig {
+            gateway: false,
+            permissive: true,
+            selector: false,
+            workspace: root.clone(),
+            data_dir: root.join(data),
+            port: 0,
+            token: None,
+        };
+        let write = NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: "write".to_owned(),
+        };
+
+        // Untrusted: the restricted posture, with the trust's own
+        // refusal reason on the write (and on the command path).
+        let stack = BootStackBuilder::new(headless("data-untrusted"))
+            .with_policy_config(PolicyConfig {
+                trusted: false,
+                ..PolicyConfig::default()
+            })
+            .build()
+            .await
+            .expect("the untrusted headless boot");
+        let live = stack
+            .ctx
+            .try_service::<LivePolicy>()
+            .expect("the live policy publishes");
+        match live.current().decide(&write) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("untrusted workspace"),
+                "the untrusted boot refuses the write with the trust reason: {reason}"
+            ),
+            other => panic!("an untrusted boot must refuse the write: {other:?}"),
+        }
+        stack.host.shutdown().await.expect("the stack shuts down");
+
+        // Trusted (the `Default`, and the posture a second boot over a
+        // `/trust`ed workspace computes): unrestricted, as before.
+        let stack = BootStackBuilder::new(headless("data-trusted"))
+            .build()
+            .await
+            .expect("the trusted headless boot");
+        let live = stack
+            .ctx
+            .try_service::<LivePolicy>()
+            .expect("the live policy publishes");
+        assert!(
+            matches!(live.current().decide(&write), Decision::Allow),
+            "a trusted boot keeps the permissive posture: {:?}",
+            live.current().decide(&write)
+        );
+        stack.host.shutdown().await.expect("the stack shuts down");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,8 +1,8 @@
 //! Stack configuration: the `prax.toml` file format, its environment
-//! overrides, and the model route table the boot and the summarizer
-//! share.
+//! overrides, the model route table the boot and the summarizer share,
+//! and the per-directory workspace-trust read.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use prax_llm_openai_provider::routes::{RouteConfig, Routes};
 use prax_mcp_manager::ServerSpec;
@@ -59,6 +59,70 @@ fn config_llm_route_from(table: Option<&toml::Table>) -> RouteConfig {
         model: get("model").unwrap_or("glm-4.7").to_owned(),
         flavor: prax_llm_openai_provider::routes::Flavor::OpenAi,
     }
+}
+
+/// The workspace trust marker: `<workspace>/.prax/trusted`. Written by
+/// the TUI's `/trust` on the operator's explicit confirmation; a
+/// workspace without it boots restricted.
+pub(crate) const TRUST_MARKER: &str = ".prax/trusted";
+
+/// Whether this workspace is trusted for full-posture effects: the
+/// `<workspace>/.prax/trusted` marker exists, or `PRAX_TRUST=1` marks
+/// it trusted (the CI escape hatch — a batch run cannot confirm a
+/// dialog). Anything else is untrusted: the boot starts restricted.
+#[must_use]
+pub fn workspace_trusted(workspace: &Path) -> bool {
+    trusted_from(
+        &workspace.join(TRUST_MARKER),
+        std::env::var("PRAX_TRUST").ok().as_deref(),
+    )
+}
+
+/// Pure core of [`workspace_trusted`]: the marker path and the env
+/// value are handed in, so the rule is testable without a live
+/// environment (the marker leg reads the filesystem at the handed
+/// path only).
+fn trusted_from(marker: &Path, env: Option<&str>) -> bool {
+    marker.is_file() || env == Some("1")
+}
+
+/// Write the trust marker for `workspace` — `<workspace>/.prax/trusted`
+/// (the `.prax` dir is created): the on-disk act of trusting, so the
+/// NEXT boot reads the workspace as trusted. The TUI's `/trust` is the
+/// consumer.
+///
+/// # Errors
+///
+/// The filesystem refused (a read-only workspace cannot be trusted on
+/// disk) — the caller surfaces it; nothing else is touched.
+pub fn write_trust_marker(workspace: &Path) -> std::io::Result<()> {
+    let marker = workspace.join(TRUST_MARKER);
+    if let Some(dir) = marker.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&marker, "")
+}
+
+/// The `[llm] fallback_model` model id, if configured: the fallback the
+/// `llm` plugin retries through when the primary route fails fatally
+/// (auth refused, unknown model). Same endpoint and key environment
+/// variable as the resolved primary — the failure it exists for is a
+/// retired or renamed model id, not a dead endpoint. `None` = the
+/// normal single-route boot; an empty string configures nothing.
+#[must_use]
+pub(crate) fn fallback_model() -> Option<String> {
+    fallback_model_from(load_toml().as_ref())
+}
+
+/// Pure core of [`fallback_model`]: the config table is handed in, so
+/// the field's presence rules are testable.
+fn fallback_model_from(table: Option<&toml::Table>) -> Option<String> {
+    table
+        .and_then(|t| t.get("llm"))
+        .and_then(|s| s.get("fallback_model"))
+        .and_then(|v| v.as_str())
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
 }
 
 /// Load `prax.toml` from the cwd (None when absent). A file that fails
@@ -708,6 +772,41 @@ mod tests {
         assert_eq!(defaults.api_key_env, "GLM_API_KEY");
     }
 
+    /// RED (pd3): `[llm] fallback_model` did not parse at all. The
+    /// fallback model id loads verbatim beside the route fields; an
+    /// absent `[llm]` or a missing/empty `fallback_model` configures
+    /// no fallback (the normal single-route boot).
+    #[test]
+    fn fallback_model_parses_from_the_llm_section() {
+        let config_table = table(
+            "[llm]\nbase_url = \"http://file:1\"\nmodel = \"glm-4.7\"\n\
+             fallback_model = \"glm-4.6\"\n",
+        );
+        assert_eq!(
+            fallback_model_from(Some(&config_table)).as_deref(),
+            Some("glm-4.6"),
+            "the configured fallback model id loads verbatim"
+        );
+
+        let no_field = table("[llm]\nmodel = \"glm-4.7\"\n");
+        assert_eq!(
+            fallback_model_from(Some(&no_field)),
+            None,
+            "no fallback_model key is the normal single-route boot"
+        );
+        let empty_field = table("[llm]\nfallback_model = \"\"\n");
+        assert_eq!(
+            fallback_model_from(Some(&empty_field)),
+            None,
+            "an empty fallback model id configures nothing"
+        );
+        assert_eq!(
+            fallback_model_from(None),
+            None,
+            "absent config, no fallback"
+        );
+    }
+
     /// The bearer token is a secret: Debug says that one is configured
     /// and never prints its value.
     #[test]
@@ -950,6 +1049,79 @@ mod tests {
             warnings.is_empty(),
             "an absent [hooks] section warns nothing: {warnings:?}"
         );
+    }
+
+    /// RED (pd6-trust): the workspace trust marker did not exist. The
+    /// rule, pure and on the filesystem: a `.prax/trusted` marker or
+    /// `PRAX_TRUST=1` marks the workspace trusted; anything else —
+    /// including any other env value — is untrusted.
+    #[test]
+    fn workspace_trust_reads_the_marker_and_the_ci_env() {
+        // The pure leg: a path that exists as a regular file only in
+        // the last assert; every env shape rides the absent-marker
+        // path, so `None` env is the untrusted default.
+        let absent_marker = std::env::temp_dir().join("prax-trust-test-absent-marker");
+        let _ = std::fs::remove_file(&absent_marker);
+        assert!(
+            !trusted_from(&absent_marker, None),
+            "no marker, no env: untrusted (the restricted boot)"
+        );
+        assert!(
+            trusted_from(&absent_marker, Some("1")),
+            "PRAX_TRUST=1 is the CI escape hatch"
+        );
+        assert!(
+            !trusted_from(&absent_marker, Some("0")),
+            "only the exact value 1 marks trusted"
+        );
+        assert!(
+            !trusted_from(&absent_marker, Some("yes")),
+            "any other value is untrusted, not truthy-parsed"
+        );
+        std::fs::write(&absent_marker, "").expect("the pure-leg marker file");
+        assert!(
+            trusted_from(&absent_marker, None),
+            "the marker alone marks trusted"
+        );
+        let _ = std::fs::remove_file(&absent_marker);
+
+        // The filesystem journey: the marker path is
+        // `<workspace>/.prax/trusted`, a regular file.
+        let root = std::env::temp_dir().join(format!("prax-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).expect("workspace dir");
+        let old_env = std::env::var("PRAX_TRUST").ok();
+        // SAFETY: this is the only test in this binary that touches
+        // PRAX_TRUST, so no concurrent reader races the change; this
+        // test restores the value before returning (the approval-TTL
+        // override pattern).
+        unsafe { std::env::remove_var("PRAX_TRUST") };
+        assert!(
+            !workspace_trusted(&ws),
+            "a workspace without the marker is untrusted"
+        );
+        std::fs::create_dir_all(ws.join(".prax")).expect("the .prax dir");
+        std::fs::write(ws.join(".prax/trusted"), "").expect("the marker");
+        assert!(
+            workspace_trusted(&ws),
+            "the written marker marks the workspace trusted"
+        );
+        match old_env {
+            Some(value) => {
+                // SAFETY: this is the only test in this binary that
+                // touches PRAX_TRUST, and it is restoring the pre-test
+                // value it saved above.
+                unsafe { std::env::set_var("PRAX_TRUST", value) };
+            }
+            None => {
+                // SAFETY: this is the only test in this binary that
+                // touches PRAX_TRUST, and the value was absent before
+                // the test ran.
+                unsafe { std::env::remove_var("PRAX_TRUST") };
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// RED (pc3): `[sandbox]` did not parse at all. `mode = "bwrap"`

@@ -25,6 +25,37 @@
 //! 3. [`client`] — attempt assembly: fragments → whole tool calls
 //! 4. [`service`] — the POST, status mapping, the published service
 //!
+//! # Prompt caching
+//!
+//! OpenAI-compatible prefix caching is IMPLICIT and prefix-ordered: the
+//! provider ships no explicit cache-marker field (strict gateways reject
+//! unknown fields outright — the `prax_is_error` lesson), so caching is
+//! a contract between the CALLER and this transport:
+//!
+//! - the caller (the agent loop's `step_request`) keeps the stable text
+//!   at the head: one `System` message carrying the identity, workspace
+//!   instructions, and the skill catalogue, before any history;
+//! - this transport forwards messages in the given order, appends-only,
+//!   and serializes the body deterministically (key-sorted JSON, no
+//!   volatile field on the wire — the request id never leaves this
+//!   process), so the shared history re-serializes to identical bytes.
+//!
+//! The pinned proof is the prefix test in [`service`] — two consecutive
+//! requests of one turn share a byte-identical prefix up to the newest
+//! entry. One caller-side caveat: the system text is byte-stable only
+//! while the advertised tool set is unchanged (a per-step selector
+//! rewrites the tools section inside the system prompt).
+//!
+//! # Fallback model
+//!
+//! [`LlmPlugin::with_fallback_model`] composes a [`FallbackModelClient`]
+//! over the primary and a derived fallback service and publishes it
+//! under the SAME `prax/model-client` slot: when the primary route
+//! fails fatally (auth refused, unknown model), the request runs once
+//! more on the fallback model at the same endpoint. The composition root
+//! wires it from `[llm] fallback_model` in `prax.toml`; no fallback
+//! configured publishes today's bare streaming client.
+//!
 //! # Quick tour
 //!
 //! ```no_run
@@ -79,10 +110,11 @@ pub mod sse;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
-use prax_contract::llm::ModelClient;
+use prax_contract::error::SafeString;
+use prax_contract::llm::{FailureKind, LlmFailure, ModelClient};
 use prax_contract::service::{Llm as LlmName, ModelClient as ModelClientName};
 
-use crate::routes::Routes;
+use crate::routes::{RouteConfig, Routes};
 use crate::service::LlmService;
 
 /// Failure while preparing or publishing the service.
@@ -90,15 +122,20 @@ use crate::service::LlmService;
 #[error("llm plugin failed: {0}")]
 pub struct LlmPluginError(pub String);
 
-/// Cordis plugin publishing the Llm service over a routes table.
+/// Cordis plugin publishing the Llm service over a routes table, with an
+/// optional fallback model behind the same model seam.
 #[derive(Debug, Clone)]
 pub struct LlmPlugin {
     routes: Routes,
+    fallback_model: Option<String>,
 }
 
-/// Prepared input: the built service, sealed before admission.
+/// Prepared input: the built services, sealed before admission.
 pub struct LlmInput {
     service: Arc<LlmService>,
+    /// The fallback service over the derived fallback route, when
+    /// [`LlmPlugin::with_fallback_model`] configured one.
+    fallback: Option<Arc<LlmService>>,
 }
 
 impl std::fmt::Debug for LlmInput {
@@ -111,7 +148,23 @@ impl LlmPlugin {
     /// Publish the service over `routes`.
     #[must_use]
     pub fn new(routes: Routes) -> Self {
-        Self { routes }
+        Self {
+            routes,
+            fallback_model: None,
+        }
+    }
+
+    /// Retry once through a fallback model when the primary route fails
+    /// fatally (authentication refused, unknown model — see
+    /// [`FallbackModelClient`]). The fallback route derives from the
+    /// FIRST route of the table: same endpoint, same key environment
+    /// variable, the fallback model id. The composition publishes under
+    /// the same `prax/model-client` slot, so the loop (and every other
+    /// consumer of the seam) needs no changes.
+    #[must_use]
+    pub fn with_fallback_model(mut self, model: String) -> Self {
+        self.fallback_model = Some(model);
+        self
     }
 }
 
@@ -124,8 +177,15 @@ impl Plugin for LlmPlugin {
     fn prepare(&self, (): ()) -> Result<LlmInput, Self::PrepareError> {
         let service = LlmService::new(self.routes.clone())
             .map_err(|failure| LlmPluginError(failure.message))?;
+        let fallback = self
+            .fallback_model
+            .as_ref()
+            .map(|model| derived_fallback_service(&self.routes, model))
+            .transpose()?
+            .map(Arc::new);
         Ok(LlmInput {
             service: Arc::new(service),
+            fallback,
         })
     }
 
@@ -154,15 +214,170 @@ impl Plugin for LlmPlugin {
                 },
                 routes::RouteConfig::model_route,
             );
-        let _model_publication = ctx
-            .provide(Arc::new(prax_contract::llm::ModelClientService {
-                model: Arc::new(StreamingModelClient {
+        let model: Arc<dyn ModelClient> = match &input.fallback {
+            None => Arc::new(StreamingModelClient {
+                service: Arc::clone(&input.service),
+            }),
+            Some(fallback) => Arc::new(FallbackModelClient::new(
+                Arc::new(StreamingModelClient {
                     service: Arc::clone(&input.service),
                 }),
+                Arc::new(StreamingModelClient {
+                    service: Arc::clone(fallback),
+                }),
+            )),
+        };
+        let _model_publication = ctx
+            .provide(Arc::new(prax_contract::llm::ModelClientService {
+                model,
                 route,
             }))
             .map_err(|error| LlmPluginError(error.to_string()))?;
         Ok(())
+    }
+}
+
+/// The fallback service over the fallback route derived from the table's
+/// FIRST route: same endpoint, same key environment variable, the
+/// fallback model id, the same wire flavor. Deriving (rather than a
+/// second config block) keeps one operator-facing truth — the fallback
+/// is "another model at the same endpoint", which is the failure it
+/// exists for (a retired or renamed model id).
+///
+/// # Errors
+///
+/// [`LlmPluginError`] when the routes table is empty (there is no
+/// primary route to derive from) or the HTTP client cannot be built.
+fn derived_fallback_service(routes: &Routes, model: &str) -> Result<LlmService, LlmPluginError> {
+    let primary = routes
+        .resolve(routes.names().first().copied().unwrap_or_default())
+        .ok_or_else(|| {
+            LlmPluginError(
+                "a fallback model was configured but the routes table has no primary route"
+                    .to_owned(),
+            )
+        })?;
+    LlmService::new(Routes::new(vec![RouteConfig {
+        name: primary.name.clone(),
+        base_url: primary.base_url.clone(),
+        api_key_env: primary.api_key_env.clone(),
+        model: model.to_owned(),
+        flavor: primary.flavor,
+    }]))
+    .map_err(|failure| LlmPluginError(failure.message))
+}
+
+/// The fallback composition on the model seam: the primary client first;
+/// a request the primary refuses FATALLY — authentication refused, or a
+/// request it rejects outright (the unknown/retired-model 404 class) —
+/// runs ONCE more on the fallback client, whose own route table resolves
+/// the same request to the fallback model. Everything else keeps the
+/// run-keeper's semantics untouched: rate limits wait and retry the
+/// same route, a 5xx/transport death retries in place, context overflow
+/// stays compaction's job (a model swap would bypass the compactor), and
+/// a protocol violation stays loud (a second route would only mask the
+/// deterministic provider bug). The fallback attempt is the LAST one:
+/// when it fails too, its failure surfaces — naming the primary cause —
+/// and no further route is tried.
+///
+/// The wrapper never rewrites the request: the fallback client resolves
+/// `model_route.provider` in its OWN table, so the fallback route must
+/// carry the primary's route name (as [`derived_fallback_service`] does).
+pub struct FallbackModelClient {
+    primary: Arc<dyn ModelClient>,
+    fallback: Arc<dyn ModelClient>,
+}
+
+impl std::fmt::Debug for FallbackModelClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FallbackModelClient")
+            .finish_non_exhaustive()
+    }
+}
+
+/// The failure kinds a model swap can plausibly repair, mirroring the
+/// loop's retry taxonomy (its `retry_budget`): the request-shaped kinds
+/// a same-route retry can never fix, but a different route might.
+fn fallbackable(kind: FailureKind) -> bool {
+    matches!(
+        kind,
+        FailureKind::Unauthorized | FailureKind::InvalidRequest
+    )
+}
+
+/// The surfaced failure of a both-routes-fatal turn: the LAST attempt's
+/// classification, with the primary's cause folded into the message so
+/// the death names both routes.
+fn combined_failure(primary: &LlmFailure, fallback: LlmFailure) -> LlmFailure {
+    LlmFailure {
+        message: SafeString(format!(
+            "fallback route also failed (primary route: {}): {}",
+            primary.message, fallback.message
+        )),
+        ..fallback
+    }
+}
+
+impl FallbackModelClient {
+    /// Compose the primary and fallback clients under one seam.
+    #[must_use]
+    pub fn new(primary: Arc<dyn ModelClient>, fallback: Arc<dyn ModelClient>) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+/// The observer-less chunk sink for [`FallbackModelClient::complete`].
+static NO_OP_CHUNK: for<'r> fn(&'r prax_contract::llm::LlmChunk) = |_| {};
+
+impl ModelClient for FallbackModelClient {
+    fn complete<'a>(
+        &'a self,
+        request: &'a prax_contract::llm::LlmRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        prax_contract::llm::AssembledAttempt,
+                        prax_contract::llm::LlmFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        // One code path: completion is streaming without an observer.
+        // The 'static fn pointer outranks the returned future.
+        self.complete_with(request, &NO_OP_CHUNK)
+    }
+
+    fn complete_with<'a>(
+        &'a self,
+        request: &'a prax_contract::llm::LlmRequest,
+        on_chunk: &'a (dyn Fn(&prax_contract::llm::LlmChunk) + Send + Sync),
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        prax_contract::llm::AssembledAttempt,
+                        prax_contract::llm::LlmFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            match self.primary.complete_with(request, on_chunk).await {
+                Ok(attempt) => Ok(attempt),
+                // Fatal on the primary: exactly one fallback attempt, its
+                // result returned as-is (success or failure — no chain).
+                Err(failure) if fallbackable(failure.kind) => {
+                    match self.fallback.complete_with(request, on_chunk).await {
+                        Ok(attempt) => Ok(attempt),
+                        Err(fallback_failure) => Err(combined_failure(&failure, fallback_failure)),
+                    }
+                }
+                Err(failure) => Err(failure),
+            }
+        })
     }
 }
 

@@ -39,7 +39,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use prax_contract::approval::{ApprovalDecider, ApprovalLedger};
+use prax_contract::approval::{ApprovalDecider, ApprovalLedger, Risk};
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
 use prax_contract::ledger::{EffectLedger, EffectPermit};
 use prax_contract::llm::ContentBlock;
@@ -49,7 +49,7 @@ use prax_contract::tool::{
     VerdictPolicy,
 };
 
-use crate::effect::{APPROVAL_TTL_MS, GuardChain, Transaction, arguments_hash, refused};
+use crate::effect::{APPROVAL_TTL_MS, AskSpec, GuardChain, Transaction, arguments_hash, refused};
 use crate::invalid;
 use crate::redact::Redactor;
 
@@ -325,9 +325,13 @@ impl WriteTool {
         let approval = match self.guard.authorize(
             &ctx.session,
             &Self::tool_name(),
-            &hash,
-            &format!("write `{path}` ({} bytes)", content.len()),
-            APPROVAL_TTL_MS,
+            AskSpec {
+                operation_hash: hash.clone(),
+                payload_summary: format!("write `{path}` ({} bytes)", content.len()),
+                scope: path.to_owned(),
+                risk: Risk::Medium,
+                ttl_ms: APPROVAL_TTL_MS,
+            },
         ) {
             Ok(approval) => approval,
             Err(outcome) => return *outcome,
@@ -482,23 +486,40 @@ impl EditTool {
         self.guard.attach_decider(decider);
     }
 
-    /// The session-aware entry: the read and ambiguity checks run first
-    /// (they never mutate), then the ledger transaction wraps only the
-    /// rewrite. The intent is attributed to the REAL caller
-    /// (`ctx.agent`), never a session-derived stand-in.
-    fn invoke_for(&self, ctx: &ToolContext, arguments: &serde_json::Value) -> ToolOutcome {
+    /// The edit arguments' first, never-mutating step: parse the three
+    /// required strings, refuse an identical `old`/`new`, and resolve
+    /// the path inside the workspace (symlinked components refused).
+    /// `Err` is the final refusal outcome, boxed (an outcome is large).
+    fn parse_edit_args<'a>(
+        &self,
+        arguments: &'a serde_json::Value,
+    ) -> Result<(&'a str, &'a str, &'a str, PathBuf), Box<ToolOutcome>> {
         let (Some(path), Some(old), Some(new)) = (
             arguments.get("path").and_then(|value| value.as_str()),
             arguments.get("old").and_then(|value| value.as_str()),
             arguments.get("new").and_then(|value| value.as_str()),
         ) else {
-            return invalid("edit requires `path`, `old`, and `new` strings");
+            return Err(Box::new(invalid(
+                "edit requires `path`, `old`, and `new` strings",
+            )));
         };
         if old == new {
-            return invalid("`old` and `new` are identical; nothing to do");
+            return Err(Box::new(invalid(
+                "`old` and `new` are identical; nothing to do",
+            )));
         }
-        let Ok(resolved) = self.root.resolve(path) else {
-            return escape();
+        let resolved = self.root.resolve(path).map_err(|_| escape())?;
+        Ok((path, old, new, resolved))
+    }
+
+    /// The session-aware entry: the read and ambiguity checks run first
+    /// (they never mutate), then the ledger transaction wraps only the
+    /// rewrite. The intent is attributed to the REAL caller
+    /// (`ctx.agent`), never a session-derived stand-in.
+    fn invoke_for(&self, ctx: &ToolContext, arguments: &serde_json::Value) -> ToolOutcome {
+        let (path, old, new, resolved) = match self.parse_edit_args(arguments) {
+            Ok(parsed) => parsed,
+            Err(outcome) => return *outcome,
         };
 
         // 1–2. Permission — the shared guard chain (see
@@ -509,9 +530,13 @@ impl EditTool {
         let approval = match self.guard.authorize(
             &ctx.session,
             &Self::tool_name(),
-            &hash,
-            &format!("edit `{path}`"),
-            APPROVAL_TTL_MS,
+            AskSpec {
+                operation_hash: hash.clone(),
+                payload_summary: format!("edit `{path}`"),
+                scope: path.to_owned(),
+                risk: Risk::Medium,
+                ttl_ms: APPROVAL_TTL_MS,
+            },
         ) {
             Ok(approval) => approval,
             Err(outcome) => return *outcome,

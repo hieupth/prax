@@ -15,6 +15,7 @@ use std::sync::Arc;
 use crate::llm::{LlmFailure, TokenUsage};
 use crate::orchestration::ChildTurnRunner;
 use crate::session::{AgentId, SessionId, TurnId};
+use crate::tool::ToolCallId;
 
 /// What one finished turn looks like to the caller.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +53,17 @@ pub enum TurnEvent {
         /// A bounded one-line summary of the call's arguments (compact
         /// JSON when they parse, trimmed raw text otherwise).
         summary: String,
+    },
+    /// A tool call has executed and its result was committed to the log
+    /// — the moment a UI can settle the tool block's output view. Emitted
+    /// once per settled call, right after the result's ledger append.
+    ToolResult {
+        /// The call that settled.
+        call: ToolCallId,
+        /// A bounded tail (the last ~2 KiB, cut at a character boundary)
+        /// of the result's model-visible text; empty when the outcome
+        /// carries no text.
+        body_tail: String,
     },
     /// An assistant message carrying text has been committed to the
     /// log (the terminal answer, or text spoken alongside tool calls).

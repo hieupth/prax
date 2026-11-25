@@ -13,7 +13,7 @@ use crate::blocks::Block;
 pub fn draw(f: &mut Frame<'_>, app: &mut App) {
     let chunks = Layout::vertical([
         Constraint::Min(3),
-        Constraint::Length(3),
+        Constraint::Length(input_box_height(app, f.area().width)),
         Constraint::Length(1),
     ])
     .split(f.area());
@@ -23,7 +23,7 @@ pub fn draw(f: &mut Frame<'_>, app: &mut App) {
     match app.mode {
         Mode::SlashMenu => draw_slash_menu(f, app, chunks[1]),
         Mode::Help => draw_help(f, f.area()),
-        Mode::Input | Mode::Working => {}
+        Mode::Input | Mode::Working | Mode::Transcript => {}
     }
 }
 
@@ -56,6 +56,28 @@ impl RenderCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How many blocks the cache holds (`Transcript::blocks`' length
+    /// when current — callers gate the scroll math on this).
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Every cached visual row, separators included.
+    pub(crate) fn total_rows(&self) -> usize {
+        self.blocks.iter().map(|cached| cached.rows.len()).sum()
+    }
+
+    /// Cached visual rows of blocks `0..=block` (the scroll offset
+    /// that pins `block`'s last row at the viewport bottom is every
+    /// row after it).
+    pub(crate) fn rows_through(&self, block: usize) -> usize {
+        self.blocks
+            .iter()
+            .take(block + 1)
+            .map(|cached| cached.rows.len())
+            .sum()
     }
 }
 
@@ -120,6 +142,18 @@ fn draw_transcript(f: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
     }
     visible.reverse();
+    // TRANSCRIPT SCROLL MODE: restyle the visible window's matches —
+    // the cached rows carry base styles only (the search is not part
+    // of a block's hash), so highlight per frame on the clones.
+    if let Some(pattern) = app.search.as_deref().filter(|pattern| !pattern.is_empty()) {
+        let style = Style::default()
+            .fg(app.theme.selected)
+            .add_modifier(Modifier::BOLD);
+        visible = visible
+            .into_iter()
+            .map(|line| highlight_line(line, pattern, style))
+            .collect();
+    }
     f.render_widget(Paragraph::new(visible), area);
 }
 
@@ -295,10 +329,19 @@ fn render_block(block: &Block, theme: crate::theme::Theme, width: u16) -> Vec<Li
                 width,
             ));
             if *expanded {
+                // DIFF COLORING (p2): a body that looks like a diff
+                // (unified hunk headers) colors its +/- lines with the
+                // theme's diff pair; the rest keeps the dim pipe.
+                let is_diff = body.lines().any(|line| line.trim_start().starts_with("@@"));
                 for line in expand_tabs(body).lines().take(20) {
+                    let style = if is_diff {
+                        diff_line_style(line, theme)
+                    } else {
+                        Style::default().fg(theme.dim)
+                    };
                     rows.extend(layout_line(
                         styled("  │ ", Style::default().fg(theme.dim)),
-                        &styled(line, Style::default().fg(theme.dim)),
+                        &styled(line, style),
                         4,
                         width,
                     ));
@@ -317,6 +360,19 @@ fn render_block(block: &Block, theme: crate::theme::Theme, width: u16) -> Vec<Li
     }
     rows.push(Vec::new());
     rows_to_lines(rows)
+}
+
+/// The style for one expanded tool-body line: diff additions green,
+/// removals red, hunk headers and everything else dim.
+fn diff_line_style(line: &str, theme: crate::theme::Theme) -> Style {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('+') {
+        Style::default().fg(theme.diff_add)
+    } else if trimmed.starts_with('-') {
+        Style::default().fg(theme.diff_del)
+    } else {
+        Style::default().fg(theme.dim)
+    }
 }
 
 /// FNV-1a fingerprint of everything a block's rendering depends on:
@@ -432,10 +488,175 @@ fn render_markdown_line(line: &str, theme: crate::theme::Theme, fence: Fence) ->
     ))
 }
 
-/// Body columns the input line may occupy inside `area`: the box
-/// width minus its two borders and the two-column `❯ ` prompt.
-fn input_body_columns(area: Rect) -> usize {
-    usize::from(area.width).saturating_sub(4).max(1)
+/// Body columns the input line may occupy: the box width minus its
+/// two borders and the two-column `❯ ` prompt.
+fn input_body_columns(width: u16) -> usize {
+    usize::from(width).saturating_sub(4).max(1)
+}
+
+/// MULTI-LINE INPUT (p2): rows the input box may show — the box grows
+/// one content row per logical line, capped here (then the lines
+/// window).
+const INPUT_MAX_ROWS: usize = 10;
+
+/// One renderable row of the input box.
+struct InputRow {
+    line: Line<'static>,
+}
+
+/// The input's rows plus the caret's `(row index, column offset from
+/// the prompt)`. The input splits on `\n`; each logical line renders
+/// as one row, windowed around the cursor horizontally exactly like
+/// the old single-line model; the box shows at most [`INPUT_MAX_ROWS`]
+/// rows, windowed so the cursor's row stays visible. An empty input
+/// renders the placeholder row (caret on it).
+fn input_rows(app: &App, body_columns: usize) -> (Vec<InputRow>, Option<(usize, u16)>) {
+    let theme = app.theme;
+    let prompt_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    if app.input.is_empty() {
+        return (
+            vec![InputRow {
+                line: Line::from(vec![
+                    Span::styled("❯ ", prompt_style),
+                    Span::styled(
+                        "Gõ tin nhắn, / cho lệnh, ? trợ giúp",
+                        Style::default().fg(theme.dim),
+                    ),
+                ]),
+            }],
+            Some((0, 0)),
+        );
+    }
+    let chars: Vec<char> = app.input.chars().collect();
+    let cursor = app.cursor.min(chars.len());
+    // Char offset where each logical line starts (the `\n` ends its
+    // line).
+    let mut starts: Vec<usize> = Vec::new();
+    let mut offset = 0;
+    for line in app.input.split('\n') {
+        starts.push(offset);
+        offset += line.chars().count() + 1;
+    }
+    let cursor_line = starts
+        .partition_point(|&start| start <= cursor)
+        .saturating_sub(1);
+    // The cap windows so the cursor's line stays visible: past the
+    // cap, the window shows the last rows unless the cursor sits
+    // above, then it starts at the cursor's row.
+    let window_top = cursor_line.min(starts.len().saturating_sub(INPUT_MAX_ROWS));
+    let text_style = Style::default().fg(theme.text);
+    let mut rows: Vec<InputRow> = Vec::new();
+    let mut caret = None;
+    for (index, line) in app.input.split('\n').enumerate().skip(window_top) {
+        let line_len = line.chars().count();
+        let line_chars = &chars[starts[index]..starts[index] + line_len];
+        let in_line = cursor.saturating_sub(starts[index]).min(line_len);
+        let is_caret = index == cursor_line;
+        let start = if is_caret {
+            input_window_start(line_chars, in_line, body_columns)
+        } else {
+            0
+        };
+        // Render whole chars while they fit the body; a wide char that
+        // straddles the edge is dropped (a terminal clips it anyway).
+        let mut window = String::new();
+        let mut used = 0;
+        for &ch in &line_chars[start..] {
+            let w = char_width(ch);
+            if used + w > body_columns {
+                break;
+            }
+            used += w;
+            window.push(ch);
+        }
+        if is_caret {
+            caret = Some((
+                index - window_top,
+                u16::try_from(chars_width(&line_chars[start..in_line])).unwrap_or(u16::MAX),
+            ));
+        }
+        let line_spans = if index == 0 {
+            vec![
+                Span::styled("❯ ", prompt_style),
+                Span::styled(window, text_style),
+            ]
+        } else {
+            // Continuation rows indent under the prompt (its two
+            // columns), so the caret column math holds on every row.
+            vec![
+                Span::styled("  ", text_style),
+                Span::styled(window, text_style),
+            ]
+        };
+        rows.push(InputRow {
+            line: Line::from(line_spans),
+        });
+    }
+    (rows, caret)
+}
+
+/// The single row the input box shows in Transcript scroll mode: the
+/// key hints, or the live `/pattern` with its whole-transcript match
+/// count.
+fn scroll_hint_line(app: &App) -> Line<'static> {
+    let theme = app.theme;
+    let text = match app.search.as_deref() {
+        Some("") => "/đang gõ mẫu tìm… (Enter tìm, Esc bỏ)".to_owned(),
+        Some(pattern) => {
+            let matches: usize = app
+                .transcript
+                .blocks
+                .iter()
+                .map(|block| count_matches(&crate::app::block_search_text(block), pattern))
+                .sum();
+            format!("/{pattern} — {matches} khớp (Enter nhảy, Esc bỏ)")
+        }
+        None => "cuộn: k/j · /tìm · Esc Esc thoát".to_owned(),
+    };
+    Line::from(Span::styled(text, Style::default().fg(theme.dim)))
+}
+
+/// Non-overlapping occurrence count of `pattern` in `text`.
+fn count_matches(text: &str, pattern: &str) -> usize {
+    if pattern.is_empty() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut rest = text;
+    while let Some(at) = rest.find(pattern) {
+        count += 1;
+        rest = &rest[at + pattern.len()..];
+    }
+    count
+}
+
+/// One transcript row with every `pattern` occurrence restyled
+/// `style` (the scroll mode's search highlight).
+fn highlight_line(line: Line<'static>, pattern: &str, style: Style) -> Line<'static> {
+    let pattern: Vec<char> = pattern.chars().collect();
+    if pattern.is_empty() {
+        return line;
+    }
+    let mut chars = styled_line(&line);
+    for at in 0..chars.len() {
+        if chars[at..].len() >= pattern.len()
+            && chars[at..at + pattern.len()]
+                .iter()
+                .map(|cell| cell.ch)
+                .collect::<Vec<_>>()
+                == pattern
+        {
+            for cell in &mut chars[at..at + pattern.len()] {
+                cell.style = style;
+            }
+        }
+    }
+    rows_to_lines(vec![chars])
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Line::from(String::new()))
 }
 
 /// Total column width of a char slice (wide chars count double;
@@ -470,82 +691,61 @@ fn input_window_start(chars: &[char], cursor: usize, body_columns: usize) -> usi
     start
 }
 
-/// The input row's line: `❯`, then the placeholder or the window of
-/// the line around the cursor.
-fn input_line(app: &App, area: Rect) -> Line<'static> {
-    let theme = app.theme;
-    let prompt = Span::styled(
-        "❯ ",
-        Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD),
-    );
-    if app.input.is_empty() {
-        return Line::from(vec![
-            prompt,
-            Span::styled(
-                "Gõ tin nhắn, / cho lệnh, ? trợ giúp",
-                Style::default().fg(theme.dim),
-            ),
-        ]);
+/// MULTI-LINE INPUT (p2): the input chunk's height — one row per
+/// visible input line plus the two borders. In Transcript scroll mode
+/// the box stays one row (the hint/search line).
+fn input_box_height(app: &App, width: u16) -> u16 {
+    if app.mode == Mode::Transcript {
+        return 3;
     }
-    let body_columns = input_body_columns(area);
-    let chars: Vec<char> = app.input.chars().collect();
-    let cursor = app.cursor.min(chars.len());
-    let start = input_window_start(&chars, cursor, body_columns);
-    // Render whole chars while they fit the body; a wide char that
-    // straddles the edge is dropped (a terminal clips it anyway).
-    let mut window = String::new();
-    let mut used = 0;
-    for &ch in &chars[start..] {
-        let w = char_width(ch);
-        if used + w > body_columns {
-            break;
-        }
-        used += w;
-        window.push(ch);
-    }
-    Line::from(vec![
-        prompt,
-        Span::styled(window, Style::default().fg(theme.text)),
-    ])
-}
-
-/// Hardware-cursor column for the input line: the prompt offset plus
-/// the cursor's column offset inside the rendered window (wide chars
-/// count their full width). Every step is saturating and the column
-/// is clamped to the last inner column, so no input length or box
-/// size overflows u16 or walks the cursor past the border.
-fn input_cursor_column(app: &App, area: Rect) -> u16 {
-    let chars: Vec<char> = app.input.chars().collect();
-    let cursor = app.cursor.min(chars.len());
-    let body_columns = input_body_columns(area);
-    let start = input_window_start(&chars, cursor, body_columns);
-    let offset = u16::try_from(chars_width(&chars[start..cursor])).unwrap_or(u16::MAX);
-    let last_inner = area.x.saturating_add(area.width.saturating_sub(2));
-    area.x
+    let (rows, _) = input_rows(app, input_body_columns(width));
+    u16::try_from(rows.len())
+        .unwrap_or(u16::MAX)
         .saturating_add(2)
-        .saturating_add(offset)
-        .min(last_inner)
 }
 
-/// The input box: rounded borders, `❯`, placeholder, cursor. A line
-/// longer than the box renders as a window around the cursor.
+/// The input box: rounded borders, `❯`, placeholder, cursor. A
+/// multi-line input renders one row per logical line — the box grows
+/// upward, capped, windowed around the cursor; each line windows
+/// horizontally like the old single line. In Transcript scroll mode
+/// the box shows the hint/search row instead (no hardware caret).
 fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
     let theme = app.theme;
     let box_ = WBlock::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::default().fg(theme.dim));
+    let (rows, caret) = if app.mode == Mode::Transcript {
+        (
+            vec![InputRow {
+                line: scroll_hint_line(app),
+            }],
+            None,
+        )
+    } else {
+        input_rows(app, input_body_columns(area.width))
+    };
+    let lines: Vec<Line<'static>> = rows.into_iter().map(|row| row.line).collect();
     // The box renders normally even while a turn runs — Working
     // composes the next prompt; the spinner lives on the status line.
-    f.render_widget(Paragraph::new(input_line(app, area)).block(box_), area);
-    // Show the cursor at the input position when typing.
-    if matches!(app.mode, Mode::Input | Mode::Working) {
-        f.set_cursor_position(ratatui::layout::Position::new(
-            input_cursor_column(app, area),
-            area.y.saturating_add(1),
-        ));
+    f.render_widget(Paragraph::new(lines).block(box_), area);
+    // Show the cursor at the input position when typing. The column
+    // is clamped to the last inner column, so no input length or box
+    // size walks the caret past the border.
+    if let Some((row, column)) = caret
+        && matches!(app.mode, Mode::Input | Mode::Working)
+    {
+        let last_inner = area.x.saturating_add(area.width.saturating_sub(2));
+        let x = area
+            .x
+            .saturating_add(2)
+            .saturating_add(column)
+            .min(last_inner);
+        let y = area
+            .y
+            .saturating_add(1)
+            .saturating_add(u16::try_from(row).unwrap_or(u16::MAX));
+        f.set_cursor_position(ratatui::layout::Position::new(x, y));
     }
 }
 
@@ -646,6 +846,7 @@ fn draw_help(f: &mut Frame<'_>, area: Rect) {
          Enter     gửi tin nhắn\n\
          /         menu lệnh\n\
          Ctrl+O    bung/thu gọn tool block cuối\n\
+         Ctrl+R    cuộn transcript (/tìm)\n\
          Esc       xoá input / huỷ turn\n\
          Cuộn      chuột, k/j khi chạy\n\
          Ctrl+C    thoát\n\
@@ -1034,6 +1235,117 @@ mod tests {
             !screen.iter().any(|row| row.contains("tok ~")),
             "no token segment without reported usage: {screen:?}"
         );
+    }
+
+    /// MULTI-LINE INPUT (p2): Shift+Enter newlines split the input
+    /// into rows; the box grows upward and the hardware caret follows
+    /// onto the row the cursor sits on. Red on old code: the input
+    /// rendered one windowed row (`❯ một\nhai` mashed into it) and the
+    /// caret stayed after the whole line.
+    #[test]
+    fn multi_line_input_renders_rows_and_the_caret_follows() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.input = "một\nhai".to_owned();
+        app.cursor = app.input.chars().count();
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        // Two content rows inside the grown box (top border at y=19):
+        // `❯ một` on row 20, `  hai` indented under it on row 21.
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let second_row = buffer_row(&term, 21);
+        assert!(
+            second_row.contains("  hai"),
+            "the second logical line renders indented on its own row: {second_row:?}"
+        );
+        let pos = term.get_cursor_position().expect("cursor position");
+        assert_eq!(pos.y, 21, "the caret moved onto the second row: {pos:?}");
+        assert_eq!(pos.x, 5, "the caret sits after `hai` (2 + 3): {pos:?}");
+    }
+
+    /// DIFF COLORING (p2): an expanded tool body that looks like a
+    /// diff colors `+` lines with `diff_add` and `-` lines with
+    /// `diff_del`. Red on old code: every body line rendered dim (the
+    /// `diff_add`/`diff_del` theme fields did not exist).
+    #[test]
+    fn tool_diff_bodies_color_add_and_del_lines() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.transcript.tool(
+            "builtin/edit",
+            "src/main.rs",
+            "@@ -1 +1 @@\n+them dong moi\n-bot dong cu",
+        );
+        app.transcript.toggle_last_tool();
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let buffer = term.backend().buffer();
+        let row_of = |needle: &str| {
+            (0..buffer.area.height).find(|&y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+        };
+        let style_at = |needle: &str, symbol: &str| {
+            let y = row_of(needle).expect("the diff row renders");
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].style().fg)
+                .zip((0..buffer.area.width).map(|x| buffer[(x, y)].symbol()))
+                .find(|(_, sym)| sym.starts_with(symbol))
+                .map(|(fg, _)| fg)
+        };
+        assert_eq!(
+            style_at("+them dong moi", "+"),
+            Some(Some(app.theme.diff_add)),
+            "the + line renders in diff_add"
+        );
+        assert_eq!(
+            style_at("-bot dong cu", "-"),
+            Some(Some(app.theme.diff_del)),
+            "the - line renders in diff_del"
+        );
+    }
+
+    /// TRANSCRIPT SCROLL MODE: the input box shows the scroll hint,
+    /// and with a live pattern the `/pattern — N khớp` count while the
+    /// matching rows highlight. Red on old code: no Transcript mode
+    /// rendered anything (compile-fails on HEAD).
+    #[test]
+    fn scroll_mode_renders_the_hint_and_match_count() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.transcript.note("một");
+        app.transcript.note("một hai");
+        app.mode = Mode::Transcript;
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let screen: Vec<String> = (0..24).map(|y| buffer_row(&term, y)).collect();
+        assert!(
+            screen.iter().any(|row| row.contains("cuộn: k/j")),
+            "the scroll hint renders: {screen:?}"
+        );
+
+        app.search = Some("một".to_owned());
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let screen: Vec<String> = (0..24).map(|y| buffer_row(&term, y)).collect();
+        assert!(
+            screen.iter().any(|row| row.contains("/một — 2 khớp")),
+            "the match count renders: {screen:?}"
+        );
+        // The visible matching rows highlight with the theme's
+        // selected color.
+        let buffer = term.backend().buffer();
+        let highlighted = (0..buffer.area.height).any(|y| {
+            let text: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            text.contains("một")
+                && (0..buffer.area.width)
+                    .any(|x| buffer[(x, y)].style().fg == Some(app.theme.selected))
+        });
+        assert!(highlighted, "match rows highlight: {screen:?}");
     }
 
     /// The status line carries the ACTIVE permission mode once a

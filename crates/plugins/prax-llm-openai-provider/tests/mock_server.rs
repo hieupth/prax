@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use cordis_core::Plugin as _;
 use prax_contract::llm::ProviderRequestId;
 use prax_contract::llm::{
     ContentBlock, FailureKind, FinishReason, LlmChunk, LlmRequest, ModelRoute, RequestMessage,
@@ -57,38 +58,11 @@ async fn spawn_server_capturing(
             tokio::spawn(async move {
                 // Drain the request (headers + body) so the client is not
                 // racing a closed socket, then answer and close.
-                let mut request = vec![0_u8; 65_536];
-                let mut read = 0;
-                while read < request.len() {
-                    match socket.read(&mut request[read..]).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            read += n;
-                            let head = &request[..read];
-                            let header_end = head.windows(4).position(|w| w == b"\r\n\r\n");
-                            if let Some(end) = header_end {
-                                let head_text = String::from_utf8_lossy(&head[..end]);
-                                if let Some(length) = head_text
-                                    .lines()
-                                    .find_map(|line| line.strip_prefix("content-length:"))
-                                    .and_then(|value| value.trim().parse::<usize>().ok())
-                                {
-                                    if read >= end + 4 + length {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    captured
-                        .lock()
-                        .expect("bodies")
-                        .push(String::from_utf8_lossy(&request[end + 4..read]).into_owned());
-                }
+                let drained = drain_request(&mut socket).await;
+                captured
+                    .lock()
+                    .expect("bodies")
+                    .push(body_of(&drained).to_owned());
                 let response = format!("{status}\r\n{headers}\r\n\r\n{body}");
                 let _ = socket.write_all(response.as_bytes()).await;
                 let _ = socket.shutdown().await;
@@ -96,6 +70,97 @@ async fn spawn_server_capturing(
         }
     });
     (addr, count, bodies)
+}
+
+/// A model-routing server: every POST is answered by the MODEL it
+/// carries — `answers` maps a model id to its scripted
+/// (status, headers, body) — and each served model id is recorded in
+/// order. The fallback chain's derived fallback route shares the
+/// primary ENDPOINT by design (same `base_url`), so the model id is the
+/// only wire-observable the two routes differ in; per-model answers are
+/// how the tests tell the routes apart.
+async fn spawn_model_router(
+    answers: Vec<(&'static str, &'static str, &'static str, &'static str)>,
+) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let served = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let served_for_task = Arc::clone(&served);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let served = Arc::clone(&served_for_task);
+            let answers = answers.clone();
+            tokio::spawn(async move {
+                let drained = drain_request(&mut socket).await;
+                let model = serde_json::from_str::<serde_json::Value>(body_of(&drained))
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("model")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                served.lock().expect("served").push(model.clone());
+                let scripted = answers
+                    .iter()
+                    .find(|(answered, ..)| *answered == model.as_str())
+                    .unwrap_or_else(|| answers.first().expect("a non-empty answer table"));
+                let (_, status, headers, body) = *scripted;
+                let response = format!("{status}\r\n{headers}\r\n\r\n{body}");
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (addr, served)
+}
+
+/// Drain one HTTP request (headers + body) off the socket: the shared
+/// read half of the scripted servers.
+async fn drain_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut request = vec![0_u8; 65_536];
+    let mut read = 0;
+    while read < request.len() {
+        match socket.read(&mut request[read..]).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                read += n;
+                let head = &request[..read];
+                let header_end = head.windows(4).position(|w| w == b"\r\n\r\n");
+                if let Some(end) = header_end {
+                    let head_text = String::from_utf8_lossy(&head[..end]);
+                    if let Some(length) = head_text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                    {
+                        if read >= end + 4 + length {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    request.truncate(read);
+    request
+}
+
+/// The request body text from drained raw request bytes (empty when the
+/// request never carried one).
+fn body_of(request: &[u8]) -> &str {
+    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return "";
+    };
+    std::str::from_utf8(&request[end + 4..]).unwrap_or("")
 }
 
 fn service_for(addr: SocketAddr, env: &str) -> LlmService {
@@ -478,6 +543,251 @@ async fn zero_timeout_is_an_explicit_contract_violation() {
         failure.message.contains("120s"),
         "the error names the declared default: {}",
         failure.message
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fallback model chain (P2): the plugin's published model seam retries ONCE
+// through the fallback route when the primary route fails fatally (auth /
+// unknown model — kinds a same-route retry can never repair). Everything
+// else keeps the run-keeper's own semantics; no fallback configured is
+// today's behavior.
+// ---------------------------------------------------------------------------
+
+/// The plugin prepared and applied over a fresh context: the resolved
+/// `prax/model-client` slot is the test's client under test.
+async fn applied_plugin_model(
+    plugin: prax_llm_openai_provider::LlmPlugin,
+) -> std::sync::Arc<prax_contract::llm::ModelClientService> {
+    let input = plugin.prepare(()).expect("plugin prepares");
+    let ctx = cordis_core::Context::new();
+    plugin
+        .apply(ctx.clone(), &input)
+        .await
+        .expect("plugin applies");
+    ctx.try_service::<prax_contract::llm::ModelClientService>()
+        .expect("the model slot is published")
+}
+
+fn plugin_for(
+    primary: SocketAddr,
+    fallback: Option<String>,
+    env: &str,
+) -> prax_llm_openai_provider::LlmPlugin {
+    // SAFETY: each test serializes on its own runtime; no other thread
+    // reads this test's environment variable concurrently.
+    unsafe { std::env::set_var(env, "test-key") };
+    let plugin = prax_llm_openai_provider::LlmPlugin::new(Routes::new(vec![RouteConfig {
+        name: "mock".to_owned(),
+        base_url: format!("http://{primary}"),
+        api_key_env: env.to_owned(),
+        model: "mock-model".to_owned(),
+        flavor: Flavor::OpenAi,
+    }]));
+    match fallback {
+        Some(model) => plugin.with_fallback_model(model),
+        None => plugin,
+    }
+}
+
+const HAPPY_STREAM: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"from the fallback\"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: [DONE]\n\n",
+);
+
+const PRIMARY_STREAM: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"from the primary\"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: [DONE]\n\n",
+);
+
+const NOT_FOUND_MODEL: (&str, &str, &str, &str) = (
+    "mock-model",
+    "HTTP/1.1 404 Not Found",
+    "content-type: application/json",
+    "{\"error\":{\"message\":\"model mock-model does not exist\"}}",
+);
+
+const UNAUTHORIZED: (&str, &str, &str, &str) = (
+    "mock-fallback",
+    "HTTP/1.1 401 Unauthorized",
+    "content-type: application/json",
+    "{\"error\":\"bad key\"}",
+);
+
+#[tokio::test]
+async fn fatal_primary_failure_retries_once_through_the_fallback_model() {
+    // RED (pd3): the wrapper did not exist — a 404-model death was final.
+    let (endpoint, served) = spawn_model_router(vec![
+        NOT_FOUND_MODEL,
+        (
+            "mock-fallback",
+            "HTTP/1.1 200 OK",
+            "content-type: text/event-stream",
+            HAPPY_STREAM,
+        ),
+    ])
+    .await;
+    let plugin = plugin_for(
+        endpoint,
+        Some("mock-fallback".to_owned()),
+        "PRAX_TEST_LLM_KEY_FB1",
+    );
+    let slot = applied_plugin_model(plugin).await;
+
+    // The composition publishes under the SAME slot: the resolved model
+    // completes the request the primary refused.
+    let attempt = prax_contract::llm::ModelClient::complete(slot.model.as_ref(), &request())
+        .await
+        .expect("the fallback route completes the turn");
+    assert_eq!(
+        attempt.content,
+        vec![ContentBlock::Text {
+            text: "from the fallback".to_owned()
+        }]
+    );
+    assert_eq!(
+        served.lock().expect("served").as_slice(),
+        ["mock-model", "mock-fallback"],
+        "the primary attempt runs once, then the fallback retries ONCE with ITS model"
+    );
+}
+
+#[tokio::test]
+async fn retryable_primary_failure_never_reaches_the_fallback() {
+    // Rate limits wait and retry on the SAME route (the run-keeper's
+    // job); a model swap must not fire for them.
+    let (endpoint, served) = spawn_model_router(vec![
+        (
+            "mock-model",
+            "HTTP/1.1 429 Too Many Requests",
+            "content-type: application/json",
+            "{\"error\":\"slow down\"}",
+        ),
+        (
+            "mock-fallback",
+            "HTTP/1.1 200 OK",
+            "content-type: text/event-stream",
+            HAPPY_STREAM,
+        ),
+    ])
+    .await;
+    let plugin = plugin_for(
+        endpoint,
+        Some("mock-fallback".to_owned()),
+        "PRAX_TEST_LLM_KEY_FB2",
+    );
+    let slot = applied_plugin_model(plugin).await;
+
+    let failure = prax_contract::llm::ModelClient::complete(slot.model.as_ref(), &request())
+        .await
+        .expect_err("429 still refuses");
+    assert_eq!(
+        failure.kind,
+        FailureKind::RateLimited,
+        "the retryable failure surfaces unchanged for the run-keeper"
+    );
+    assert_eq!(
+        served.lock().expect("served").as_slice(),
+        ["mock-model"],
+        "a retryable failure never spends the fallback"
+    );
+}
+
+#[tokio::test]
+async fn healthy_primary_never_touches_the_fallback() {
+    let (endpoint, served) = spawn_model_router(vec![
+        (
+            "mock-model",
+            "HTTP/1.1 200 OK",
+            "content-type: text/event-stream",
+            PRIMARY_STREAM,
+        ),
+        (
+            "mock-fallback",
+            "HTTP/1.1 200 OK",
+            "content-type: text/event-stream",
+            HAPPY_STREAM,
+        ),
+    ])
+    .await;
+    let plugin = plugin_for(
+        endpoint,
+        Some("mock-fallback".to_owned()),
+        "PRAX_TEST_LLM_KEY_FB3",
+    );
+    let slot = applied_plugin_model(plugin).await;
+
+    let attempt = prax_contract::llm::ModelClient::complete(slot.model.as_ref(), &request())
+        .await
+        .expect("the primary completes");
+    assert_eq!(
+        attempt.content,
+        vec![ContentBlock::Text {
+            text: "from the primary".to_owned()
+        }]
+    );
+    assert_eq!(
+        served.lock().expect("served").as_slice(),
+        ["mock-model"],
+        "a healthy primary spends no fallback POST"
+    );
+}
+
+#[tokio::test]
+async fn double_fatal_failure_surfaces_the_fallbacks_failure() {
+    // The fallback attempt is the LAST attempt: when it too fails
+    // fatally, its failure surfaces (naming the primary cause), and no
+    // further route is tried.
+    let (endpoint, served) = spawn_model_router(vec![NOT_FOUND_MODEL, UNAUTHORIZED]).await;
+    let plugin = plugin_for(
+        endpoint,
+        Some("mock-fallback".to_owned()),
+        "PRAX_TEST_LLM_KEY_FB4",
+    );
+    let slot = applied_plugin_model(plugin).await;
+
+    let failure = prax_contract::llm::ModelClient::complete(slot.model.as_ref(), &request())
+        .await
+        .expect_err("both routes refuse");
+    assert_eq!(
+        failure.kind,
+        FailureKind::Unauthorized,
+        "the LAST attempt's kind is the surfaced kind"
+    );
+    assert!(
+        failure
+            .message
+            .to_string()
+            .contains("model mock-model does not exist"),
+        "the surfaced failure names the primary cause too: {}",
+        failure.message
+    );
+    assert_eq!(
+        served.lock().expect("served").as_slice(),
+        ["mock-model", "mock-fallback"],
+        "exactly one attempt per route"
+    );
+}
+
+#[tokio::test]
+async fn no_fallback_configured_keeps_todays_single_route_behavior() {
+    // RED (pd3): pins the today behavior the fallback must not change —
+    // a plain plugin publishes the bare streaming client, and a fatal
+    // primary failure is final.
+    let (endpoint, served) = spawn_model_router(vec![NOT_FOUND_MODEL]).await;
+    let plugin = plugin_for(endpoint, None, "PRAX_TEST_LLM_KEY_FB5");
+    let slot = applied_plugin_model(plugin).await;
+
+    let failure = prax_contract::llm::ModelClient::complete(slot.model.as_ref(), &request())
+        .await
+        .expect_err("the fatal failure is final without a fallback");
+    assert_eq!(failure.kind, FailureKind::InvalidRequest);
+    assert_eq!(
+        served.lock().expect("served").as_slice(),
+        ["mock-model"],
+        "no fallback configured: no second model is ever tried"
     );
 }
 

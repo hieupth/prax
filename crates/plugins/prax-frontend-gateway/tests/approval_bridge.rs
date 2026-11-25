@@ -123,6 +123,8 @@ async fn expired_and_timed_out_bridges_leave_the_pending_view() {
         operation_hash: "0123456789abcdef".to_owned(),
         summary: "run echo".to_owned(),
         expires_at: prax_contract::session::now_millis().0.saturating_sub(1_000),
+        scope: "echo".to_owned(),
+        risk: prax_contract::approval::Risk::Low,
     };
 
     let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
@@ -402,4 +404,78 @@ async fn sse_delivers_the_subscribe_read_overlap_exactly_once() {
         vec![1, 2, 3],
         "the subscribe/read overlap (seq 2) arrives exactly once and the live tail follows"
     );
+}
+
+// ---------------------------------------------------------------------------
+// FE-A5: the ask's disclosure fields reach the frontend
+// ---------------------------------------------------------------------------
+
+/// RED (pd6): the notice carried only summary/expiry/digest — the asker's
+/// `scope` and `risk` disclosure had no path to the deciding human. The
+/// pending snapshot (the JSON `/v1/approvals/pending` emits, the same
+/// struct the SSE feed serializes) now carries both, with the risk tier
+/// on the lowercase wire vocabulary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pending_notice_carries_scope_and_risk() {
+    use prax_contract::approval::Risk;
+
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let state = Arc::new(GatewayState::new(
+        sessions,
+        Arc::new(ErrRegistry),
+        Arc::new(SettlingDriver),
+        None,
+    ));
+    let decider = state.decider_bridge();
+    let ask = ApprovalAsk {
+        session: SessionId(uuid::Uuid::new_v4()),
+        operation_hash: "fedcba9876543210".to_owned(),
+        summary: "policy: `rm -rf ./build`".to_owned(),
+        expires_at: prax_contract::session::now_millis().0 + 60_000,
+        scope: "rm".to_owned(),
+        risk: Risk::High,
+    };
+
+    let bridge = std::thread::spawn(move || decider.decide(&ask));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let notice = loop {
+        let mut pending = state.pending_approvals();
+        if let Some(notice) = pending.pop() {
+            break notice;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the ask never surfaced as pending: {:?}",
+            state.pending_approvals()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(notice.scope, "rm", "the scope reaches the frontend");
+    assert_eq!(
+        notice.risk,
+        Risk::High,
+        "the risk tier reaches the frontend"
+    );
+
+    // The wire shape: the pending JSON includes both fields, and the
+    // risk reads lowercase (what a frontend matches on).
+    let json = serde_json::to_value(state.pending_approvals()).expect("the snapshot serializes");
+    let first = json
+        .as_array()
+        .and_then(|items| items.first())
+        .expect("one pending");
+    assert_eq!(first.get("scope").and_then(|v| v.as_str()), Some("rm"));
+    assert_eq!(first.get("risk").and_then(|v| v.as_str()), Some("high"));
+
+    // Unblock the bridge thread (an allow lands; the test asserts only
+    // the join).
+    assert!(
+        state.respond(
+            &notice.approval,
+            prax_frontend_gateway::state::ApprovalAnswer::Allow
+        ),
+        "the pending bridge answers"
+    );
+    bridge.join().expect("the bridge thread joins");
 }

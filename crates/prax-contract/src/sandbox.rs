@@ -1,4 +1,5 @@
-//! The sandbox-preflight seam (`prax/sandbox-preflight`): the question
+//! The sandbox-preflight seam (published under the legacy rendezvous
+//! `prax/sandbox`): the question
 //! every command answers before it dispatches — "is this execution
 //! confined?" — and the report or refusal that answers it.
 //!
@@ -77,11 +78,11 @@ pub trait SandboxPreflight: Send + Sync {
     fn preflight_command(&self, command: &str) -> Result<EnforcementReport, SandboxError>;
 }
 
-/// The publishable wrapper for a [`SandboxPreflight`] under the
-/// `prax/sandbox-preflight` slot (a trait object cannot carry the
-/// cordis `Service::NAME`; this newtype does). The sandbox plugin
-/// publishes it beside its concrete service; the command tool resolves
-/// it optionally and sees only the trait.
+/// The publishable wrapper for a [`SandboxPreflight`] under the legacy
+/// rendezvous `prax/sandbox` (a trait object cannot carry the cordis
+/// `Service::NAME`; this newtype does). The sandbox plugin publishes
+/// ONLY this slot — the concrete engine is not a publication; the
+/// command tool resolves it optionally and sees only the trait.
 pub struct SandboxPreflightSlot {
     /// The preflight implementation.
     pub preflight: Arc<dyn SandboxPreflight>,
@@ -95,8 +96,7 @@ impl std::fmt::Debug for SandboxPreflightSlot {
 }
 
 impl cordis_core::Service for SandboxPreflightSlot {
-    const NAME: &'static str =
-        <crate::service::SandboxPreflightBridge as cordis_core::Service>::NAME;
+    const NAME: &'static str = <crate::service::Sandbox as cordis_core::Service>::NAME;
 }
 
 #[cfg(test)]
@@ -143,8 +143,8 @@ mod tests {
         );
         assert_eq!(
             <SandboxPreflightSlot as cordis_core::Service>::NAME,
-            <crate::service::SandboxPreflightBridge as cordis_core::Service>::NAME,
-            "the slot publishes under the catalogue's rendezvous name"
+            <crate::service::Sandbox as cordis_core::Service>::NAME,
+            "the slot publishes under the plugin's legacy rendezvous name"
         );
         let refusal = SandboxError::NotEnforceable {
             mode: SandboxMode::ReadOnly,

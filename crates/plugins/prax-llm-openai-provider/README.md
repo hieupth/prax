@@ -33,3 +33,23 @@ cargo test -p prax-llm-openai-provider -- --ignored   # live GLM (GLM_API_KEY)
 ```
 
 Tests run against a scripted local SSE server — no network needed.
+
+## Prompt caching
+
+OpenAI-compatible prefix caching is implicit: there are no explicit
+cache-marker fields on this wire (strict gateways reject unknown fields
+outright). The contract is a byte-identical prefix across consecutive
+requests of one turn — the caller keeps the system prompt (identity,
+workspace instructions, skill catalogue) at the head and only appends
+history; this transport preserves that order and serializes
+deterministically (key-sorted JSON, no volatile field on the wire). The
+prefix test in `service.rs` pins it.
+
+## Fallback model
+
+`prax.toml [llm] fallback_model = "..."` composes a fallback behind the
+same model seam: when the primary route fails fatally (auth refused,
+unknown model), the request runs ONCE more on the fallback model at the
+same endpoint. Rate limits, transport deaths, and context overflow are
+untouched — the run-keeper and compaction keep their jobs. No fallback
+configured is today's behavior.

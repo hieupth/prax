@@ -22,7 +22,9 @@ mod print;
 
 use std::time::Duration;
 
-use prax::{BootStackBuilder, PolicyConfig, SandboxConfig, StackConfig, load_config};
+use prax::{
+    BootStackBuilder, PolicyConfig, SandboxConfig, StackConfig, load_config, workspace_trusted,
+};
 
 /// How long one `--turn`/`--print` may take before we give up on it.
 pub(crate) const TURN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -145,6 +147,10 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
             initial_mode: file.mode.clone(),
             file_rules: file.policy_rules.clone(),
             command_prefixes: file.command_prefixes.clone(),
+            // The trust read lives in the config section: a workspace
+            // without the `.prax/trusted` marker (and without
+            // `PRAX_TRUST=1`) boots restricted, whatever the mode says.
+            trusted: workspace_trusted(&file.workspace),
         })
         .with_mcp_servers(file.mcp_servers)
         .with_hooks(file.hooks)

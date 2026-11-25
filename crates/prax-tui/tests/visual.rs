@@ -747,17 +747,19 @@ impl ChatBackend for StreamingBackend {
         &self,
         _session: &prax_contract::session::SessionId,
         _text: &str,
-        sink: &mut (dyn FnMut(Block) + Send),
+        sink: &mut (dyn FnMut(prax_tui::backend::StreamEvent) + Send),
     ) -> Result<TurnOutcome, String> {
         // Both blocks land MID-TURN — before this function returns,
         // so the app can observe them while still `Working`.
-        sink(Block::ToolCall {
+        sink(prax_tui::backend::StreamEvent::Block(Block::ToolCall {
             name: "builtin/run".to_owned(),
             summary: "pwd".to_owned(),
             body: String::new(),
             expanded: false,
-        });
-        sink(Block::Assistant("Đã stream xong".to_owned()));
+        }));
+        sink(prax_tui::backend::StreamEvent::Block(Block::Assistant(
+            "Đã stream xong".to_owned(),
+        )));
         if !self.delay.is_zero() {
             std::thread::sleep(self.delay);
         }
@@ -880,11 +882,12 @@ fn default_run_turn_streaming_delegates_to_run_turn() {
     // trap).
     let concrete = std::sync::Arc::<RunTurnOnlyBackend>::clone(&backend);
     let view: std::sync::Arc<dyn ChatBackend> = concrete;
-    let received: std::sync::Mutex<Vec<Block>> = std::sync::Mutex::new(Vec::new());
+    let received: std::sync::Mutex<Vec<prax_tui::backend::StreamEvent>> =
+        std::sync::Mutex::new(Vec::new());
     let session = prax_contract::session::SessionId(uuid::Uuid::nil());
     let outcome = view
-        .run_turn_streaming(&session, "xin chào", &mut |block| {
-            received.lock().expect("sink lock").push(block);
+        .run_turn_streaming(&session, "xin chào", &mut |event| {
+            received.lock().expect("sink lock").push(event);
         })
         .expect("delegation settles");
     assert_eq!(outcome.final_text, "delegate", "the outcome is run_turn's");
@@ -896,7 +899,9 @@ fn default_run_turn_streaming_delegates_to_run_turn() {
     );
     assert_eq!(
         received.into_inner().expect("sink lock"),
-        vec![Block::Note("from run_turn".to_owned())],
+        vec![prax_tui::backend::StreamEvent::Block(Block::Note(
+            "from run_turn".to_owned()
+        ))],
         "the sink is forwarded to run_turn, not dropped"
     );
 }
@@ -934,14 +939,14 @@ fn settled_report_fills_the_streamed_tool_block_body() {
             &self,
             _session: &prax_contract::session::SessionId,
             _text: &str,
-            sink: &mut (dyn FnMut(Block) + Send),
+            sink: &mut (dyn FnMut(prax_tui::backend::StreamEvent) + Send),
         ) -> Result<TurnOutcome, String> {
-            sink(Block::ToolCall {
+            sink(prax_tui::backend::StreamEvent::Block(Block::ToolCall {
                 name: "builtin/run".to_owned(),
                 summary: "pwd".to_owned(),
                 body: String::new(),
                 expanded: false,
-            });
+            }));
             Ok(TurnOutcome {
                 final_text: "xong".to_owned(),
                 steps: 1,

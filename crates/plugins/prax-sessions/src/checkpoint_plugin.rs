@@ -119,15 +119,13 @@ impl Plugin for CheckpointPolicyPlugin {
             ))
         })?;
         let service = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions.store)));
-        let _publication = ctx
-            .provide(Arc::clone(&service))
-            .map_err(|error| CheckpointPluginError(error.to_string()))?;
-        // The CONTRACT seam goes beside the concrete service
-        // (`prax/effect-ledger`): effectful tools resolve
-        // `EffectLedgerSlot` and see only the trait — never this crate's
-        // concrete engine. Move-and-coerce: `Arc::clone` would infer T
+        // Seam-only publication: the slot carries the legacy rendezvous
+        // `prax/checkpoint-policy` (its `Service::NAME` derives from the
+        // contract `CheckpointPolicy` marker); the concrete engine is
+        // not a publication — effectful tools resolve `EffectLedgerSlot`
+        // and see only the trait. Move-and-coerce: `Arc::clone` would infer T
         // before the unsizing coercion and fail to typecheck.
-        let ledger = Arc::clone(&service);
+        let ledger = service;
         let ledger: Arc<dyn prax_contract::ledger::EffectLedger> = ledger;
         let _ledger_publication = ctx
             .provide(Arc::new(prax_contract::ledger::EffectLedgerSlot { ledger }))

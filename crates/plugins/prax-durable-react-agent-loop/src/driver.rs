@@ -203,6 +203,23 @@ impl ReactDriver {
     }
 }
 
+/// The byte cap of a progress note's spoken-text tail: a note is a
+/// compact progress line, never a transcript.
+const CHILD_NOTE_TAIL_BYTES: usize = 200;
+
+/// Fold a blocking-bridge turn outcome into the child-turn seam's
+/// report-or-diagnostic shape.
+fn child_turn_report(
+    outcome: Result<TurnReport, DriverError>,
+) -> Result<prax_contract::orchestration::ChildTurnReport, String> {
+    outcome
+        .map(|report| prax_contract::orchestration::ChildTurnReport {
+            final_text: report.final_text,
+            hit_step_limit: report.hit_step_limit,
+        })
+        .map_err(|error| error.to_string())
+}
+
 /// The driver as a CHILD-TURN runner: orchestration drives delegation
 /// through this CONTRACT seam, never through the concrete driver (audit
 /// V-09). `run_turn_blocking` already blocks (a current-thread runtime
@@ -215,12 +232,41 @@ impl prax_contract::orchestration::ChildTurnRunner for ReactDriver {
         task: &str,
         limits: prax_contract::orchestration::ChildTurnLimits,
     ) -> Result<prax_contract::orchestration::ChildTurnReport, String> {
-        self.run_turn_blocking_with_limits(agent, session, task, limits)
-            .map(|report| prax_contract::orchestration::ChildTurnReport {
-                final_text: report.final_text,
-                hit_step_limit: report.hit_step_limit,
-            })
-            .map_err(|error| error.to_string())
+        child_turn_report(self.run_turn_blocking_with_limits(agent, session, task, limits))
+    }
+
+    fn run_child_turn_with_progress(
+        &self,
+        agent: AgentId,
+        session: &SessionId,
+        task: &str,
+        limits: prax_contract::orchestration::ChildTurnLimits,
+        progress: &mut (dyn FnMut(String) + Send),
+    ) -> Result<prax_contract::orchestration::ChildTurnReport, String> {
+        // The live stream becomes compact `con:` notes — spoken text and
+        // calls about to execute; the settled result, the settle marker,
+        // and anything the `#[non_exhaustive]` event set adds later
+        // change nothing a delegating parent needs mid-flight.
+        let mut forward = |event: TurnEvent| {
+            let note = match event {
+                TurnEvent::AssistantText { text } => {
+                    format!(
+                        "con: {}",
+                        settle::char_safe_tail(&text, CHILD_NOTE_TAIL_BYTES)
+                    )
+                }
+                TurnEvent::ToolCall { name, .. } => format!("con tool: {name}"),
+                _ => return,
+            };
+            progress(note);
+        };
+        child_turn_report(self.run_turn_blocking_on(
+            agent,
+            session,
+            task,
+            limits,
+            Some(&mut forward),
+        ))
     }
 }
 

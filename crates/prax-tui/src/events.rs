@@ -10,6 +10,9 @@ pub enum KeyEvent {
     Char(char),
     /// Enter.
     Enter,
+    /// Shift+Enter (multi-line input: insert a newline instead of
+    /// submitting).
+    ShiftEnter,
     /// Escape.
     Esc,
     /// Backspace.
@@ -137,6 +140,9 @@ impl EventSource for CrosstermEvents {
                     && let C::Char(c) = key.code
                 {
                     return TermEvent::Key(KeyEvent::Ctrl(c));
+                }
+                if key.code == C::Enter && key.modifiers.contains(M::SHIFT) {
+                    return TermEvent::Key(KeyEvent::ShiftEnter);
                 }
                 match key.code {
                     C::Char(c) => TermEvent::Key(KeyEvent::Char(c)),

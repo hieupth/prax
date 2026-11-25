@@ -92,6 +92,70 @@ pub(crate) fn accept_edits_policy() -> Policy {
     Policy::workspace_write()
 }
 
+/// Why an untrusted workspace refuses everything that can act. Names
+/// the way out: the operator confirms with `/trust` (or sets
+/// `PRAX_TRUST=1` where no dialog is possible).
+const TRUST_DENY_REASON: &str =
+    "untrusted workspace: read-only until /trust confirms it (or PRAX_TRUST=1)";
+
+/// The restricted posture for a workspace nobody has trusted yet: the
+/// plan shape (reads, searches, skills and the todo bookkeeping
+/// allowed) with the trust's own refusal reason instead of the plan's.
+/// This is what boots when `<workspace>/.prax/trusted` is absent and
+/// `PRAX_TRUST` does not say `1`.
+pub(crate) fn restricted_policy() -> Policy {
+    Policy::from_rules(
+        vec![
+            Rule::exact("builtin/read", Effect::Allow),
+            Rule::exact("builtin/view", Effect::Allow),
+            Rule::exact("builtin/find", Effect::Allow),
+            Rule::exact("builtin/search", Effect::Allow),
+            Rule::exact("skill/*", Effect::Allow),
+            Rule::exact("tool-subagent/*", Effect::Deny).with_reason(TRUST_DENY_REASON),
+            Rule::exact("tool-workflow/*", Effect::Deny).with_reason(TRUST_DENY_REASON),
+            Rule::exact("builtin/write", Effect::Deny).with_reason(TRUST_DENY_REASON),
+            Rule::exact("builtin/edit", Effect::Deny).with_reason(TRUST_DENY_REASON),
+            Rule::exact("builtin/run", Effect::Deny).with_reason(TRUST_DENY_REASON),
+            Rule::exact("builtin/rewind", Effect::Deny).with_reason(TRUST_DENY_REASON),
+            Rule::exact("builtin/todo", Effect::Allow),
+        ],
+        Effect::Deny,
+    )
+}
+
+/// Whether the booting workspace is trusted for full-posture effects —
+/// the two-variant enum (not a bool) so the boot call site reads by
+/// name. Computed by the composition root from
+/// [`crate::config::workspace_trusted`] (the marker file, or
+/// `PRAX_TRUST=1` for CI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceTrust {
+    /// Full posture: the resolved initial mode decides the door.
+    Trusted,
+    /// The RESTRICTED posture, whatever the initial mode says.
+    Untrusted,
+}
+
+/// The boot's initial policy, trust-aware: an UNTRUSTED workspace boots
+/// restricted (the operator's file rules still layer first, the
+/// `initial_policy` way); a trusted one boots the mode posture exactly
+/// as before. The default-configured boot (every existing construction
+/// site) hands [`WorkspaceTrust::Trusted`] and keeps today's behavior.
+pub(crate) fn boot_policy(trust: WorkspaceTrust, mode: &str, file_rules: &[Rule]) -> Policy {
+    match trust {
+        WorkspaceTrust::Untrusted => {
+            let restricted = restricted_policy();
+            if file_rules.is_empty() {
+                return restricted;
+            }
+            let mut rules = file_rules.to_vec();
+            rules.extend(restricted.rules().iter().cloned());
+            Policy::from_rules(rules, restricted.default_effect())
+        }
+        WorkspaceTrust::Trusted => initial_policy(mode, file_rules),
+    }
+}
+
 /// The `Policy` for a mode name; `None` for a name outside
 /// [`KNOWN_MODES`].
 pub(crate) fn mode_policy(mode: &str) -> Option<Policy> {
@@ -349,6 +413,79 @@ mod tests {
                 Decision::Ask { .. }
             ),
             "accept-edits still asks for command execution"
+        );
+    }
+
+    /// RED (pd6-trust): an untrusted workspace had no posture of its
+    /// own — it booted the operator's chosen mode even though nobody
+    /// ever confirmed the directory. The restricted posture refuses
+    /// everything that can act with the trust's own reason (the way
+    /// out: `/trust`), keeps the read-only surface, and layers operator
+    /// file rules first, exactly like the mode postures do.
+    #[test]
+    fn the_restricted_posture_refuses_effects_with_the_trust_reason() {
+        let restricted = restricted_policy();
+        for target in [
+            "builtin/read",
+            "builtin/view",
+            "builtin/find",
+            "builtin/todo",
+        ] {
+            assert!(
+                matches!(restricted.decide(&tool(target)), Decision::Allow),
+                "the restricted posture keeps the read-only {target}"
+            );
+        }
+        for target in [
+            "builtin/write",
+            "builtin/edit",
+            "builtin/run",
+            "builtin/rewind",
+            "tool-subagent/task",
+            "tool-workflow/workflow",
+        ] {
+            match restricted.decide(&tool(target)) {
+                Decision::Deny { reason } => assert!(
+                    reason.contains("untrusted workspace"),
+                    "the restricted posture refuses {target} with the trust reason: {reason}"
+                ),
+                other => panic!("an untrusted workspace must refuse {target}: {other:?}"),
+            }
+        }
+
+        // The boot selection: untrusted → restricted (file rules still
+        // layered first); trusted → exactly the old initial_policy.
+        assert!(
+            matches!(
+                boot_policy(WorkspaceTrust::Untrusted, "permissive", &[])
+                    .decide(&tool("builtin/write")),
+                Decision::Deny { .. }
+            ),
+            "an untrusted boot is restricted regardless of the mode"
+        );
+        let layered = boot_policy(
+            WorkspaceTrust::Untrusted,
+            "permissive",
+            &[Rule::exact("builtin/view", Effect::Deny)],
+        );
+        assert!(
+            matches!(layered.decide(&tool("builtin/view")), Decision::Deny { .. }),
+            "the operator's file rule fires before the restricted allow"
+        );
+        assert!(
+            matches!(
+                boot_policy(WorkspaceTrust::Trusted, "permissive", &[])
+                    .decide(&tool("builtin/write")),
+                Decision::Allow
+            ),
+            "a trusted boot keeps today's posture (permissive allows)"
+        );
+        assert!(
+            matches!(
+                boot_policy(WorkspaceTrust::Trusted, "plan", &[]).decide(&tool("builtin/write")),
+                Decision::Deny { .. }
+            ),
+            "a trusted plan boot is still plan"
         );
     }
 

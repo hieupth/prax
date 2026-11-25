@@ -17,6 +17,10 @@ pub struct Theme {
     pub tool: Color,
     /// Success.
     pub success: Color,
+    /// Diff additions in an expanded tool body (`+` lines).
+    pub diff_add: Color,
+    /// Diff removals in an expanded tool body (`-` lines).
+    pub diff_del: Color,
     /// Failure, and diff removals inside a fenced block.
     pub error: Color,
     /// The selected row in menus and dialogs.
@@ -41,6 +45,8 @@ impl Theme {
             assistant: Color::Gray,
             tool: Color::LightCyan, // ⏺ reads cool
             success: Color::LightGreen,
+            diff_add: Color::LightGreen,
+            diff_del: Color::LightRed,
             error: Color::LightRed,
             selected: Color::Cyan,
         }

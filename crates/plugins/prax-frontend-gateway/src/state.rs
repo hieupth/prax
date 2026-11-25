@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision};
+use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision, Risk};
 use prax_contract::auth::{CommandId, PrincipalId};
 use prax_contract::session::{Admission, AdmittedCommand, AgentRegistry, Compactor, RegistryError};
 use prax_contract::session::{AgentId, SessionId};
@@ -29,11 +29,11 @@ pub fn approval_bridge_timeout() -> Duration {
 /// One pending approval as the frontend sees it.
 ///
 /// FE-A5 status: this carries what the server honestly has — the bridge
-/// id, the summary, the expiry, and the operation digest the approval is
-/// bound to. The remaining FE-A5 fields (scope, risk tier, decision
-/// token) have NO server source yet; none are invented here, and the
-/// gap stays recorded in `docs/uat/CLAUDE-CODE-PARITY.md` until the
-/// approval contract grows them.
+/// id, the summary, the expiry, the operation digest the approval is
+/// bound to, and now the asker's `scope` + `risk` disclosure (what the
+/// call touches, its own risk tier). The decision token still has NO
+/// server source; none is invented here, and that gap stays recorded in
+/// `docs/uat/CLAUDE-CODE-PARITY.md` until the contract grows it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ApprovalNotice {
     /// Bridge id the frontend answers with.
@@ -46,6 +46,11 @@ pub struct ApprovalNotice {
     /// asker's `ApprovalAsk`); a decision made against this digest is
     /// replayable and mismatch-proof at dispatch recheck.
     pub operation_hash: String,
+    /// What the call touches (the command head for `run`, the path for
+    /// write/edit), as the asking tool disclosed it.
+    pub scope: String,
+    /// The asking tool's own risk tier for this operation.
+    pub risk: Risk,
 }
 
 /// The answer a frontend posts.
@@ -454,6 +459,8 @@ impl ApprovalDecider for HumanDecider {
             summary: ask.summary.clone(),
             expires_at: ask.expires_at.min(bridge_expires),
             operation_hash: ask.operation_hash.clone(),
+            scope: ask.scope.clone(),
+            risk: ask.risk,
         };
         let approval_id = notice.approval.clone();
         self.gateway

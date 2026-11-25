@@ -35,6 +35,29 @@ pub struct TurnOutcome {
     pub todo: Option<(usize, usize)>,
 }
 
+/// One item of the fine-grained stream
+/// ([`ChatBackend::run_turn_streaming`]): a transcript block to
+/// append, or a settled tool body for a call streamed earlier this
+/// turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StreamEvent {
+    /// Append this block (a streamed tool call header, assistant text,
+    /// a note).
+    Block(crate::blocks::Block),
+    /// A tool call's result settled MID-TURN (the driver's
+    /// `TurnEvent::ToolResult`): `nth` is the call's ordinal among the
+    /// turn's ledgered tool calls — the order the tool blocks stream
+    /// in — and `body_tail` the bounded result text, so the UI fills
+    /// the nth streamed tool block in place.
+    ToolBody {
+        /// The call's ordinal among the turn's tool calls.
+        nth: usize,
+        /// The bounded tail of the result's model-visible text.
+        body_tail: String,
+    },
+}
+
 /// Where turns run. The in-process backend boots the full stack like
 /// the CLI (no gateway; the TUI itself is the door); the scripted
 /// backend drives tests.
@@ -101,6 +124,22 @@ pub trait ChatBackend: Send + Sync + 'static {
         Err("backend này không có công tắc chế độ".to_owned())
     }
 
+    /// Trust this workspace (the `/trust` path): persist the
+    /// `.prax/trusted` marker and swap the live policy to the default
+    /// posture, lifting the restricted boot. The human-readable
+    /// confirmation lands in the transcript as a note. The default
+    /// refuses honestly: only a backend over a booted stack with a
+    /// workspace root can trust one.
+    ///
+    /// # Errors
+    ///
+    /// No workspace root in this stack, the marker write refused
+    /// (read-only root), or no live policy to lift — human-readable,
+    /// and nothing changed.
+    fn trust_workspace(&self) -> Result<String, String> {
+        Err("backend này không có workspace để tin cậy".to_owned())
+    }
+
     /// Undo the session's MOST RECENT rewritable file mutation through
     /// the `builtin/rewind` tool — the SAME executor invoke path the
     /// model's calls take (list, pick the latest operation, restore).
@@ -131,12 +170,13 @@ pub trait ChatBackend: Send + Sync + 'static {
         sink: &mut (dyn FnMut(crate::blocks::Block) + Send),
     ) -> Result<TurnOutcome, String>;
 
-    /// Run one user message to settlement, streaming tool calls and
-    /// assistant text into `sink` AS THEY LAND (mid-turn), not just at
-    /// settlement. The default delegates to [`ChatBackend::run_turn`]
-    /// with the same sink — backends that only implement `run_turn`
-    /// keep their exact behavior; backends with a finer-grained stream
-    /// (the in-process driver, via `run_turn_with_sink`) override this.
+    /// Run one user message to settlement, streaming tool calls,
+    /// assistant text AND settled tool bodies into `sink` AS THEY LAND
+    /// (mid-turn), not just at settlement. The default delegates to
+    /// [`ChatBackend::run_turn`] with a blocks-only view — backends
+    /// that only implement `run_turn` keep their exact behavior;
+    /// backends with a finer-grained stream (the in-process driver,
+    /// via `run_turn_with_sink`) override this.
     ///
     /// # Errors
     ///
@@ -145,9 +185,10 @@ pub trait ChatBackend: Send + Sync + 'static {
         &self,
         session: &SessionId,
         text: &str,
-        sink: &mut (dyn FnMut(crate::blocks::Block) + Send),
+        sink: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<TurnOutcome, String> {
-        self.run_turn(session, text, sink)
+        let mut forward = |block| sink(StreamEvent::Block(block));
+        self.run_turn(session, text, &mut forward)
     }
 
     /// Ask this backend to cancel the running turn (best effort).
@@ -167,8 +208,14 @@ struct Conversation {
     session: SessionId,
 }
 
+/// The TUI boot's label while the workspace is not yet trusted: what
+/// the status line's mode slot shows until `/trust` (or `PRAX_TRUST=1`
+/// at boot) lifts the restricted posture.
+const UNTRUSTED_MODE_LABEL: &str = "chưa tin cậy";
+
 /// The in-process backend: boots the stack (headless posture — no
-/// gateway, permissive policy) and drives turns through the driver.
+/// gateway, permissive policy unless the workspace is untrusted) and
+/// drives turns through the driver.
 ///
 /// The `host` field is only held, never read, outside the test build
 /// (holding the Host keeps the booted stack alive; dropped = torn down
@@ -184,6 +231,10 @@ struct Conversation {
 )]
 pub struct LocalBackend {
     ctx: cordis_core::Context,
+    /// The workspace root this backend booted over — where `/trust`
+    /// writes the marker. Empty only in the bare test assembly (no
+    /// bootable workspace, so trusting refuses).
+    workspace: std::path::PathBuf,
     /// The conversation minted by `new_session` (None until then).
     /// Mutex: `cancel` reads it from the UI thread while the worker
     /// thread may be minting — shared `&self`, interior mutability.
@@ -235,12 +286,19 @@ impl LocalBackend {
             gateway: false,
             permissive: true,
             selector: false,
-            workspace,
+            workspace: workspace.clone(),
             data_dir,
             port: 0,
             token: None,
         };
-        let builder = prax::BootStackBuilder::new(config);
+        // The trust read decides the boot posture: a workspace without
+        // the marker boots RESTRICTED (the shell stays read-only until
+        // `/trust`), and the tracked mode label says so.
+        let trusted = prax::workspace_trusted(&workspace);
+        let builder = prax::BootStackBuilder::new(config).with_policy_config(prax::PolicyConfig {
+            trusted,
+            ..prax::PolicyConfig::default()
+        });
         let stack = match model {
             Some(model) => builder.model_client(model).build().await?,
             None => builder.build().await?,
@@ -260,14 +318,20 @@ impl LocalBackend {
         Ok(Self {
             conversation: std::sync::Mutex::new(None),
             ctx: stack.ctx,
+            workspace,
             driver,
             agents: std::sync::Arc::clone(&agents.registry),
             sessions: std::sync::Arc::clone(&sessions.store),
-            // The TUI boot is the headless posture (`permissive: true`,
-            // no policy config): the boot resolves the initial mode to
-            // `permissive`, and the tracked name seeds from that same
-            // truth. `/mode` keeps it current after every switch.
-            mode_name: std::sync::Mutex::new("permissive".to_owned()),
+            // The TUI boot is the headless posture (`permissive: true`)
+            // — unless the workspace is untrusted, in which case the
+            // boot's policy is RESTRICTED and the tracked name says so
+            // until `/trust` swaps to `default`. `/mode` keeps the name
+            // current after every switch.
+            mode_name: std::sync::Mutex::new(if trusted {
+                "permissive".to_owned()
+            } else {
+                UNTRUSTED_MODE_LABEL.to_owned()
+            }),
             host: Some(stack.host),
             label: "glm".to_owned(),
         })
@@ -309,6 +373,7 @@ impl LocalBackend {
         Self {
             conversation: std::sync::Mutex::new(None),
             ctx: cordis_core::Context::new(),
+            workspace: std::path::PathBuf::new(),
             driver,
             agents,
             sessions,
@@ -495,6 +560,19 @@ impl ChatBackend for LocalBackend {
         Ok(format!("đã chuyển chế độ quyền: {mode}"))
     }
 
+    fn trust_workspace(&self) -> Result<String, String> {
+        // The live-policy lift comes first (it fails only on a stack
+        // with no live policy — nothing has happened yet); the marker
+        // write second is the commit point: once it lands, every NEXT
+        // boot reads the workspace as trusted. A failed write is the
+        // operator's visible error.
+        prax::switch_mode(&self.ctx, "default")?;
+        prax::write_trust_marker(&self.workspace)
+            .map_err(|error| format!("không ghi được marker tin cậy: {error}"))?;
+        "default".clone_into(&mut self.mode_name.lock().expect("mode-name lock poisoned"));
+        Ok("đã tin cậy workspace này — chế độ quyền: default".to_owned())
+    }
+
     fn rewind_latest(&self, session: &SessionId) -> Result<String, String> {
         use prax_contract::session::{StepId, TurnId, now_millis};
         use prax_contract::tool::{NamespacedName, ToolBatch, ToolCall, ToolCallId, ToolOutcome};
@@ -643,7 +721,7 @@ impl ChatBackend for LocalBackend {
         &self,
         session: &SessionId,
         text: &str,
-        sink: &mut (dyn FnMut(crate::blocks::Block) + Send),
+        sink: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<TurnOutcome, String> {
         let Some(conversation) = self.conversation()? else {
             return Err("no conversation: the backend has no minted session".to_owned());
@@ -665,9 +743,7 @@ impl ChatBackend for LocalBackend {
             runtime.block_on(async move {
                 let report = driver
                     .run_turn_with_sink(agent, &session, text, &mut |event| {
-                        if let Some(block) = block_of_event(event) {
-                            sink(block);
-                        }
+                        forward_turn_event(sessions.as_ref(), &session, event, sink);
                     })
                     .await
                     .map_err(|error| format!("turn failed: {error:?}"))?;
@@ -906,6 +982,62 @@ fn summarize_arguments(raw: &str) -> String {
     cut
 }
 
+/// One driver event's landing: blocks forward whole; a `ToolResult`
+/// becomes a [`StreamEvent::ToolBody`] whose `nth` is the call's
+/// ordinal among THIS turn's ledgered tool calls — the order the tool
+/// blocks stream in — so the UI can fill the matching block.
+fn forward_turn_event(
+    sessions: &dyn prax_contract::session::SessionStore,
+    session: &SessionId,
+    event: prax_contract::turn::TurnEvent,
+    sink: &mut (dyn FnMut(StreamEvent) + Send),
+) {
+    match event {
+        prax_contract::turn::TurnEvent::ToolResult { call, body_tail } => {
+            sink(StreamEvent::ToolBody {
+                nth: tool_ordinal(sessions, session, &call),
+                body_tail,
+            });
+        }
+        other => {
+            if let Some(block) = block_of_event(other) {
+                sink(StreamEvent::Block(block));
+            }
+        }
+    }
+}
+
+/// `call`'s ordinal among the CURRENT turn's ledgered tool calls
+/// (0-based, ledger order — the order the blocks stream in). The scan
+/// resets at every `TurnStart`, so the match lands in the live turn's
+/// window; a call the log does not know maps to `usize::MAX` (nothing
+/// to fill).
+fn tool_ordinal(
+    sessions: &dyn prax_contract::session::SessionStore,
+    session: &SessionId,
+    call: &prax_contract::tool::ToolCallId,
+) -> usize {
+    use prax_contract::session::SessionEventData as Event;
+    let Ok(handle) = sessions.open(session) else {
+        return usize::MAX;
+    };
+    let mut since_start = 0usize;
+    let mut ordinal = usize::MAX;
+    for event in handle.events(None) {
+        match &event.data {
+            Event::TurnStart { .. } => since_start = 0,
+            Event::ToolCall { call: ledgered, .. } => {
+                if ledgered == call {
+                    ordinal = since_start;
+                }
+                since_start += 1;
+            }
+            _ => {}
+        }
+    }
+    ordinal
+}
+
 /// The transcript block one driver event lands as — `None` for an
 /// event this TUI version does not know (the enum is
 /// `#[non_exhaustive]`; newer drivers may emit more).
@@ -945,7 +1077,7 @@ mod tests {
     use prax_tools::executor::ToolExecutorService;
     use prax_tools::registry::ToolRegistryService;
 
-    use super::{ChatBackend, LocalBackend};
+    use super::{ChatBackend, LocalBackend, StreamEvent, UNTRUSTED_MODE_LABEL};
 
     /// The shared rig behind the driver-backed tests: an EMPTY tool
     /// registry on purpose (a `ToolCall` event fires when the call is
@@ -1066,39 +1198,48 @@ mod tests {
         );
         let session = backend.new_session().expect("session mints");
 
-        let blocks = Mutex::new(Vec::new());
+        let events = Mutex::new(Vec::new());
         let outcome = backend
-            .run_turn_streaming(&session, "run pwd", &mut |block| {
-                blocks.lock().expect("sink lock").push(block);
+            .run_turn_streaming(&session, "run pwd", &mut |event| {
+                events.lock().expect("sink lock").push(event);
             })
             .expect("turn settles");
         assert_eq!(outcome.final_text, "all done", "the report is the driver's");
         assert_eq!(outcome.steps, 2, "one tool step, one final step");
 
-        // Landing order: tool block, text, settle note.
-        let blocks = blocks.into_inner().expect("sink lock");
-        assert_eq!(blocks.len(), 3, "every landing forwarded once: {blocks:?}");
+        // Landing order: tool block, the call's settled result tail
+        // (TOOLRESULT STREAM — mid-turn, before the text), text, settle
+        // note.
+        let events = events.into_inner().expect("sink lock");
+        assert_eq!(events.len(), 4, "every landing forwarded once: {events:?}");
         assert!(
-            matches!(&blocks[0], crate::blocks::Block::ToolCall { name, summary, .. }
+            matches!(&events[0], StreamEvent::Block(crate::blocks::Block::ToolCall { name, summary, .. })
                 if name.as_str() == "builtin/run" && summary.contains("pwd")),
-            "the tool call landed with an argument summary: {blocks:?}"
+            "the tool call landed with an argument summary: {events:?}"
         );
         assert!(
-            matches!(&blocks[1], crate::blocks::Block::Assistant(text) if text.as_str() == "all done"),
-            "the final text landed as its own block: {blocks:?}"
+            matches!(&events[1], StreamEvent::ToolBody { nth: 0, body_tail }
+                if body_tail.contains("tool unavailable")),
+            "the call's result tail landed mid-turn: {events:?}"
         );
         assert!(
-            matches!(&blocks[2], crate::blocks::Block::Note(note) if note.contains("settled")),
-            "the stream closes with the settle note: {blocks:?}"
+            matches!(&events[2], StreamEvent::Block(crate::blocks::Block::Assistant(text))
+                if text.as_str() == "all done"),
+            "the final text landed as its own block: {events:?}"
+        );
+        assert!(
+            matches!(&events[3], StreamEvent::Block(crate::blocks::Block::Note(note))
+                if note.contains("settled")),
+            "the stream closes with the settle note: {events:?}"
         );
     }
 
-    /// LEDGER (round 3): streamed tool blocks keep `body = ""` forever
-    /// — the driver has no `ToolResult` stream event, so nothing ever
-    /// carried the body to the UI. The settled report now carries the
-    /// turn's tool bodies, read back from the session log: every
-    /// ledgered call pairs with its `ToolResult` outcome (here the
-    /// executor's unknown-tool failure text).
+    /// The settled report carries the turn's tool bodies, read back
+    /// from the session log: every ledgered call pairs with its
+    /// `ToolResult` outcome (here the executor's unknown-tool failure
+    /// text). The LIVE body now also lands mid-turn through
+    /// `StreamEvent::ToolBody` — see
+    /// [`local_backend_forwards_driver_events_to_the_sink`].
     #[test]
     fn settled_report_carries_the_turns_tool_bodies() {
         let (slot, sessions) = scripted_rig(vec![
@@ -1129,7 +1270,11 @@ mod tests {
         let session = backend.new_session().expect("session mints");
 
         let outcome = backend
-            .run_turn_streaming(&session, "run pwd", &mut |_: crate::blocks::Block| {})
+            .run_turn_streaming(
+                &session,
+                "run pwd",
+                &mut |_: crate::backend::StreamEvent| {},
+            )
             .expect("turn settles");
         assert_eq!(
             outcome.tools.len(),
@@ -1171,7 +1316,11 @@ mod tests {
         let session = backend.new_session().expect("session mints");
 
         let outcome = backend
-            .run_turn_streaming(&session, "run pwd", &mut |_: crate::blocks::Block| {})
+            .run_turn_streaming(
+                &session,
+                "run pwd",
+                &mut |_: crate::backend::StreamEvent| {},
+            )
             .expect("turn settles");
         assert_eq!(
             outcome.usage,
@@ -1198,7 +1347,11 @@ mod tests {
         let session = backend.new_session().expect("session mints");
 
         let outcome = backend
-            .run_turn_streaming(&session, "run pwd", &mut |_: crate::blocks::Block| {})
+            .run_turn_streaming(
+                &session,
+                "run pwd",
+                &mut |_: crate::backend::StreamEvent| {},
+            )
             .expect("turn settles");
         assert_eq!(
             outcome.usage, None,
@@ -1250,7 +1403,7 @@ mod tests {
 
     /// A private data dir for one boot test (the boot.rs rig's
     /// convention: temp dir + pid; removed best-effort by the caller).
-    fn boot_dir(tag: &str) -> std::path::PathBuf {
+    pub(super) fn boot_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("prax-tui-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
@@ -1261,7 +1414,7 @@ mod tests {
     /// store, jsonl sink, compaction plugin) is production wiring, so
     /// the reopen path under test behaves exactly as it will in the
     /// binary.
-    async fn boot_scripted(
+    pub(super) async fn boot_scripted(
         workspace: std::path::PathBuf,
         data_dir: std::path::PathBuf,
         responses: Vec<Result<AssembledAttempt, prax_contract::llm::LlmFailure>>,
@@ -1270,15 +1423,22 @@ mod tests {
             gateway: false,
             permissive: true,
             selector: false,
-            workspace,
+            workspace: workspace.clone(),
             data_dir,
             port: 0,
             token: None,
         };
+        // The production boot_inner wiring: the trust read decides the
+        // posture and the tracked label.
+        let trusted = prax::workspace_trusted(&workspace);
         let model: Arc<dyn prax_contract::llm::ModelClient> = Arc::new(ScriptedModel {
             responses: Mutex::new(responses),
         });
         let stack = prax::BootStackBuilder::new(config)
+            .with_policy_config(prax::PolicyConfig {
+                trusted,
+                ..prax::PolicyConfig::default()
+            })
             .model_client(model)
             .build()
             .await?;
@@ -1297,10 +1457,15 @@ mod tests {
         Ok(LocalBackend {
             conversation: std::sync::Mutex::new(None),
             ctx: stack.ctx,
+            workspace,
             driver,
             agents: std::sync::Arc::clone(&agents.registry),
             sessions: std::sync::Arc::clone(&sessions.store),
-            mode_name: std::sync::Mutex::new("permissive".to_owned()),
+            mode_name: std::sync::Mutex::new(if trusted {
+                "permissive".to_owned()
+            } else {
+                UNTRUSTED_MODE_LABEL.to_owned()
+            }),
             host: Some(stack.host),
             label: "scripted".to_owned(),
         })
@@ -1819,5 +1984,114 @@ mod tests {
         resumed.shutdown_test_stack().await;
         drop(resumed);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::UNTRUSTED_MODE_LABEL;
+    use super::tests::{boot_dir, boot_scripted};
+    use super::*;
+
+    /// RED (pd6-trust): an untrusted workspace booted permissive and
+    /// the TUI had no way to trust it. The journey, end to end over
+    /// real boots: an untrusted workspace's backend reports the
+    /// restricted label and its live policy refuses a write with the
+    /// trust reason; `/trust` (the backend seam) persists the marker
+    /// and lifts the live policy to `default` (the write now ASKS, the
+    /// trust DENY is gone); a SECOND boot over the same workspace reads
+    /// the marker and is unrestricted again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trust_persists_the_marker_and_lifts_the_restriction() {
+        use prax_contract::tool::NamespacedName;
+        use prax_permission_policy::LivePolicy;
+        use prax_permission_policy::policy::Decision;
+
+        let saved_env = std::env::var("PRAX_TRUST").ok();
+        // SAFETY: this test owns PRAX_TRUST for its duration (the
+        // approval-TTL override pattern): CI may set it to 1 globally,
+        // which would mask the untrusted boot.
+        unsafe { std::env::remove_var("PRAX_TRUST") };
+
+        let root = boot_dir("trust-lifts");
+        let workspace = root.join("workspace");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        let write = NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: "write".to_owned(),
+        };
+
+        // FIRST boot, untrusted: the restricted posture, honestly
+        // labeled.
+        let mut first = boot_scripted(workspace.clone(), data.clone(), Vec::new())
+            .await
+            .expect("the first stack boots");
+        assert_eq!(
+            first.mode(),
+            UNTRUSTED_MODE_LABEL,
+            "the status line's mode slot shows the untrusted label"
+        );
+        let live = first
+            .context()
+            .try_service::<LivePolicy>()
+            .expect("the live policy publishes");
+        match live.current().decide(&write) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("untrusted workspace"),
+                "the untrusted boot refuses the write with the trust reason: {reason}"
+            ),
+            other => panic!("an untrusted workspace must refuse the write: {other:?}"),
+        }
+
+        // `/trust`: the marker persists, the live policy lifts to
+        // default, the label follows the backend's truth.
+        let note = first.trust_workspace().expect("the workspace trusts");
+        assert!(
+            note.contains("default"),
+            "the confirmation names the lifted posture: {note}"
+        );
+        assert!(
+            workspace.join(".prax").join("trusted").is_file(),
+            "the trust marker persists on disk"
+        );
+        assert_eq!(
+            first.mode(),
+            "default",
+            "the tracked mode follows the lifted posture"
+        );
+        assert!(
+            matches!(live.current().decide(&write), Decision::Ask { .. }),
+            "the write now asks (default posture), the trust DENY is gone: {:?}",
+            live.current().decide(&write)
+        );
+        assert!(
+            prax::workspace_trusted(&workspace),
+            "the marker is what a boot reads back"
+        );
+        first.shutdown_test_stack().await;
+        drop(first);
+        drop(live);
+
+        // SECOND boot over the same workspace: unrestricted.
+        let mut second = LocalBackend::boot(workspace.clone(), data)
+            .await
+            .expect("the second stack boots");
+        assert_eq!(
+            second.mode(),
+            "permissive",
+            "a second boot over a trusted workspace is unrestricted"
+        );
+        second.shutdown_test_stack().await;
+        drop(second);
+
+        let _ = std::fs::remove_dir_all(&root);
+        match saved_env {
+            // SAFETY: restoring the pre-test value this test owned.
+            Some(value) => unsafe { std::env::set_var("PRAX_TRUST", value) },
+            // SAFETY: restoring the unset pre-test state this test owned.
+            None => unsafe { std::env::remove_var("PRAX_TRUST") },
+        }
     }
 }

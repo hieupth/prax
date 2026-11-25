@@ -495,7 +495,10 @@ impl std::fmt::Debug for ChildCeilingSlot {
 }
 
 impl cordis_core::Service for ChildCeilingSlot {
-    const NAME: &'static str = <crate::service::ChildCeilingBridge as cordis_core::Service>::NAME;
+    // The seam owns the `prax/child-ceiling` rendezvous name: it never
+    // had a legacy duplicate, so the collapse left this slot as the one
+    // place the name is written.
+    const NAME: &'static str = "prax/child-ceiling";
 }
 
 /// A resolved tool: its definition plus the live implementation behind
@@ -840,8 +843,8 @@ mod seam_tests {
         );
         assert_eq!(
             <ChildCeilingSlot as cordis_core::Service>::NAME,
-            <crate::service::ChildCeilingBridge as cordis_core::Service>::NAME,
-            "the slot publishes under the catalogue's rendezvous name"
+            "prax/child-ceiling",
+            "the seam owns the child-ceiling rendezvous name"
         );
     }
 }

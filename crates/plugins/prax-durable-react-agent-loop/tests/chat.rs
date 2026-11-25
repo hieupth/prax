@@ -385,10 +385,11 @@ async fn run_turn_with_sink_streams_events_in_landing_order() {
     assert_eq!(report.steps, 2, "one tool step, one final step");
     assert_eq!(report.final_text, "the shell said: prax-live");
 
-    // Landing order: mid-turn text, the tool call, the final text,
-    // settled. The tool call arrives BEFORE the turn is over.
+    // Landing order: mid-turn text, the tool call, the settled result,
+    // the final text, settled. The tool call arrives BEFORE the turn is
+    // over, its result right after execution.
     let events = events.into_inner().expect("sink lock");
-    assert_eq!(events.len(), 4, "every landing observed once: {events:?}");
+    assert_eq!(events.len(), 5, "every landing observed once: {events:?}");
     assert!(
         matches!(&events[0], TurnEvent::AssistantText { text } if text.as_str() == "chạy trước"),
         "the text spoken alongside the call streams first: {events:?}"
@@ -399,12 +400,17 @@ async fn run_turn_with_sink_streams_events_in_landing_order() {
         "the tool call lands with an argument summary: {events:?}"
     );
     assert!(
-        matches!(&events[2], TurnEvent::AssistantText { text }
+        matches!(&events[2], TurnEvent::ToolResult { call, body_tail }
+            if call.0.as_str() == "call-1" && body_tail.contains("prax-live")),
+        "the executed result lands with its output tail: {events:?}"
+    );
+    assert!(
+        matches!(&events[3], TurnEvent::AssistantText { text }
             if text.as_str() == "the shell said: prax-live"),
         "the final answer streams when its message lands: {events:?}"
     );
     assert!(
-        matches!(events[3], TurnEvent::Settled),
+        matches!(events[4], TurnEvent::Settled),
         "settled last: {events:?}"
     );
 
@@ -611,5 +617,102 @@ async fn a_persistent_transport_failure_exhausts_the_tighter_budget() {
     assert!(
         matches!(error, DriverError::ModelExhausted { attempts: 3, .. }),
         "exactly the tighter 3-attempt budget was spent: {error:?}"
+    );
+}
+
+// ---------- D2: the executed tool result streams too ----------
+
+fn ledger_tags(sessions: &Arc<dyn SessionStore>, session: &SessionId) -> Vec<String> {
+    sessions
+        .open(session)
+        .expect("opens")
+        .events(None)
+        .iter()
+        .map(|event| prax_contract::wire::tag_of(&event.data))
+        .collect()
+}
+
+/// D2: the live sink carries the executed tool result — `ToolCall`
+/// streams BEFORE execution, `ToolResult` AFTER the result's ledger
+/// append, both before `Settled` — and the stream leaves the ledger
+/// byte-identical to the plain turn's (observations never perturb the
+/// durable path). Red on old code: the driver streamed no tool result,
+/// so a UI could not settle the tool block's output mid-turn.
+#[tokio::test]
+async fn sink_streams_tool_result_after_execution_before_settled() {
+    // The plain turn defines the ledger truth the stream must not bend.
+    let (plain_driver, plain_sessions, plain_session) = rig(Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![
+            Ok(text_attempt(
+                "the shell said: prax-live",
+                FinishReason::Stop,
+            )),
+            Ok(text_and_tool_attempt("chạy trước", "echo prax-live")),
+        ]),
+    }));
+    let plain = plain_driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &plain_session, "run echo")
+        .await
+        .expect("plain turn completes");
+
+    // Same script, streamed: same turn, plus the live observations.
+    let (driver, sessions, session) = rig(Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![
+            Ok(text_attempt(
+                "the shell said: prax-live",
+                FinishReason::Stop,
+            )),
+            Ok(text_and_tool_attempt("chạy trước", "echo prax-live")),
+        ]),
+    }));
+    let events = Mutex::new(Vec::new());
+    let streamed = driver
+        .run_turn_with_sink(
+            AgentId(uuid::Uuid::new_v4()),
+            &session,
+            "run echo",
+            &mut |event| {
+                events.lock().expect("sink lock").push(event);
+            },
+        )
+        .await
+        .expect("streamed turn completes");
+    assert_eq!(plain.steps, streamed.steps, "same turn shape");
+    assert_eq!(plain.final_text, streamed.final_text, "same answer");
+
+    // Call BEFORE result, both BEFORE settled; the tail carries the
+    // real terminal output.
+    let events = events.into_inner().expect("sink lock");
+    let call_at = events
+        .iter()
+        .position(|event| {
+            matches!(event, TurnEvent::ToolCall { name, .. } if name.as_str() == "builtin/run")
+        })
+        .expect("the tool call streamed");
+    let result_at = events
+        .iter()
+        .position(|event| {
+            matches!(event, TurnEvent::ToolResult { call, body_tail }
+                if call.0.as_str() == "call-1" && body_tail.contains("prax-live"))
+        })
+        .expect("the executed result streamed with its output tail");
+    let settled_at = events
+        .iter()
+        .position(|event| matches!(event, TurnEvent::Settled))
+        .expect("the turn settled");
+    assert!(
+        call_at < result_at,
+        "the call streams before execution: {events:?}"
+    );
+    assert!(
+        result_at < settled_at,
+        "the result streams before settled: {events:?}"
+    );
+
+    // Ledger parity, event for event, against the plain turn.
+    assert_eq!(
+        ledger_tags(&sessions, &session),
+        ledger_tags(&plain_sessions, &plain_session),
+        "streaming must not perturb the ledger"
     );
 }

@@ -180,10 +180,10 @@ impl Plugin for BuiltinToolsPlugin {
             .map_err(|_| missing("a verdict policy (`prax/verdict-policy`)"))?;
         let approval = ctx
             .try_service::<ApprovalLedgerSlot>()
-            .map_err(|_| missing("an approval ledger (`prax/approval-ledger`)"))?;
+            .map_err(|_| missing("an approval ledger (`prax/approval`)"))?;
         let ledger = ctx
             .try_service::<EffectLedgerSlot>()
-            .map_err(|_| missing("an effect ledger (`prax/effect-ledger`)"))?;
+            .map_err(|_| missing("an effect ledger (`prax/checkpoint-policy`)"))?;
         // Optional on purpose: without a gateway there is nobody to ask,
         // and `ask` verdicts deny by default — the safe direction.
         let decider = ctx

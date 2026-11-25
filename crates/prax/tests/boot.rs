@@ -951,8 +951,8 @@ impl prax::contract::sandbox::SandboxPreflight for FakePreflight {
 }
 
 /// A `sandbox` plugin whose engine is [`FakePreflight`]: it publishes
-/// the `prax/sandbox-preflight` slot and NOTHING else — no
-/// prax-sandbox-linux type.
+/// the `SandboxPreflightSlot` under `prax/sandbox` and NOTHING else —
+/// no prax-sandbox-linux type.
 #[derive(Clone)]
 struct SeamOnlySandboxPlugin {
     preflight: Arc<FakePreflight>,
@@ -1943,4 +1943,49 @@ async fn a_bwrap_boot_proves_confinement_at_both_seams() {
 /// engine's helper is crate-private).
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The catalogue collapse leaves ONE publication per provider plugin:
+/// the seam slot under the plugin's legacy rendezvous name. RED
+/// (pd4-D4): the plugins published the concrete engine BESIDE the
+/// slot, so the first boot after the slot inherited the legacy name
+/// died on `service `prax/approval` belongs to a different contract` —
+/// and even before that rename, the concrete engine resolved from a
+/// live boot, contradicting the seam-only rule. After a real boot each
+/// slot resolves under its legacy name and the concrete engine does
+/// not: the engine is an implementation detail, not a publication.
+#[tokio::test]
+async fn provider_plugins_publish_only_the_seam_slots() {
+    let dir = boot_dir("seam-only-publications");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .build()
+        .await
+        .expect("the default headless boot");
+    let ctx = &stack.ctx;
+
+    ctx.try_service::<prax_contract::approval::ApprovalLedgerSlot>()
+        .expect("the approval slot publishes under `prax/approval`");
+    assert!(
+        ctx.try_service::<prax_approval::approval::ApprovalService>()
+            .is_err(),
+        "the concrete approval engine is not a publication"
+    );
+
+    ctx.try_service::<prax_contract::ledger::EffectLedgerSlot>()
+        .expect("the effect-ledger slot publishes under `prax/checkpoint-policy`");
+    assert!(
+        ctx.try_service::<prax_sessions::checkpoint::CheckpointPolicyService>()
+            .is_err(),
+        "the concrete checkpoint engine is not a publication"
+    );
+
+    ctx.try_service::<prax_contract::sandbox::SandboxPreflightSlot>()
+        .expect("the sandbox slot publishes under `prax/sandbox`");
+    assert!(
+        ctx.try_service::<prax_sandbox_linux::SandboxService>()
+            .is_err(),
+        "the concrete sandbox engine is not a publication"
+    );
+
+    stack.host.shutdown().await.expect("the stack shuts down");
 }

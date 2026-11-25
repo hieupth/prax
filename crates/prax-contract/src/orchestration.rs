@@ -132,6 +132,28 @@ pub trait ChildTurnRunner: Send + Sync {
         task: &str,
         limits: ChildTurnLimits,
     ) -> Result<ChildTurnReport, String>;
+
+    /// [`run_child_turn`](Self::run_child_turn) with live child
+    /// progress: compact one-line notes reach `progress` as the child
+    /// works (`"con: …"` for spoken text, `"con tool: <name>"` for a
+    /// call about to execute), so a delegating parent can surface
+    /// mid-delegation activity instead of silence. The default drives
+    /// the plain turn and reports nothing.
+    ///
+    /// # Errors
+    ///
+    /// Same failure surface as [`run_child_turn`](Self::run_child_turn).
+    fn run_child_turn_with_progress(
+        &self,
+        agent: crate::session::AgentId,
+        session: &crate::session::SessionId,
+        task: &str,
+        limits: ChildTurnLimits,
+        progress: &mut (dyn FnMut(String) + Send),
+    ) -> Result<ChildTurnReport, String> {
+        let _ = progress;
+        self.run_child_turn(agent, session, task, limits)
+    }
 }
 
 /// Identity of one subagent activation, stable across restart; ancestry is

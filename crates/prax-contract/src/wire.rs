@@ -416,9 +416,11 @@ fn nullable_surface(surface: serde_json::Value) -> Option<serde_json::Value> {
 /// Deserialize a nested family enum from its `data` payload. `to_line`
 /// writes these in their natural externally-tagged shape
 /// (`{"Intent":{..}}`); a flat object is wrapped with `variant` so logs
-/// written either way read back. A single-key object whose key is a field
-/// name (not a variant name) fails the natural parse; `flat` may then
-/// recover one documented per-family shape — never a generic guess.
+/// written either way read back. The line's TAG owns which family member
+/// the line carries: a single-key object parses only when its key IS the
+/// expected variant name — a different variant's name is a mismatched
+/// line, refused, never silently re-tagged. One documented per-family
+/// flat shape (`flat`) may still recover — never a generic guess.
 fn family_event<T>(
     data: &serde_json::Value,
     variant: &str,
@@ -427,23 +429,31 @@ fn family_event<T>(
 where
     T: serde::de::DeserializeOwned + Into<SessionEventData>,
 {
-    if data.as_object().is_some_and(|map| map.len() == 1) {
-        // Used as-is: the single key may already be the variant key. If it
-        // is a field name instead, `flat` may recover one documented
-        // per-family shape — never a generic guess.
-        match <T as serde::Deserialize>::deserialize(data) {
-            Ok(event) => Ok(event.into()),
-            Err(error) => match flat.and_then(|recover| recover(data)) {
-                Some(event) => Ok(event.into()),
-                None => Err(bad(error.to_string())),
-            },
+    let single_key = data
+        .as_object()
+        .filter(|map| map.len() == 1)
+        .and_then(|map| map.keys().next())
+        .map(String::as_str);
+    if let Some(key) = single_key {
+        if key == variant {
+            return <T as serde::Deserialize>::deserialize(data)
+                .map(Into::into)
+                .map_err(|error| bad(error.to_string()));
         }
-    } else {
-        let wrapped = serde_json::json!({ variant: data });
-        serde_json::from_value::<T>(wrapped)
-            .map(Into::into)
-            .map_err(|error| bad(error.to_string()))
+        // The key is not the tag's variant: a field name (`flat` may
+        // recover the family's one documented bare shape) or another
+        // variant's name — a mismatched line, refused.
+        if let Some(event) = flat.and_then(|recover| recover(data)) {
+            return Ok(event.into());
+        }
+        return Err(bad(format!(
+            "`{variant}` line carries data variant `{key}`: tag and variant must agree"
+        )));
     }
+    let wrapped = serde_json::json!({ variant: data });
+    serde_json::from_value::<T>(wrapped)
+        .map(Into::into)
+        .map_err(|error| bad(error.to_string()))
 }
 
 /// The one documented flat shape of the operation family: a bare
@@ -828,6 +838,36 @@ mod tests {
                 "line was {line}"
             );
         }
+    }
+
+    /// RED (pd4-D7 wire strictness): the line's tag owns which family
+    /// member the line carries, so a tag/payload mismatch is `BadWire` —
+    /// an `operation/settled` line whose data is an `{"Intent":{..}}`
+    /// payload must never parse as an intent (it used to: the natural
+    /// parse accepted whatever variant the single key named).
+    #[test]
+    fn a_settled_line_carrying_another_variants_payload_is_refused() {
+        let line = serde_json::json!({
+            "seq": 11,
+            "time": 1,
+            "event": tag::OPERATION_SETTLED,
+            "data": {
+                "Intent": {
+                    "operation": uuid::Uuid::new_v4(),
+                    "input_hash": "deadbeef",
+                    "actor": "alice",
+                    "policy": "policy:1",
+                    "parent": [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()],
+                },
+            },
+        })
+        .to_string();
+        let error =
+            from_line(&line).expect_err("a settled line is never silently re-tagged as an intent");
+        assert!(
+            matches!(error, WireError::BadWire { .. }),
+            "the mismatched line is BadWire, got {error:?}"
+        );
     }
 
     /// RED (pc2-rewind): the `before` snapshot was added to

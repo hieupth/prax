@@ -406,7 +406,6 @@ impl Plugin for PermissionPlugin {
 mod tests {
     use super::*;
     use crate::policy::{Decision, Effect, Rule};
-    use prax_contract::service::ChildCeilingBridge;
     use prax_contract::tool::{GateVerdict, NamespacedName};
 
     fn tool(namespace: &str, name: &str) -> NamespacedName {
@@ -428,8 +427,8 @@ mod tests {
         };
         assert_eq!(
             <prax_contract::tool::ChildCeilingSlot as cordis_core::Service>::NAME,
-            <ChildCeilingBridge as cordis_core::Service>::NAME,
-            "the slot publishes under the catalogue's rendezvous name"
+            "prax/child-ceiling",
+            "the seam owns the child-ceiling rendezvous name"
         );
         let delegation = tool("tool-subagent", "task");
         assert!(

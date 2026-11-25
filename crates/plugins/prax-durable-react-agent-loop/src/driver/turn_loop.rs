@@ -10,7 +10,7 @@ use prax_contract::llm::{
 };
 use prax_contract::orchestration::ChildTurnLimits;
 use prax_contract::prompt::{PromptRequest, SkillSummary};
-use prax_contract::session::{AgentId, SessionEventData, SessionId, StepId, TurnEndReason, TurnId};
+use prax_contract::session::{AgentId, SessionEventData, SessionId, StepId, TurnId};
 use prax_contract::session::{SessionHandle, now_millis};
 use prax_contract::tool::{CancellationToken, ToolSnapshot};
 
@@ -332,6 +332,26 @@ impl ReactDriver {
         user_text: &str,
         limits: ChildTurnLimits,
     ) -> Result<TurnReport, DriverError> {
+        self.run_turn_blocking_on(agent, session, user_text, limits, None)
+    }
+
+    /// The blocking bridge's one body: the ambient-runtime check, the
+    /// fresh single-threaded runtime, and the drive — with the caller's
+    /// live sink (the progress path) or `None` (the plain bridge).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run_turn`](Self::run_turn). Calling from inside a
+    /// CURRENT-THREAD runtime is refused with a clear error instead of
+    /// panicking in `block_in_place`.
+    pub(super) fn run_turn_blocking_on(
+        &self,
+        agent: AgentId,
+        session: &SessionId,
+        user_text: &str,
+        limits: ChildTurnLimits,
+        mut sink: TurnSink<'_>,
+    ) -> Result<TurnReport, DriverError> {
         let ambient = tokio::runtime::Handle::try_current();
         match ambient {
             // No ambient runtime: a fresh single-threaded runtime is safe.
@@ -342,7 +362,7 @@ impl ReactDriver {
                     .map_err(|error| DriverError::Infrastructure {
                         detail: format!("the blocking bridge runtime could not be built: {error}"),
                     })?;
-                runtime.block_on(self.run_turn_inner(agent, session, user_text, &mut None, limits))
+                runtime.block_on(self.run_turn_inner(agent, session, user_text, &mut sink, limits))
             }
             // Multi-threaded runtime: `block_in_place` parks this worker
             // while a fresh runtime drives the turn.
@@ -357,7 +377,7 @@ impl ReactDriver {
                             ),
                         })?;
                     runtime
-                        .block_on(self.run_turn_inner(agent, session, user_text, &mut None, limits))
+                        .block_on(self.run_turn_inner(agent, session, user_text, &mut sink, limits))
                 })
             }
             // Current-thread runtime: blocking here deadlocks the only
@@ -477,7 +497,6 @@ impl ReactDriver {
         limits: ChildTurnLimits,
     ) -> Result<TurnReport, DriverError> {
         let max_steps = usize::try_from(limits.max_steps).expect("step budget fits usize");
-        let final_text = String::new();
         // The turn's reported token usage, summed over every completed
         // attempt (prompt + completion across the whole turn); `None`
         // while the provider has sent nothing.
@@ -497,22 +516,9 @@ impl ReactDriver {
             }
             steps += 1;
             if steps > max_steps {
-                handle
-                    .append(
-                        vec![SessionEventData::TurnEnd {
-                            turn,
-                            reason: TurnEndReason::MaxTokens,
-                        }],
-                        now_millis(),
-                    )
-                    .map_err(|error| session_failure(&error))?;
-                return Ok(TurnReport {
-                    turn,
-                    steps: steps - 1,
-                    final_text,
-                    hit_step_limit: true,
-                    usage,
-                });
+                // The budget, not the model, ends the turn — close on it
+                // from the settle vocabulary.
+                return Self::close_step_budget(handle, turn, steps - 1, usage);
             }
             let step = StepId(u64::try_from(steps).expect("step fits u64"));
             handle
@@ -569,6 +575,7 @@ impl ReactDriver {
                         (turn, step),
                         batch_calls,
                         limits.allowed_tools.as_deref(),
+                        sink,
                     )?;
                     self.run_tool_batch(
                         AgentId(agent.0),
@@ -577,6 +584,7 @@ impl ReactDriver {
                         &snapshot,
                         batch_calls,
                         token,
+                        sink,
                     )
                     .await?;
                     handle
@@ -587,7 +595,7 @@ impl ReactDriver {
                     return Self::finish_stop(handle, turn, step, steps, &attempt, sink, usage);
                 }
                 fatal => {
-                    return Self::finish_on_unsupported_finish(
+                    return Self::close_on_unexpected_finish(
                         handle, turn, step, steps, &fatal, usage,
                     );
                 }

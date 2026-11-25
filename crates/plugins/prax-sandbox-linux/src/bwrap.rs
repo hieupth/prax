@@ -480,13 +480,11 @@ impl cordis_core::Plugin for BwrapSandboxPlugin {
         ctx: cordis_core::Context,
         input: &BwrapSandboxInput,
     ) -> Result<(), Self::ApplyError> {
-        let _publication = ctx
-            .provide(Arc::clone(&input.service))
-            .map_err(|error| SandboxPluginError(error.to_string()))?;
-        // The CONTRACT seam goes beside the concrete service, exactly
-        // like the unconfined sibling: move-and-coerce, because
-        // `Arc::clone` would infer T before the unsizing coercion and
-        // fail to typecheck.
+        // Seam-only publication, exactly like the unconfined sibling:
+        // the slot carries the legacy rendezvous `prax/sandbox`; the
+        // concrete engine is not a publication. Move-and-coerce,
+        // because `Arc::clone` would infer T before the unsizing
+        // coercion and fail to typecheck.
         let preflight = Arc::clone(&input.service);
         let preflight: Arc<dyn SandboxPreflight> = preflight;
         let _preflight_publication = ctx

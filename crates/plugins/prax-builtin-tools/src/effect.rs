@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use prax_contract::approval::{
     ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, ApprovalRequest,
-    Decision as ApprovalDecision, Recheck,
+    Decision as ApprovalDecision, Recheck, Risk,
 };
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
@@ -220,6 +220,27 @@ pub(crate) fn arguments_hash(payload: &str) -> String {
 /// edit use this directly).
 pub(crate) const APPROVAL_TTL_MS: u64 = 5 * 60 * 1000;
 
+/// What a self-gated call discloses when it asks for approval: the
+/// exact payload it binds to (digest and human-readable summary), the
+/// FE-A5 ask disclosure (`scope`, `risk`), and the request's TTL. The
+/// summary is named by the caller; the chain prefixes the policy's ask
+/// reason only when it actually asks, so the ledger and the deciding
+/// human see the identical final text.
+pub(crate) struct AskSpec {
+    /// Exact payload digest the ask — and the approval it opens —
+    /// binds to.
+    pub(crate) operation_hash: String,
+    /// One-line summary of the payload, named by the caller.
+    pub(crate) payload_summary: String,
+    /// FE-A5 disclosure: what the call touches. Presentation for the
+    /// deciding human, never authorization.
+    pub(crate) scope: String,
+    /// FE-A5 disclosure: the tool's own risk tier.
+    pub(crate) risk: Risk,
+    /// How long the opened approval request stays answerable.
+    pub(crate) ttl_ms: u64,
+}
+
 /// The `ask` guard chain, ONCE for every self-gated built-in tool:
 /// open the approval request in the ledger, round it to the attached
 /// decider, and record the decision. `Some` is the ledgered approval id
@@ -227,8 +248,9 @@ pub(crate) const APPROVAL_TTL_MS: u64 = 5 * 60 * 1000;
 /// the approver rejected (or could not be asked — no decider is
 /// deny-by-default, the safe direction).
 ///
-/// The summary is built ONCE by the caller: the ledger records it and
-/// the SAME string reaches the decider, so a human approves exactly
+/// The summary is built ONCE here — the policy's `reason` prefixed onto
+/// [`AskSpec::payload_summary`] — and the SAME string is recorded in
+/// the ledger and handed to the decider, so a human approves exactly
 /// what the durable record proves was asked. Each ledger fact is
 /// stamped with the clock reading taken when it is written, never one
 /// borrowed from the call's start: the gateway's decider blocks until a
@@ -239,26 +261,30 @@ pub(crate) const APPROVAL_TTL_MS: u64 = 5 * 60 * 1000;
 pub(crate) fn round_ask_to_decider(
     decider: Option<Arc<dyn ApprovalDecider>>,
     approval: &dyn ApprovalLedger,
-    ttl_ms: u64,
     session: &SessionId,
-    operation_hash: String,
-    summary: String,
+    reason: &str,
+    ask: AskSpec,
 ) -> Option<ApprovalId> {
     let decider = decider?;
+    let summary = format!("{reason}: {}", ask.payload_summary);
     let request = ApprovalRequest {
         principal: PrincipalId("agent".to_owned()),
-        operation_hash,
+        operation_hash: ask.operation_hash,
         summary: summary.clone(),
-        expires_after_ms: ttl_ms,
+        expires_after_ms: ask.ttl_ms,
     };
     let pending = approval.request(session, request, now_millis()).ok()?;
     // The decider sees what the ledger recorded — session, exact
-    // operation digest, summary, expiry — never more, never less.
+    // operation digest, summary, expiry — never more, never less. The
+    // FE-A5 disclosure fields (scope, risk) ride along as presentation
+    // for the deciding human; the digest stays the binding.
     let asked = decider.decide(&ApprovalAsk {
         session: SessionId(session.0),
         operation_hash: pending.operation_hash.clone(),
         summary,
         expires_at: pending.expires_at.0,
+        scope: ask.scope,
+        risk: ask.risk,
     });
     let decision = match asked {
         ApprovalDecision::AllowOnce => ApprovalDecision::AllowOnce,
@@ -323,21 +349,8 @@ impl GuardChain {
     /// (the chain in [`round_ask_to_decider`]). `Some` is the ledgered
     /// approval dispatch rechecks; `None` means the approver rejected
     /// (or could not be asked).
-    fn ask(
-        &self,
-        session: &SessionId,
-        operation_hash: String,
-        summary: String,
-        approval_ttl_ms: u64,
-    ) -> Option<ApprovalId> {
-        round_ask_to_decider(
-            self.decider(),
-            self.approval.as_ref(),
-            approval_ttl_ms,
-            session,
-            operation_hash,
-            summary,
-        )
+    fn ask(&self, session: &SessionId, reason: &str, ask: AskSpec) -> Option<ApprovalId> {
+        round_ask_to_decider(self.decider(), self.approval.as_ref(), session, reason, ask)
     }
 
     /// The dispatch-time approval recheck: `Ok(())` dispatches, `Err`
@@ -367,25 +380,16 @@ impl GuardChain {
     /// a refusal); an outright `allow` carries none; and the
     /// dispatch-time policy-swap revalidation must still pass. `Err` is
     /// the settled refusal — the call never reaches the effect. The
-    /// payload summary is named by the caller; the chain prefixes the
-    /// policy's ask reason.
+    /// ask's binding and disclosure ride in [`AskSpec`]; the chain
+    /// prefixes the policy's ask reason onto its payload summary.
     pub(crate) fn authorize(
         &self,
         session: &SessionId,
         tool: &NamespacedName,
-        operation_hash: &str,
-        payload_summary: &str,
-        approval_ttl_ms: u64,
+        ask: AskSpec,
     ) -> Result<Option<ApprovalId>, Box<ToolOutcome>> {
         let decision = self.policy.decide(tool);
-        self.authorize_decided(
-            session,
-            tool,
-            &decision,
-            operation_hash,
-            payload_summary,
-            approval_ttl_ms,
-        )
+        self.authorize_decided(session, tool, &decision, ask)
     }
 
     /// The argument-aware leg, used by `run`: the policy decides WITH
@@ -397,19 +401,10 @@ impl GuardChain {
         session: &SessionId,
         tool: &NamespacedName,
         args_summary: &str,
-        operation_hash: &str,
-        payload_summary: &str,
-        approval_ttl_ms: u64,
+        ask: AskSpec,
     ) -> Result<Option<ApprovalId>, Box<ToolOutcome>> {
         let decision = self.policy.decide_call(tool, args_summary);
-        self.authorize_decided(
-            session,
-            tool,
-            &decision,
-            operation_hash,
-            payload_summary,
-            approval_ttl_ms,
-        )
+        self.authorize_decided(session, tool, &decision, ask)
     }
 
     /// The shared tail of both legs: seal the decision, ask or not,
@@ -419,24 +414,19 @@ impl GuardChain {
         session: &SessionId,
         tool: &NamespacedName,
         decision: &PolicyDecision,
-        operation_hash: &str,
-        payload_summary: &str,
-        approval_ttl_ms: u64,
+        ask: AskSpec,
     ) -> Result<Option<ApprovalId>, Box<ToolOutcome>> {
         let sealed = self.policy.seal(decision.clone());
         let approval = match decision {
             PolicyDecision::Deny { reason } => return Err(Box::new(refused(reason))),
-            PolicyDecision::Ask { reason } => {
-                let summary = format!("{reason}: {payload_summary}");
-                match self.ask(session, operation_hash.to_owned(), summary, approval_ttl_ms) {
-                    Some(approval) => Some(approval),
-                    None => {
-                        return Err(Box::new(refused(&format!(
-                            "{tool} call was rejected by the approver"
-                        ))));
-                    }
+            PolicyDecision::Ask { reason } => match self.ask(session, reason, ask) {
+                Some(approval) => Some(approval),
+                None => {
+                    return Err(Box::new(refused(&format!(
+                        "{tool} call was rejected by the approver"
+                    ))));
                 }
-            }
+            },
             PolicyDecision::Allow => None,
             _ => return Err(Box::new(refused("policy verdict of an unknown kind"))),
         };

@@ -366,3 +366,100 @@ fn the_delegation_budget_travels_to_the_runner_seam() {
         "the job's budget.max_steps reaches the seam, not a default"
     );
 }
+
+/// Emits progress notes mid-child-turn and proves they land in the
+/// parent ledger WHILE it runs — the mid-delegation proof, from inside
+/// the child turn itself.
+struct NotingRunner {
+    sessions: Arc<dyn SessionStore>,
+    parent: SessionId,
+}
+
+fn parent_notes(sessions: &Arc<dyn SessionStore>, parent: &SessionId) -> Vec<String> {
+    sessions
+        .open(parent)
+        .expect("parent opens")
+        .events(None)
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::SystemMessage { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+impl ChildTurnRunner for NotingRunner {
+    fn run_child_turn(
+        &self,
+        _agent: AgentId,
+        _session: &SessionId,
+        _task: &str,
+        _limits: ChildTurnLimits,
+    ) -> Result<ChildTurnReport, String> {
+        Ok(ChildTurnReport {
+            final_text: "done".to_owned(),
+            hit_step_limit: false,
+        })
+    }
+
+    fn run_child_turn_with_progress(
+        &self,
+        _agent: AgentId,
+        _session: &SessionId,
+        _task: &str,
+        _limits: ChildTurnLimits,
+        progress: &mut (dyn FnMut(String) + Send),
+    ) -> Result<ChildTurnReport, String> {
+        progress("con: drafting the plan".to_owned());
+        let seen = parent_notes(&self.sessions, &self.parent);
+        // The mid-delegation proof rides the seam's own Result: a note
+        // missing from the parent ledger WHILE the child runs fails the
+        // child turn, and the outer test sees the settled consequence.
+        if !seen.iter().any(|note| note == "con: drafting the plan") {
+            return Err(format!(
+                "the note must be in the parent ledger mid-delegation: {seen:?}"
+            ));
+        }
+        progress("con tool: builtin/run".to_owned());
+        Ok(ChildTurnReport {
+            final_text: "done".to_owned(),
+            hit_step_limit: false,
+        })
+    }
+}
+
+/// A delegation surfaces its child's progress in the PARENT ledger
+/// before the delegation settles: compact `SystemMessage` notes written
+/// while the child turn runs, so the parent's log is not silent for the
+/// whole delegation. Red on old code: the executor drove the child
+/// through the plain seam and the parent ledger stayed quiet until the
+/// child's terminal.
+#[test]
+fn delegation_notes_reach_the_parent_ledger_before_the_child_settles() {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let parent = sessions.create(None, now_millis()).expect("session").id();
+    let executor = InProcessExecutor::new(
+        Arc::clone(&sessions),
+        Arc::new(NotingRunner {
+            sessions: Arc::clone(&sessions),
+            parent: parent.clone(),
+        }),
+    );
+
+    let outcome = executor.run(job(parent.clone(), CancellationToken::new()));
+    assert!(
+        matches!(outcome.stop, SubagentStop::Completed),
+        "the delegation still settles honestly: {outcome:?}"
+    );
+    assert_eq!(
+        outcome.output, "done",
+        "the child's final text is unchanged"
+    );
+
+    let notes = parent_notes(&sessions, &parent);
+    assert!(
+        notes.contains(&"con tool: builtin/run".to_owned()),
+        "the tool note landed too: {notes:?}"
+    );
+    assert!(notes.len() >= 2, "every emitted note landed: {notes:?}");
+}

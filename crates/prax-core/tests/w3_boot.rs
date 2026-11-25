@@ -10,6 +10,8 @@ use cordis_core::Context;
 use prax_agent_registry::AgentRegistryPlugin;
 use prax_approval::ApprovalPlugin;
 use prax_approval::approval::ApprovalService;
+use prax_contract::approval::ApprovalLedgerSlot;
+use prax_contract::ledger::EffectLedgerSlot;
 use prax_contract::prompt::SystemPromptSlot;
 use prax_contract::session::{AgentRegistrySlot, SessionStoreSlot};
 use prax_core::contract::service::KNOWN_SERVICES;
@@ -60,8 +62,12 @@ async fn w1_to_w3_plugins_boot_and_resolve_each_other() {
         vec![
             ReadinessProbe::published::<SessionStoreSlot>("prax/session-store"),
             ReadinessProbe::published::<SystemPromptSlot>("prax/system-prompt"),
-            ReadinessProbe::published::<ApprovalService>("prax/approval"),
-            ReadinessProbe::published::<CheckpointPolicyService>("prax/checkpoint-policy"),
+            // The CONSUMED SEAM each plugin publishes (the concrete
+            // engine is deliberately not a publication — the asking
+            // tool resolves only the trait slot; the boot's own
+            // `readiness()` probes the same seams).
+            ReadinessProbe::published::<ApprovalLedgerSlot>("prax/approval"),
+            ReadinessProbe::published::<EffectLedgerSlot>("prax/checkpoint-policy"),
             ReadinessProbe::published::<AgentRegistrySlot>("prax/agent-registry"),
         ],
     )
