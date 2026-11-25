@@ -32,6 +32,7 @@
 //!     workspace: WorkspaceId("repo".to_owned()),
 //!     agent: AgentId(uuid::Uuid::new_v4()),
 //!     extra_instructions: vec!["Be terse.".to_owned()],
+//!     available_skills: Vec::new(),
 //! };
 //! let snapshot = ToolSnapshot {
 //!     generation: prax_contract::tool::Generation(1),

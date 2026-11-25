@@ -537,19 +537,11 @@ fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::default().fg(theme.dim));
-    let inner = if app.mode == Mode::Working {
-        let glyph = app.spinner.glyph();
-        let sentence = app.spinner.sentence();
-        Paragraph::new(Line::from(vec![
-            Span::styled(format!("{glyph} "), Style::default().fg(theme.tool)),
-            Span::styled(sentence.to_owned(), Style::default().fg(theme.dim)),
-        ]))
-    } else {
-        Paragraph::new(input_line(app, area))
-    };
-    f.render_widget(inner.block(box_), area);
+    // The box renders normally even while a turn runs — Working
+    // composes the next prompt; the spinner lives on the status line.
+    f.render_widget(Paragraph::new(input_line(app, area)).block(box_), area);
     // Show the cursor at the input position when typing.
-    if app.mode == Mode::Input {
+    if matches!(app.mode, Mode::Input | Mode::Working) {
         f.set_cursor_position(ratatui::layout::Position::new(
             input_cursor_column(app, area),
             area.y.saturating_add(1),
@@ -557,7 +549,8 @@ fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
     }
 }
 
-/// The status line: model · dir · turn/step · mode.
+/// The status line: model · dir · turn/step, the spinner sentence
+/// while a turn runs, the queued count when prompts are waiting.
 fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
     let theme = app.theme;
     let turn = app
@@ -565,10 +558,17 @@ fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
         .last_turn
         .as_ref()
         .map_or_else(|| "—".to_owned(), |(t, s)| format!("turn {t}/{s} bước"));
-    let text = format!(
-        " {} · {} · {} · (? trợ giúp)",
-        app.status.model, app.status.dir, turn
-    );
+    let mut text = format!(" {} · {} · {}", app.status.model, app.status.dir, turn);
+    if app.mode == Mode::Working {
+        let glyph = app.spinner.glyph();
+        let sentence = app.spinner.sentence();
+        text = format!("{text} · {glyph} {sentence}");
+    }
+    if !app.queue.is_empty() {
+        let queued = app.queue.len();
+        text = format!("{text} · queued: {queued}");
+    }
+    text = format!("{text} · (? trợ giúp)");
     f.render_widget(
         Paragraph::new(Span::styled(text, Style::default().fg(theme.dim))),
         area,

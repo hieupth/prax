@@ -94,6 +94,12 @@ impl From<RegistryError> for GatewayError {
     }
 }
 
+/// Who applies a runtime permission-mode switch: the composition root
+/// hands the gateway this seam AS DATA, so the gateway never names the
+/// policy engine. `Err` names the refusal (an unknown mode, or a mode
+/// the switch refuses in this posture) — the wire maps it to 400.
+pub type ModeSwitch = dyn Fn(&str) -> Result<(), String> + Send + Sync;
+
 /// Everything the handlers share.
 pub struct GatewayState {
     /// Session store (create + event reads).
@@ -115,6 +121,9 @@ pub struct GatewayState {
     /// Post-turn context compaction (None until attached) — the
     /// CONTRACT seam.
     compaction: Option<Arc<dyn Compactor>>,
+    /// The runtime permission-mode switch (None until attached): the
+    /// `POST /v1/mode` route forwards mode names to it.
+    mode_switch: Option<Arc<ModeSwitch>>,
 }
 
 impl std::fmt::Debug for PendingBridge {
@@ -160,6 +169,7 @@ impl GatewayState {
             pending: Mutex::new(BTreeMap::new()),
             notices,
             compaction: None,
+            mode_switch: None,
         }
     }
 
@@ -532,5 +542,29 @@ impl GatewayState {
     pub fn with_compaction(mut self, service: Arc<dyn Compactor>) -> Self {
         self.compaction = Some(service);
         self
+    }
+
+    /// Attach the runtime permission-mode switch the composition root
+    /// composed. Without one, `POST /v1/mode` honestly refuses: this
+    /// gateway cannot switch modes.
+    #[must_use]
+    pub fn with_mode_switch(mut self, switch: Arc<ModeSwitch>) -> Self {
+        self.mode_switch = Some(switch);
+        self
+    }
+
+    /// Switch the permission mode at runtime (the `POST /v1/mode`
+    /// route). `Err` when no switch is wired or the switch refuses the
+    /// name — the wire maps both to 400 with this reason.
+    ///
+    /// # Errors
+    ///
+    /// No mode switch is wired into this gateway, or the wired switch
+    /// refuses the mode name; the message is the client-safe reason.
+    pub fn set_mode(&self, mode: &str) -> Result<(), String> {
+        match &self.mode_switch {
+            Some(switch) => switch(mode),
+            None => Err("no mode switch is wired into this gateway".to_owned()),
+        }
     }
 }

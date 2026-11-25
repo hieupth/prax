@@ -45,6 +45,7 @@ pub fn router(state: Arc<GatewayState>) -> GatewayRouter {
         .route("/v1/approvals", get(approval_stream))
         .route("/v1/approvals/pending", get(pending_approvals))
         .route("/v1/approvals/{id}/respond", post(respond_approval))
+        .route("/v1/mode", post(set_mode))
         .layer(axum::middleware::from_fn(move |req, next| {
             let expected = auth_token.clone();
             async move { authorize(req, next, expected).await }
@@ -530,6 +531,24 @@ async fn respond_approval(
 ) -> Json<serde_json::Value> {
     let delivered = state.respond(&id, body.decision);
     Json(json!({ "delivered": delivered }))
+}
+
+#[derive(Deserialize)]
+struct SetModeBody {
+    mode: String,
+}
+
+/// Switch the permission mode at runtime (`{"mode": "plan"}`). `200`
+/// acknowledges the switch; `400` carries the honest refusal — no mode
+/// switch wired into this gateway, or an unknown mode name.
+async fn set_mode(
+    State(state): State<Arc<GatewayState>>,
+    Json(body): Json<SetModeBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    match state.set_mode(&body.mode) {
+        Ok(()) => Ok(Json(json!({ "mode": body.mode }))),
+        Err(reason) => Err((StatusCode::BAD_REQUEST, Json(json!({ "error": reason })))),
+    }
 }
 
 fn parse_agent(id: &str) -> Result<AgentId, GatewayApiError> {

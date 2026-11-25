@@ -183,6 +183,26 @@ fn skill_tool_loads_full_instructions_and_resources() {
 }
 
 #[test]
+fn a_loaded_skill_reaches_the_catalogue_summary() {
+    let root = workspace("summary");
+    write_skill(
+        &root,
+        "deploy",
+        "name: deploy\ndescription: Ship the service safely\n",
+        "SECRET INSTRUCTIONS BODY",
+    );
+    let catalog = SkillCatalog::new(root);
+    assert_eq!(
+        catalog.summaries(),
+        vec![prax_contract::prompt::SkillSummary {
+            name: "deploy".to_owned(),
+            description: "Ship the service safely".to_owned(),
+        }],
+        "the summary carries name + description only — bodies never ride it"
+    );
+}
+
+#[test]
 fn an_unreadable_resource_is_reported_not_silently_dropped() {
     let root = workspace("unavailable");
     write_skill(

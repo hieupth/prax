@@ -5,6 +5,10 @@
 use std::path::PathBuf;
 
 use prax_llm_openai_provider::routes::{RouteConfig, Routes};
+use prax_mcp_manager::ServerSpec;
+use prax_permission_policy::policy::{Effect, Rule};
+
+use crate::policy::KNOWN_MODES;
 
 /// The model route table (one route today).
 #[must_use]
@@ -93,8 +97,184 @@ fn parse_toml(text: Option<&str>) -> (Option<toml::Table>, Vec<String>) {
     }
 }
 
+/// The `[policy]` section of `prax.toml`, before it lands on
+/// [`FileConfig`]: the mode override, the rule rows, the command
+/// allowlist.
+#[derive(Default)]
+struct PolicySection {
+    mode: Option<String>,
+    rules: Vec<Rule>,
+    command_prefixes: Vec<String>,
+}
+
+/// Parse the `[policy]` section: `mode`, the `rules` rows, and
+/// `allow.command_prefixes`. Every invalid entry degrades to a warning
+/// plus a skip (the [`parse_toml`] warning pattern) — never a boot
+/// failure.
+fn policy_config_from(table: Option<&toml::Table>) -> (PolicySection, Vec<String>) {
+    let mut section = PolicySection::default();
+    let mut warnings = Vec::new();
+    let Some(policy) = table.and_then(|t| t.get("policy")) else {
+        return (section, warnings);
+    };
+    if let Some(mode) = policy.get("mode").and_then(toml::Value::as_str) {
+        if KNOWN_MODES.contains(&mode) {
+            section.mode = Some(mode.to_owned());
+        } else {
+            warnings.push(format!(
+                "prax.toml [policy] mode = \"{mode}\" is not a known mode \
+                 (known: default, permissive, plan, accept-edits); the \
+                 posture default applies"
+            ));
+        }
+    }
+    if let Some(rows) = policy.get("rules").and_then(toml::Value::as_array) {
+        for (index, row) in rows.iter().enumerate() {
+            match rule_from_row(row) {
+                Ok(rule) => section.rules.push(rule),
+                Err(problem) => warnings.push(format!(
+                    "prax.toml [policy] rules[{index}] is skipped: {problem}"
+                )),
+            }
+        }
+    }
+    if let Some(allow) = policy.get("allow")
+        && let Some(prefixes) = allow
+            .get("command_prefixes")
+            .and_then(toml::Value::as_array)
+    {
+        for value in prefixes {
+            match value.as_str() {
+                Some(prefix) if !prefix.is_empty() => {
+                    section.command_prefixes.push(prefix.to_owned());
+                }
+                Some(_) => warnings.push(
+                    "prax.toml [policy.allow] command_prefixes has an empty \
+                     entry, which would match every command; it is skipped"
+                        .to_owned(),
+                ),
+                None => warnings.push(
+                    "prax.toml [policy.allow] command_prefixes has a \
+                     non-string entry; it is skipped"
+                        .to_owned(),
+                ),
+            }
+        }
+    }
+    (section, warnings)
+}
+
+/// One `rules` row into a [`Rule`]. The target grammar mirrors the
+/// policy engine's own: `name = "*"` is namespace-wide, and only
+/// `namespace = "*"` together with `name = "*"` matches everything.
+fn rule_from_row(row: &toml::Value) -> Result<Rule, String> {
+    let field = |key: &str| {
+        row.get(key)
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| format!("`{key}` must be a string"))
+    };
+    let namespace = field("namespace")?;
+    let name = field("name")?;
+    let effect = match field("effect")? {
+        "allow" => Effect::Allow,
+        "ask" => Effect::Ask,
+        "deny" => Effect::Deny,
+        other => return Err(format!("effect \"{other}\" is not one of allow/ask/deny")),
+    };
+    if namespace == "*" && name != "*" {
+        return Err("namespace \"*\" matches every tool and only pairs with name \"*\"".to_owned());
+    }
+    let target = if namespace == "*" {
+        "*".to_owned()
+    } else {
+        format!("{namespace}/{name}")
+    };
+    let mut rule = Rule::exact(&target, effect);
+    if let Some(reason) = row.get("ask_reason") {
+        let Some(reason) = reason.as_str() else {
+            return Err("`ask_reason` must be a string".to_owned());
+        };
+        rule = rule.with_reason(reason);
+    }
+    Ok(rule)
+}
+
+/// The `[mcp.servers.<name>]` section of `prax.toml`, before it lands
+/// on [`FileConfig`]: one stdio server spec per table key.
+/// Every invalid entry degrades to a warning plus a skip (the
+/// [`parse_toml`] warning pattern) — never a boot failure.
+fn mcp_config_from(table: Option<&toml::Table>) -> (Vec<ServerSpec>, Vec<String>) {
+    let mut servers = Vec::new();
+    let mut warnings = Vec::new();
+    let Some(entries) = table
+        .and_then(|t| t.get("mcp"))
+        .and_then(|mcp| mcp.get("servers"))
+        .and_then(toml::Value::as_table)
+    else {
+        return (servers, warnings);
+    };
+    for (name, entry) in entries {
+        match server_spec_from(name, entry) {
+            Ok(spec) => servers.push(spec),
+            Err(problem) => warnings.push(format!(
+                "prax.toml [mcp.servers] entry \"{name}\" is skipped: {problem}"
+            )),
+        }
+    }
+    (servers, warnings)
+}
+
+/// One `[mcp.servers.<name>]` row into a [`ServerSpec`].
+fn server_spec_from(name: &str, entry: &toml::Value) -> Result<ServerSpec, String> {
+    if name.is_empty() {
+        return Err("the server name is empty".to_owned());
+    }
+    let command = entry
+        .get("command")
+        .and_then(toml::Value::as_str)
+        .filter(|command| !command.is_empty())
+        .ok_or("`command` must be a non-empty string")?;
+    let args = match entry.get("args") {
+        None => Vec::new(),
+        Some(values) => values
+            .as_array()
+            .ok_or("`args` must be an array of strings")?
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("`args[{index}]` must be a string"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    let env = match entry.get("env") {
+        None => std::collections::BTreeMap::new(),
+        Some(values) => values
+            .as_table()
+            .ok_or("`env` must be a table of strings")?
+            .iter()
+            .map(|(key, value)| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .map(|value| (key.clone(), value))
+                    .ok_or_else(|| format!("`env.{key}` must be a string"))
+            })
+            .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?,
+    };
+    Ok(ServerSpec {
+        name: name.to_owned(),
+        command: command.to_owned(),
+        args,
+        env,
+    })
+}
+
 /// The whole file-backed config: `[llm]`, `[server]`, `[workspace]`,
-/// `[selector]` — every field with a default, env where noted.
+/// `[selector]`, `[policy]`, `[mcp]` — every field with a default, env
+/// where noted.
 #[derive(Clone)]
 pub struct FileConfig {
     /// Gateway port (env `PRAX_PORT` wins).
@@ -108,18 +288,44 @@ pub struct FileConfig {
     pub data_dir: PathBuf,
     /// Mount the heuristic step selector.
     pub selector: bool,
+    /// The initial permission mode (env `PRAX_MODE` wins over
+    /// `prax.toml [policy] mode`); validated against the boot's mode
+    /// vocabulary at load — `None` = the posture default.
+    pub mode: Option<String>,
+    /// The `[policy] rules` rows (invalid ones warned and skipped at
+    /// load), layered before the mode's own rules.
+    pub policy_rules: Vec<Rule>,
+    /// The `[policy.allow] command_prefixes` allowlist (invalid entries
+    /// warned and skipped at load).
+    pub command_prefixes: Vec<String>,
+    /// The `[mcp.servers.<name>]` stdio server specs (invalid entries
+    /// warned and skipped at load); empty = the zero-server boot.
+    pub mcp_servers: Vec<ServerSpec>,
 }
 
 impl std::fmt::Debug for FileConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The token is a secret: its presence is diagnosable, its value
-        // is not printed — the same rule `StackConfig` follows.
+        // is not printed — the same rule `StackConfig` follows. The
+        // server env values are the same class of secret, so only the
+        // server names show here.
         f.debug_struct("FileConfig")
             .field("port", &self.port)
             .field("token", &self.token.is_some())
             .field("workspace", &self.workspace)
             .field("data_dir", &self.data_dir)
             .field("selector", &self.selector)
+            .field("mode", &self.mode)
+            .field("policy_rules", &self.policy_rules.len())
+            .field("command_prefixes", &self.command_prefixes.len())
+            .field(
+                "mcp_servers",
+                &self
+                    .mcp_servers
+                    .iter()
+                    .map(|spec| spec.name.clone())
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -205,6 +411,24 @@ fn load_config_from(
             false
         }
     };
+    let (policy, policy_warnings) = policy_config_from(table);
+    warnings.extend(policy_warnings);
+    let (mcp_servers, mcp_warnings) = mcp_config_from(table);
+    warnings.extend(mcp_warnings);
+    // `PRAX_MODE` beats the file's `[policy] mode`; an unknown name —
+    // from either source — warns and falls back to the posture default.
+    let mode = match env("PRAX_MODE").or_else(|| policy.mode.clone()) {
+        Some(mode) if KNOWN_MODES.contains(&mode.as_str()) => Some(mode),
+        Some(mode) => {
+            warnings.push(format!(
+                "PRAX_MODE / prax.toml [policy] mode = \"{mode}\" is not a \
+                 known mode (known: default, permissive, plan, accept-edits); \
+                 the posture default applies"
+            ));
+            None
+        }
+        None => None,
+    };
     (
         FileConfig {
             port,
@@ -212,6 +436,10 @@ fn load_config_from(
             workspace,
             data_dir,
             selector,
+            mode,
+            policy_rules: policy.rules,
+            command_prefixes: policy.command_prefixes,
+            mcp_servers,
         },
         warnings,
     )
@@ -387,12 +615,189 @@ mod tests {
             workspace: PathBuf::from("/ws"),
             data_dir: PathBuf::from("/data"),
             selector: false,
+            mode: None,
+            policy_rules: Vec::new(),
+            command_prefixes: Vec::new(),
+            mcp_servers: Vec::new(),
         };
         let rendered = format!("{config:?}");
         assert!(rendered.contains("token: true"), "{rendered}");
         assert!(
             !rendered.contains("top-secret-bearer"),
             "the bearer leaked through Debug: {rendered}"
+        );
+    }
+
+    /// RED (p0a): `[policy]` rules did not parse at all. An invalid
+    /// rule (here: an unknown effect) warns and is SKIPPED — the valid
+    /// rows around it still load — and a namespace-wildcard row with a
+    /// named tool is refused for what it is.
+    #[test]
+    fn invalid_config_rule_warns_and_skips() {
+        let config_table = table(
+            "[policy]\nrules = [\n  { namespace = \"builtin\", name = \"view\", \
+             effect = \"maybe\" },\n  { namespace = \"builtin\", name = \"run\", \
+             effect = \"deny\", ask_reason = \"operator: no shells\" },\n]\n",
+        );
+        let (config, warnings) =
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+        assert_eq!(
+            config.policy_rules.len(),
+            1,
+            "the invalid rule is skipped, the valid one loads: {:?}",
+            config.policy_rules
+        );
+        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+        let warning = warnings.first().map(String::as_str).unwrap_or_default();
+        assert!(
+            warning.contains("rules[0]") && warning.contains("maybe"),
+            "the warning names the row and the problem: {warning}"
+        );
+        let rule = &config.policy_rules[0];
+        assert_eq!(rule.target, "builtin/run");
+        assert_eq!(rule.effect, Effect::Deny);
+        assert_eq!(rule.reason.as_deref(), Some("operator: no shells"));
+
+        let (wild, warnings) = load_config_from(
+            Some(&table(
+                "[policy]\nrules = [{ namespace = \"*\", name = \"run\", \
+                 effect = \"deny\" }]\n",
+            )),
+            no_env,
+            || PathBuf::from("/cwd"),
+        );
+        assert!(
+            wild.policy_rules.is_empty(),
+            "namespace \"*\" only pairs with name \"*\""
+        );
+        assert!(
+            warnings.iter().any(|warning| warning.contains("rules[0]")),
+            "the wildcard misuse names its row: {warnings:?}"
+        );
+    }
+
+    /// The initial mode: the file applies, `PRAX_MODE` beats the file,
+    /// an unknown name (from either source) warns and degrades to the
+    /// posture default, and an absent section warns nothing.
+    #[test]
+    fn policy_mode_env_beats_file_and_validates() {
+        let config_table = table("[policy]\nmode = \"plan\"\n");
+        let (file_only, warnings) =
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+        assert_eq!(file_only.mode.as_deref(), Some("plan"));
+        assert!(
+            warnings.is_empty(),
+            "a known mode warns nothing: {warnings:?}"
+        );
+
+        let (with_env, _) = load_config_from(
+            Some(&config_table),
+            env_of(&[("PRAX_MODE", "accept-edits")]),
+            || PathBuf::from("/cwd"),
+        );
+        assert_eq!(
+            with_env.mode.as_deref(),
+            Some("accept-edits"),
+            "env beats the file for the mode"
+        );
+
+        let (unknown, warnings) = load_config_from(
+            Some(&config_table),
+            env_of(&[("PRAX_MODE", "yolo")]),
+            || PathBuf::from("/cwd"),
+        );
+        assert_eq!(
+            unknown.mode, None,
+            "an unknown mode degrades to the posture default"
+        );
+        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+        assert!(warnings[0].contains("yolo"), "{warnings:?}");
+
+        let (file_unknown, warnings) =
+            load_config_from(Some(&table("[policy]\nmode = \"chaos\"\n")), no_env, || {
+                PathBuf::from("/cwd")
+            });
+        assert_eq!(file_unknown.mode, None);
+        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+        assert!(warnings[0].contains("chaos"), "{warnings:?}");
+
+        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"));
+        assert_eq!(
+            absent.mode, None,
+            "no mode configured: the boot picks the posture default"
+        );
+        assert!(
+            warnings.is_empty(),
+            "an absent [policy] warns nothing: {warnings:?}"
+        );
+    }
+
+    /// The command-prefix allowlist parses verbatim strings; a
+    /// non-string entry and an empty entry (which would match every
+    /// command) warn and are skipped.
+    #[test]
+    fn policy_allow_command_prefixes_parse() {
+        let config_table =
+            table("[policy.allow]\ncommand_prefixes = [\"git \", \"cargo \", 42, \"\"]\n");
+        let (config, warnings) =
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+        assert_eq!(
+            config.command_prefixes,
+            vec!["git ".to_owned(), "cargo ".to_owned()],
+            "only non-empty string prefixes load"
+        );
+        assert_eq!(
+            warnings.len(),
+            2,
+            "the non-string and the empty entry warn: {warnings:?}"
+        );
+    }
+
+    /// RED (p0a): `[mcp.servers]` did not parse at all. A valid
+    /// stdio entry (command, args, env) loads into the boot's server
+    /// list; an invalid entry warns and is SKIPPED (the policy-rule
+    /// pattern — one bad server never hides the rest); an absent
+    /// section warns nothing.
+    #[test]
+    fn mcp_servers_parse_and_invalid_entries_warn_and_skip() {
+        let config_table = table(
+            "[mcp.servers.demo]\ncommand = \"demo-server\"\nargs = [\"--fast\", \"--port 9\"]\n\
+             [mcp.servers.demo.env]\nTOKEN = \"t\"\n\n[mcp.servers.broken]\nargs = [\"no command\"]\n\n\
+             [mcp.servers.\"bad-arg\"]\ncommand = \"x\"\nargs = [\"fine\", 7]\n",
+        );
+        let (config, warnings) =
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+        assert_eq!(
+            config.mcp_servers.len(),
+            1,
+            "the valid entry loads, the invalid ones are skipped: {:?}",
+            config.mcp_servers
+        );
+        let spec = &config.mcp_servers[0];
+        assert_eq!(spec.name, "demo");
+        assert_eq!(spec.command, "demo-server");
+        assert_eq!(spec.args, vec!["--fast".to_owned(), "--port 9".to_owned()]);
+        assert_eq!(spec.env.get("TOKEN").map(String::as_str), Some("t"));
+        assert_eq!(
+            warnings.len(),
+            2,
+            "each invalid entry warns once: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.contains("[mcp.servers]")),
+            "the warnings name the section: {warnings:?}"
+        );
+
+        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"));
+        assert!(
+            absent.mcp_servers.is_empty(),
+            "no [mcp] section is the normal zero-server config"
+        );
+        assert!(
+            warnings.is_empty(),
+            "an absent [mcp] section warns nothing: {warnings:?}"
         );
     }
 }

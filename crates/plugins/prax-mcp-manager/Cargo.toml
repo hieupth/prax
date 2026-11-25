@@ -9,10 +9,26 @@ publish.workspace = true
 [dependencies]
 cordis-core = { workspace = true }
 prax-contract = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+# `process` + `io-util` are this crate's alone: the stdio transport
+# spawns server processes and reads/writes their pipes.
+tokio = { workspace = true, features = ["process", "io-util"] }
 
 [dev-dependencies]
+prax-permission-policy = { workspace = true }
+prax-tools = { workspace = true }
 tokio = { workspace = true }
+uuid = { workspace = true }
+
+# A test-only binary target: the fake stdio MCP server the regression
+# suites spawn (tests reach it through `CARGO_BIN_EXE_fake-mcp-server`).
+# It lives under tests/bin/ — a subdirectory cargo's autotest discovery
+# ignores — so the file is exactly one target, this bin.
+[[bin]]
+name = "fake-mcp-server"
+path = "tests/bin/fake_mcp_server.rs"
+test = false
 
 [lints]
 workspace = true

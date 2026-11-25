@@ -8,8 +8,8 @@
 //! Serve posture: `builtin/run` asks the human behind the gateway;
 //! headless: everything ships allowed. Config from `prax.toml` + env
 //! (`PRAX_LLM_*`, `PRAX_PORT`, `PRAX_GATEWAY_TOKEN`, `PRAX_WORKSPACE`,
-//! `PRAX_DATA_DIR`); the model key is read at request time from the
-//! route's env var (`GLM_API_KEY` by default).
+//! `PRAX_DATA_DIR`, `PRAX_MODE`); the model key is read at request
+//! time from the route's env var (`GLM_API_KEY` by default).
 
 // A CLI's own stdout/stderr is its face; printing is the point.
 #![expect(clippy::print_stdout, reason = "this binary prints on purpose")]
@@ -20,7 +20,7 @@ use std::time::Duration;
 use prax::contract::auth::PrincipalId;
 use prax::contract::session::AgentRegistrySlot;
 use prax::contract::turn::TurnDriverSlot;
-use prax::{StackConfig, boot_stack, load_config};
+use prax::{BootStackBuilder, PolicyConfig, StackConfig, load_config};
 
 /// How long one `--turn` may take before we give up on it.
 const TURN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -58,7 +58,20 @@ async fn prax_run(turn: Option<String>) -> Result<(), String> {
         port: file.port,
         token: file.token,
     };
-    let stack = boot_stack(&stack_config).await?;
+    // The operator's policy knobs flow from the config load into the
+    // boot: the initial permission mode, the `[policy]` rule rows, and
+    // the command-prefix allowlist (the load has warned about and
+    // skipped every invalid entry already), plus the `[mcp.servers]`
+    // stdio servers the boot spawns and registers.
+    let stack = BootStackBuilder::new(stack_config)
+        .with_policy_config(PolicyConfig {
+            initial_mode: file.mode.clone(),
+            file_rules: file.policy_rules.clone(),
+            command_prefixes: file.command_prefixes.clone(),
+        })
+        .with_mcp_servers(file.mcp_servers)
+        .build()
+        .await?;
 
     if let Some(text) = turn {
         println!(

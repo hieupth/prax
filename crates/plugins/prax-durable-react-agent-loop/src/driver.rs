@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::llm::ModelRoute;
-use prax_contract::prompt::SystemPrompt;
+use prax_contract::prompt::{SkillSummary, SystemPrompt};
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::session::{SessionError, SessionStore};
 use prax_contract::tool::{CancellationToken, ToolExecutor, ToolRegistry};
@@ -63,6 +63,12 @@ impl Default for PromptIdentity {
 /// turn) with the sink on board. Private vocabulary shared by the
 /// driver's subjects.
 type TurnSink<'a> = Option<&'a mut (dyn FnMut(TurnEvent) + Send)>;
+
+/// Live source of the skill catalogue summary, consulted at EVERY
+/// `step_request` so a freshly rescanned catalogue reaches the NEXT
+/// request. The composition root adapts the catalogue plugin here
+/// (rescan + `summaries()`); the loop itself never names it.
+pub type SkillSummarySource = std::sync::Arc<dyn Fn() -> Vec<SkillSummary> + Send + Sync>;
 
 /// Emit one event into the live sink, when one is attached.
 pub(super) fn emit_turn_event(sink: &mut TurnSink<'_>, event: TurnEvent) {
@@ -116,6 +122,14 @@ pub struct ReactDriver {
     /// them — the user's intent is to stop the agent, not one turn of
     /// several.
     cancellations: std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, Vec<CancellationToken>>>,
+    /// The live skill-catalogue source (see [`SkillSummarySource`]);
+    /// `None` = unwired, and then no skill section ever renders.
+    available_skills: Option<SkillSummarySource>,
+    /// The workspace instructions file, read ONCE per driver at the
+    /// first `step_request` and cached; `None` = no file found, no
+    /// block. Lazy because the real workspace path arrives through
+    /// `with_identity`, which runs after `new`.
+    workspace_instructions: std::sync::OnceLock<Option<String>>,
 }
 
 impl std::fmt::Debug for ReactDriver {
@@ -153,6 +167,8 @@ impl ReactDriver {
             identity: PromptIdentity::default(),
             step_selector: None,
             cancellations: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            available_skills: None,
+            workspace_instructions: std::sync::OnceLock::new(),
         }
     }
 
@@ -174,6 +190,15 @@ impl ReactDriver {
     #[must_use]
     pub fn with_step_selector(mut self, selector: std::sync::Arc<dyn StepSelector>) -> Self {
         self.step_selector = Some(selector);
+        self
+    }
+
+    /// Wire the live skill-catalogue source the prompt seam carries
+    /// (the composition root adapts the catalogue plugin: rescan, then
+    /// `summaries()`). Unwired, the model never sees a skill section.
+    #[must_use]
+    pub fn with_available_skills(mut self, source: SkillSummarySource) -> Self {
+        self.available_skills = Some(source);
         self
     }
 }

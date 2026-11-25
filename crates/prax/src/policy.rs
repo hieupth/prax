@@ -41,6 +41,69 @@ pub(crate) fn permissive_policy() -> Policy {
     )
 }
 
+/// The shipped permission MODES — the vocabulary `prax.toml
+/// [policy] mode`, `PRAX_MODE`, and the gateway's `POST /v1/mode`
+/// route all speak.
+pub(crate) const KNOWN_MODES: [&str; 4] = ["default", "permissive", "plan", "accept-edits"];
+
+/// Why plan mode refuses the effectful built-ins.
+const PLAN_MODE_DENY_REASON: &str = "plan mode: read-only until the plan is approved";
+
+/// The plan posture: reads, searches, skills, and delegation allowed;
+/// every effectful builtin (`builtin/write`, `builtin/edit`,
+/// `builtin/run`) refused until the plan is approved; everything else
+/// denied by the default.
+pub(crate) fn plan_policy() -> Policy {
+    Policy::from_rules(
+        vec![
+            Rule::exact("builtin/read", Effect::Allow),
+            Rule::exact("builtin/view", Effect::Allow),
+            Rule::exact("builtin/find", Effect::Allow),
+            Rule::exact("builtin/search", Effect::Allow),
+            Rule::exact("skill/*", Effect::Allow),
+            Rule::exact("tool-subagent/*", Effect::Allow),
+            Rule::exact("builtin/write", Effect::Deny).with_reason(PLAN_MODE_DENY_REASON),
+            Rule::exact("builtin/edit", Effect::Deny).with_reason(PLAN_MODE_DENY_REASON),
+            Rule::exact("builtin/run", Effect::Deny).with_reason(PLAN_MODE_DENY_REASON),
+        ],
+        Effect::Deny,
+    )
+}
+
+/// The accept-edits posture: like default (serve), but file writes and
+/// edits are allowed outright — only command execution asks.
+pub(crate) fn accept_edits_policy() -> Policy {
+    Policy::workspace_write()
+}
+
+/// The `Policy` for a mode name; `None` for a name outside
+/// [`KNOWN_MODES`].
+pub(crate) fn mode_policy(mode: &str) -> Option<Policy> {
+    match mode {
+        "default" => Some(serve_policy()),
+        "permissive" => Some(permissive_policy()),
+        "plan" => Some(plan_policy()),
+        "accept-edits" => Some(accept_edits_policy()),
+        _ => None,
+    }
+}
+
+/// The boot's initial policy: the operator's file rules FIRST, then the
+/// mode's own rules. First match wins, so a file row refines the mode's
+/// blanket grants (an operator deny for one noisy tool fires before the
+/// mode's allow), and an empty file section is the pure mode default.
+/// `mode` must be one of [`KNOWN_MODES`] (the config load validates it);
+/// anything else falls back to the serve posture.
+pub(crate) fn initial_policy(mode: &str, file_rules: &[Rule]) -> Policy {
+    let mode_policy = mode_policy(mode).unwrap_or_else(serve_policy);
+    if file_rules.is_empty() {
+        return mode_policy;
+    }
+    let mut rules = file_rules.to_vec();
+    rules.extend(mode_policy.rules().iter().cloned());
+    Policy::from_rules(rules, mode_policy.default_effect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +175,86 @@ mod tests {
                 Decision::Deny { .. }
             ),
             "unmatched tools still fall to the default deny"
+        );
+    }
+
+    /// RED (p0a): file rules did not exist. An operator deny for one
+    /// tool must fire BEFORE the mode's own grant (first match wins —
+    /// file rules are layered first), while everything the file does
+    /// not name keeps the mode's shape.
+    #[test]
+    fn config_policy_rule_overrides_mode() {
+        let policy = initial_policy("default", &[Rule::exact("builtin/view", Effect::Deny)]);
+        assert!(
+            matches!(policy.decide(&tool("builtin/view")), Decision::Deny { .. }),
+            "the operator deny fires before the mode's allow"
+        );
+        assert!(
+            matches!(policy.decide(&tool("builtin/read")), Decision::Allow),
+            "a tool the file does not name keeps the mode's allow"
+        );
+        assert!(
+            matches!(policy.decide(&tool("builtin/run")), Decision::Ask { .. }),
+            "a tool the file does not name keeps the mode's ask"
+        );
+    }
+
+    /// The four known modes resolve to distinct, honest postures: plan
+    /// refuses the effectful builtins with the plan's own reason;
+    /// accept-edits allows the file effects and still asks for
+    /// commands; an unknown name resolves to nothing.
+    #[test]
+    fn mode_factories_cover_the_known_modes() {
+        for mode in KNOWN_MODES {
+            assert!(
+                mode_policy(mode).is_some(),
+                "mode `{mode}` resolves to a posture"
+            );
+        }
+        assert!(mode_policy("yolo").is_none(), "an unknown mode is nothing");
+
+        let plan = plan_policy();
+        for target in [
+            "builtin/read",
+            "builtin/view",
+            "skill/docs",
+            "tool-subagent/spawn",
+        ] {
+            assert!(
+                matches!(plan.decide(&tool(target)), Decision::Allow),
+                "plan mode allows the read-only {target}"
+            );
+        }
+        for target in ["builtin/write", "builtin/edit", "builtin/run"] {
+            match plan.decide(&tool(target)) {
+                Decision::Deny { reason } => assert!(
+                    reason.contains("plan mode"),
+                    "plan mode refuses {target} with its own reason: {reason}"
+                ),
+                other => panic!("plan mode must refuse {target}: {other:?}"),
+            }
+        }
+        assert!(
+            matches!(
+                plan.decide(&tool("tool-workflow/workflow")),
+                Decision::Deny { .. }
+            ),
+            "plan mode does not ship workflows (unmatched = default deny)"
+        );
+
+        let accept_edits = accept_edits_policy();
+        for target in ["builtin/write", "builtin/edit"] {
+            assert!(
+                matches!(accept_edits.decide(&tool(target)), Decision::Allow),
+                "accept-edits allows {target} outright"
+            );
+        }
+        assert!(
+            matches!(
+                accept_edits.decide(&tool("builtin/run")),
+                Decision::Ask { .. }
+            ),
+            "accept-edits still asks for command execution"
         );
     }
 }

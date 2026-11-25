@@ -356,8 +356,8 @@ impl GuardChain {
         }
     }
 
-    /// The verdict leg of the guard chain, used as-is by `run`, `write`,
-    /// and `edit`: the policy verdict decides the door; an `ask` verdict
+    /// The verdict leg of the guard chain, used as-is by `write` and
+    /// `edit`: the policy verdict decides the door; an `ask` verdict
     /// yields the ledgered approval dispatch rechecks (nobody to ask is
     /// a refusal); an outright `allow` carries none; and the
     /// dispatch-time policy-swap revalidation must still pass. `Err` is
@@ -373,8 +373,53 @@ impl GuardChain {
         approval_ttl_ms: u64,
     ) -> Result<Option<ApprovalId>, Box<ToolOutcome>> {
         let decision = self.policy.decide(tool);
+        self.authorize_decided(
+            session,
+            tool,
+            &decision,
+            operation_hash,
+            payload_summary,
+            approval_ttl_ms,
+        )
+    }
+
+    /// The argument-aware leg, used by `run`: the policy decides WITH
+    /// the call's command line in hand (a command-prefix allowlist can
+    /// allow outright where the tool-level verdict would ask), then the
+    /// same ask-and-revalidate chain as [`Self::authorize`].
+    pub(crate) fn authorize_call(
+        &self,
+        session: &SessionId,
+        tool: &NamespacedName,
+        args_summary: &str,
+        operation_hash: &str,
+        payload_summary: &str,
+        approval_ttl_ms: u64,
+    ) -> Result<Option<ApprovalId>, Box<ToolOutcome>> {
+        let decision = self.policy.decide_call(tool, args_summary);
+        self.authorize_decided(
+            session,
+            tool,
+            &decision,
+            operation_hash,
+            payload_summary,
+            approval_ttl_ms,
+        )
+    }
+
+    /// The shared tail of both legs: seal the decision, ask or not,
+    /// and revalidate the seal against a mid-flight policy swap.
+    fn authorize_decided(
+        &self,
+        session: &SessionId,
+        tool: &NamespacedName,
+        decision: &PolicyDecision,
+        operation_hash: &str,
+        payload_summary: &str,
+        approval_ttl_ms: u64,
+    ) -> Result<Option<ApprovalId>, Box<ToolOutcome>> {
         let sealed = self.policy.seal(decision.clone());
-        let approval = match &decision {
+        let approval = match decision {
             PolicyDecision::Deny { reason } => return Err(Box::new(refused(reason))),
             PolicyDecision::Ask { reason } => {
                 let summary = format!("{reason}: {payload_summary}");

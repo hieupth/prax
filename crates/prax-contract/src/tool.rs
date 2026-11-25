@@ -424,6 +424,15 @@ pub trait VerdictPolicy: Send + Sync {
     /// The policy's decision for one tool call.
     fn decide(&self, tool: &NamespacedName) -> Decision;
 
+    /// The argument-aware decision for one call: the tool-level
+    /// [`Self::decide`], refined by a one-line summary of the call's
+    /// arguments (`builtin/run` passes the command line). The default
+    /// ignores the arguments, so implementors whose policy is
+    /// tool-level only keep their verdicts and compile unchanged.
+    fn decide_call(&self, tool: &NamespacedName, _args_summary: &str) -> Decision {
+        self.decide(tool)
+    }
+
     /// Seal a decision for later revalidation.
     fn seal(&self, decision: Decision) -> SealedDecision;
 

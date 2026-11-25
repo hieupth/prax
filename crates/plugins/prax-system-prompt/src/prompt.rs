@@ -76,13 +76,29 @@ impl SystemPromptService {
                 let _ = writeln!(extra_instructions, "- {instruction}");
             }
         }
+        // The skill catalogue: names + descriptions only, rendered ONLY
+        // when skills exist. It is the LAST prompt section — the seam's
+        // documented injection order (system prompt → workspace
+        // instructions → skill catalogue) ends here.
+        let mut skills_section = String::new();
+        if !request.available_skills.is_empty() {
+            skills_section.push_str("\n# Available skills\n");
+            for skill in &request.available_skills {
+                let _ = writeln!(
+                    skills_section,
+                    "- `{}` — {} (invoke via the skill tool)",
+                    skill.name, skill.description
+                );
+            }
+        }
         let text = include_str!("prompt.md")
             .replace("{{assistant_name}}", &self.assistant_name)
             .replace("{{principal}}", &request.principal.0)
             .replace("{{workspace}}", &request.workspace.0)
             .replace("{{agent}}", &request.agent.0.to_string())
             .replace("{{tools_section}}", &tools_section)
-            .replace("{{extra_instructions}}", &extra_instructions);
+            .replace("{{extra_instructions}}", &extra_instructions)
+            .replace("{{skills_section}}", &skills_section);
 
         let mut hasher = DefaultHasher::new();
         self.assistant_name.hash(&mut hasher);
@@ -95,6 +111,10 @@ impl SystemPromptService {
             schema.description.hash(&mut hasher);
         }
         request.extra_instructions.hash(&mut hasher);
+        for skill in &request.available_skills {
+            skill.name.hash(&mut hasher);
+            skill.description.hash(&mut hasher);
+        }
         Prompt {
             text,
             digest: hasher.finish(),
@@ -111,12 +131,15 @@ mod tests {
     use prax_contract::tool::Generation;
     use prax_contract::tool::NamespacedName;
 
+    use prax_contract::prompt::SkillSummary;
+
     fn request() -> PromptRequest {
         PromptRequest {
             principal: PrincipalId("alice".to_owned()),
             workspace: WorkspaceId("repo".to_owned()),
             agent: AgentId(uuid::Uuid::new_v4()),
             extra_instructions: vec!["Be terse.".to_owned()],
+            available_skills: Vec::new(),
         }
     }
 
@@ -171,6 +194,77 @@ mod tests {
         assert!(
             !prompt.text.contains("\"parameters\""),
             "full schemas do not bloat the prose"
+        );
+    }
+
+    #[test]
+    fn available_skills_render_as_the_catalogue_block() {
+        let service = SystemPromptService::new("Prax".to_owned());
+        let mut request = request();
+        request.available_skills = vec![
+            SkillSummary {
+                name: "alpha".to_owned(),
+                description: "First skill".to_owned(),
+            },
+            SkillSummary {
+                name: "beta".to_owned(),
+                description: "Second skill".to_owned(),
+            },
+        ];
+        let prompt = service.assemble(&request, &snapshot(1, &[("bash", "Run")]));
+        assert!(
+            prompt.text.contains("# Available skills"),
+            "the block renders: {}",
+            prompt.text
+        );
+        assert!(
+            prompt
+                .text
+                .contains("`alpha` — First skill (invoke via the skill tool)"),
+            "name and description render with the invoke hint: {}",
+            prompt.text
+        );
+        assert!(
+            prompt
+                .text
+                .contains("`beta` — Second skill (invoke via the skill tool)"),
+            "every skill renders: {}",
+            prompt.text
+        );
+        let alpha = prompt.text.find("`alpha`").expect("alpha present");
+        let beta = prompt.text.find("`beta`").expect("beta present");
+        assert!(alpha < beta, "catalogue order is preserved");
+        assert!(
+            !prompt.text.contains("BODY"),
+            "bodies never ride the prompt"
+        );
+    }
+
+    #[test]
+    fn no_skills_render_no_block() {
+        let service = SystemPromptService::new("Prax".to_owned());
+        let prompt = service.assemble(&request(), &snapshot(1, &[("bash", "Run")]));
+        assert!(
+            !prompt.text.contains("Available skills"),
+            "no catalogue, no block: {}",
+            prompt.text
+        );
+    }
+
+    #[test]
+    fn available_skills_enter_the_digest() {
+        let service = SystemPromptService::new("Prax".to_owned());
+        let base = request();
+        let mut skilled = request();
+        skilled.available_skills = vec![SkillSummary {
+            name: "alpha".to_owned(),
+            description: "First skill".to_owned(),
+        }];
+        let plain = service.assemble(&base, &snapshot(1, &[("bash", "Run")]));
+        let with_skills = service.assemble(&skilled, &snapshot(1, &[("bash", "Run")]));
+        assert_ne!(
+            plain.digest, with_skills.digest,
+            "the catalogue is part of the prompt, so of the digest"
         );
     }
 }

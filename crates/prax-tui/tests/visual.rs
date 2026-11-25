@@ -296,11 +296,15 @@ fn spinner_shows_glyph_and_sentence_when_working() {
     let mut app = App::new("prax".to_owned(), "glm".to_owned());
     app.mode = Mode::Working;
     let buffer = render(&mut app, (80, 24));
-    let input_row = row_text(&buffer, 21);
+    let status_row = row_text(&buffer, 23);
     let glyphs = ['✳', '✦', '✶', '✻', '✽'];
     assert!(
-        glyphs.iter().any(|g| input_row.contains(*g)),
-        "spinner glyph in input row: {input_row}"
+        glyphs.iter().any(|g| status_row.contains(*g)),
+        "spinner glyph on the status line: {status_row}"
+    );
+    assert!(
+        status_row.contains(app.spinner.sentence()),
+        "spinner sentence on the status line: {status_row}"
     );
 }
 
@@ -460,13 +464,19 @@ fn submit_returns_immediately_and_streams_during_working() {
     // The key handler returned while the turn is still running.
     assert_eq!(app.mode, Mode::Working, "submit does not block");
     // A frame draws during the turn (this render would previously be
-    // unreachable — submit blocked until settlement).
+    // unreachable — submit blocked until settlement). The spinner
+    // lives on the status line; the input box renders normally.
     let buffer = render(&mut app, (80, 24));
-    let input_row = row_text(&buffer, 21);
+    let status_row = row_text(&buffer, 23);
     let glyphs = ['✳', '✦', '✶', '✻', '✽'];
     assert!(
-        glyphs.iter().any(|g| input_row.contains(*g)),
-        "spinner visible mid-turn: {input_row}"
+        glyphs.iter().any(|g| status_row.contains(*g)),
+        "spinner visible mid-turn on the status line: {status_row}"
+    );
+    let input_row = row_text(&buffer, 21);
+    assert!(
+        input_row.contains('❯'),
+        "the input box still renders while Working: {input_row}"
     );
 
     // Ticks drain the streamed blocks and then the completion.
@@ -528,6 +538,109 @@ fn turn_uses_the_backend_minted_session() {
     );
     assert_eq!(app.session, Some(backend.minted.clone()), "app caches it");
     assert_eq!(app.status.last_turn, Some((2, 2)), "turn counter advanced");
+    drop(app);
+    join.join();
+}
+
+/// While a turn runs, typing lands in the input buffer instead of
+/// being dropped: the user composes the NEXT prompt during the turn
+/// and it survives settlement. Red on old code: every Working-mode
+/// keystroke fell to `_ => {}` (k/j scroll excepted — they keep their
+/// pinned scroll behavior).
+#[test]
+fn typing_while_working_captures_the_next_prompt() {
+    let (mut app, _backend, mut join) =
+        harness(ScriptedBackend::new(std::time::Duration::from_millis(300)));
+    submit_text(&mut app, "đầu");
+    assert_eq!(app.mode, Mode::Working, "the turn is running");
+
+    for c in "tiếp theo".chars() {
+        app.on_event(TermEvent::Key(KeyEvent::Char(c)));
+    }
+    assert_eq!(
+        app.input, "tiếp theo",
+        "keystrokes land in the buffer while Working"
+    );
+    app.on_event(TermEvent::Key(KeyEvent::Backspace));
+    assert_eq!(app.input, "tiếp the", "backspace edits while Working");
+    app.on_event(TermEvent::Key(KeyEvent::Char('o')));
+
+    settle(&mut app);
+    assert_eq!(app.mode, Mode::Input, "the turn settled");
+    assert_eq!(
+        app.input, "tiếp theo",
+        "the composed prompt survives settlement"
+    );
+    drop(app);
+    join.join();
+}
+
+/// Enter while a turn runs queues the typed prompt for the next turn:
+/// the buffer clears, the app stays on the running turn, and the
+/// status line shows the queued count. Red on old code: the Enter was
+/// dropped with the rest.
+#[test]
+fn enter_while_working_queues_the_prompt_with_a_marker() {
+    let (mut app, _backend, mut join) =
+        harness(ScriptedBackend::new(std::time::Duration::from_millis(300)));
+    submit_text(&mut app, "đầu");
+    assert_eq!(app.mode, Mode::Working, "the turn is running");
+
+    submit_text(&mut app, "tiếp");
+    assert_eq!(app.queue.len(), 1, "the prompt queued");
+    assert!(app.input.is_empty(), "the buffer cleared after queueing");
+    assert_eq!(app.mode, Mode::Working, "still on the first turn");
+
+    let buffer = render(&mut app, (80, 24));
+    let status = row_text(&buffer, 23);
+    assert!(
+        status.contains("queued: 1"),
+        "the queued count is visible on the status line: {status}"
+    );
+
+    settle(&mut app);
+    assert_eq!(app.mode, Mode::Input, "the turns settled");
+    drop(app);
+    join.join();
+}
+
+/// When the running turn settles, the queued prompt auto-submits as
+/// the next turn — user block, backend run, and counter all advance
+/// without a new keystroke. Red on old code: there was no queue.
+#[test]
+fn the_queued_prompt_auto_submits_after_the_turn_settles() {
+    let (mut app, backend, mut join) =
+        harness(ScriptedBackend::new(std::time::Duration::from_millis(150)));
+    submit_text(&mut app, "một");
+    submit_text(&mut app, "hai");
+    assert_eq!(app.mode, Mode::Working, "the first turn is running");
+
+    settle(&mut app);
+    assert_eq!(app.mode, Mode::Input, "both turns settled");
+    assert!(app.queue.is_empty(), "the queue drained");
+    assert_eq!(backend.turns(), 2, "the queued prompt became a real turn");
+    let users: Vec<&str> = app
+        .transcript
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::User(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        users,
+        vec!["một", "hai"],
+        "the queued prompt is a user block"
+    );
+    assert!(
+        app.transcript
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Assistant(t) if t == "Đã chạy xong: hai")),
+        "the second turn's answer landed"
+    );
+    assert_eq!(app.status.last_turn, Some((2, 2)), "both turns counted");
     drop(app);
     join.join();
 }

@@ -68,8 +68,15 @@ fn timeout_kills_the_process_group() {
     let terminal = Arc::new(TerminalService::default());
     let agent = agent();
     let started = std::time::Instant::now();
+    // A unique marker keeps the count OURS: a bare `sleep 30` matches
+    // every unrelated watcher on the host (verified: 21 live matches
+    // made this check fail on a clean kill).
     let outcome = terminal
-        .run(&agent, "sleep 30 & sleep 30", Duration::from_millis(300))
+        .run(
+            &agent,
+            "sleep 30 # gkQ7Z & sleep 30 # gkQ7Z",
+            Duration::from_millis(300),
+        )
         .expect("spawn works");
     assert!(outcome.timed_out, "must report the timeout");
     assert!(
@@ -81,7 +88,7 @@ fn timeout_kills_the_process_group() {
         .run(
             &agent,
             // Regex avoids matching the checker's own command line.
-            "pgrep -c -f 'sleep 3[0]' || true",
+            "pgrep -c -f 'gkQ7[Z]' || true",
             Duration::from_secs(5),
         )
         .expect("check runs");

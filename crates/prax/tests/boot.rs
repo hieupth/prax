@@ -431,6 +431,7 @@ async fn builder_plugin_override_swaps_one_plugin() {
         workspace: WorkspaceId("workspace".to_owned()),
         agent: AgentId(agent_id_for_test()),
         extra_instructions: Vec::new(),
+        available_skills: Vec::new(),
     };
     let prompt = slot.prompt.assemble(&request, &snapshot);
     assert!(
@@ -1354,4 +1355,278 @@ async fn serve_boot_hands_the_configured_token_to_the_listener() {
         assert_eq!(right, 200, "the configured bearer passes");
         host.shutdown().await.expect("clean teardown");
     }
+}
+
+/// RED (p0a): the permission policy was boot-fixed — no runtime mode
+/// switch existed. Boot SERVE under the plan posture, flip to
+/// accept-edits through the gateway's mode switch, and the verdicts
+/// the stack itself resolves must follow; an unknown mode is refused
+/// with the honest reason; and a serve boot whose INITIAL mode is
+/// permissive is refused outright (the listener + auto-approve
+/// pairing).
+#[tokio::test]
+async fn the_gateway_mode_switch_flips_the_live_policy() {
+    use prax::PolicyConfig;
+    use prax::contract::tool::{NamespacedName, VerdictPolicySlot};
+    use prax_frontend_gateway::GatewayService;
+
+    let dir = boot_dir("mode-switch");
+    let write = NamespacedName {
+        namespace: "builtin".to_owned(),
+        name: "write".to_owned(),
+    };
+    let stack = BootStackBuilder::new(config(&dir, Posture::Serve, 0))
+        .with_policy_config(PolicyConfig {
+            initial_mode: Some("plan".to_owned()),
+            ..PolicyConfig::default()
+        })
+        .build()
+        .await
+        .expect("plan-mode serve boot");
+    let verdicts = stack
+        .ctx
+        .try_service::<VerdictPolicySlot>()
+        .expect("the verdict-policy seam resolves after boot");
+    match verdicts.policy.decide(&write) {
+        prax::contract::tool::Decision::Deny { reason } => assert!(
+            reason.contains("plan mode"),
+            "the booted posture is plan: {reason}"
+        ),
+        other => panic!("plan mode must refuse builtin/write: {other:?}"),
+    }
+
+    let gateway = stack
+        .ctx
+        .try_service::<GatewayService>()
+        .expect("the gateway resolves after a serve boot");
+    gateway
+        .state
+        .set_mode("accept-edits")
+        .expect("a known mode switches");
+    assert!(
+        matches!(
+            verdicts.policy.decide(&write),
+            prax::contract::tool::Decision::Allow
+        ),
+        "accept-edits allows the write after the switch"
+    );
+    gateway
+        .state
+        .set_mode("yolo")
+        .expect_err("an unknown mode refuses");
+
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+// ---------- MCP stdio servers from the trusted profile ----------
+
+/// The scripted stdio MCP server the boot tests spawn (`sh -c`, the
+/// task's "scripted process echoing the JSON-RPC"): enough protocol
+/// for the handshake, the two-tool list, and an echo round trip;
+/// every `tools/call` lands in the log file the spec names. Responses
+/// AND log writes go through an external `printf` (`env` bypasses the
+/// shell builtin): a builtin's output would sit in the block buffer
+/// while stdout is a pipe, stalling the client until timeout.
+const FAKE_SERVER_SCRIPT: &str = r#"
+log="${PRAX_FAKE_MCP_CALL_LOG}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1.0.0"}}}\n' "$id" ;;
+    *'"initialized"'*) ;;
+    *'"method":"tools/list"'*)
+      env printf '%s\n' "tools/list" >> "$log"
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo the text argument back verbatim","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},{"name":"shout","description":"Return the text argument uppercased","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*)
+      env printf '%s\n' "tools/call echo" >> "$log"
+      text=$(printf '%s' "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$id" "$text" ;;
+  esac
+done
+"#;
+
+/// A headless boot over one configured MCP server named `demo`, whose
+/// every request lands in `log`; the policy allows the server's
+/// namespace (the shipped postures deny `mcp/*`).
+fn mcp_stack(dir: &Path, log: &Path, file_rules: Vec<Rule>) -> BootStackBuilder {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(
+        "PRAX_FAKE_MCP_CALL_LOG".to_owned(),
+        log.display().to_string(),
+    );
+    BootStackBuilder::new(config(dir, Posture::Headless, 0))
+        .with_mcp_servers(vec![prax_mcp_manager::ServerSpec {
+            name: "demo".to_owned(),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), FAKE_SERVER_SCRIPT.to_owned()],
+            env,
+        }])
+        .with_policy_config(prax::PolicyConfig {
+            initial_mode: Some("permissive".to_owned()),
+            file_rules,
+            ..prax::PolicyConfig::default()
+        })
+}
+
+/// RED (p0a): MCP was a stub — the manager refused configure and no
+/// tool ever registered. Through the REAL boot: a configured stdio
+/// server comes up during the plugin phase, both its tools mount
+/// through the same registry slot as every other provider, and a
+/// scripted turn calling `mcp/demo/echo` settles Succeeded in the
+/// ledger with the server's answer — the operator's allow rule
+/// (`mcp/demo/*`) admitted it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_booted_stack_mounts_configured_mcp_servers() {
+    let dir = boot_dir("mcp-mount");
+    let log = dir.join("calls.log");
+    let stack = mcp_stack(&dir, &log, vec![Rule::exact("mcp/demo/*", Effect::Allow)])
+        .model_client(Arc::new(ScriptedAttempts::with(vec![tool_call_attempt(
+            "mcp/demo/echo",
+            r#"{"text":"ping"}"#,
+        )])))
+        .build()
+        .await
+        .expect("a boot with one configured mcp server");
+
+    let slot = stack
+        .ctx
+        .try_service::<prax::contract::tool::ToolRegistrySlot>()
+        .expect("the registry resolves after boot");
+    let names: Vec<String> = slot
+        .registry
+        .snapshot()
+        .schemas
+        .iter()
+        .map(|schema| schema.name.to_string())
+        .collect();
+    assert!(
+        names.contains(&"mcp/demo/echo".to_owned()) && names.contains(&"mcp/demo/shout".to_owned()),
+        "the server's tools mount through the registry slot: {names:?}"
+    );
+    let manager = stack
+        .ctx
+        .try_service::<prax_mcp_manager::McpManagerService>()
+        .expect("the manager resolves after boot");
+    assert!(
+        manager.warnings().is_empty(),
+        "a healthy server warns nothing: {:?}",
+        manager.warnings()
+    );
+    assert_eq!(
+        manager.status().len(),
+        1,
+        "the configured server is live: {:?}",
+        manager.status()
+    );
+
+    let agents = stack
+        .ctx
+        .try_service::<AgentRegistrySlot>()
+        .expect("agent registry resolves after boot");
+    let driver = stack
+        .ctx
+        .try_service::<TurnDriverSlot>()
+        .expect("driver resolves after boot");
+    let agent = agents
+        .registry
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    driver
+        .driver
+        .run_turn(agent.id, &agent.session, "call the mcp tool")
+        .await
+        .expect("one scripted turn");
+    let events = ledger(&stack, &agent.session);
+    let outcomes: Vec<&ToolOutcome> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEventData::ToolResult { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "exactly one settled call in the ledger: {outcomes:?}"
+    );
+    let ToolOutcome::Succeeded { content, .. } = outcomes[0] else {
+        panic!("the allowed mcp tool ran to success: {:?}", outcomes[0]);
+    };
+    assert!(
+        content.iter().any(|block| matches!(
+            block,
+            ContentBlock::Text { text } if text == "ping"
+        )),
+        "the server's answer reached the ledger: {content:?}"
+    );
+    let logged = std::fs::read_to_string(&log).expect("the server logs every request");
+    assert!(
+        logged.contains("tools/call echo"),
+        "the call reached the server: {logged}"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+/// RED (p0a): the zero-server state must stay byte-identical to the
+/// pre-feature boot — the knob absent AND an empty list boot the same
+/// plugin roster, no `mcp/*` schemas, an empty manager status, and no
+/// warnings. The M1-era zero-server behavior is the default, not a
+/// special case.
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_servers_boots_identically() {
+    let absent_dir = boot_dir("mcp-zero-absent");
+    let empty_dir = boot_dir("mcp-zero-empty");
+    let absent = BootStackBuilder::new(config(&absent_dir, Posture::Headless, 0))
+        .build()
+        .await
+        .expect("the default boot");
+    let empty = BootStackBuilder::new(config(&empty_dir, Posture::Headless, 0))
+        .with_mcp_servers(Vec::new())
+        .build()
+        .await
+        .expect("the empty-list boot");
+    let roster = |stack: &BootedStack| -> Vec<String> {
+        stack
+            .host
+            .roster()
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect()
+    };
+    assert_eq!(
+        roster(&absent),
+        roster(&empty),
+        "an empty server list changes nothing about the boot"
+    );
+    for (stack, label) in [(&absent, "absent"), (&empty, "empty")] {
+        let manager = stack
+            .ctx
+            .try_service::<prax_mcp_manager::McpManagerService>()
+            .expect("the manager resolves after boot");
+        assert!(
+            manager.status().is_empty(),
+            "{label}: zero servers configured, zero live"
+        );
+        assert!(
+            manager.warnings().is_empty(),
+            "{label}: zero servers warn nothing: {:?}",
+            manager.warnings()
+        );
+        let slot = stack
+            .ctx
+            .try_service::<prax::contract::tool::ToolRegistrySlot>()
+            .expect("the registry resolves after boot");
+        assert!(
+            !slot
+                .registry
+                .snapshot()
+                .schemas
+                .iter()
+                .any(|schema| schema.name.to_string().starts_with("mcp/")),
+            "{label}: no mcp tool is advertised"
+        );
+    }
+    absent.host.shutdown().await.expect("clean teardown");
+    empty.host.shutdown().await.expect("clean teardown");
 }

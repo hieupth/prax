@@ -3,10 +3,11 @@
 
 use std::time::Duration;
 
+use prax_contract::auth::WorkspaceId;
 use prax_contract::llm::{
     AssembledAttempt, FailureKind, FinishReason, LlmRequest, ProviderRequestId, RequestMessage,
 };
-use prax_contract::prompt::PromptRequest;
+use prax_contract::prompt::{PromptRequest, SkillSummary};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, StepId, TurnEndReason, TurnId};
 use prax_contract::session::{SessionHandle, now_millis};
 use prax_contract::tool::CancellationToken;
@@ -609,6 +610,15 @@ impl ReactDriver {
                 }
             },
         };
+        // Prompt-input injection order is part of the seam contract
+        // (documented on `PromptRequest`): the assembled system prompt
+        // first, then the workspace instructions among the extra
+        // instructions, then the skill catalogue section. Both blocks
+        // are deterministic per step; absent inputs render nothing.
+        let mut extra_instructions = Vec::new();
+        if let Some(instructions) = self.workspace_instructions() {
+            extra_instructions.push(format!("Workspace instructions:\n{instructions}"));
+        }
         // The prompt presents the REAL identity the composition root
         // wired (principal + workspace): the rendered Context section
         // reaches the model, so a fake value here would be a lie the
@@ -619,7 +629,8 @@ impl ReactDriver {
                 principal: self.identity.principal.clone(),
                 workspace: self.identity.workspace.clone(),
                 agent,
-                extra_instructions: Vec::new(),
+                extra_instructions,
+                available_skills: self.available_skill_summaries(),
             },
             &advertised,
         );
@@ -634,6 +645,23 @@ impl ReactDriver {
             request_id: ProviderRequestId(format!("turn-{turn:?}-step-{step:?}")),
         };
         (snapshot, request)
+    }
+
+    /// The workspace instructions, read ONCE per driver at the first
+    /// step and cached; `None` = no file found, no block.
+    fn workspace_instructions(&self) -> Option<String> {
+        self.workspace_instructions
+            .get_or_init(|| read_workspace_instructions(&self.identity.workspace))
+            .clone()
+    }
+
+    /// This step's skill-catalogue summary; an unwired source means an
+    /// empty catalogue — no section renders.
+    fn available_skill_summaries(&self) -> Vec<SkillSummary> {
+        match &self.available_skills {
+            Some(source) => source(),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -674,4 +702,64 @@ async fn tokio_sleep(duration: Duration) {
 )]
 fn degrade_note(reason: &str) {
     eprintln!("step-selector degraded ({reason}); advertising the full set");
+}
+
+/// The workspace instructions file (the CLAUDE.md-equivalent this
+/// workspace carries for its agents).
+const WORKSPACE_INSTRUCTIONS_FILE: &str = "WORKSPACE_INSTRUCTIONS.md";
+
+/// The instructions cap: a huge file must not bloat EVERY model
+/// request, so content is cut to this many bytes (at a char boundary).
+const WORKSPACE_INSTRUCTIONS_CAP_BYTES: usize = 8 * 1024;
+
+/// Read the workspace instructions ONCE per driver: the wired
+/// identity's workspace directory first — the composition root wires
+/// the real directory string there — falling back to the process cwd
+/// file when the identity is unwired or carries no such file. Absent
+/// everywhere ⇒ `None` ⇒ no block; a present-but-unreadable file
+/// degrades with a visible note, never a turn failure.
+fn read_workspace_instructions(workspace: &WorkspaceId) -> Option<String> {
+    let from_identity = std::path::Path::new(&workspace.0).join(WORKSPACE_INSTRUCTIONS_FILE);
+    match std::fs::read_to_string(&from_identity) {
+        Ok(text) => {
+            return Some(cap_utf8(&text, WORKSPACE_INSTRUCTIONS_CAP_BYTES).to_owned());
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            instructions_note(&format!("{} unreadable: {error}", from_identity.display()));
+        }
+        Err(_) => {}
+    }
+    match std::fs::read_to_string(WORKSPACE_INSTRUCTIONS_FILE) {
+        Ok(text) => Some(cap_utf8(&text, WORKSPACE_INSTRUCTIONS_CAP_BYTES).to_owned()),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            instructions_note(&format!(
+                "cwd {WORKSPACE_INSTRUCTIONS_FILE} unreadable: {error}"
+            ));
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Cut to at most `cap` bytes without splitting a UTF-8 character (a
+/// boundary exists at 0, so the scan always terminates).
+fn cap_utf8(text: &str, cap: usize) -> &str {
+    if text.len() <= cap {
+        return text;
+    }
+    let mut end = cap;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Operator-facing note when an instructions file exists but cannot be
+/// read: degrade to no block, never silently.
+#[expect(
+    clippy::print_stderr,
+    reason = "an unreadable instructions file must warn, never be silent"
+)]
+fn instructions_note(reason: &str) {
+    eprintln!("workspace-instructions degraded ({reason}); no block is sent");
 }

@@ -11,6 +11,9 @@
 //!   single-plugin swap); `boot_stack` is its defaults
 //! - [`StackConfig`]: what to boot — gateway on/off, policy posture,
 //!   selector on/off, workspace and data dirs, port, gateway token
+//! - [`PolicyConfig`]: the operator's policy knobs — the initial
+//!   permission mode, `prax.toml` rule rows, the command-prefix
+//!   allowlist
 //! - [`load_config`]: `prax.toml` + environment overrides
 //! - the crate is also the facade: `prax::core` and `prax::contract`
 //!
@@ -27,7 +30,7 @@ mod config;
 mod policy;
 mod summarizer;
 
-pub use boot::{BootStackBuilder, BootedStack, StackConfig, boot_stack};
+pub use boot::{BootStackBuilder, BootedStack, PolicyConfig, StackConfig, boot_stack};
 pub use config::{FileConfig, load_config, route, route_config};
 pub use prax_contract as contract;
 pub use prax_core as core;

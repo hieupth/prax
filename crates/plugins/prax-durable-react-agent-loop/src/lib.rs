@@ -50,7 +50,7 @@ use prax_contract::session::SessionStoreSlot;
 use prax_contract::tool::{ToolExecutorSlot, ToolRegistrySlot};
 use prax_contract::turn::TurnDriverSlot;
 
-use crate::driver::{BackoffPolicy, PromptIdentity, ReactDriver};
+use crate::driver::{BackoffPolicy, PromptIdentity, ReactDriver, SkillSummarySource};
 
 /// Failure while publishing the service.
 #[derive(Debug, thiserror::Error)]
@@ -68,12 +68,16 @@ pub struct ReactLoopPlugin {
     /// Optional per-step tool selector (None = always advertise the
     /// full set: the frozen version-A behavior).
     step_selector: Option<std::sync::Arc<dyn driver::StepSelector>>,
+
+    /// Live skill summaries for the model prompt (see the driver).
+    available_skills: Option<SkillSummarySource>,
 }
 
 impl std::fmt::Debug for ReactLoopPlugin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReactLoopPlugin")
             .field("backoff", &self.backoff)
+            .field("available_skills", &self.available_skills.is_some())
             .field("identity", &self.identity)
             .field("step_selector_mounted", &self.step_selector.is_some())
             .finish()
@@ -107,6 +111,7 @@ impl ReactLoopPlugin {
             backoff,
             identity: PromptIdentity::default(),
             step_selector: None,
+            available_skills: None,
         }
     }
 
@@ -129,6 +134,15 @@ impl ReactLoopPlugin {
         selector: std::sync::Arc<dyn driver::StepSelector>,
     ) -> Self {
         self.step_selector = Some(selector);
+        self
+    }
+
+    /// Live skill summaries the driver injects into every request
+    /// (rescan at each step). Wired by the composition root, which owns
+    /// the shared catalogue handle.
+    #[must_use]
+    pub fn with_available_skills(mut self, source: SkillSummarySource) -> Self {
+        self.available_skills = Some(source);
         self
     }
 }
@@ -194,6 +208,11 @@ impl Plugin for ReactLoopPlugin {
         .with_identity(
             input.identity.principal.clone(),
             input.identity.workspace.clone(),
+        )
+        .with_available_skills(
+            self.available_skills
+                .clone()
+                .unwrap_or_else(|| std::sync::Arc::new(Vec::new)),
         );
         let driver = match &input.step_selector {
             Some(selector) => driver.with_step_selector(std::sync::Arc::clone(selector)),

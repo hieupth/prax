@@ -12,7 +12,7 @@ use crate::theme::Theme;
 pub enum Mode {
     /// Typing into the input box.
     Input,
-    /// A turn is running (input box shows the spinner row).
+    /// A turn is running; typing composes the next prompt.
     Working,
     /// The slash-command menu is open over the input.
     SlashMenu,
@@ -275,6 +275,9 @@ pub struct App {
     /// The link to the turn worker, when one is attached. Turns run
     /// off the UI thread; events drain their updates.
     pub turns: Option<TurnLink>,
+    /// Prompts queued while a turn was running (Enter in `Working`);
+    /// the front one auto-submits when that turn settles.
+    pub queue: std::collections::VecDeque<String>,
     /// The final text already streamed in as its own Assistant block
     /// this turn (`run_turn_streaming`): `Done` then finalizes without
     /// appending the same text a second time.
@@ -315,6 +318,7 @@ impl App {
             quit: false,
             session: None,
             turns: None,
+            queue: std::collections::VecDeque::new(),
             streamed_final: None,
             render_cache: crate::render::RenderCache::new(),
         }
@@ -406,6 +410,16 @@ impl App {
                     self.mode = Mode::Input;
                 }
             }
+        }
+        // A settled turn starts the front queued prompt immediately
+        // (after Ok or Err alike). `submit` routes through the same
+        // mpsc channel the worker already serializes on, so there is
+        // no re-entrancy.
+        if self.mode == Mode::Input
+            && let Some(text) = self.queue.pop_front()
+        {
+            self.input = text;
+            self.submit();
         }
     }
 
@@ -506,7 +520,7 @@ impl App {
             (Mode::Input, K::Char('?')) if self.input.is_empty() => {
                 self.mode = Mode::Help;
             }
-            (Mode::Input, K::Char(c)) => {
+            (Mode::Input | Mode::Working, K::Char(c)) => {
                 // ATTACK (hunt, high): `cursor` is a CHAR index but
                 // String::insert/remove take BYTE indices — Vietnamese
                 // input corrupted the line after the first multibyte
@@ -516,7 +530,7 @@ impl App {
                 self.input = chars.into_iter().collect();
                 self.cursor += 1;
             }
-            (Mode::Input, K::Backspace) => {
+            (Mode::Input | Mode::Working, K::Backspace) => {
                 if self.cursor > 0 {
                     self.cursor -= 1;
                     let mut chars: Vec<char> = self.input.chars().collect();
@@ -528,6 +542,12 @@ impl App {
             }
             (Mode::Input, K::Enter) if !self.input.is_empty() => {
                 self.submit();
+            }
+            (Mode::Working, K::Enter) if !self.input.is_empty() => {
+                // Hold the next prompt; `drain_turns` submits it when
+                // the running turn settles.
+                self.queue.push_back(std::mem::take(&mut self.input));
+                self.cursor = 0;
             }
             _ => {}
         }

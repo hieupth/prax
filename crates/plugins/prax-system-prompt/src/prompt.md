@@ -16,3 +16,4 @@ that already returned success; verify with a read only when the task
 requires it. When the user lists steps, perform EVERY step — never end
 your turn with steps left undone — then answer the user.
 {{extra_instructions}}
+{{skills_section}}

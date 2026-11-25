@@ -16,7 +16,7 @@ use prax_contract::session::SessionStore;
 use prax_contract::tool::{ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
 use prax_frontend_gateway::http::router;
-use prax_frontend_gateway::state::GatewayState;
+use prax_frontend_gateway::state::{GatewayState, ModeSwitch};
 use prax_llm_openai_provider::client::AssembledAttempt;
 use prax_permission_policy::PermissionPolicyService;
 use prax_permission_policy::policy::{Effect, Policy, Rule};
@@ -111,14 +111,17 @@ async fn spawn_gateway(
     model: Arc<dyn ModelClient>,
     policy_mode: PolicyMode,
 ) -> (String, Arc<GatewayState>) {
-    spawn_gateway_with_token(model, policy_mode, None).await
+    spawn_gateway_with_token(model, policy_mode, None, None).await
 }
 
-/// [`spawn_gateway`] behind a static bearer token (`None` = auth off).
+/// [`spawn_gateway`] behind a static bearer token (`None` = auth off)
+/// and with an optional runtime mode switch (`None` = the mode route
+/// refuses).
 async fn spawn_gateway_with_token(
     model: Arc<dyn ModelClient>,
     policy_mode: PolicyMode,
     token: Option<String>,
+    mode_switch: Option<Arc<ModeSwitch>>,
 ) -> (String, Arc<GatewayState>) {
     let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let agents = Arc::new(AgentRegistryService::new(Arc::clone(&sessions)));
@@ -162,7 +165,12 @@ async fn spawn_gateway_with_token(
         BackoffPolicy::default(),
     ));
 
-    let state = Arc::new(GatewayState::new(sessions, agents, driver, token));
+    let state = GatewayState::new(sessions, agents, driver, token);
+    let state = match mode_switch {
+        Some(switch) => state.with_mode_switch(switch),
+        None => state,
+    };
+    let state = Arc::new(state);
     // The bridge attaches to THIS bash instance — parallel tests each
     // get their own decider (the process-global would be overwritten by
     // the next test's spawn).
@@ -1518,6 +1526,7 @@ async fn bearer_token_gates_every_route() {
         Arc::new(EchoModel),
         PolicyMode::AllowBash,
         Some("s3cret".to_owned()),
+        None,
     )
     .await;
     let url = format!("{gated}{route}");
@@ -1561,6 +1570,7 @@ async fn bearer_scheme_is_case_insensitive() {
         Arc::new(EchoModel),
         PolicyMode::AllowBash,
         Some("s3cret".to_owned()),
+        None,
     )
     .await;
     let url = format!("{gated}{route}");
@@ -1589,5 +1599,77 @@ async fn bearer_scheme_is_case_insensitive() {
     assert_eq!(
         status, 401,
         "case-insensitivity covers the scheme, not the token"
+    );
+}
+
+/// RED (p0a): the runtime mode switch. `POST /v1/mode` acknowledges a
+/// known mode with 200, refuses an unknown name with 400 carrying the
+/// honest reason, and a gateway with NO switch wired refuses honestly
+/// rather than pretending the mode changed.
+#[tokio::test]
+async fn the_mode_route_switches_known_modes_and_refuses_the_rest() {
+    let switch_calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::clone(&switch_calls);
+    let switch: Arc<ModeSwitch> = Arc::new(move |mode: &str| {
+        // The composition-root stand-in: only the four known names pass.
+        match mode {
+            "default" | "permissive" | "plan" | "accept-edits" => {
+                calls
+                    .lock()
+                    .expect("switch-calls lock poisoned")
+                    .push(mode.to_owned());
+                Ok(())
+            }
+            other => Err(format!("unknown mode \"{other}\"")),
+        }
+    });
+    let (base, _state) = spawn_gateway_with_token(
+        Arc::new(EchoModel),
+        PolicyMode::AllowBash,
+        None,
+        Some(switch),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let (status, body) = post_json(
+        &client,
+        &format!("{base}/v1/mode"),
+        serde_json::json!({ "mode": "plan" }),
+    )
+    .await;
+    assert_eq!(status, 200, "a known mode is acknowledged: {body}");
+    assert_eq!(body, serde_json::json!({ "mode": "plan" }));
+
+    let (status, body) = post_json(
+        &client,
+        &format!("{base}/v1/mode"),
+        serde_json::json!({ "mode": "yolo" }),
+    )
+    .await;
+    assert_eq!(status, 400, "an unknown mode is refused: {body}");
+    assert!(
+        body["error"].as_str().unwrap_or_default().contains("yolo"),
+        "the refusal names the bad mode: {body}"
+    );
+    assert_eq!(
+        *switch_calls.lock().expect("switch-calls lock poisoned"),
+        vec!["plan".to_owned()],
+        "the switch saw exactly the accepted mode"
+    );
+
+    let (plain, _state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let (status, body) = post_json(
+        &client,
+        &format!("{plain}/v1/mode"),
+        serde_json::json!({ "mode": "plan" }),
+    )
+    .await;
+    assert_eq!(status, 400, "no switch wired: the route refuses: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no mode switch"),
+        "the refusal says what is missing: {body}"
     );
 }

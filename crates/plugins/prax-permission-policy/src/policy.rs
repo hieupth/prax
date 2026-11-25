@@ -27,6 +27,10 @@ pub struct Rule {
     pub target: String,
     /// What happens when it matches.
     pub effect: Effect,
+    /// Overrides the policy's default wording for this rule's Ask and
+    /// Deny decisions (`None` = the policy's own wording). A `config`
+    /// rule's `ask_reason` lands here.
+    pub reason: Option<String>,
 }
 
 impl Rule {
@@ -39,7 +43,17 @@ impl Rule {
         Self {
             target: tool.to_owned(),
             effect,
+            reason: None,
         }
+    }
+
+    /// The same rule with a decision-wording override: the Ask and Deny
+    /// verdicts this rule produces carry it instead of the policy's
+    /// default wording.
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
     }
 
     fn matches(&self, tool: &NamespacedName) -> bool {
@@ -112,6 +126,18 @@ impl Policy {
         self.rules.len()
     }
 
+    /// The installed rules, in evaluation order (first match wins).
+    #[must_use]
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    /// The default effect for a call no rule matches.
+    #[must_use]
+    pub fn default_effect(&self) -> Effect {
+        self.default_effect
+    }
+
     /// Decide for one tool call. First matching rule wins; no match falls
     /// to the default effect (deny in every shipped preset).
     #[must_use]
@@ -125,6 +151,7 @@ impl Policy {
             &Rule {
                 target: String::new(),
                 effect: self.default_effect,
+                reason: None,
             },
             tool,
         )
@@ -134,10 +161,16 @@ impl Policy {
         match rule.effect {
             Effect::Allow => Decision::Allow,
             Effect::Ask => Decision::Ask {
-                reason: format!("`{tool}` requires approval"),
+                reason: rule
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("`{tool}` requires approval")),
             },
             Effect::Deny => Decision::Deny {
-                reason: format!("`{tool}` is denied by policy"),
+                reason: rule
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("`{tool}` is denied by policy")),
             },
         }
     }
@@ -211,6 +244,7 @@ mod tests {
             vec![Rule {
                 target: "builtin/*".to_owned(),
                 effect: Effect::Allow,
+                reason: None,
             }],
             Effect::Deny,
         );

@@ -146,6 +146,27 @@ impl SkillCatalog {
         discovery::prompt_section(&inner.skills)
     }
 
+    /// The catalogue summary the prompt seam carries: name + one-line
+    /// description per skill, catalogue order. Reflects the LAST
+    /// [`SkillCatalog::rescan`] — rescan first when the workspace may
+    /// have changed, so a new skill reaches the next step.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the catalogue lock is poisoned.
+    #[must_use]
+    pub fn summaries(&self) -> Vec<prax_contract::prompt::SkillSummary> {
+        let inner = self.inner.read().expect("skill catalog lock poisoned");
+        inner
+            .skills
+            .values()
+            .map(|skill| prax_contract::prompt::SkillSummary {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+            })
+            .collect()
+    }
+
     /// Skipped skills and why (operator diagnostics).
     ///
     /// # Panics
@@ -267,6 +288,7 @@ fn invalid(reason: &str) -> ToolOutcome {
 #[derive(Debug, Clone)]
 pub struct SkillPlugin {
     root: PathBuf,
+    catalog: Option<Arc<SkillCatalog>>,
 }
 
 /// Prepared input: the sealed catalogue.
@@ -284,7 +306,23 @@ impl SkillPlugin {
     /// Discover skills under `<root>/.prax/skills`.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            catalog: None,
+        }
+    }
+
+    /// Share an EXTERNALLY-CONSTRUCTED catalogue: the composition root
+    /// keeps the same handle the plugin applies, so it can feed the
+    /// driver a live summaries view (and rescan) while the plugin
+    /// registers the tools. Without this the catalogue would be sealed
+    /// inside the plugin and the model would never see skill names.
+    #[must_use]
+    pub fn with_catalog(root: impl Into<PathBuf>, catalog: Arc<SkillCatalog>) -> Self {
+        Self {
+            root: root.into(),
+            catalog: Some(catalog),
+        }
     }
 }
 
@@ -295,9 +333,11 @@ impl Plugin for SkillPlugin {
     type ApplyError = SkillPluginError;
 
     fn prepare(&self, (): ()) -> Result<SkillInput, std::convert::Infallible> {
-        Ok(SkillInput {
-            catalog: Arc::new(SkillCatalog::new(self.root.clone())),
-        })
+        let catalog = self
+            .catalog
+            .clone()
+            .unwrap_or_else(|| Arc::new(SkillCatalog::new(self.root.clone())));
+        Ok(SkillInput { catalog })
     }
 
     #[expect(

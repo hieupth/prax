@@ -83,6 +83,10 @@ impl cordis_core::Service for GatewayService {
 pub struct GatewayPlugin {
     /// The static bearer token requests must present; `None` disables auth.
     token: Option<String>,
+    /// The runtime permission-mode switch, handed in as data by the
+    /// composition root (see [`state::ModeSwitch`]); `None` means
+    /// `POST /v1/mode` honestly refuses.
+    mode_switch: Option<Arc<state::ModeSwitch>>,
 }
 
 impl std::fmt::Debug for GatewayPlugin {
@@ -91,6 +95,7 @@ impl std::fmt::Debug for GatewayPlugin {
         // value never printed.
         f.debug_struct("GatewayPlugin")
             .field("token", &self.token.is_some())
+            .field("mode_switch", &self.mode_switch.is_some())
             .finish()
     }
 }
@@ -100,7 +105,20 @@ impl GatewayPlugin {
     /// open (tests, loopback).
     #[must_use]
     pub fn new(token: Option<String>) -> Self {
-        Self { token }
+        Self {
+            token,
+            mode_switch: None,
+        }
+    }
+
+    /// Attach the runtime permission-mode switch the composition root
+    /// composed over its live policy: `POST /v1/mode` forwards mode
+    /// names to it, so a headless operator (no TUI attached) switches
+    /// the stack's posture over HTTP.
+    #[must_use]
+    pub fn with_mode_switch(mut self, switch: Arc<state::ModeSwitch>) -> Self {
+        self.mode_switch = Some(switch);
+        self
     }
 }
 
@@ -155,6 +173,12 @@ impl Plugin for GatewayPlugin {
         // never name the compaction plugin.
         if let Ok(compaction) = ctx.try_service::<CompactorSlot>() {
             state = state.with_compaction(Arc::clone(&compaction.compactor));
+        }
+        // The mode switch is the composition root's data: attach it when
+        // the boot wired one, so `POST /v1/mode` reaches the live policy
+        // without this plugin ever naming the policy engine.
+        if let Some(switch) = &self.mode_switch {
+            state = state.with_mode_switch(Arc::clone(switch));
         }
         let state = Arc::new(state);
         // Route `ask` verdicts from the booted bash tool to humans.

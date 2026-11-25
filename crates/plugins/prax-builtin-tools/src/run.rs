@@ -202,15 +202,18 @@ impl RunTool {
             }
         };
 
-        // 1–2. Permission — the verdict leg of the shared guard chain
-        //    (see [`GuardChain::authorize`]): the policy verdict decides
-        //    the door, an `ask` verdict yields the ledgered approval
-        //    dispatch rechecks, and the sealed decision is revalidated
-        //    against a mid-flight policy swap. The payload summary is
-        //    the command itself; the chain prefixes the policy's reason.
-        let approval = match self.guard.authorize(
+        // 1–2. Permission — the ARGUMENT-AWARE verdict leg of the shared
+        //    guard chain (see [`GuardChain::authorize_call`]): the policy
+        //    decides WITH the command in hand (a command-prefix allowlist
+        //    config runs those ask-free), an `ask` verdict yields the
+        //    ledgered approval dispatch rechecks, and the sealed decision
+        //    is revalidated against a mid-flight policy swap. The payload
+        //    summary is the command itself; the chain prefixes the
+        //    policy's reason.
+        let approval = match self.guard.authorize_call(
             &ctx.session,
             &Self::tool_name(),
+            command,
             &arguments_hash(command),
             &format!("`{command}`"),
             self.approval_ttl_ms,
@@ -538,6 +541,7 @@ mod tests {
     use prax_contract::session::{SessionId, SessionStore};
     use prax_contract::terminal::TerminalFailure;
     use prax_contract::tool::CancellationToken;
+    use prax_permission_policy::LivePolicy;
     use prax_permission_policy::PermissionPolicyService;
     use prax_permission_policy::policy::{Effect, Policy, Rule};
     use prax_sessions::checkpoint::CheckpointPolicyService;
@@ -660,6 +664,61 @@ mod tests {
             *recorder.0.lock().expect("recorder lock poisoned"),
             vec!["echo in time".to_owned()],
             "the command ran exactly once"
+        );
+    }
+
+    /// RED (p0a): the command-prefix allowlist. In a serve posture
+    /// (`builtin/run` asks), an allowlisted prefix runs ask-free — NO
+    /// decider is attached, so any ask would refuse — while a command
+    /// outside the allowlist still asks (and refuses: nobody to ask).
+    #[test]
+    fn command_prefix_allowlist_skips_the_ask() {
+        let recorder = Arc::new(RecordingExecutor(Mutex::new(Vec::new())));
+        let executor: Arc<dyn TerminalExecutor> = Arc::<RecordingExecutor>::clone(&recorder);
+        let sessions: Arc<dyn SessionStore> =
+            Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+        let session = sessions
+            .create(None, prax_sessions::core::now_millis())
+            .expect("session")
+            .id();
+        let tool = RunTool::new(
+            executor,
+            Arc::new(LivePolicy::with_command_prefixes(
+                Policy::from_rules(vec![Rule::exact("builtin/run", Effect::Ask)], Effect::Deny),
+                vec!["echo ".to_owned()],
+            )),
+            Arc::new(ApprovalService::new(Arc::clone(&sessions))),
+            Arc::new(CheckpointPolicyService::new(sessions)),
+        );
+        let outcome = tool.invoke_ctx(
+            &ToolContext {
+                session: SessionId(session.0),
+                agent: AgentId(session.0),
+                cancellation: CancellationToken::new(),
+            },
+            &serde_json::json!({ "command": "echo hi" }),
+        );
+        assert!(
+            matches!(outcome, ToolOutcome::Succeeded { .. }),
+            "an allowlisted prefix runs ask-free: {outcome:?}"
+        );
+        let refused_outcome = tool.invoke_ctx(
+            &ToolContext {
+                session: SessionId(session.0),
+                agent: AgentId(session.0),
+                cancellation: CancellationToken::new(),
+            },
+            &serde_json::json!({ "command": "rm -rf /tmp/nothing" }),
+        );
+        assert!(
+            matches!(refused_outcome, ToolOutcome::Failed { .. }),
+            "outside the allowlist the ask stands and refuses with \
+             nobody to ask: {refused_outcome:?}"
+        );
+        assert_eq!(
+            *recorder.0.lock().expect("recorder lock poisoned"),
+            vec!["echo hi".to_owned()],
+            "exactly the allowlisted command ran"
         );
     }
 

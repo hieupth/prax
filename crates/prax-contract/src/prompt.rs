@@ -15,6 +15,17 @@ use crate::auth::{PrincipalId, WorkspaceId};
 use crate::session::AgentId;
 use crate::tool::ToolSnapshot;
 
+/// One skill in the catalogue, as the system prompt shows it: the
+/// invocation name and its one-line description (bodies never ride the
+/// seam — they load through the `skill` tool on demand).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkillSummary {
+    /// The invocation name (the `skill` tool's `name` argument).
+    pub name: String,
+    /// The one-line frontmatter description.
+    pub description: String,
+}
+
 /// Who and what one step is for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PromptRequest {
@@ -27,6 +38,13 @@ pub struct PromptRequest {
     /// Operator/model-visible extra instructions, appended verbatim in
     /// order.
     pub extra_instructions: Vec<String>,
+    /// The skill catalogue the model may invoke through the `skill`
+    /// tool, in catalogue order; empty when the workspace has no
+    /// skills, and then no section renders. Injection order at this
+    /// seam is part of the contract: the assembled system prompt
+    /// first, then `extra_instructions` (the workspace instructions
+    /// block rides there), then this catalogue.
+    pub available_skills: Vec<SkillSummary>,
 }
 
 /// An assembled system prompt.
@@ -101,6 +119,7 @@ mod tests {
             workspace: WorkspaceId("w".to_owned()),
             agent: AgentId(uuid::Uuid::new_v4()),
             extra_instructions: Vec::new(),
+            available_skills: Vec::new(),
         };
         let snapshot = ToolSnapshot {
             generation: Generation(0),

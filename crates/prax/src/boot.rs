@@ -40,7 +40,10 @@ use prax_llm_openai_provider::service::LlmService;
 use prax_llm_openai_provider::{LlmPlugin, LlmPluginError};
 use prax_mcp_manager::McpManagerPlugin;
 use prax_mcp_manager::McpManagerService;
+use prax_mcp_manager::ServerSpec;
+use prax_permission_policy::LivePolicy;
 use prax_permission_policy::PermissionPlugin;
+use prax_permission_policy::policy::Rule;
 use prax_sessions::core::SessionPersistenceService;
 use prax_sessions::{CheckpointPolicyPlugin, PersistencePlugin, SessionPlugin};
 use prax_shell::terminal_plugin::TerminalPlugin;
@@ -51,7 +54,7 @@ use prax_tools::registry_plugin::ToolsPlugin;
 use serde::de::DeserializeOwned;
 
 use crate::config::route_config;
-use crate::policy::{permissive_policy, serve_policy};
+use crate::policy::{KNOWN_MODES, initial_policy, mode_policy};
 use crate::summarizer::LlmSummarizer;
 
 /// What to boot. The CLI serves the full stack; `--turn`, the TUI, and
@@ -124,6 +127,30 @@ struct PluginOverride {
     register: Box<dyn Fn(&mut PluginRegistry) + Send + Sync>,
 }
 
+/// Operator-configured policy knobs, handed in through
+/// [`BootStackBuilder::with_policy_config`]: the initial permission
+/// mode, the `prax.toml` rule rows, and the command-prefix allowlist.
+/// The config load (`load_config`) has already warned about and
+/// skipped every invalid entry, and validated the mode against the
+/// known vocabulary. `Default` reproduces today's boot exactly: the
+/// posture default policy, no file rules, no allowlist.
+#[derive(Clone, Debug, Default)]
+pub struct PolicyConfig {
+    /// The initial mode (one of [`KNOWN_MODES`]); `None` = the posture
+    /// default — `permissive` for headless boots, `default` (serve)
+    /// otherwise. A serve boot whose initial mode is `permissive` is
+    /// the refused gateway+permissive pairing, now via the mode knob.
+    pub initial_mode: Option<String>,
+    /// The operator's rule rows, layered BEFORE the mode's own rules
+    /// (first match wins: a file row refines the mode's blanket
+    /// grants; an empty list is the pure mode default).
+    pub file_rules: Vec<Rule>,
+    /// Commands starting with one of these prefixes run ask-free where
+    /// the mode would ask (`prax.toml [policy.allow]
+    /// command_prefixes`). A deny is never widened.
+    pub command_prefixes: Vec<String>,
+}
+
 impl std::fmt::Debug for PluginOverride {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PluginOverride").finish_non_exhaustive()
@@ -133,8 +160,8 @@ impl std::fmt::Debug for PluginOverride {
 /// The boot assembly with its override points. The defaults reproduce
 /// [`boot_stack`] exactly (the function is a thin wrapper over
 /// `BootStackBuilder::new(config).build()`); the overrides are
-/// additive, each documented for what it is for, and there are only
-/// two — a third would need a proven consumer first:
+/// additive, each documented for what it is for, and each exists for a
+/// proven consumer:
 ///
 /// - [`model_client`](BootStackBuilder::model_client): supply the
 ///   model seam (`prax/model-client`) yourself — a scripted client for
@@ -142,6 +169,13 @@ impl std::fmt::Debug for PluginOverride {
 ///   forking the boot. The provider wiring for `prax/llm` stays on the
 ///   same routes; only the seam the agent loop (and the compaction
 ///   summarizer) resolve is replaced.
+/// - [`policy_config`](BootStackBuilder::with_policy_config): carry
+///   the operator's policy knobs into the boot (initial permission
+///   mode, `prax.toml` rule rows, command-prefix allowlist). Absent,
+///   the boot is the posture-default boot it always was.
+/// - [`mcp_servers`](BootStackBuilder::with_mcp_servers): carry the
+///   trusted profile's MCP stdio servers into the boot. Absent or
+///   empty, the boot is the zero-server boot it always was.
 /// - [`plugin_override`](BootStackBuilder::plugin_override): swap ONE
 ///   registered plugin by its registry key before boot (a fake gateway
 ///   in tests, a variant plugin for a scenario). The key must be one
@@ -154,6 +188,12 @@ impl std::fmt::Debug for PluginOverride {
 pub struct BootStackBuilder {
     /// What to boot.
     config: StackConfig,
+    /// The operator's policy knobs (initial mode, file rules,
+    /// command allowlist); `Default` = today's posture defaults.
+    policy: PolicyConfig,
+    /// The trusted profile's MCP stdio servers; empty = the
+    /// zero-server boot.
+    mcp_servers: Vec<ServerSpec>,
     /// The caller-supplied model seam, if any.
     model: Option<Arc<dyn ModelClient>>,
     /// Pending single-plugin swaps, keyed by registry key (a repeated
@@ -165,6 +205,8 @@ impl std::fmt::Debug for BootStackBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BootStackBuilder")
             .field("config", &self.config)
+            .field("policy", &self.policy)
+            .field("mcp_servers", &self.mcp_servers.len())
             .field("model_client", &self.model.is_some())
             .field(
                 "plugin_overrides",
@@ -181,9 +223,32 @@ impl BootStackBuilder {
     pub fn new(config: StackConfig) -> Self {
         Self {
             config,
+            policy: PolicyConfig::default(),
+            mcp_servers: Vec::new(),
             model: None,
             overrides: BTreeMap::new(),
         }
+    }
+
+    /// Carry the trusted profile's MCP stdio servers into the boot:
+    /// each one spawns and handshakes during the boot's plugin phase,
+    /// its tools register through the registry slot, and one that
+    /// fails to start is dropped with a printed warning. An empty (or
+    /// absent) list is exactly the zero-server boot.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, servers: Vec<ServerSpec>) -> Self {
+        self.mcp_servers = servers;
+        self
+    }
+
+    /// Carry the operator's policy knobs into the boot: the initial
+    /// permission mode, the `prax.toml` rule rows, and the
+    /// command-prefix allowlist (see [`PolicyConfig`]). Without this
+    /// call the boot is exactly the pre-policy-config boot.
+    #[must_use]
+    pub fn with_policy_config(mut self, policy: PolicyConfig) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Replace the model seam the agent loop resolves — the red-team
@@ -239,20 +304,32 @@ impl BootStackBuilder {
     /// # Errors
     ///
     /// Any refused boot or wiring step, exactly as [`boot_stack`]: the
-    /// gateway+permissive posture, an override naming a plugin the
-    /// defaults do not register, boot/readiness failures, and (serve
-    /// mode) bind failures — startup problems are operator-facing.
+    /// gateway+permissive posture (via the flag or the initial mode),
+    /// an override naming a plugin the defaults do not register,
+    /// boot/readiness failures, and (serve mode) bind failures —
+    /// startup problems are operator-facing.
     ///
     /// # Panics
     ///
     /// Panics if the builtin or skill plugin's prepare step fails — both
     /// are infallible by construction (unit-config prepare).
     pub async fn build(self) -> Result<BootedStack, String> {
-        assemble(&self.config, self.model.as_ref(), &self.overrides).await
+        let skill_catalog = Arc::new(prax_skill::SkillCatalog::new(self.config.workspace.clone()));
+        assemble(
+            &self.config,
+            &self.policy,
+            &self.mcp_servers,
+            self.model.as_ref(),
+            &self.overrides,
+            &skill_catalog,
+        )
+        .await
     }
 }
 
-/// Boot the whole stack per `config`. See [`StackConfig`].
+/// Boot the whole stack per `config` — the posture defaults, no policy
+/// config, no overrides. See [`StackConfig`] and
+/// [`BootStackBuilder::with_policy_config`].
 ///
 /// # Errors
 ///
@@ -267,13 +344,26 @@ pub async fn boot_stack(config: &StackConfig) -> Result<BootedStack, String> {
     BootStackBuilder::new(config.clone()).build().await
 }
 
-/// The boot transaction, parameterized by the builder's overrides.
-/// `boot_stack` runs it with no overrides at all.
-async fn assemble(
-    config: &StackConfig,
-    model: Option<&Arc<dyn ModelClient>>,
-    overrides: &BTreeMap<String, PluginOverride>,
-) -> Result<BootedStack, String> {
+/// The initial permission mode for a boot: the operator's configured
+/// mode, else the posture default — `permissive` headless, `default`
+/// (serve) behind the gateway. The config load has already validated
+/// any configured name.
+fn resolved_initial_mode<'a>(config: &StackConfig, policy: &'a PolicyConfig) -> &'a str {
+    policy
+        .initial_mode
+        .as_deref()
+        .unwrap_or(if config.permissive {
+            "permissive"
+        } else {
+            "default"
+        })
+}
+
+/// The refused postures, fail-closed before anything spawns: a
+/// reachable listener paired with a policy that auto-approves
+/// `builtin/run` is exactly what the gateway's ask-decider exists to
+/// prevent — via the `permissive` flag or via the initial mode.
+fn refused_posture(config: &StackConfig, policy: &PolicyConfig) -> Result<(), String> {
     // Refused posture: a reachable listener that auto-approves
     // `builtin/run` is exactly what the gateway's ask-decider exists to
     // prevent. Serve mode pairs the gateway with the ask policy;
@@ -287,8 +377,43 @@ async fn assemble(
                 .to_owned(),
         );
     }
+    // The same invariant through the mode knob: a serve boot whose
+    // INITIAL mode is permissive is the same listener + auto-approve
+    // pairing, reached via `prax.toml [policy] mode` or `PRAX_MODE`.
+    if config.gateway && resolved_initial_mode(config, policy) == "permissive" {
+        return Err(
+            "refused boot: gateway + initial mode \"permissive\" would listen \
+             on the network while auto-approving every `builtin/run` — serve \
+             mode must pair the gateway with a mode that asks (the human \
+             decides); headless boots may start `permissive` with no gateway"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// The boot transaction, parameterized by the builder's policy config,
+/// MCP servers, model override, and plugin overrides. `boot_stack`
+/// runs it with all defaults.
+async fn assemble(
+    config: &StackConfig,
+    policy: &PolicyConfig,
+    mcp_servers: &[ServerSpec],
+    model: Option<&Arc<dyn ModelClient>>,
+    overrides: &BTreeMap<String, PluginOverride>,
+    skill_catalog: &Arc<prax_skill::SkillCatalog>,
+) -> Result<BootedStack, String> {
+    refused_posture(config, policy)?;
     let ctx = Context::new();
-    let registry = build_registry(config, &ctx, model, overrides)?;
+    let registry = build_registry(
+        config,
+        policy,
+        mcp_servers,
+        &ctx,
+        model,
+        overrides,
+        skill_catalog,
+    )?;
     let profile = profile(config.gateway);
     let host = Host::boot(
         &ctx,
@@ -307,8 +432,8 @@ async fn assemble(
     let wired = async {
         // Post-boot mounting, in order: the builtin tools (after the
         // gateway, when present, so the decider bridge resolves), then
-        // skill, then the orchestration plugin built over the live
-        // driver.
+        // skill, then the MCP tools, then the orchestration plugin
+        // built over the live driver.
         let driver = ctx
             .try_service::<TurnDriverSlot>()
             .map_err(|error| format!("driver unavailable: {error}"))?;
@@ -322,12 +447,14 @@ async fn assemble(
             .await
             .map_err(|error| format!("builtin tools failed: {error:?}"))?;
 
-        let skill = SkillPlugin::new(config.workspace.clone());
+        let skill = SkillPlugin::with_catalog(config.workspace.clone(), Arc::clone(skill_catalog));
         let skill_input = skill.prepare(()).expect("skill prepare is infallible");
         skill
             .apply(ctx.clone(), &skill_input)
             .await
             .map_err(|error| format!("skill failed: {error:?}"))?;
+
+        mount_mcp(&ctx)?;
 
         // The child ceiling: the SEAM, never the policy engine's
         // concrete type — whatever published `prax/child-ceiling` bounds
@@ -396,6 +523,39 @@ async fn assemble(
         app,
         listener,
     })
+}
+
+/// The MCP mount: the manager's boot warnings reach the operator (a
+/// configured server that failed to start is dropped — visibly, never
+/// silently; an empty server list warns nothing), then its tools
+/// register through the SAME registry slot as every other provider.
+/// The manager's connections opened during the plugin phase, so the
+/// registration is a pure snapshot push — and a refusal fails the
+/// boot (fail-closed), never a silently missing tool.
+fn mount_mcp(ctx: &Context) -> Result<(), String> {
+    let manager = ctx
+        .try_service::<McpManagerService>()
+        .map_err(|error| format!("mcp manager unavailable: {error}"))?;
+    emit_boot_warnings(&manager.warnings());
+    let registry = ctx
+        .try_service::<ToolRegistrySlot>()
+        .map_err(|error| format!("tool registry unavailable: {error}"))?;
+    manager
+        .register_tools(registry.registry.as_ref())
+        .map_err(|error| format!("mcp tools failed: {error}"))?;
+    Ok(())
+}
+
+/// Boot warnings reach the operator on stderr (the config load's own
+/// pattern: warnings as data, the caller owns the output).
+#[expect(
+    clippy::print_stderr,
+    reason = "boot warnings are operator-facing and belong on stderr"
+)]
+fn emit_boot_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("prax: warning: {warning}");
+    }
 }
 
 /// One readiness probe: the catalogue row names it, the published type
@@ -469,9 +629,10 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
         // `prax/sandbox-preflight`, so an alternative confinement engine
         // publishing only it boots through `plugin_override`.
         probe::<SandboxPreflightSlot>(ServiceName::Sandbox),
-        // prax/mcp-manager keeps the concrete probe: M1 is zero-server —
-        // no contract seam exists (configure is refused), so the manager
-        // is the deliverable itself, not a seam behind a consumer.
+        // prax/mcp-manager keeps the concrete probe: the boot itself
+        // resolves this exact type to emit its warnings and mount its
+        // tools (like the gateway below, it is a deliverable the
+        // wiring consumes, not a seam behind a consumer).
         probe::<McpManagerService>(ServiceName::McpManager),
     ];
     if gateway {
@@ -488,9 +649,12 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
 
 fn build_registry(
     config: &StackConfig,
+    policy: &PolicyConfig,
+    mcp_servers: &[ServerSpec],
     ctx: &Context,
     model: Option<&Arc<dyn ModelClient>>,
     overrides: &BTreeMap<String, PluginOverride>,
+    skill_catalog: &Arc<prax_skill::SkillCatalog>,
 ) -> Result<PluginRegistry, String> {
     let route_config = route_config();
     let route = Routes::new(vec![route_config.clone()]);
@@ -509,14 +673,15 @@ fn build_registry(
         "terminal",
         TerminalPlugin::with_default_cwd(&config.workspace),
     );
-    registry.register_plugin(
-        "permission-policy",
-        PermissionPlugin::new(if config.permissive {
-            permissive_policy()
-        } else {
-            serve_policy()
-        }),
-    );
+    // The permission engine boots from the resolved initial mode with
+    // the operator's file rules layered first, and carries the
+    // command-prefix allowlist. The plugin keeps the live handle: the
+    // gateway's mode switch below swaps THIS policy at runtime.
+    let initial = initial_policy(resolved_initial_mode(config, policy), &policy.file_rules);
+    let permission =
+        PermissionPlugin::new_with_command_prefixes(initial, policy.command_prefixes.clone());
+    let live_policy: Arc<LivePolicy> = permission.live_policy();
+    registry.register_plugin("permission-policy", permission);
     registry.register_plugin("tool-executor", ToolExecutorPlugin::new(4));
     registry.register_plugin(
         "sandbox",
@@ -541,10 +706,18 @@ fn build_registry(
     }
     // The prompt presents the stack's REAL identity: the principal every
     // admission runs under and the configured workspace directory.
-    let mut agent_loop = ReactLoopPlugin::new(BackoffPolicy::default()).with_identity(
-        PrincipalId("operator".to_owned()),
-        WorkspaceId(config.workspace.display().to_string()),
-    );
+    let mut agent_loop = ReactLoopPlugin::new(BackoffPolicy::default())
+        .with_identity(
+            PrincipalId("operator".to_owned()),
+            WorkspaceId(config.workspace.display().to_string()),
+        )
+        .with_available_skills({
+            let skill_catalog = Arc::clone(skill_catalog);
+            Arc::new(move || {
+                skill_catalog.rescan();
+                skill_catalog.summaries()
+            })
+        });
     if config.selector {
         agent_loop = agent_loop.with_step_selector(Arc::new(
             prax_tool_selector_cactus::selector::ToolSelectorService::new(Some(Arc::new(
@@ -553,7 +726,7 @@ fn build_registry(
         ));
     }
     registry.register_plugin("agent-loop", agent_loop);
-    registry.register_plugin("mcp-manager", McpManagerPlugin);
+    registry.register_plugin("mcp-manager", McpManagerPlugin::new(mcp_servers.to_vec()));
     if config.gateway {
         // The compaction summarizer rides the same model route the
         // agent loop uses (the host owns the model route, so it supplies
@@ -568,7 +741,24 @@ fn build_registry(
             "compaction",
             CompactionPlugin::new(Arc::new(summarizer), CompactionPolicy::default()),
         );
-        registry.register_plugin("gateway", GatewayPlugin::new(config.token.clone()));
+        // The runtime mode switch: map the mode name to its posture and
+        // swap the live policy the permission plugin published. Unknown
+        // names are the route's 400, never a silent no-op.
+        let switch_live = Arc::clone(&live_policy);
+        let mode_switch = Arc::new(move |mode: &str| {
+            let swapped = mode_policy(mode).ok_or_else(|| {
+                format!(
+                    "unknown mode \"{mode}\" (known: {})",
+                    KNOWN_MODES.join(", ")
+                )
+            })?;
+            switch_live.swap(swapped);
+            Ok(())
+        });
+        registry.register_plugin(
+            "gateway",
+            GatewayPlugin::new(config.token.clone()).with_mode_switch(mode_switch),
+        );
     }
     // Single-plugin swaps apply AFTER the defaults, validated
     // fail-closed before anything spawns: an override naming a key the
@@ -741,5 +931,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The posture invariant extends to the mode knob: a serve boot
+    /// whose INITIAL mode is permissive is the same refused
+    /// listener + auto-approve pairing, reached via the policy config.
+    #[tokio::test]
+    async fn a_permissive_initial_mode_under_the_gateway_is_refused() {
+        let config = StackConfig {
+            gateway: true,
+            permissive: false,
+            selector: false,
+            workspace: PathBuf::from("/tmp/prax-mode-refusal"),
+            data_dir: PathBuf::from("/tmp/prax-mode-refusal/data"),
+            port: 0,
+            token: None,
+        };
+        let Err(error) = BootStackBuilder::new(config)
+            .with_policy_config(PolicyConfig {
+                initial_mode: Some("permissive".to_owned()),
+                ..PolicyConfig::default()
+            })
+            .build()
+            .await
+        else {
+            panic!("gateway + permissive INITIAL mode must refuse to boot");
+        };
+        assert!(error.contains("permissive"), "names the refusal: {error}");
     }
 }
