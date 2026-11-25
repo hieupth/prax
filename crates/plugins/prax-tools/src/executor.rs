@@ -11,6 +11,8 @@ use prax_contract::tool::{
     ToolContext, ToolExecutor, ToolOutcome, ToolRegistry,
 };
 
+use crate::hooks::{HookFacts, Hooks};
+
 /// One settled call, in model order — CONTRACT-owned so the driver
 /// settles through the executor seam without naming this crate
 /// (`prax_contract::tool::SettledCall`; re-exported here so every
@@ -69,12 +71,17 @@ pub struct ToolExecutorService {
     /// e.g. an mcp tool was pure decoration). Where it resolves from,
     /// and what happens when it cannot, is the [`GateSource`] story.
     gate_source: GateSource,
+    /// The operator's hooks (`prax.toml [hooks]`), shared by every
+    /// dispatch. `None` — the bare-test-rig and hook-less boot — leaves
+    /// `run_one` byte-identical to the hook-less executor.
+    hooks: Option<Arc<Hooks>>,
 }
 
 impl std::fmt::Debug for ToolExecutorService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToolExecutorService")
             .field("max_parallel", &self.max_parallel)
+            .field("hooks", &self.hooks.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -94,6 +101,7 @@ impl ToolExecutorService {
             registry,
             max_parallel: max_parallel.max(1),
             gate_source: GateSource::Ungated,
+            hooks: None,
         }
     }
 
@@ -109,6 +117,7 @@ impl ToolExecutorService {
             registry,
             max_parallel: max_parallel.max(1),
             gate_source: GateSource::Fixed(gate),
+            hooks: None,
         }
     }
 
@@ -133,7 +142,19 @@ impl ToolExecutorService {
             registry,
             max_parallel: max_parallel.max(1),
             gate_source: GateSource::FromContext(ctx),
+            hooks: None,
         }
+    }
+
+    /// Carry the operator's hooks onto the executor: `pre_tool` runs
+    /// before every dispatch — a non-zero exit (or a budget kill)
+    /// refuses the call with the hook's output as the reason — and
+    /// `post_tool` runs after every settlement, its failures logged and
+    /// never altering the outcome.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Hooks) -> Self {
+        self.hooks = Some(Arc::new(hooks));
+        self
     }
 
     /// Execute one batch. The snapshot must be current at resolve time
@@ -197,6 +218,10 @@ impl ToolExecutorService {
             .find(|s| *s == Scheduling::Exclusive)
             .unwrap_or(Scheduling::Parallel);
 
+        // The operator's hooks, shared by every dispatch of this batch
+        // (worker threads get an `Arc` clone, never a borrow).
+        let hooks = self.hooks.clone();
+
         if mode == Scheduling::Exclusive {
             {
                 // A barrier: nothing else from this batch runs alongside.
@@ -211,7 +236,7 @@ impl ToolExecutorService {
                 for (call, tool, arguments) in resolved {
                     let ctx = Self::context_for(batch);
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        Self::run_one(tool, arguments, &ctx, now)
+                        Self::run_one(hooks.as_deref(), tool, arguments, &ctx, now)
                     }))
                     .unwrap_or_else(|panic| panicked_settlement(&panic_message(&panic)));
                     results.push((call, outcome));
@@ -238,10 +263,11 @@ impl ToolExecutorService {
                             // The id stays outside; only the inputs
                             // move.
                             let ctx = Self::context_for(batch);
+                            let hooks = hooks.clone();
                             (
                                 call,
                                 std::thread::spawn(move || {
-                                    Self::run_one(tool, arguments, &ctx, now)
+                                    Self::run_one(hooks.as_deref(), tool, arguments, &ctx, now)
                                 }),
                             )
                         })
@@ -294,6 +320,7 @@ impl ToolExecutorService {
     }
 
     fn run_one(
+        hooks: Option<&Hooks>,
         tool: Result<ResolvedTool, Error>,
         arguments: serde_json::Value,
         ctx: &ToolContext,
@@ -320,8 +347,39 @@ impl ToolExecutorService {
                 };
             }
         };
-        // Session-aware tools (bash, task) own their ledger transaction;
-        // plain tools run directly. Both paths settle exactly once.
+        // The operator's hook boundary, around the ONE dispatch every
+        // call takes: `pre_tool` vetoes before anything runs (fail
+        // closed, the hook's output is the refusal reason), `post_tool`
+        // observes after settlement without touching the outcome. A
+        // cancelled call and a failed resolution never dispatch, so no
+        // hook observes them.
+        if let Some(hooks) = hooks {
+            let tool_name = tool.definition.name.to_string();
+            let session = ctx.session.0.to_string();
+            let args_json = arguments.to_string();
+            let facts = HookFacts {
+                tool: &tool_name,
+                session: &session,
+                args_json: &args_json,
+            };
+            if let Some(reason) = crate::hooks::run_pre(hooks, &facts) {
+                return policy_refused(&reason);
+            }
+            let outcome = Self::dispatch(&tool, ctx, arguments);
+            crate::hooks::run_post(hooks, &facts);
+            return outcome;
+        }
+        Self::dispatch(&tool, ctx, arguments)
+    }
+
+    /// The tool's own invocation: session-aware tools (bash, task) own
+    /// their ledger transaction; plain tools run directly. Both paths
+    /// settle exactly once.
+    fn dispatch(
+        tool: &ResolvedTool,
+        ctx: &ToolContext,
+        arguments: serde_json::Value,
+    ) -> ToolOutcome {
         if let Some(outcome) = tool.implementation.invoke_with_session(ctx, &arguments) {
             return outcome;
         }

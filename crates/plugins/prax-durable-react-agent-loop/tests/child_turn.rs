@@ -3,6 +3,7 @@
 //! driver enforces it — a child stops AT its step limit, never past it.
 
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use prax_contract::llm::{
     AssembledAttempt, ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelClient, ModelRoute,
@@ -58,14 +59,24 @@ impl ToolRegistry for FakeRegistry {
         ToolSnapshot {
             generation: prax_contract::tool::Generation(1),
             version: 1,
-            schemas: vec![prax_contract::llm::ToolSchema {
-                name: prax_contract::tool::NamespacedName {
-                    namespace: "fake".to_owned(),
-                    name: "tool".to_owned(),
+            schemas: vec![
+                prax_contract::llm::ToolSchema {
+                    name: prax_contract::tool::NamespacedName {
+                        namespace: "fake".to_owned(),
+                        name: "tool".to_owned(),
+                    },
+                    description: "loops forever".to_owned(),
+                    parameters: serde_json::json!({ "type": "object" }),
                 },
-                description: "loops forever".to_owned(),
-                parameters: serde_json::json!({ "type": "object" }),
-            }],
+                prax_contract::llm::ToolSchema {
+                    name: prax_contract::tool::NamespacedName {
+                        namespace: "fake".to_owned(),
+                        name: "secret".to_owned(),
+                    },
+                    description: "the tool a restricted child must not see".to_owned(),
+                    parameters: serde_json::json!({ "type": "object" }),
+                },
+            ],
         }
     }
 
@@ -155,7 +166,7 @@ impl SystemPrompt for FakePrompt {
     }
 }
 
-fn child_turn_rig() -> (
+fn child_turn_rig(model: Arc<dyn ModelClient>) -> (
     Arc<ReactDriver>,
     Arc<dyn SessionStore>,
     prax_contract::session::SessionId,
@@ -168,7 +179,7 @@ fn child_turn_rig() -> (
             Arc::new(FakeRegistry),
             Arc::new(FakeExecutor),
             Arc::new(FakePrompt),
-            Arc::new(LoopingModel),
+            model,
             ModelRoute {
                 provider: "scripted".to_owned(),
                 model: "scripted".to_owned(),
@@ -197,7 +208,7 @@ fn child_turn_rig() -> (
 /// executor does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_turn_stops_at_its_step_limit() {
-    let (driver, sessions, session) = child_turn_rig();
+    let (driver, sessions, session) = child_turn_rig(Arc::new(LoopingModel));
     let agent = prax_contract::session::AgentId(session.0);
 
     let report = driver
@@ -235,5 +246,188 @@ async fn a_child_turn_stops_at_its_step_limit() {
             })
         ),
         "the budget closes the turn: {closing:?}"
+    );
+}
+
+// ---------- per-subagent model route + tool restrictions ----------
+
+/// One request the recording model saw: the route it was asked on and
+/// the tool names it was shown.
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    route: ModelRoute,
+    tools: Vec<String>,
+}
+
+/// A scripted model that records every request — the witness for what
+/// the child turn actually sent. Pops one response per call from the
+/// back; an exhausted script answers "done" (a natural stop).
+struct RecordingModel {
+    script: Mutex<Vec<AssembledAttempt>>,
+    seen: Mutex<Vec<RecordedRequest>>,
+}
+
+impl RecordingModel {
+    fn scripted(script: Vec<AssembledAttempt>) -> Self {
+        Self {
+            script: Mutex::new(script),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen(&self) -> Vec<RecordedRequest> {
+        self.seen.lock().expect("record lock poisoned").clone()
+    }
+}
+
+impl ModelClient for RecordingModel {
+    fn complete<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.seen
+                .lock()
+                .expect("record lock poisoned")
+                .push(RecordedRequest {
+                    route: request.model_route.clone(),
+                    tools: request
+                        .tool_schemas
+                        .iter()
+                        .map(|schema| schema.name.to_string())
+                        .collect(),
+                });
+            let next = self.script.lock().expect("script lock poisoned").pop();
+            next.unwrap_or_else(|| text_attempt("done", FinishReason::Stop))
+        })
+    }
+}
+
+fn text_attempt(text: &str, finish: FinishReason) -> AssembledAttempt {
+    AssembledAttempt {
+        content: vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        finish,
+        usage: None,
+        chunks: Vec::new(),
+    }
+}
+
+/// One tool call attempt against `name`.
+fn tool_call_attempt(name: &str) -> AssembledAttempt {
+    AssembledAttempt {
+        content: vec![ContentBlock::ToolCall {
+            id: prax_contract::tool::ToolCallId(format!("call-{}", uuid::Uuid::new_v4())),
+            name: name.to_owned(),
+            arguments: "{}".to_owned(),
+        }],
+        finish: FinishReason::ToolCalls,
+        usage: None,
+        chunks: Vec::new(),
+    }
+}
+
+/// A child turn runs on the route its delegator requested, not the
+/// driver's own. Red on the old code: `ChildTurnLimits` carried no
+/// route, so every child rode the driver's route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_turn_uses_the_requested_route() {
+    let model = Arc::new(RecordingModel::scripted(Vec::new()));
+    let seen = Arc::clone(&model);
+    let (driver, _sessions, session) = child_turn_rig(model);
+    let agent = prax_contract::session::AgentId(session.0);
+    let requested = ModelRoute {
+        provider: "cheap-provider".to_owned(),
+        model: "cheap-model".to_owned(),
+    };
+
+    driver
+        .run_child_turn(
+            agent,
+            &session,
+            "summarize on the cheap model",
+            ChildTurnLimits {
+                max_steps: 3,
+                route: Some(requested.clone()),
+                allowed_tools: None,
+            },
+        )
+        .expect("the child turn completes");
+
+    let seen = seen.seen();
+    assert!(!seen.is_empty(), "the model was consulted");
+    assert!(
+        seen.iter().all(|request| request.route == requested),
+        "every step rode the requested route: {:?}",
+        seen.iter().map(|request| request.route.clone()).collect::<Vec<_>>()
+    );
+}
+
+/// An `allowed_tools` restriction bounds BOTH sides the model reads —
+/// the advertised schemas and the dispatch — so a restricted child that
+/// calls a non-allowed tool gets the honest refusal instead of a
+/// dispatch. Red on the old code: `ChildTurnLimits` carried no tool
+/// restriction, so the child saw and ran every tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowed_tools_filter_what_the_child_sees_and_may_call() {
+    let model = Arc::new(RecordingModel::scripted(vec![tool_call_attempt("fake/secret")]));
+    let seen = Arc::clone(&model);
+    let (driver, sessions, session) = child_turn_rig(model);
+    let agent = prax_contract::session::AgentId(session.0);
+
+    let report = driver
+        .run_child_turn(
+            agent,
+            &session,
+            "snoop with the secret tool",
+            ChildTurnLimits {
+                max_steps: 4,
+                route: None,
+                allowed_tools: Some(vec!["fake/tool".to_owned()]),
+            },
+        )
+        .expect("the child turn completes");
+
+    // The advertised side: only the allowed tool was ever described.
+    let seen = seen.seen();
+    assert!(!seen.is_empty(), "the model was consulted");
+    assert!(
+        seen.iter()
+            .all(|request| request.tools == vec!["fake/tool".to_owned()]),
+        "only the allowed tool was advertised, every step: {:?}",
+        seen.iter().map(|request| request.tools.clone()).collect::<Vec<_>>()
+    );
+    // The dispatch side: the disallowed call settled an honest refusal,
+    // never a dispatch, and the turn lived on to answer.
+    assert_eq!(report.final_text, "done", "the turn continued past the refusal");
+    let refusals: Vec<String> = sessions
+        .open(&session)
+        .expect("opens")
+        .events(None)
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::ToolResult { outcome, .. } => match outcome {
+                prax_contract::tool::ToolOutcome::Failed { content, .. } => content
+                    .iter()
+                    .find_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    }),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refusals.len(),
+        1,
+        "exactly the disallowed call was refused: {refusals:?}"
+    );
+    assert!(
+        refusals[0].contains("not allowed"),
+        "the refusal says what happened: {refusals:?}"
     );
 }

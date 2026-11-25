@@ -8,10 +8,11 @@ use prax_contract::llm::{
     AssembledAttempt, FailureKind, FinishReason, LlmRequest, ProviderRequestId, RequestMessage,
     TokenUsage,
 };
+use prax_contract::orchestration::ChildTurnLimits;
 use prax_contract::prompt::{PromptRequest, SkillSummary};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, StepId, TurnEndReason, TurnId};
 use prax_contract::session::{SessionHandle, now_millis};
-use prax_contract::tool::CancellationToken;
+use prax_contract::tool::{CancellationToken, ToolCall, ToolSnapshot};
 
 use super::{DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink, session_failure};
 
@@ -39,6 +40,47 @@ impl Default for BackoffPolicy {
 
 /// A hard stop so one runaway turn cannot loop the model forever.
 pub const MAX_STEPS_PER_TURN: usize = 32;
+
+/// The retry budget for transient server/transport failures. The
+/// asymmetry with the rate-limit budget is deliberate and documented on
+/// [`retry_budget`]: these failures say nothing about how long to wait,
+/// so a tight cap keeps a dead endpoint from stalling the turn for the
+/// full backoff budget.
+pub const TRANSIENT_MAX_ATTEMPTS: u32 = 3;
+
+/// Attempts one failure kind grants before the step surfaces the
+/// failure. Rate-limit-shaped failures (`RateLimited`, `Quota`,
+/// `Timeout`) spend the configured backoff budget — the server told us
+/// to wait and retry, so patience is the right answer. Transient
+/// server/transport failures (`Other` — the 5xx class — and
+/// `TransportClosed`) retry too, but on the tighter
+/// [`TRANSIENT_MAX_ATTEMPTS`]: they can just as easily be persistent
+/// breakage, and a turn that stalls minutes on a dead endpoint helps
+/// nobody. Everything else is fatal — blind retry cannot repair it
+/// (context overflow is compaction's job; protocol violations are
+/// deterministic; auth and request errors need a human or a new
+/// request).
+fn retry_budget(backoff: &BackoffPolicy, kind: FailureKind) -> Option<u32> {
+    match kind {
+        FailureKind::RateLimited | FailureKind::Quota | FailureKind::Timeout => {
+            Some(backoff.max_attempts)
+        }
+        FailureKind::Other | FailureKind::TransportClosed => Some(TRANSIENT_MAX_ATTEMPTS),
+        // `FailureKind` is `#[non_exhaustive]`: anything added later is
+        // fatal until it is classified deliberately.
+        _ => None,
+    }
+}
+
+/// The unrestricted child-limits the plain turn paths run under: the
+/// driver's own route, every tool advertised, the given step cap.
+fn turn_limits(max_steps: usize) -> ChildTurnLimits {
+    ChildTurnLimits {
+        max_steps: u32::try_from(max_steps).expect("step cap fits u32"),
+        route: None,
+        allowed_tools: None,
+    }
+}
 
 /// How one model step can fail: a real model outcome, or the turn's
 /// cancellation token firing mid-flight. Private vocabulary — the
@@ -125,7 +167,7 @@ impl ReactDriver {
         session: &SessionId,
         user_text: &str,
     ) -> Result<TurnReport, DriverError> {
-        self.run_turn_inner(agent, session, user_text, &mut None, MAX_STEPS_PER_TURN)
+        self.run_turn_inner(agent, session, user_text, &mut None, turn_limits(MAX_STEPS_PER_TURN))
             .await
     }
 
@@ -148,7 +190,7 @@ impl ReactDriver {
         user_text: &str,
         max_steps: usize,
     ) -> Result<TurnReport, DriverError> {
-        self.run_turn_inner(agent, session, user_text, &mut None, max_steps)
+        self.run_turn_inner(agent, session, user_text, &mut None, turn_limits(max_steps))
             .await
     }
 
@@ -176,7 +218,13 @@ impl ReactDriver {
     ) -> Result<TurnReport, DriverError> {
         let mut sink = Some(sink);
         let outcome = self
-            .run_turn_inner(agent, session, user_text, &mut sink, MAX_STEPS_PER_TURN)
+            .run_turn_inner(
+                agent,
+                session,
+                user_text,
+                &mut sink,
+                turn_limits(MAX_STEPS_PER_TURN),
+            )
             .await;
         if outcome.is_ok()
             && let Some(sink) = sink
@@ -187,16 +235,18 @@ impl ReactDriver {
     }
 
     /// The shared admission-and-drive path under `run_turn` /
-    /// `run_turn_with_sink` / `run_turn_with_step_limit`: a `None` sink
+    /// `run_turn_with_sink` / the child-turn bridges: a `None` sink
     /// behaves exactly like the plain turn (emissions compile to
-    /// nothing).
+    /// nothing). `limits` carries the child-turn overrides — step
+    /// budget, model route, allowed tools — and is the plain turn's
+    /// `turn_limits(MAX_STEPS_PER_TURN)` when unrestricted.
     async fn run_turn_inner(
         &self,
         agent: AgentId,
         session: &SessionId,
         user_text: &str,
         sink: &mut TurnSink<'_>,
-        max_steps: usize,
+        limits: ChildTurnLimits,
     ) -> Result<TurnReport, DriverError> {
         let token = self.register_cancel(&agent);
         let _registration = CancelRegistration {
@@ -230,7 +280,7 @@ impl ReactDriver {
         handle
             .append(vec![SessionEventData::TurnStart { turn }], now_millis())
             .map_err(|error| session_failure(&error))?;
-        self.drive_turn(agent, &handle, turn, &token, sink, max_steps)
+        self.drive_turn(agent, &handle, turn, &token, sink, limits)
             .await
     }
 
@@ -252,11 +302,12 @@ impl ReactDriver {
         session: &SessionId,
         user_text: &str,
     ) -> Result<TurnReport, DriverError> {
-        self.run_turn_blocking_with_limits(agent, session, user_text, MAX_STEPS_PER_TURN)
+        self.run_turn_blocking_with_limits(agent, session, user_text, turn_limits(MAX_STEPS_PER_TURN))
     }
 
-    /// [`run_turn_blocking`](Self::run_turn_blocking) under a per-child
-    /// step budget: the child turn ends on its budget, never past it.
+    /// [`run_turn_blocking`](Self::run_turn_blocking) under the child
+    /// turn's limits: the step budget, the requested route, and the
+    /// allowed tool set the delegator granted.
     ///
     /// # Errors
     ///
@@ -268,7 +319,7 @@ impl ReactDriver {
         agent: AgentId,
         session: &SessionId,
         user_text: &str,
-        max_steps: usize,
+        limits: ChildTurnLimits,
     ) -> Result<TurnReport, DriverError> {
         let ambient = tokio::runtime::Handle::try_current();
         match ambient {
@@ -280,8 +331,13 @@ impl ReactDriver {
                     .map_err(|error| DriverError::Infrastructure {
                         detail: format!("the blocking bridge runtime could not be built: {error}"),
                     })?;
-                runtime
-                    .block_on(self.run_turn_with_step_limit(agent, session, user_text, max_steps))
+                runtime.block_on(self.run_turn_inner(
+                    agent,
+                    session,
+                    user_text,
+                    &mut None,
+                    limits,
+                ))
             }
             // Multi-threaded runtime: `block_in_place` parks this worker
             // while a fresh runtime drives the turn.
@@ -295,9 +351,13 @@ impl ReactDriver {
                                 "the blocking bridge runtime could not be built: {error}"
                             ),
                         })?;
-                    runtime.block_on(
-                        self.run_turn_with_step_limit(agent, session, user_text, max_steps),
-                    )
+                    runtime.block_on(self.run_turn_inner(
+                        agent,
+                        session,
+                        user_text,
+                        &mut None,
+                        limits,
+                    ))
                 })
             }
             // Current-thread runtime: blocking here deadlocks the only
@@ -383,7 +443,7 @@ impl ReactDriver {
             turn,
             &token,
             &mut no_sink,
-            MAX_STEPS_PER_TURN,
+            turn_limits(MAX_STEPS_PER_TURN),
         )
         .await
         .map(Some)
@@ -414,8 +474,10 @@ impl ReactDriver {
         turn: TurnId,
         token: &CancellationToken,
         sink: &mut TurnSink<'_>,
-        max_steps: usize,
+        limits: ChildTurnLimits,
     ) -> Result<TurnReport, DriverError> {
+        let max_steps =
+            usize::try_from(limits.max_steps).expect("step budget fits usize");
         let final_text = String::new();
         // The turn's reported token usage, summed over every completed
         // attempt (prompt + completion across the whole turn); `None`
@@ -461,7 +523,8 @@ impl ReactDriver {
                 )
                 .map_err(|error| session_failure(&error))?;
 
-            let (snapshot, request) = self.step_request(AgentId(agent.0), handle, turn, step);
+            let (snapshot, request) =
+                self.step_request(AgentId(agent.0), handle, turn, step, &limits);
 
             // Live token forwarding: every streamed text fragment is
             // published on the session's TRANSIENT feed (never the
@@ -498,6 +561,15 @@ impl ReactDriver {
                         (turn, step),
                         &attempt,
                         sink,
+                    )?;
+                    // A restricted child turn refuses what leaves its
+                    // allowed set BEFORE any dispatch; unrestricted
+                    // turns pass through untouched.
+                    let batch_calls = super::settle::settle_disallowed_calls(
+                        handle,
+                        (turn, step),
+                        batch_calls,
+                        limits.allowed_tools.as_deref(),
                     )?;
                     self.run_tool_batch(
                         AgentId(agent.0),
@@ -536,11 +608,14 @@ impl ReactDriver {
 
     /// The run-keeper: rate/quota failures wait (backoff or the server's
     /// `retry_after`, whichever is longer) and retry the SAME step;
-    /// context overflow and fatal kinds surface immediately — compacting
-    /// is a later plugin's job, never blind retry. The token rides the
-    /// chunk loop: firing mid-stream drops the model future (stop
-    /// consuming — the fragments were lossy by design) and the backoff
-    /// sleep never outlives a cancel.
+    /// server errors (`Other`) and transport closes retry too, on the
+    /// tighter [`TRANSIENT_MAX_ATTEMPTS`] budget (see
+    /// [`retry_budget`] for the asymmetry); context overflow and fatal
+    /// kinds surface immediately — compacting is a later plugin's job,
+    /// never blind retry. The token rides the chunk loop: firing
+    /// mid-stream drops the model future (stop consuming — the
+    /// fragments were lossy by design) and the backoff sleep never
+    /// outlives a cancel.
     async fn run_keeper(
         &self,
         request: &LlmRequest,
@@ -560,14 +635,11 @@ impl ReactDriver {
                 outcome = call => match outcome {
                     Ok(assembled) => return Ok(assembled),
                     Err(failure) => {
-                        let retryable = matches!(
-                            failure.kind,
-                            FailureKind::RateLimited | FailureKind::Quota | FailureKind::Timeout
-                        );
-                        if !retryable {
+                        let budget = retry_budget(&self.backoff, failure.kind);
+                        let Some(budget) = budget else {
                             return Err(StepFailure::Model(DriverError::ModelFatal(failure)));
-                        }
-                        if attempt >= self.backoff.max_attempts {
+                        };
+                        if attempt >= budget {
                             return Err(StepFailure::Model(DriverError::ModelExhausted {
                                 attempts: attempt,
                                 last: failure,
@@ -592,17 +664,25 @@ impl ReactDriver {
 
     /// Build one step's model request: frozen snapshot, assembled
     /// prompt, and history taken from the committed projection only.
-    /// When a step selector is mounted, BOTH the prompt's tool list and
-    /// the request's schemas show the selected subset — filtering only
-    /// one side would still leak the other to the model.
+    /// A child turn's `allowed_tools` restriction cuts the snapshot
+    /// BEFORE the selector sees it — the restriction bounds everything
+    /// downstream (prompt list, request schemas, and the dispatch
+    /// snapshot this returns), and a selector degrade lands on the
+    /// restricted set, never on a disallowed tool. When a step selector
+    /// is mounted on top, BOTH the prompt's tool list and the request's
+    /// schemas show the selected subset — filtering only one side would
+    /// still leak the other to the model. The request routes to the
+    /// child turn's override when one was granted, else the driver's
+    /// own route.
     fn step_request(
         &self,
         agent: AgentId,
         handle: &SessionHandle,
         turn: TurnId,
         step: StepId,
-    ) -> (prax_contract::tool::ToolSnapshot, LlmRequest) {
-        let snapshot = self.registry.snapshot();
+        limits: &ChildTurnLimits,
+    ) -> (ToolSnapshot, LlmRequest) {
+        let snapshot = restrict_to_allowed(self.registry.snapshot(), limits.allowed_tools.as_deref());
         let query = super::projection::last_user_query(handle);
         let advertised = match &self.step_selector {
             None => snapshot.clone(),
@@ -611,7 +691,7 @@ impl ReactDriver {
                     degrade_note("the selector returned nothing");
                     snapshot.clone()
                 }
-                Ok(schemas) => prax_contract::tool::ToolSnapshot {
+                Ok(schemas) => ToolSnapshot {
                     schemas,
                     ..snapshot.clone()
                 },
@@ -648,7 +728,7 @@ impl ReactDriver {
         let mut messages = vec![RequestMessage::System { text: prompt.text }];
         messages.extend(handle.projection().messages);
         let request = LlmRequest {
-            model_route: self.route.clone(),
+            model_route: limits.route.clone().unwrap_or_else(|| self.route.clone()),
             messages,
             tool_schemas: advertised.schemas.clone(),
             generation: advertised.generation,
@@ -673,6 +753,27 @@ impl ReactDriver {
             Some(source) => source(),
             None => Vec::new(),
         }
+    }
+}
+
+/// Cut a registry snapshot down to the delegation's allowed tool names
+/// (model-facing namespaced names, `builtin/run` style). `None` keeps
+/// the snapshot whole — the unrestricted default, byte-identical to the
+/// pre-restriction behavior. Both sides the model reads filter here
+/// (prompt list and request schemas); dispatch refuses what is not in
+/// the set ([`super::settle::settle_disallowed_calls`]), so no side
+/// leaks a disallowed tool to a restricted child.
+fn restrict_to_allowed(snapshot: ToolSnapshot, allowed: Option<&[String]>) -> ToolSnapshot {
+    let Some(allowed) = allowed else {
+        return snapshot;
+    };
+    ToolSnapshot {
+        schemas: snapshot
+            .schemas
+            .into_iter()
+            .filter(|schema| allowed.iter().any(|name| *name == schema.name.to_string()))
+            .collect(),
+        ..snapshot
     }
 }
 

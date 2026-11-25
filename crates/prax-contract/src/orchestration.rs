@@ -98,13 +98,21 @@ pub struct ChildTurnReport {
 
 /// The per-child turn limits a delegation's budget maps onto. The
 /// delegator owns the budget; the runner enforces it inside the child's
-/// single turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// single turn. `None` on an optional field means "no override" — the
+/// child runs with the runner's own defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildTurnLimits {
     /// The most `ReAct` steps the child's turn may take. Once spent, the
     /// turn ends on its step budget ([`ChildTurnReport::hit_step_limit`]
     /// set) — never past it.
     pub max_steps: u32,
+    /// The model route the child turn runs on; `None` keeps the
+    /// runner's own route (the delegator asked for no override).
+    pub route: Option<crate::llm::ModelRoute>,
+    /// The model-facing tool names the child may call (`builtin/run`
+    /// style); everything else is refused before dispatch, and only the
+    /// allowed names are advertised. `None` restricts nothing.
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 /// Run one child turn to its terminal. Implemented by the agent-loop

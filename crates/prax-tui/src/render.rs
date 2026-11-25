@@ -565,6 +565,11 @@ fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
     if let Some(usage) = app.status.last_usage {
         text = format!("{text} · tok ~{}", usage.input + usage.output);
     }
+    // The ACTIVE permission mode (the backend's posture, `/mode`
+    // steps it); off until a backend is attached.
+    if let Some(mode) = &app.status.mode {
+        text = format!("{text} · chế độ {mode}");
+    }
     if app.mode == Mode::Working {
         let glyph = app.spinner.glyph();
         let sentence = app.spinner.sentence();
@@ -1023,6 +1028,32 @@ mod tests {
         assert!(
             !screen.iter().any(|row| row.contains("tok ~")),
             "no token segment without reported usage: {screen:?}"
+        );
+    }
+
+    /// The status line carries the ACTIVE permission mode once a
+    /// backend is attached (the `/mode` cycle keeps it current). Red
+    /// on old code: the status carried no mode segment at all.
+    #[test]
+    fn status_line_renders_the_active_mode_segment() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+
+        app.status.mode = Some("plan".to_owned());
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let screen: Vec<String> = (0..24).map(|y| buffer_row(&term, y)).collect();
+        assert!(
+            screen.iter().any(|row| row.contains("chế độ plan")),
+            "the status line shows the active mode: {screen:?}"
+        );
+
+        app.status.mode = None;
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let screen: Vec<String> = (0..24).map(|y| buffer_row(&term, y)).collect();
+        assert!(
+            !screen.iter().any(|row| row.contains("chế độ")),
+            "no mode segment before a backend is attached: {screen:?}"
         );
     }
 }

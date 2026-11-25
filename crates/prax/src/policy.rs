@@ -2,6 +2,8 @@
 //! in serve mode (a human decides every command and persistent file
 //! mutation) and headless mode (everything the stack ships is allowed).
 
+use cordis_core::Context;
+use prax_permission_policy::LivePolicy;
 use prax_permission_policy::policy::{Effect, Policy, Rule};
 
 /// The serve posture: reads, delegation, and shipped workflows allowed;
@@ -102,6 +104,31 @@ pub(crate) fn initial_policy(mode: &str, file_rules: &[Rule]) -> Policy {
     let mut rules = file_rules.to_vec();
     rules.extend(mode_policy.rules().iter().cloned());
     Policy::from_rules(rules, mode_policy.default_effect())
+}
+
+/// Swap the live policy published in `ctx` to the posture `mode`
+/// names — the host-side switch the TUI's `/mode` path uses (the
+/// gateway's `POST /v1/mode` swaps the same mapping through the
+/// closure the boot wires). A stack without a live policy refuses, as
+/// does a name outside [`KNOWN_MODES`]; a refused call changes
+/// nothing.
+///
+/// # Errors
+///
+/// No live policy behind `ctx`, or `mode` is not one of
+/// [`KNOWN_MODES`] — human-readable.
+pub fn switch_mode(ctx: &Context, mode: &str) -> Result<(), String> {
+    let policy = mode_policy(mode).ok_or_else(|| {
+        format!(
+            "unknown mode \"{mode}\" (known: {})",
+            KNOWN_MODES.join(", ")
+        )
+    })?;
+    let live = ctx
+        .try_service::<LivePolicy>()
+        .map_err(|error| format!("no live policy in this stack: {error}"))?;
+    live.swap(policy);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -255,6 +282,69 @@ mod tests {
                 Decision::Ask { .. }
             ),
             "accept-edits still asks for command execution"
+        );
+    }
+
+    /// RED (pc1-plan-mode): the mode mapping existed only behind the
+    /// gateway flag — a stack without a listener (the TUI boot) had no
+    /// host-side way to move its live policy to another mode. Red on
+    /// old code: `switch_mode` did not exist.
+    #[test]
+    fn switch_mode_swaps_the_live_policy_and_refuses_unknown_names() {
+        use prax_permission_policy::LivePolicy;
+
+        let ctx = cordis_core::Context::new();
+        let live = std::sync::Arc::new(LivePolicy::new(serve_policy()));
+        ctx.provide(std::sync::Arc::clone(&live))
+            .expect("the live policy seats into an empty context");
+
+        switch_mode(&ctx, "plan").expect("plan is a known mode");
+        match live.current().decide(&tool("builtin/write")) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("plan mode"),
+                "the live policy carries the plan posture's own reason: {reason}"
+            ),
+            other => panic!("plan mode must refuse the write: {other:?}"),
+        }
+
+        switch_mode(&ctx, "accept-edits").expect("accept-edits is a known mode");
+        assert!(
+            matches!(
+                live.current().decide(&tool("builtin/write")),
+                Decision::Allow
+            ),
+            "accept-edits lets the write pass"
+        );
+        assert!(
+            matches!(
+                live.current().decide(&tool("builtin/run")),
+                Decision::Ask { .. }
+            ),
+            "accept-edits still asks for commands"
+        );
+
+        let error = switch_mode(&ctx, "yolo").expect_err("an unknown mode is refused");
+        assert!(
+            error.contains("yolo"),
+            "the refusal names the bad mode: {error}"
+        );
+        assert!(
+            error.contains("accept-edits"),
+            "the refusal lists the known modes: {error}"
+        );
+        assert!(
+            matches!(
+                live.current().decide(&tool("builtin/write")),
+                Decision::Allow
+            ),
+            "a refused switch leaves the live policy untouched"
+        );
+
+        let empty = cordis_core::Context::new();
+        let error = switch_mode(&empty, "plan").expect_err("no live policy: refuse");
+        assert!(
+            error.contains("live policy"),
+            "the refusal says what is missing: {error}"
         );
     }
 }

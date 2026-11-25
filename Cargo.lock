@@ -1398,6 +1398,7 @@ dependencies = [
  "prax-contract",
  "prax-core",
  "prax-durable-react-agent-loop",
+ "prax-permission-policy",
  "prax-sessions",
  "prax-system-prompt",
  "prax-tools",

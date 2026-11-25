@@ -548,3 +548,67 @@ async fn a_turn_without_reported_usage_settles_none() {
         "no reported usage stays None, never zero"
     );
 }
+
+// ---------- retry coverage: server errors and transport closes ----------
+
+/// A 5xx-shaped failure, normalized as `Other` (or a transport that
+/// closed mid-stream): transient server trouble the run-keeper may
+/// legitimately retry.
+fn server_error(kind: FailureKind, status: u16) -> LlmFailure {
+    LlmFailure {
+        message: prax_contract::error::SafeString("upstream broke".to_owned()),
+        code: prax_contract::error::ProviderFailureCode(status.to_string()),
+        kind,
+        status: Some(status),
+        provider_request_id: None,
+        retry_after: None,
+    }
+}
+
+/// Server errors are transient: two 500s then a recovery — the turn
+/// rides them out and completes. The asymmetry with rate limits is the
+/// BUDGET, not the right to retry. Red on the old code: `Other` was
+/// fatal, so the first 500 killed the turn.
+#[tokio::test]
+async fn server_errors_are_retried_and_the_turn_completes() {
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![
+            Ok(text_attempt("recovered", FinishReason::Stop)),
+            Err(server_error(FailureKind::Other, 500)),
+            Err(server_error(FailureKind::Other, 500)),
+        ]),
+    });
+    let (driver, _sessions, session) = rig(model);
+    let report = driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "hi")
+        .await
+        .expect("the turn rides out two 500s");
+    assert_eq!(report.final_text, "recovered");
+    assert_eq!(
+        model.responses.lock().expect("script").len(),
+        0,
+        "both failed attempts and the success were consumed"
+    );
+}
+
+/// A persistent transport death exhausts after EXACTLY 3 attempts —
+/// tighter than the rate-limit budget (the rig's `max_attempts` is 5,
+/// so exhaustion at 3 proves the tighter budget governs) and not a
+/// one-strike fatality either. Red on the old code: the first failure
+/// surfaced as `ModelFatal` with no retry at all.
+#[tokio::test]
+async fn a_persistent_transport_failure_exhausts_the_tighter_budget() {
+    let broken = || server_error(FailureKind::TransportClosed, 503);
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![Err(broken()), Err(broken()), Err(broken())]),
+    });
+    let (driver, _sessions, session) = rig(model);
+    let error = driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "hi")
+        .await
+        .expect_err("a persistent failure must exhaust");
+    assert!(
+        matches!(error, DriverError::ModelExhausted { attempts: 3, .. }),
+        "exactly the tighter 3-attempt budget was spent: {error:?}"
+    );
+}

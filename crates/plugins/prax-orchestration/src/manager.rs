@@ -47,6 +47,12 @@ pub struct ActivationRequest {
     pub depth: u32,
     /// The budget.
     pub budget: Budget,
+    /// The model route the child turn runs on; `None` keeps the
+    /// runner's own route.
+    pub route: Option<prax_contract::llm::ModelRoute>,
+    /// The model-facing tool names the child may call; `None`
+    /// restricts nothing.
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 /// Everything the child executor needs to run one activation.

@@ -16,7 +16,7 @@ mod settle;
 mod turn_loop;
 
 pub use settle::parse_tool_name;
-pub use turn_loop::{BackoffPolicy, MAX_STEPS_PER_TURN};
+pub use turn_loop::{BackoffPolicy, MAX_STEPS_PER_TURN, TRANSIENT_MAX_ATTEMPTS};
 
 /// Seams defined in the CONTRACT layer (plugins must never depend on
 /// plugins), re-exported so the driver's public API keeps its names.
@@ -215,17 +215,12 @@ impl prax_contract::orchestration::ChildTurnRunner for ReactDriver {
         task: &str,
         limits: prax_contract::orchestration::ChildTurnLimits,
     ) -> Result<prax_contract::orchestration::ChildTurnReport, String> {
-        self.run_turn_blocking_with_limits(
-            agent,
-            session,
-            task,
-            usize::try_from(limits.max_steps).expect("step budget fits usize"),
-        )
-        .map(|report| prax_contract::orchestration::ChildTurnReport {
-            final_text: report.final_text,
-            hit_step_limit: report.hit_step_limit,
-        })
-        .map_err(|error| error.to_string())
+        self.run_turn_blocking_with_limits(agent, session, task, limits)
+            .map(|report| prax_contract::orchestration::ChildTurnReport {
+                final_text: report.final_text,
+                hit_step_limit: report.hit_step_limit,
+            })
+            .map_err(|error| error.to_string())
     }
 }
 

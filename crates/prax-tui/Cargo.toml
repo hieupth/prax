@@ -26,6 +26,9 @@ prax-sessions = { workspace = true }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+# The mode-switch tests seat a `LivePolicy` into the backend context
+# (the same service the boot publishes) and read verdicts off it.
+prax-permission-policy = { workspace = true }
 # Concrete fixtures for the LocalBackend test rigs — production resolves
 # the contract seams (the driver through the `TurnDriver` slot, the
 # registry through the `AgentRegistry` slot).

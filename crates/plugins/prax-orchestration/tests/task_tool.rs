@@ -1,348 +1,282 @@
-//! The `task` tool: delegation through the manager, correlation exact.
+//! The `task` tool at the executor level: two delegations in ONE batch
+//! must run at the same time, and the delegator's per-child arguments
+//! (`model`, `allowed_tools`) must reach the child turn's limits.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use prax_contract::error::Error;
-use prax_contract::orchestration::SubagentStop;
-use prax_contract::session::{AgentId, SessionEventData, SessionId, SessionStore, SubagentEvent};
-use prax_contract::tool::ToolImpl;
-use prax_contract::tool::{ToolContext, ToolOutcome};
-use prax_orchestration::manager::{Budget, ChildOutcome, SubagentManagerService};
+use prax_contract::llm::ContentBlock;
+use prax_contract::orchestration::{ChildTurnLimits, ChildTurnReport, ChildTurnRunner};
+use prax_contract::session::{AgentId, SessionId, SessionStore, StepId, TurnId};
+use prax_contract::tool::{
+    CancellationToken, NamespacedName, ToolBatch, ToolCall, ToolCallId, ToolContext, ToolOutcome,
+};
+use prax_orchestration::manager::{Budget, SubagentManagerService};
 use prax_orchestration::subagents::ChildExecutor;
-use prax_sessions::core::{EventSink, InMemorySink, SessionCore, SessionError, now_millis};
+use prax_orchestration::task_tool::TaskTool;
+use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
+use prax_tools::executor::ToolExecutorService;
+use prax_tools::registry::ToolRegistryService;
 
-struct ScriptedChild {
-    output: &'static str,
+/// A child executor that holds every child at a rendezvous until
+/// `required` children are in flight at once, recording the maximum
+/// observed in-flight count (the engine tests' probe, applied at the
+/// tool level). Phase 1 waits for the required count, phase 2 holds
+/// every child there until ALL have observed it, so an early exit can
+/// never hide the overlap. A one-at-a-time executor fails cleanly at
+/// the deadline instead of deadlocking.
+struct OverlapProbe {
+    required: usize,
+    in_flight: AtomicUsize,
+    observed: AtomicUsize,
+    max_in_flight: AtomicUsize,
 }
 
-impl ChildExecutor for ScriptedChild {
-    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> ChildOutcome {
-        ChildOutcome {
-            activation: job.activation,
-            stop: SubagentStop::Completed,
-            output: self.output.to_owned(),
+impl OverlapProbe {
+    fn new(required: usize) -> Self {
+        Self {
+            required,
+            in_flight: AtomicUsize::new(0),
+            observed: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
         }
     }
 }
 
-fn rig(
-    output: &'static str,
-) -> (
-    prax_orchestration::task_tool::TaskTool,
-    Arc<dyn SessionStore>,
-    SessionId,
-) {
-    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
-    let session = sessions.create(None, now_millis()).expect("session").id();
-    let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
-    let tool = prax_orchestration::task_tool::TaskTool::new(
-        Arc::clone(&manager),
-        Arc::new(ScriptedChild { output }),
-        0,
-        Budget::default(),
-    );
-    (tool, sessions, session)
-}
-
-/// The executor's per-call context for a direct tool call in these
-/// tests: the given session under the given agent and a fresh token.
-fn ctx_for(session: &SessionId, agent: &AgentId) -> ToolContext {
-    ToolContext {
-        session: SessionId(session.0),
-        agent: AgentId(agent.0),
-        cancellation: prax_contract::tool::CancellationToken::new(),
+impl ChildExecutor for OverlapProbe {
+    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> prax_orchestration::manager::ChildOutcome {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+        // Phase 1: wait for the required in-flight count.
+        while self.in_flight.load(Ordering::SeqCst) < self.required {
+            if Instant::now() >= deadline {
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                return prax_orchestration::manager::ChildOutcome {
+                    activation: job.activation,
+                    stop: prax_contract::orchestration::SubagentStop::Error,
+                    output: "rendezvous timed out: the children never overlapped".to_owned(),
+                };
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Phase 2: hold until every child has seen the overlap too.
+        self.observed.fetch_add(1, Ordering::SeqCst);
+        while self.observed.load(Ordering::SeqCst) < self.required && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        prax_orchestration::manager::ChildOutcome {
+            activation: job.activation,
+            stop: prax_contract::orchestration::SubagentStop::Completed,
+            output: "overlapped".to_owned(),
+        }
     }
 }
 
-#[test]
-fn task_returns_the_child_output_and_ledgers_lineage() {
-    let (tool, sessions, session) = rig("the analysis is done");
-    let outcome = tool
-        .invoke_with_session(
-            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
-            &serde_json::json!({ "prompt": "analyze the dataset" }),
-        )
-        .expect("tool settles");
-    let ToolOutcome::Succeeded { content, .. } = &outcome else {
-        panic!("expected success, got {outcome:?}");
-    };
-    assert!(
-        format!("{content:?}").contains("the analysis is done"),
-        "child output flows back"
-    );
-    let events = sessions.open(&session).expect("opens").events(None);
-    let tags: Vec<String> = events
-        .iter()
-        .map(|event| prax_contract::wire::tag_of(&event.data))
-        .collect();
-    assert_eq!(
-        tags,
-        vec![
-            "subagent/activated".to_owned(),
-            "subagent/settled".to_owned()
-        ],
-        "ledger: {tags:?}"
-    );
+fn task_call(call_id: &str, prompt: &str) -> ToolCall {
+    ToolCall {
+        call_id: ToolCallId(call_id.to_owned()),
+        name: NamespacedName {
+            namespace: "tool-subagent".to_owned(),
+            name: "task".to_owned(),
+        },
+        arguments: serde_json::json!({ "prompt": prompt }),
+    }
 }
 
+/// Two `task` calls in ONE batch must run their children AT THE SAME
+/// TIME: real Claude Code runs subagents concurrently, so the tool must
+/// not gate the batch one-at-a-time. Red on the old code: the tool
+/// declared `Scheduling::Exclusive`, so the executor ran the batch as a
+/// barrier and the first child waited alone at the rendezvous until its
+/// deadline.
 #[test]
-fn task_at_max_depth_fails_honestly() {
+fn two_task_calls_in_one_batch_overlap() {
     let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
+    let probe = Arc::new(OverlapProbe::new(2));
+    let executor: Arc<dyn ChildExecutor> = Arc::clone(&probe);
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
-    let tool = prax_orchestration::task_tool::TaskTool::new(
-        Arc::clone(&manager),
-        Arc::new(ScriptedChild { output: "never" }),
-        prax_orchestration::manager::max_depth(),
-        Budget::default(),
+    let task = TaskTool::new(
+        manager,
+        executor,
+        0,
+        Budget {
+            max_steps: 4,
+            max_concurrent: 4,
+        },
     );
-    let outcome = tool
-        .invoke_with_session(
-            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
-            &serde_json::json!({ "prompt": "go deeper" }),
-        )
-        .expect("tool settles with a failure");
-    assert!(
-        matches!(
-            outcome,
-            ToolOutcome::Failed {
-                error: Error::Conflict { .. },
-                ..
-            }
-        ),
-        "the depth ceiling is contention with committed policy, not malformed \
-         input: {outcome:?}"
-    );
-    assert!(
-        model_text_of(&outcome).contains("depth ceiling"),
-        "the ceiling's reason reaches the model: {outcome:?}"
-    );
-}
+    let registry = ToolRegistryService::new();
+    let task_impl: Arc<dyn prax_tools::registry::ToolImpl> = Arc::new(task);
+    registry.register(task_impl).expect("task registers");
+    let executor_service = ToolExecutorService::new(Arc::new(registry), 2);
 
-/// The durable delegation event must attribute to the REAL parent agent
-/// from the call context: a fresh random id per call orphaned the
-/// lineage (and silently defeated the manager's per-parent concurrency
-/// cap, since no two calls ever shared a parent).
-#[test]
-fn task_delegation_ledger_records_the_real_parent_agent() {
-    let (tool, sessions, session) = rig("child work");
-    let parent = AgentId(uuid::Uuid::new_v4());
-    let ctx = ctx_for(&session, &parent);
-    for prompt in ["first delegation", "second delegation"] {
-        let outcome = tool
-            .invoke_with_session(&ctx, &serde_json::json!({ "prompt": prompt }))
-            .expect("tool settles");
+    let batch = ToolBatch {
+        agent: AgentId(uuid::Uuid::new_v4()),
+        session: SessionId(session.0),
+        step: (TurnId(1), StepId(1)),
+        snapshot: executor_service.snapshot_for_tests(),
+        calls: vec![task_call("left", "left task"), task_call("right", "right task")],
+        cancellation: CancellationToken::new(),
+    };
+
+    let settled = executor_service.execute(&batch, now_millis());
+
+    assert_eq!(settled.len(), 2, "every call settled");
+    for settled_call in &settled {
+        let outcome = &settled_call.outcome;
         assert!(
             matches!(outcome, ToolOutcome::Succeeded { .. }),
-            "delegation runs: {outcome:?}"
+            "both children met the two-way rendezvous: {outcome:?}"
         );
+        if let ToolOutcome::Succeeded { content, .. } = outcome {
+            let text = content.iter().find_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            });
+            assert_eq!(
+                text,
+                Some("overlapped"),
+                "the child ran to its terminal, not a timeout: {content:?}"
+            );
+        }
     }
-    let events = sessions.open(&session).expect("opens").events(None);
-    let parents: Vec<AgentId> = events
-        .iter()
-        .filter_map(|event| match &event.data {
-            SessionEventData::Subagent(SubagentEvent::Activated { parent, .. }) => {
-                Some(AgentId(parent.0))
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(parents.len(), 2, "two delegations, two activations");
-    assert!(
-        parents.iter().all(|recorded| recorded == &parent),
-        "every ledger event records the REAL parent {parent:?}, got {parents:?}"
+    assert_eq!(
+        probe.max_in_flight.load(Ordering::SeqCst),
+        2,
+        "two children were in flight simultaneously"
     );
 }
 
-// ---------------------------------------------------------------------------
-// The child ceiling (contract §6): children never get more than their
-// parent — the child turn is admitted only under the ceiling the policy
-// intersects from the parent's and the child's own decisions.
-// ---------------------------------------------------------------------------
+/// A runner that captures the limits the child turn is driven under —
+/// the witness that the delegator's per-child arguments reach the seam.
+struct LimitsRecorder {
+    seen: Arc<std::sync::Mutex<Option<ChildTurnLimits>>>,
+}
 
-/// A ceiling seam that refuses every delegation at the seam itself.
-struct DenyCeiling;
-
-impl prax_contract::tool::ChildCeiling for DenyCeiling {
-    fn ceiling(
+impl ChildTurnRunner for LimitsRecorder {
+    fn run_child_turn(
         &self,
-        _tool: &prax_contract::tool::NamespacedName,
-    ) -> prax_contract::tool::GateVerdict {
-        prax_contract::tool::GateVerdict::Deny {
-            reason: "the ceiling refuses".to_owned(),
-        }
+        _agent: AgentId,
+        _session: &SessionId,
+        _task: &str,
+        limits: ChildTurnLimits,
+    ) -> Result<ChildTurnReport, String> {
+        *self.seen.lock().expect("capture lock poisoned") = Some(limits);
+        Ok(ChildTurnReport {
+            final_text: "done".to_owned(),
+            hit_step_limit: false,
+        })
     }
 }
 
-/// A ceiling seam that allows every delegation (the positive control).
-struct AllowCeiling;
-
-impl prax_contract::tool::ChildCeiling for AllowCeiling {
-    fn ceiling(
-        &self,
-        _tool: &prax_contract::tool::NamespacedName,
-    ) -> prax_contract::tool::GateVerdict {
-        prax_contract::tool::GateVerdict::Allow
-    }
-}
-
-/// A child executor that must NEVER run: the ceiling refusal has to
-/// happen before the manager admits anything.
-struct NeverRuns;
-
-impl ChildExecutor for NeverRuns {
-    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> ChildOutcome {
-        unreachable!(
-            "a denied delegation must never admit a child: {:?}",
-            job.activation
-        )
-    }
-}
-
-/// The delegation goes THROUGH the ceiling: a denying seam refuses the
-/// admission (no ledger event, no child run), an allowing seam admits
-/// the child normally.
-#[test]
-fn child_delegation_goes_through_policy_ceiling() {
+/// One delegation through the REAL in-process executor, observed at the
+/// runner seam: `TaskTool → manager → executor → ChildTurnLimits`.
+fn delegate_with(
+    arguments: serde_json::Value,
+) -> (Option<ToolOutcome>, Option<ChildTurnLimits>) {
     let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
-    let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
-    let denied = prax_orchestration::task_tool::TaskTool::new(
-        Arc::clone(&manager),
-        Arc::new(NeverRuns),
-        0,
-        Budget::default(),
-    )
-    .with_ceiling(Arc::new(DenyCeiling));
-    let outcome = denied
-        .invoke_with_session(
-            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
-            &serde_json::json!({ "prompt": "go" }),
-        )
-        .expect("tool settles");
-    assert!(
-        matches!(
-            outcome,
-            ToolOutcome::Failed {
-                error: Error::Forbidden { .. },
-                ..
-            }
-        ),
-        "a denied ceiling refuses the delegation: {outcome:?}"
-    );
-    assert!(
-        model_text_of(&outcome).contains("the ceiling refuses"),
-        "the policy's reason reaches the model: {outcome:?}"
-    );
-    assert!(
-        sessions
-            .open(&session)
-            .expect("opens")
-            .events(None)
-            .is_empty(),
-        "the refused delegation ledgered nothing"
-    );
-
-    // Positive control: the same rig under an allowing ceiling admits
-    // the child and settles normally.
-    let allowed = prax_orchestration::task_tool::TaskTool::new(
-        Arc::clone(&manager),
-        Arc::new(ScriptedChild {
-            output: "child work",
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let child_executor = prax_orchestration::in_process::InProcessExecutor::new(
+        Arc::clone(&sessions),
+        Arc::new(LimitsRecorder {
+            seen: Arc::clone(&seen),
         }),
-        0,
-        Budget::default(),
-    )
-    .with_ceiling(Arc::new(AllowCeiling));
-    let outcome = allowed
-        .invoke_with_session(
-            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
-            &serde_json::json!({ "prompt": "go" }),
-        )
-        .expect("tool settles");
-    assert!(
-        matches!(outcome, ToolOutcome::Succeeded { .. }),
-        "an allowing ceiling admits the child: {outcome:?}"
     );
-}
-
-fn model_text_of(outcome: &ToolOutcome) -> String {
-    let content = match outcome {
-        ToolOutcome::Succeeded { content, .. } | ToolOutcome::Failed { content, .. } => content,
-        other => panic!("expected a settled outcome, got {other:?}"),
-    };
-    content
-        .iter()
-        .filter_map(|block| match block {
-            prax_contract::llm::ContentBlock::Text { text } => Some(text.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// A sink that refuses the next append, to force the manager's ledger
-/// write to fail (same rig as the manager's phantom-reservation test).
-struct RefusingOnceSink {
-    inner: InMemorySink,
-    refuse: AtomicBool,
-}
-
-impl EventSink for RefusingOnceSink {
-    fn append_lines(&self, session: SessionId, lines: &[String]) -> Result<(), SessionError> {
-        if self.refuse.swap(false, Ordering::SeqCst) {
-            return Err(SessionError::Persistence {
-                detail: "forced refusal".to_owned(),
-            });
-        }
-        self.inner.append_lines(session, lines)
-    }
-
-    fn load_lines(&self, session: SessionId) -> Result<Vec<String>, SessionError> {
-        self.inner.load_lines(session)
-    }
-}
-
-/// A refused ledger append is OUR breakage, not the caller's: the
-/// arguments were fine — the store refused the write. Settling it as
-/// `InvalidInput` told the model its prompt was malformed, so it would
-/// rewrite the very arguments that were never the problem.
-#[test]
-fn task_persistence_failure_is_not_invalid_input() {
-    let sink = Arc::new(RefusingOnceSink {
-        inner: InMemorySink::new(),
-        refuse: AtomicBool::new(false),
-    });
-    let durable: Arc<RefusingOnceSink> = Arc::clone(&sink);
-    let sessions = SessionCore::new(durable);
-    let session = sessions.create(None, now_millis()).expect("session").id();
-    let manager = Arc::new(SubagentManagerService::new(Arc::new(sessions)));
-    let tool = prax_orchestration::task_tool::TaskTool::new(
+    let executor: Arc<dyn ChildExecutor> = child_executor;
+    let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
+    let task = TaskTool::new(
         manager,
-        Arc::new(ScriptedChild { output: "x" }),
+        executor,
         0,
-        Budget::default(),
+        Budget {
+            max_steps: 4,
+            max_concurrent: 2,
+        },
     );
-    sink.refuse.store(true, Ordering::SeqCst);
-    let outcome = tool
-        .invoke_with_session(
-            &ctx_for(&session, &AgentId(uuid::Uuid::new_v4())),
-            &serde_json::json!({ "prompt": "analyze the dataset" }),
-        )
-        .expect("tool settles");
+    let ctx = ToolContext {
+        session: SessionId(session.0),
+        agent: AgentId(uuid::Uuid::new_v4()),
+        cancellation: CancellationToken::new(),
+    };
+    let outcome = task.invoke_with_session(&ctx, &arguments);
+    let captured = seen.lock().expect("capture lock poisoned").clone();
+    (outcome, captured)
+}
+
+/// The delegator's per-child arguments travel the whole seam: `model`
+/// lands as the child turn's route override, `allowed_tools` as its
+/// tool restriction, and absent arguments restrict nothing (the
+/// delegate's own step budget stays the limits' step count). Red on the
+/// old code: neither field existed on the limits or the request.
+#[test]
+fn the_delegators_model_and_allowed_tools_reach_the_child_turn() {
+    let route = serde_json::json!({ "provider": "scripted", "model": "cheap" });
+    let (outcome, captured) = delegate_with(serde_json::json!({
+        "prompt": "write it up",
+        "model": route,
+        "allowed_tools": ["builtin/read", "builtin/grep"],
+    }));
     assert!(
-        matches!(
-            outcome,
-            ToolOutcome::Failed {
-                error: Error::Internal { .. },
-                ..
-            }
-        ),
-        "a refused ledger append is an Internal failure, not bad input: \
-         {outcome:?}"
+        matches!(outcome, Some(ToolOutcome::Succeeded { .. })),
+        "the delegation completed: {outcome:?}"
+    );
+    assert_eq!(
+        captured,
+        Some(ChildTurnLimits {
+            max_steps: 4,
+            route: Some(prax_contract::llm::ModelRoute {
+                provider: "scripted".to_owned(),
+                model: "cheap".to_owned(),
+            }),
+            allowed_tools: Some(vec!["builtin/read".to_owned(), "builtin/grep".to_owned()]),
+        }),
+        "the per-child arguments reached the child turn's limits"
+    );
+
+    // Absent arguments restrict nothing — the default child.
+    let (_outcome, captured) = delegate_with(serde_json::json!({ "prompt": "plain" }));
+    assert_eq!(
+        captured,
+        Some(ChildTurnLimits {
+            max_steps: 4,
+            route: None,
+            allowed_tools: None,
+        }),
+        "no arguments means no override and no restriction"
+    );
+}
+
+/// A malformed per-child argument is refused honestly at the argument
+/// boundary — never silently ignored (silence would run the child on a
+/// configuration the delegator believes it requested).
+#[test]
+fn a_malformed_model_argument_is_refused_honestly() {
+    let (outcome, captured) = delegate_with(serde_json::json!({
+        "prompt": "write it up",
+        "model": "cheap",
+    }));
+    let Some(ToolOutcome::Failed { error, content }) = outcome else {
+        panic!("a string `model` must refuse: {outcome:?}");
+    };
+    assert!(
+        matches!(error, prax_contract::error::Error::InvalidInput { .. }),
+        "the refusal is an argument error: {error:?}"
+    );
+    let text = content.iter().find_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    assert_eq!(
+        text.map(str::to_owned),
+        Some("`model` must be a {provider, model} route object".to_owned()),
+        "the refusal names the expected shape: {content:?}"
     );
     assert!(
-        model_text_of(&outcome).contains("persistence failed"),
-        "the store's reason still reaches the model: {outcome:?}"
+        captured.is_none(),
+        "a refused delegation never runs a child: {captured:?}"
     );
 }

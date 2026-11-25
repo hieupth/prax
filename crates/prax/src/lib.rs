@@ -32,5 +32,6 @@ mod summarizer;
 
 pub use boot::{BootStackBuilder, BootedStack, PolicyConfig, StackConfig, boot_stack};
 pub use config::{FileConfig, load_config, route, route_config};
+pub use policy::switch_mode;
 pub use prax_contract as contract;
 pub use prax_core as core;

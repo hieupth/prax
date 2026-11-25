@@ -76,6 +76,27 @@ pub trait ChatBackend: Send + Sync + 'static {
         Err("backend này không có bộ nén ngữ cảnh".to_owned())
     }
 
+    /// The ACTIVE permission mode name — the posture this backend's
+    /// live policy carries. The status line seeds from it at attach and
+    /// `/mode` keeps it current. The default is the headless posture: a
+    /// backend that does not manage modes (test rigs) runs ungated.
+    fn mode(&self) -> String {
+        "permissive".to_owned()
+    }
+
+    /// Switch the permission posture to `mode` (the `/mode` path); the
+    /// human-readable confirmation lands in the transcript as a note.
+    /// The default refuses honestly: only a backend over a live policy
+    /// can switch.
+    ///
+    /// # Errors
+    ///
+    /// No live policy behind this backend, or `mode` is not a known
+    /// mode name — human-readable, and nothing changed.
+    fn set_mode(&self, _mode: &str) -> Result<String, String> {
+        Err("backend này không có công tắc chế độ".to_owned())
+    }
+
     /// Run one user message to settlement, streaming interim facts into
     /// the transcript through `sink`. `Send` because the sink rides the
     /// driver's (spawnable) turn future.
@@ -153,6 +174,10 @@ pub struct LocalBackend {
     /// The session store behind the conversation — the seam the
     /// settled tool bodies read back through (`SessionStore::open`).
     sessions: std::sync::Arc<dyn prax_contract::session::SessionStore>,
+    /// The ACTIVE permission mode name (the boot posture, then
+    /// whatever `/mode` last switched to). Mutex: the UI thread reads
+    /// it while turns run — shared `&self`, interior mutability.
+    mode_name: std::sync::Mutex<String>,
     /// The booted host, when this backend booted one. Test assemblies
     /// that wire the services directly carry `None` — the services are
     /// `Arc`-held and need no host fibers to stay alive.
@@ -219,6 +244,11 @@ impl LocalBackend {
             driver,
             agents: std::sync::Arc::clone(&agents.registry),
             sessions: std::sync::Arc::clone(&sessions.store),
+            // The TUI boot is the headless posture (`permissive: true`,
+            // no policy config): the boot resolves the initial mode to
+            // `permissive`, and the tracked name seeds from that same
+            // truth. `/mode` keeps it current after every switch.
+            mode_name: std::sync::Mutex::new("permissive".to_owned()),
             host: Some(stack.host),
             label: "glm".to_owned(),
         })
@@ -263,6 +293,9 @@ impl LocalBackend {
             driver,
             agents,
             sessions,
+            // The test assembly boots no policy of its own; the mode
+            // rigs seat a permissive-shaped `LivePolicy` to match.
+            mode_name: std::sync::Mutex::new("permissive".to_owned()),
             host: None,
             label: "scripted".to_owned(),
         }
@@ -419,6 +452,23 @@ impl ChatBackend for LocalBackend {
                 })
                 .map_err(|error| error.to_string())
         })
+    }
+
+    fn mode(&self) -> String {
+        self.mode_name
+            .lock()
+            .expect("mode-name lock poisoned")
+            .clone()
+    }
+
+    fn set_mode(&self, mode: &str) -> Result<String, String> {
+        // The host-side switch: resolve the live policy the boot
+        // published, map the name to its posture, swap. `switch_mode`
+        // refuses unknown names and stacks without a live policy
+        // without touching the current posture.
+        prax::switch_mode(&self.ctx, mode)?;
+        *self.mode_name.lock().expect("mode-name lock poisoned") = mode.to_owned();
+        Ok(format!("đã chuyển chế độ quyền: {mode}"))
     }
 
     fn run_turn(
@@ -1104,6 +1154,7 @@ mod tests {
             driver,
             agents: std::sync::Arc::clone(&agents.registry),
             sessions: std::sync::Arc::clone(&sessions.store),
+            mode_name: std::sync::Mutex::new("permissive".to_owned()),
             host: Some(stack.host),
             label: "scripted".to_owned(),
         })
@@ -1257,6 +1308,169 @@ mod tests {
         assert_eq!(app.mode, Mode::Input, "the command leaves Input mode");
         app.turns = None;
         join.join();
+    }
+
+    // ---------- PERMISSION MODE (pc1-plan-mode) ----------
+
+    /// The mode-switch rig: a backend whose context seats a permissive
+    /// live policy — the TUI boot's posture, so the tracked mode name
+    /// and the seated policy agree — plus the held `Arc` for verdict
+    /// reads after each switch.
+    fn mode_rig() -> (
+        LocalBackend,
+        std::sync::Arc<prax_permission_policy::LivePolicy>,
+    ) {
+        use prax_permission_policy::LivePolicy;
+        use prax_permission_policy::policy::{Effect, Policy, Rule};
+
+        let (slot, sessions) = scripted_rig(Vec::new());
+        let backend = LocalBackend::for_test(
+            slot,
+            Arc::new(AgentRegistryService::new(std::sync::Arc::clone(&sessions))),
+            std::sync::Arc::clone(&sessions),
+        );
+        let live: Arc<LivePolicy> = Arc::new(LivePolicy::new(Policy::from_rules(
+            vec![
+                Rule::exact("builtin/*", Effect::Allow),
+                Rule::exact("skill/*", Effect::Allow),
+                Rule::exact("tool-subagent/*", Effect::Allow),
+                Rule::exact("tool-workflow/*", Effect::Allow),
+            ],
+            Effect::Deny,
+        )));
+        let seat = Arc::clone(&live);
+        backend
+            .context()
+            .provide(seat)
+            .expect("the live policy seats into the backend context");
+        (backend, live)
+    }
+
+    /// RED (pc1-plan-mode): the table had no /mode — the TUI could not
+    /// move its live policy at all. Through the REAL menu path, /mode
+    /// cycles permissive → default → plan → accept-edits, the status
+    /// line tracks the active mode, a write REFUSES under plan with the
+    /// plan posture's own reason, and passes again after stepping out
+    /// of plan (accept-edits allows it). Red on old code: the command,
+    /// the status field, and the backend seam did not exist.
+    #[test]
+    fn the_tui_mode_command_switches_the_active_policy() {
+        use crate::app::{App, Mode, TurnWorker};
+        use crate::blocks::Block;
+        use crate::events::KeyEvent as K;
+        use crate::events::TermEvent;
+        use prax_contract::tool::NamespacedName;
+        use prax_permission_policy::policy::Decision;
+
+        let (backend, live) = mode_rig();
+        let write = NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: "write".to_owned(),
+        };
+        assert!(
+            matches!(live.current().decide(&write), Decision::Allow),
+            "the seeded posture (permissive) lets the write pass"
+        );
+
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        let (link, mut join) = TurnWorker::spawn(Arc::new(backend)).split();
+        app.attach_turns(link);
+        assert_eq!(
+            app.status.mode.as_deref(),
+            Some("permissive"),
+            "the status line seeds from the backend's active mode"
+        );
+
+        // One step of the cycle per round through the real menu path:
+        // `/` opens the menu, six Downs select /mode (the last row),
+        // Enter submits it.
+        for expected in ["default", "plan", "accept-edits"] {
+            app.on_event(TermEvent::Key(K::Char('/')));
+            for _ in 0..6 {
+                app.on_event(TermEvent::Key(K::Named("down")));
+            }
+            app.on_event(TermEvent::Key(K::Enter));
+
+            assert_eq!(
+                app.status.mode.as_deref(),
+                Some(expected),
+                "/mode stepped the active mode to {expected}"
+            );
+            assert_eq!(app.mode, Mode::Input, "the command leaves Input mode");
+            let decision = live.current().decide(&write);
+            match expected {
+                "default" => assert!(
+                    matches!(decision, Decision::Ask { .. }),
+                    "default routes the write to a human: {decision:?}"
+                ),
+                "plan" => match decision {
+                    Decision::Deny { reason } => assert!(
+                        reason.contains("plan mode"),
+                        "plan refuses the write with its own reason: {reason}"
+                    ),
+                    other => panic!("plan mode must refuse the write: {other:?}"),
+                },
+                _ => assert!(
+                    matches!(decision, Decision::Allow),
+                    "accept-edits lets the write pass: {decision:?}"
+                ),
+            }
+        }
+
+        assert!(
+            app.transcript.blocks.iter().any(|block| matches!(
+                block,
+                Block::Note(note) if note.contains("chế độ quyền")
+            )),
+            "each switch confirms in the transcript: {:?}",
+            app.transcript.blocks
+        );
+        app.turns = None;
+        join.join();
+    }
+
+    /// RED (pc1-plan-mode): the backend had no mode seam. An unknown
+    /// name refuses with the known list and leaves the policy alone; a
+    /// known name swaps the live policy (the write's verdict follows)
+    /// and the active-mode read tracks it. Red on old code: no
+    /// `set_mode`/`mode` existed on the backend.
+    #[test]
+    fn set_mode_refuses_unknown_names_and_reports_the_active_mode() {
+        use prax_contract::tool::NamespacedName;
+        use prax_permission_policy::policy::Decision;
+
+        let (backend, live) = mode_rig();
+        assert_eq!(backend.mode(), "permissive", "the boot posture is the seed");
+
+        let error = backend
+            .set_mode("yolo")
+            .expect_err("an unknown mode is refused");
+        assert!(error.contains("yolo"), "names the bad mode: {error}");
+        assert!(error.contains("known"), "lists the known modes: {error}");
+        assert_eq!(
+            backend.mode(),
+            "permissive",
+            "a refused switch keeps the active mode"
+        );
+
+        let note = backend.set_mode("plan").expect("plan is a known mode");
+        assert!(
+            note.contains("plan"),
+            "the confirmation names the mode: {note}"
+        );
+        assert_eq!(backend.mode(), "plan", "the active mode follows the switch");
+
+        let write = NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: "write".to_owned(),
+        };
+        match live.current().decide(&write) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("plan mode"),
+                "the swap reached the live policy with the plan reason: {reason}"
+            ),
+            other => panic!("the live policy must carry the plan posture: {other:?}"),
+        }
     }
 
     /// The resume path: one settled turn persists on a temp data dir

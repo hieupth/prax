@@ -28,14 +28,34 @@ pub type SlashAction = fn(&mut App);
 /// The slash-command table: one source for the menu, the help dialog,
 /// AND the submit dispatch — a new command is one row here plus its
 /// action fn, nowhere else.
-pub const SLASH_COMMANDS: [(&str, &str, SlashAction); 6] = [
+pub const SLASH_COMMANDS: [(&str, &str, SlashAction); 7] = [
     ("help", "mở phần hướng dẫn", slash_help),
     ("clear", "xoá transcript (chỉ hiển thị)", slash_clear),
     ("theme", "đổi bảng màu (dark/warm)", slash_theme),
     ("compact", "nén ngữ cảnh phiên hiện tại", slash_compact),
     ("session", "phiên durable mới", slash_session),
     ("exit", "thoát (như Ctrl+C)", slash_exit),
+    (
+        "mode",
+        "vòng chế độ quyền (default → plan → accept-edits)",
+        slash_mode,
+    ),
 ];
+
+/// The permission modes `/mode` cycles, in cycle order. `permissive`
+/// stays out of the cycle — it is the headless boot posture, never a
+/// stop; a boot in `permissive` enters the cycle at `default`.
+const MODE_CYCLE: [&str; 3] = ["default", "plan", "accept-edits"];
+
+/// The next mode in [`MODE_CYCLE`] after `current`; a current outside
+/// the cycle (the permissive boot) enters at the head.
+fn next_mode(current: &str) -> &'static str {
+    let index = MODE_CYCLE
+        .iter()
+        .position(|mode| *mode == current)
+        .map_or(0, |at| (at + 1) % MODE_CYCLE.len());
+    MODE_CYCLE[index]
+}
 
 fn slash_help(app: &mut App) {
     app.mode = Mode::Help;
@@ -96,6 +116,22 @@ fn slash_session(app: &mut App) {
 
 fn slash_exit(app: &mut App) {
     app.quit = true;
+}
+
+fn slash_mode(app: &mut App) {
+    app.mode = Mode::Input;
+    let Some(link) = &app.turns else {
+        app.transcript.note("no turn worker attached".to_owned());
+        return;
+    };
+    let next = next_mode(&link.mode());
+    match link.set_mode(next) {
+        Ok(note) => {
+            app.status.mode = Some(next.to_owned());
+            app.transcript.note(note);
+        }
+        Err(error) => app.transcript.note(format!("chế độ lỗi: {error}")),
+    }
 }
 
 /// One queued turn: the user's text plus whatever session the app has
@@ -175,6 +211,22 @@ impl TurnLink {
     /// human-readable.
     pub fn compact(&self, session: &prax_contract::session::SessionId) -> Result<String, String> {
         self.backend.compact_session(session)
+    }
+
+    /// The active permission mode name (the backend's truth — the
+    /// status line seeds from it, `/mode` steps it).
+    pub fn mode(&self) -> String {
+        self.backend.mode()
+    }
+
+    /// Switch the permission posture (the `/mode` path).
+    ///
+    /// # Errors
+    ///
+    /// The backend refused the switch (no live policy behind it, or an
+    /// unknown mode name) — human-readable.
+    pub fn set_mode(&self, mode: &str) -> Result<String, String> {
+        self.backend.set_mode(mode)
     }
 }
 
@@ -395,6 +447,11 @@ pub struct Status {
     /// The last settled turn's token usage, summed over its attempts
     /// (prompt + completion); `None` when the provider sent none.
     pub last_usage: Option<prax_contract::llm::TokenUsage>,
+    /// The ACTIVE permission mode (the backend's posture — `permissive`
+    /// on a TUI boot), seeded at attach and stepped by `/mode`; `None`
+    /// until a backend is attached. This is the policy posture, not the
+    /// UI's `Mode`.
+    pub mode: Option<String>,
 }
 
 impl App {
@@ -415,6 +472,7 @@ impl App {
                 dir,
                 last_turn: None,
                 last_usage: None,
+                mode: None,
             },
             quit: false,
             session: None,
@@ -427,8 +485,11 @@ impl App {
         }
     }
 
-    /// Wire the app to a turn worker.
+    /// Wire the app to a turn worker. The status line's mode seeds
+    /// from the backend's truth, so the first frame shows the real
+    /// posture instead of a guess.
     pub fn attach_turns(&mut self, link: TurnLink) {
+        self.status.mode = Some(link.mode());
         self.turns = Some(link);
     }
 

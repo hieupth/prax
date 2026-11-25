@@ -12,7 +12,7 @@ use prax_contract::session::{
 };
 use prax_contract::session::{SessionError, SessionHandle, now_millis};
 use prax_contract::tool::{
-    CancellationToken, NamespacedName, SettledCall, ToolBatch, ToolCallId, ToolOutcome,
+    CancellationToken, NamespacedName, SettledCall, ToolBatch, ToolCall, ToolCallId, ToolOutcome,
 };
 
 use super::{
@@ -451,6 +451,59 @@ impl ReactDriver {
         }
         Ok(())
     }
+}
+
+/// Refuse, BEFORE any dispatch, the calls that leave the child turn's
+/// allowed tool set, settle each with an honest `Forbidden` result the
+/// model reads on the next request, and return the dispatchable
+/// remainder in model order. `None` allows everything — the
+/// unrestricted default passes the batch through untouched,
+/// byte-identical to the pre-restriction behavior.
+///
+/// # Errors
+///
+/// [`DriverError::Session`] when the refusal batch is refused — the
+/// caller sees why and the turn closes on that failure.
+pub(super) fn settle_disallowed_calls(
+    handle: &SessionHandle,
+    (turn, step): (TurnId, StepId),
+    batch_calls: Vec<ToolCall>,
+    allowed: Option<&[String]>,
+) -> Result<Vec<ToolCall>, DriverError> {
+    let Some(allowed) = allowed else {
+        return Ok(batch_calls);
+    };
+    let (dispatchable, refused): (Vec<_>, Vec<_>) = batch_calls
+        .into_iter()
+        .partition(|call| allowed.iter().any(|name| *name == call.name.to_string()));
+    if refused.is_empty() {
+        return Ok(dispatchable);
+    }
+    let refusals: Vec<SessionEventData> = refused
+        .into_iter()
+        .map(|call| {
+            let name = call.name.to_string();
+            let refusal = format!("tool `{name}` is not allowed for this child turn");
+            SessionEventData::ToolResult {
+                turn,
+                step,
+                call: call.call_id,
+                outcome: ToolOutcome::Failed {
+                    error: Error::Forbidden {
+                        scope: prax_contract::error::Scope(refusal.clone()),
+                    },
+                    content: vec![ContentBlock::Text { text: refusal }],
+                },
+                surface: DerivedSurface {
+                    op: SurfaceOp::Append,
+                },
+            }
+        })
+        .collect();
+    handle
+        .append(refusals, now_millis())
+        .map_err(|error| session_failure(&error))?;
+    Ok(dispatchable)
 }
 
 /// The CASE-HONEST settlement for one orphan tool call: execution
