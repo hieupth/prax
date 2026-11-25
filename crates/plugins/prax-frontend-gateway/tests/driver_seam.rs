@@ -62,6 +62,7 @@ impl ScriptedDriver {
             steps: 1,
             final_text: format!("answered: {text}"),
             hit_step_limit: false,
+            usage: None,
         })
     }
 }

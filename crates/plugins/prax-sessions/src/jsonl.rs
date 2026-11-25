@@ -597,6 +597,40 @@ fn jsonl_failure(error: &JsonlError) -> SessionError {
     }
 }
 
+/// Every session with a durable log under `dir`, most recently modified
+/// first — the listing the contract [`SessionStore`] deliberately lacks
+/// (it names no filesystem).
+///
+/// The heuristic, documented because it is a heuristic: this backend
+/// writes one `<uuid>.jsonl` file per session directly in its data
+/// directory and fsyncs every batch, so the file mtime advances exactly
+/// at each durable write — mtime order is last-write order. Anything
+/// else in the directory (`<id>.jsonl.lock` files, foreign files) and
+/// any name that does not parse as `<uuid>.jsonl` is skipped, and a
+/// directory that cannot be read (not created yet) lists as empty. For
+/// callers already committed to the JSONL layout (the TUI's
+/// `--continue`); the store contract stays filesystem-free.
+#[must_use]
+pub fn list_recent_sessions(dir: &Path) -> Vec<(SessionId, std::time::SystemTime)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(SessionId, std::time::SystemTime)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".jsonl")?.parse().ok()?;
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()?;
+            Some((SessionId(id), modified))
+        })
+        .collect();
+    found.sort_by_key(|&(_, modified)| std::cmp::Reverse(modified));
+    found
+}
+
 fn io_failure(error: &std::io::Error) -> SessionError {
     SessionError::Persistence {
         detail: error.to_string(),
@@ -765,5 +799,53 @@ mod tests {
             log.syncs, 0,
             "a refused batch is never fsync'd as committed"
         );
+    }
+
+    /// The listing: only `<uuid>.jsonl` files count, newest mtime
+    /// first — lock files and foreign names are skipped, and a missing
+    /// directory lists as empty (nothing persisted yet).
+    #[test]
+    fn list_recent_sessions_names_logs_newest_first() {
+        use super::list_recent_sessions;
+
+        let dir = std::env::temp_dir().join(format!("prax-list-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let older = SessionId(
+            "11111111-1111-1111-1111-111111111111"
+                .parse()
+                .expect("uuid"),
+        );
+        let newer = SessionId(
+            "22222222-2222-2222-2222-222222222222"
+                .parse()
+                .expect("uuid"),
+        );
+        std::fs::write(dir.join(format!("{}.jsonl", older.0)), "{\"header\":{}}\n")
+            .expect("write the older log");
+        // Distinct mtimes even on coarse-granularity filesystems.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join(format!("{}.jsonl", newer.0)), "{\"header\":{}}\n")
+            .expect("write the newer log");
+        std::fs::write(
+            dir.join(format!("{}.jsonl.lock", newer.0)),
+            std::process::id().to_string(),
+        )
+        .expect("write lock noise");
+        std::fs::write(dir.join("notes.txt"), "not a session").expect("write foreign noise");
+
+        let listed = list_recent_sessions(&dir);
+        assert_eq!(listed.len(), 2, "only real logs list: {listed:?}");
+        assert_eq!(
+            listed[0].0, newer,
+            "the later-modified log lists first: {listed:?}"
+        );
+        assert_eq!(listed[1].0, older, "the older log lists second");
+
+        assert!(
+            list_recent_sessions(&dir.join("absent")).is_empty(),
+            "a directory that does not exist lists as empty"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

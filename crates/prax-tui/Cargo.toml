@@ -16,11 +16,15 @@ ratatui = { workspace = true }
 crossterm = { workspace = true }
 unicode-width = { workspace = true }
 uuid = { workspace = true }
+serde_json = { workspace = true }
+# The session LISTING helper (`--continue` = the latest log by mtime):
+# the contract `SessionStore` deliberately has no listing (it names no
+# filesystem), so this one filesystem-facing helper reaches out of the
+# sessions crate. The store itself still resolves through the contract
+# `SessionStoreSlot` — never this crate's concrete core.
+prax-sessions = { workspace = true }
 
 [dev-dependencies]
-# The concrete store is a test fixture only — production resolves the
-# contract `SessionStoreSlot`.
-prax-sessions = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Concrete fixtures for the LocalBackend test rigs — production resolves
 # the contract seams (the driver through the `TurnDriver` slot, the

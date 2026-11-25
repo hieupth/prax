@@ -20,12 +20,83 @@ pub enum Mode {
     Help,
 }
 
-/// The commands the slash menu offers.
-pub const SLASH_COMMANDS: [(&str, &str); 3] = [
-    ("help", "mở phần hướng dẫn"),
-    ("clear", "xoá transcript"),
-    ("theme", "đổi bảng màu (dark/warm)"),
+/// What one slash command does when submitted: it owns the whole
+/// `App` mutation for that command (the note it renders, the mode it
+/// leaves).
+pub type SlashAction = fn(&mut App);
+
+/// The slash-command table: one source for the menu, the help dialog,
+/// AND the submit dispatch — a new command is one row here plus its
+/// action fn, nowhere else.
+pub const SLASH_COMMANDS: [(&str, &str, SlashAction); 6] = [
+    ("help", "mở phần hướng dẫn", slash_help),
+    ("clear", "xoá transcript (chỉ hiển thị)", slash_clear),
+    ("theme", "đổi bảng màu (dark/warm)", slash_theme),
+    ("compact", "nén ngữ cảnh phiên hiện tại", slash_compact),
+    ("session", "phiên durable mới", slash_session),
+    ("exit", "thoát (như Ctrl+C)", slash_exit),
 ];
+
+fn slash_help(app: &mut App) {
+    app.mode = Mode::Help;
+}
+
+fn slash_clear(app: &mut App) {
+    // View-only: the durable log is untouched — `/session` is the
+    // durable equivalent.
+    app.transcript = Transcript::new();
+    app.mode = Mode::Input;
+}
+
+fn slash_theme(app: &mut App) {
+    app.theme = if app.theme_name == "dark" {
+        "warm".clone_into(&mut app.theme_name);
+        Theme::warm()
+    } else {
+        "dark".clone_into(&mut app.theme_name);
+        Theme::claude_dark()
+    };
+    app.mode = Mode::Input;
+}
+
+fn slash_compact(app: &mut App) {
+    app.mode = Mode::Input;
+    let Some(session) = app.session.clone() else {
+        app.transcript
+            .note("chưa có phiên để nén — hãy chạy một turn trước".to_owned());
+        return;
+    };
+    let Some(link) = &app.turns else {
+        app.transcript.note("no turn worker attached".to_owned());
+        return;
+    };
+    // The compactor runs on this thread like every other slash
+    // command; it never overlaps a turn (the queue only drains while
+    // the app is idle).
+    match link.compact(&session) {
+        Ok(outcome) => app.transcript.note(outcome),
+        Err(error) => app.transcript.note(format!("nén lỗi: {error}")),
+    }
+}
+
+fn slash_session(app: &mut App) {
+    app.mode = Mode::Input;
+    let Some(link) = &app.turns else {
+        app.transcript.note("no turn worker attached".to_owned());
+        return;
+    };
+    match link.new_conversation() {
+        Ok(session) => {
+            app.session = Some(session);
+            app.transcript = Transcript::new();
+        }
+        Err(error) => app.transcript.note(format!("phiên lỗi: {error}")),
+    }
+}
+
+fn slash_exit(app: &mut App) {
+    app.quit = true;
+}
 
 /// One queued turn: the user's text plus whatever session the app has
 /// cached (None → the worker mints one through the backend).
@@ -84,6 +155,26 @@ impl TurnLink {
     /// Best-effort cancel of the running turn (safe mid-turn).
     pub fn cancel(&self) {
         self.backend.cancel();
+    }
+
+    /// Force-mint a NEW durable conversation (the `/session` path).
+    ///
+    /// # Errors
+    ///
+    /// The backend refused the new session, human-readable.
+    pub fn new_conversation(&self) -> Result<prax_contract::session::SessionId, String> {
+        self.backend.new_conversation()
+    }
+
+    /// Compact one session through the backend's compactor seam (the
+    /// `/compact` path).
+    ///
+    /// # Errors
+    ///
+    /// No compactor in this stack, or the compaction refused —
+    /// human-readable.
+    pub fn compact(&self, session: &prax_contract::session::SessionId) -> Result<String, String> {
+        self.backend.compact_session(session)
     }
 }
 
@@ -341,6 +432,30 @@ impl App {
         self.turns = Some(link);
     }
 
+    /// Seed the transcript with a reopened session's replayed blocks
+    /// and continue the turn counter from the log: the next settled
+    /// turn displays as `turns + 1`. Replayed tool blocks land
+    /// collapsed (the same default a live stream uses).
+    pub fn replay_history(&mut self, blocks: Vec<crate::blocks::Block>, turns: u64) {
+        for block in blocks {
+            match block {
+                crate::blocks::Block::User(text) => self.transcript.user(text),
+                crate::blocks::Block::Assistant(text) => self.transcript.assistant(text),
+                crate::blocks::Block::Thinking(text) => self.transcript.thinking(text),
+                crate::blocks::Block::Note(text) => self.transcript.note(text),
+                crate::blocks::Block::ToolCall {
+                    name,
+                    summary,
+                    body,
+                    ..
+                } => self.transcript.tool(name, summary, body),
+            }
+        }
+        if turns > 0 {
+            self.status.last_turn = Some((turns, 0));
+        }
+    }
+
     /// Handle one event; returns blocks the backend produced (for the
     /// scripted-E2E assertions) — the transcript already consumed
     /// them. Worker updates drain on every event, so `Tick` frames
@@ -520,7 +635,7 @@ impl App {
                 self.slash_selected = (self.slash_selected + 1).min(SLASH_COMMANDS.len() - 1);
             }
             (Mode::SlashMenu, K::Enter) => {
-                let (name, _) = SLASH_COMMANDS[self.slash_selected];
+                let (name, _, _) = SLASH_COMMANDS[self.slash_selected];
                 self.input = format!("/{name}");
                 self.mode = Mode::Input;
                 self.submit();
@@ -650,24 +765,12 @@ impl App {
     fn submit(&mut self) {
         let text = std::mem::take(&mut self.input);
         self.cursor = 0;
-        if text == "/help" {
-            self.mode = Mode::Help;
-            return;
-        }
-        if text == "/clear" {
-            self.transcript = Transcript::new();
-            self.mode = Mode::Input;
-            return;
-        }
-        if text == "/theme" {
-            self.theme = if self.theme_name == "dark" {
-                self.theme_name = std::borrow::Cow::Borrowed("warm").into_owned();
-                Theme::warm()
-            } else {
-                self.theme_name = std::borrow::Cow::Borrowed("dark").into_owned();
-                Theme::claude_dark()
-            };
-            self.mode = Mode::Input;
+        // The dispatch IS the table: a known command runs its action,
+        // an unknown `/...` is a note, anything else is a prompt.
+        if let Some(name) = text.strip_prefix('/')
+            && let Some((_, _, action)) = SLASH_COMMANDS.iter().find(|(known, _, _)| *known == name)
+        {
+            action(self);
             return;
         }
         if text.starts_with('/') {

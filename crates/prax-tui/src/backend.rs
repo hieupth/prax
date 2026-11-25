@@ -48,6 +48,34 @@ pub trait ChatBackend: Send + Sync + 'static {
     /// Agent creation refused, human-readable.
     fn new_session(&self) -> Result<SessionId, String>;
 
+    /// Force-mint a NEW durable conversation, ignoring any cached
+    /// session (the `/session` path — the durable `/clear`). The
+    /// default is the same mint as [`ChatBackend::new_session`]; a
+    /// backend with a cached conversation overrides it to forget that
+    /// cache first.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend cannot fulfill — agent or session creation
+    /// refused — human-readable.
+    fn new_conversation(&self) -> Result<SessionId, String> {
+        self.new_session()
+    }
+
+    /// Compact one session now through this backend's compactor seam,
+    /// if it has one; the human-readable outcome (or refusal) lands in
+    /// the transcript as a note. The default refuses honestly: only the
+    /// in-process backend resolves a compactor slot.
+    ///
+    /// # Errors
+    ///
+    /// No compactor in this stack, or the compaction itself refused
+    /// ([`prax_contract::session::CompactionError`]) — human-readable,
+    /// never a panic.
+    fn compact_session(&self, _session: &SessionId) -> Result<String, String> {
+        Err("backend này không có bộ nén ngữ cảnh".to_owned())
+    }
+
     /// Run one user message to settlement, streaming interim facts into
     /// the transcript through `sink`. `Send` because the sink rides the
     /// driver's (spawnable) turn future.
@@ -101,9 +129,18 @@ struct Conversation {
 
 /// The in-process backend: boots the stack (headless posture — no
 /// gateway, permissive policy) and drives turns through the driver.
-#[expect(
-    dead_code,
-    reason = "holding the Host keeps the booted stack alive; dropped = torn down"
+///
+/// The `host` field is only held, never read, outside the test build
+/// (holding the Host keeps the booted stack alive; dropped = torn down
+/// is NOT true — the tests shut it down explicitly) — hence the
+/// test-gated expectation below.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "holding the Host keeps the booted stack alive; the tests shut it down \
+                  explicitly, production never reads it"
+    )
 )]
 pub struct LocalBackend {
     ctx: cordis_core::Context,
@@ -134,6 +171,22 @@ impl LocalBackend {
         workspace: std::path::PathBuf,
         data_dir: std::path::PathBuf,
     ) -> Result<Self, String> {
+        Self::boot_inner(workspace, data_dir, None).await
+    }
+
+    /// The boot behind both entries: production resolves the real
+    /// provider, the test rig scripts the model through the real stack
+    /// (the boot.rs red-team rig's shape) so the driver, the session
+    /// store, and the jsonl sink behave exactly as in production.
+    ///
+    /// # Errors
+    ///
+    /// Any boot failure, human-readable.
+    async fn boot_inner(
+        workspace: std::path::PathBuf,
+        data_dir: std::path::PathBuf,
+        model: Option<std::sync::Arc<dyn prax_contract::llm::ModelClient>>,
+    ) -> Result<Self, String> {
         let config = prax::StackConfig {
             gateway: false,
             permissive: true,
@@ -143,7 +196,11 @@ impl LocalBackend {
             port: 0,
             token: None,
         };
-        let stack = prax::boot_stack(&config).await?;
+        let builder = prax::BootStackBuilder::new(config);
+        let stack = match model {
+            Some(model) => builder.model_client(model).build().await?,
+            None => builder.build().await?,
+        };
         let driver = stack
             .ctx
             .try_service::<prax_contract::turn::TurnDriverSlot>()
@@ -165,6 +222,25 @@ impl LocalBackend {
             host: Some(stack.host),
             label: "glm".to_owned(),
         })
+    }
+
+    /// Test teardown: shut the booted host down in reverse spawn order.
+    /// Dropping a `Host` does not tear its fibers down (the boot
+    /// transaction's own note), so a second boot over the same data dir
+    /// would find the jsonl write leases still held unless the first
+    /// stack shut down explicitly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the teardown itself fails — the test cannot continue
+    /// honestly on a half-torn-down stack.
+    #[cfg(test)]
+    pub async fn shutdown_test_stack(&mut self) {
+        if let Some(host) = self.host.take() {
+            host.shutdown()
+                .await
+                .expect("the test stack tears down cleanly");
+        }
     }
 
     /// The live context (for tests resolving services).
@@ -199,6 +275,75 @@ impl LocalBackend {
             .map(|guard| guard.clone())
             .map_err(|_| "conversation lock poisoned".to_owned())
     }
+
+    /// Reopen a durable session as this backend's conversation: the id
+    /// resolves through the session store, an OPEN turn (a crash
+    /// mid-turn) self-heals through [`prax_contract::turn::TurnDriver::resume`]
+    /// first (the gateway's pattern — the user lands on a clean state,
+    /// and the repair events then replay like any other), and the
+    /// persisted events replay as transcript blocks. A CLOSED session
+    /// simply appends its next turn through the normal run path.
+    ///
+    /// The reopened id is the conversation: the next
+    /// [`ChatBackend::new_session`] returns it instead of minting.
+    ///
+    /// # Errors
+    ///
+    /// The store cannot open the id, the self-heal resume fails, or the
+    /// conversation lock is poisoned — human-readable.
+    pub async fn reopen(&self, session: &SessionId) -> Result<ReplayedConversation, String> {
+        let handle = self
+            .sessions
+            .open(session)
+            .map_err(|error| format!("cannot open session {}: {error:?}", session.0))?;
+        // The conversation agent is fresh: the agent registry is
+        // in-memory and cannot recover the original id, and the driver
+        // needs it only as a stable key (cancellation keys on it) — the
+        // SESSION id is the durable identity this path restores.
+        let agent = prax_contract::session::AgentId(uuid::Uuid::new_v4());
+        if open_turn(&handle).is_some() {
+            self.driver
+                .driver
+                .resume(agent.clone(), session)
+                .await
+                .map_err(|error| format!("resume failed: {error:?}"))?;
+        }
+        *self
+            .conversation
+            .lock()
+            .map_err(|_| "conversation lock poisoned".to_owned())? = Some(Conversation {
+            agent,
+            session: session.clone(),
+        });
+        let events = handle.events(None);
+        let turns = u64::try_from(
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.data,
+                        prax_contract::session::SessionEventData::TurnStart { .. }
+                    )
+                })
+                .count(),
+        )
+        .unwrap_or(u64::MAX);
+        Ok(ReplayedConversation {
+            blocks: replay_blocks(&events),
+            turns,
+        })
+    }
+}
+
+/// A reopened conversation's replay: the persisted transcript as
+/// blocks, plus how many turns the log already holds.
+#[derive(Debug, Clone)]
+pub struct ReplayedConversation {
+    /// The persisted conversation, replayed as transcript blocks.
+    pub blocks: Vec<crate::blocks::Block>,
+    /// The number of turns the log holds — the ordinal the next
+    /// settled turn continues from.
+    pub turns: u64,
 }
 
 impl std::fmt::Debug for LocalBackend {
@@ -230,6 +375,50 @@ impl ChatBackend for LocalBackend {
             .lock()
             .map_err(|_| "conversation lock poisoned".to_owned())? = Some(minted.clone());
         Ok(minted.session)
+    }
+
+    fn new_conversation(&self) -> Result<SessionId, String> {
+        // Forget the cached conversation FIRST: the mint below must be a
+        // genuinely new durable session, not the cached id returned.
+        *self
+            .conversation
+            .lock()
+            .map_err(|_| "conversation lock poisoned".to_owned())? = None;
+        self.new_session()
+    }
+
+    fn compact_session(&self, session: &SessionId) -> Result<String, String> {
+        // The way this backend resolves every other contract slot:
+        // `try_service` on the booted context — a stack without the
+        // compaction plugin refuses honestly instead of panicking.
+        let slot = self
+            .ctx
+            .try_service::<prax_contract::session::CompactorSlot>()
+            .map_err(|error| format!("no compactor in this stack: {error}"))?;
+        let handle = self
+            .sessions
+            .open(session)
+            .map_err(|error| format!("cannot open session {}: {error:?}", session.0))?;
+        let compactor = std::sync::Arc::clone(&slot.compactor);
+        // Same runtime bridge as `run_turn`: the compactor is async
+        // (the summarizer seam), the caller is the UI thread. The
+        // whole bridge reports human-readable strings; the compaction
+        // refusal renders through its Display.
+        tokio::task::block_in_place(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            runtime
+                .block_on(async { compactor.compact(&handle).await })
+                .map(|compaction| {
+                    format!(
+                        "đã nén ngữ cảnh ({}) — tin nhắn cũ nằm trong tóm tắt, log không bị xoá",
+                        compaction.0
+                    )
+                })
+                .map_err(|error| error.to_string())
+        })
     }
 
     fn run_turn(
@@ -425,6 +614,102 @@ fn content_text(content: &[prax_contract::llm::ContentBlock]) -> String {
         .join("\n")
 }
 
+/// The session's open turn: the last `TurnStart` no `TurnEnd` closed —
+/// the same bracket question the driver asks before admitting a turn.
+/// `None` means every ledgered turn settled.
+fn open_turn(
+    handle: &prax_contract::session::SessionHandle,
+) -> Option<prax_contract::session::TurnId> {
+    use prax_contract::session::SessionEventData as Event;
+    let mut open = None;
+    for event in handle.events(None) {
+        match event.data {
+            Event::TurnStart { turn } => open = Some(turn),
+            Event::TurnEnd { .. } => open = None,
+            _ => {}
+        }
+    }
+    open
+}
+
+/// The persisted events as transcript blocks: user and assistant
+/// messages, tool calls with their settled bodies filled in, system
+/// messages as notes. Structural events (turn/step brackets, compaction
+/// markers, ledger records) render nothing — the transcript is the
+/// conversation, not the bookkeeping.
+fn replay_blocks(events: &[prax_contract::session::SessionEvent]) -> Vec<crate::blocks::Block> {
+    use prax_contract::session::SessionEventData as Event;
+    let mut blocks: Vec<crate::blocks::Block> = Vec::new();
+    // Call id → index of the replayed tool block, so each settled
+    // result fills the body of its own call (the `settled_tools`
+    // pairing, replay edition).
+    let mut calls: Vec<(prax_contract::tool::ToolCallId, usize)> = Vec::new();
+    for event in events {
+        match &event.data {
+            Event::UserMessage { message, .. } => {
+                if let prax_contract::llm::RequestMessage::User { content } = message
+                    && !content.is_empty()
+                {
+                    let text = content_text(content);
+                    if !text.is_empty() {
+                        blocks.push(crate::blocks::Block::User(text));
+                    }
+                }
+            }
+            Event::AssistantMessage { content, .. } => {
+                let text = content_text(content);
+                if !text.is_empty() {
+                    blocks.push(crate::blocks::Block::Assistant(text));
+                }
+            }
+            Event::SystemMessage { message, .. } => {
+                blocks.push(crate::blocks::Block::Note(message.clone()));
+            }
+            Event::ToolCall {
+                call,
+                name,
+                arguments,
+                ..
+            } => {
+                calls.push((call.clone(), blocks.len()));
+                blocks.push(crate::blocks::Block::ToolCall {
+                    name: name.clone(),
+                    summary: summarize_arguments(arguments),
+                    body: String::new(),
+                    expanded: false,
+                });
+            }
+            Event::ToolResult { call, outcome, .. } => {
+                if let Some(&(_, index)) = calls.iter().find(|(settled, _)| settled == call)
+                    && let crate::blocks::Block::ToolCall { body, .. } = &mut blocks[index]
+                {
+                    *body = tool_body(outcome.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+/// A bounded one-line summary of a tool call's arguments — the same
+/// shape the driver's live stream emits (compact JSON when they parse,
+/// trimmed raw text otherwise), so a replayed tool line looks like the
+/// streamed one.
+fn summarize_arguments(raw: &str) -> String {
+    const LIMIT: usize = 120;
+    let compact = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(value) => value.to_string(),
+        Err(_) => raw.trim().to_owned(),
+    };
+    if compact.chars().count() <= LIMIT {
+        return compact;
+    }
+    let mut cut: String = compact.chars().take(LIMIT).collect();
+    cut.push('…');
+    cut
+}
+
 /// The transcript block one driver event lands as — `None` for an
 /// event this TUI version does not know (the enum is
 /// `#[non_exhaustive]`; newer drivers may emit more).
@@ -455,7 +740,9 @@ mod tests {
     };
     use prax_contract::orchestration::ChildTurnRunner;
     use prax_contract::prompt::SystemPrompt;
-    use prax_contract::session::SessionStore;
+    use prax_contract::session::{
+        CompactionError, CompactionId, Compactor, SessionHandle, SessionStore,
+    };
     use prax_contract::tool::{ToolExecutor, ToolRegistry};
     use prax_durable_react_agent_loop::driver::{BackoffPolicy, ReactDriver};
     use prax_sessions::core::{InMemorySink, SessionCore};
@@ -478,6 +765,18 @@ mod tests {
     ) {
         let sessions: std::sync::Arc<dyn SessionStore> =
             std::sync::Arc::new(SessionCore::new(std::sync::Arc::new(InMemorySink::new())));
+        let slot = scripted_rig_over(&sessions, responses);
+        (slot, sessions)
+    }
+
+    /// [`scripted_rig`], over a CALLER-SUPPLIED store — the resume
+    /// tests' need: the first conversation persists through the real
+    /// JSONL sink, so a second backend over the same data dir restores
+    /// it from disk.
+    fn scripted_rig_over(
+        sessions: &std::sync::Arc<dyn SessionStore>,
+        responses: Vec<Result<AssembledAttempt, prax_contract::llm::LlmFailure>>,
+    ) -> std::sync::Arc<prax_contract::turn::TurnDriverSlot> {
         let registry: std::sync::Arc<dyn ToolRegistry> =
             std::sync::Arc::new(ToolRegistryService::new());
         let executor: std::sync::Arc<dyn ToolExecutor> = std::sync::Arc::new(
@@ -490,7 +789,7 @@ mod tests {
             responses: Mutex::new(responses),
         });
         let driver = std::sync::Arc::new(ReactDriver::new(
-            std::sync::Arc::clone(&sessions),
+            std::sync::Arc::clone(sessions),
             registry,
             executor,
             prompt,
@@ -503,10 +802,7 @@ mod tests {
         ));
         let runner: std::sync::Arc<dyn ChildTurnRunner> =
             std::sync::Arc::<ReactDriver>::clone(&driver);
-        (
-            std::sync::Arc::new(prax_contract::turn::TurnDriverSlot { driver, runner }),
-            sessions,
-        )
+        std::sync::Arc::new(prax_contract::turn::TurnDriverSlot { driver, runner })
     }
 
     /// A scripted model: pops one response per call (the driver crate's
@@ -738,5 +1034,430 @@ mod tests {
             usage: None,
             chunks: Vec::new(),
         }
+    }
+
+    /// One tool-call attempt against a tool the registry never had:
+    /// nothing external executes, and the settled result text is the
+    /// executor's honest refusal.
+    fn ghost_tool_step() -> AssembledAttempt {
+        AssembledAttempt {
+            content: vec![ContentBlock::ToolCall {
+                id: prax_contract::tool::ToolCallId("call-ghost".to_owned()),
+                name: "ghost/tool".to_owned(),
+                arguments: r#"{"command": "disintegrate"}"#.to_owned(),
+            }],
+            finish: FinishReason::ToolCalls,
+            usage: None,
+            chunks: Vec::new(),
+        }
+    }
+
+    /// A private data dir for one boot test (the boot.rs rig's
+    /// convention: temp dir + pid; removed best-effort by the caller).
+    fn boot_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("prax-tui-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The REAL stack over `data_dir` with a scripted model — the
+    /// boot.rs red-team rig's shape. Everything else (driver, session
+    /// store, jsonl sink, compaction plugin) is production wiring, so
+    /// the reopen path under test behaves exactly as it will in the
+    /// binary.
+    async fn boot_scripted(
+        workspace: std::path::PathBuf,
+        data_dir: std::path::PathBuf,
+        responses: Vec<Result<AssembledAttempt, prax_contract::llm::LlmFailure>>,
+    ) -> Result<LocalBackend, String> {
+        let config = prax::StackConfig {
+            gateway: false,
+            permissive: true,
+            selector: false,
+            workspace,
+            data_dir,
+            port: 0,
+            token: None,
+        };
+        let model: Arc<dyn prax_contract::llm::ModelClient> = Arc::new(ScriptedModel {
+            responses: Mutex::new(responses),
+        });
+        let stack = prax::BootStackBuilder::new(config)
+            .model_client(model)
+            .build()
+            .await?;
+        let driver = stack
+            .ctx
+            .try_service::<prax_contract::turn::TurnDriverSlot>()
+            .map_err(|error| format!("driver unavailable: {error}"))?;
+        let agents = stack
+            .ctx
+            .try_service::<prax_contract::session::AgentRegistrySlot>()
+            .map_err(|error| format!("agent registry unavailable: {error}"))?;
+        let sessions = stack
+            .ctx
+            .try_service::<prax_contract::session::SessionStoreSlot>()
+            .map_err(|error| format!("session store unavailable: {error}"))?;
+        Ok(LocalBackend {
+            conversation: std::sync::Mutex::new(None),
+            ctx: stack.ctx,
+            driver,
+            agents: std::sync::Arc::clone(&agents.registry),
+            sessions: std::sync::Arc::clone(&sessions.store),
+            host: Some(stack.host),
+            label: "scripted".to_owned(),
+        })
+    }
+
+    /// A compactor that records the sessions it was asked to compact —
+    /// the slot-resolution proof for /compact.
+    #[derive(Default)]
+    struct RecordingCompactor {
+        calls: Mutex<Vec<prax_contract::session::SessionId>>,
+    }
+    impl prax_contract::session::Compactor for RecordingCompactor {
+        fn should_compact(&self, _session: &SessionHandle) -> bool {
+            false
+        }
+
+        fn compact<'a>(
+            &'a self,
+            session: &'a SessionHandle,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<CompactionId, CompactionError>> + Send + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .expect("compactor call lock")
+                    .push(session.id());
+                Ok(CompactionId(uuid::Uuid::new_v4()))
+            })
+        }
+    }
+
+    /// /compact runs the compactor THROUGH THE SLOT: the backend
+    /// resolves `CompactorSlot` from its context (the seam the gateway
+    /// resolves — never a compaction plugin type), invokes it on the
+    /// CURRENT session, and the outcome lands as a transcript note.
+    /// Red on old code: the table had no /compact, so the menu picked
+    /// another command and the compactor was never invoked.
+    #[test]
+    fn slash_compact_runs_the_compactor_through_the_slot() {
+        use crate::app::{App, Mode, TurnWorker};
+        use crate::blocks::Block;
+        use crate::events::KeyEvent as K;
+        use crate::events::TermEvent;
+
+        let (slot, sessions) = scripted_rig(Vec::new());
+        let backend = LocalBackend::for_test(
+            slot,
+            Arc::new(AgentRegistryService::new(std::sync::Arc::clone(&sessions))),
+            std::sync::Arc::clone(&sessions),
+        );
+        let concrete = Arc::new(RecordingCompactor::default());
+        // Move-and-coerce: `Arc::clone` with the trait-object annotation
+        // expected a `&Arc<dyn Compactor>` argument and refused the
+        // concrete one; the two-step binding keeps both handles.
+        let pointer = Arc::clone(&concrete);
+        let compactor: Arc<dyn Compactor> = pointer;
+        let _seat = backend
+            .context()
+            .provide(Arc::new(prax_contract::session::CompactorSlot {
+                compactor,
+            }))
+            .expect("the compactor slot seats into the backend context");
+        let session = backend.new_session().expect("session mints");
+
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        let (link, mut join) = TurnWorker::spawn(Arc::new(backend)).split();
+        app.attach_turns(link);
+        // The state after a settled first turn: the app holds the
+        // minted session id (the model script is empty on purpose — no
+        // turn is driven here).
+        app.session = Some(session.clone());
+
+        // The real menu path: `/` opens the menu, three Downs select
+        // /compact (help · clear · theme · compact · session · exit),
+        // Enter submits it.
+        app.on_event(TermEvent::Key(K::Char('/')));
+        for _ in 0..3 {
+            app.on_event(TermEvent::Key(K::Named("down")));
+        }
+        app.on_event(TermEvent::Key(K::Enter));
+
+        let recorded = concrete.calls.lock().expect("call lock").clone();
+        assert_eq!(
+            recorded,
+            vec![session],
+            "the compactor ran exactly once, on the current session"
+        );
+        assert!(
+            app.transcript.blocks.iter().any(|block| matches!(
+                block,
+                Block::Note(note) if note.contains("nén")
+            )),
+            "the outcome lands as a note: {:?}",
+            app.transcript.blocks
+        );
+        assert_eq!(app.mode, Mode::Input, "the command leaves Input mode");
+        app.turns = None;
+        join.join();
+    }
+
+    /// /session force-mints a SECOND durable session through the
+    /// backend (the durable /clear): the store ends with two distinct
+    /// openable sessions and the transcript view clears. Red on old
+    /// code: the table had no /session, so the menu picked another
+    /// command and only one session ever existed.
+    #[test]
+    fn slash_session_mints_a_second_durable_session() {
+        use crate::app::{App, Mode, TurnWorker};
+        use crate::events::KeyEvent as K;
+        use crate::events::TermEvent;
+
+        let (slot, sessions) = scripted_rig(Vec::new());
+        let backend = LocalBackend::for_test(
+            slot,
+            Arc::new(AgentRegistryService::new(std::sync::Arc::clone(&sessions))),
+            std::sync::Arc::clone(&sessions),
+        );
+        let first = backend.new_session().expect("the first session mints");
+
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        let (link, mut join) = TurnWorker::spawn(Arc::new(backend)).split();
+        app.attach_turns(link);
+        app.session = Some(first.clone());
+
+        // `/` opens the menu, four Downs select /session, Enter
+        // submits it.
+        app.on_event(TermEvent::Key(K::Char('/')));
+        for _ in 0..4 {
+            app.on_event(TermEvent::Key(K::Named("down")));
+        }
+        app.on_event(TermEvent::Key(K::Enter));
+
+        let second = app.session.clone().expect("the app carries a session");
+        assert_ne!(second, first, "a NEW session id is live");
+        assert!(
+            sessions.open(&first).is_ok(),
+            "the first session still opens from the store"
+        );
+        assert!(
+            sessions.open(&second).is_ok(),
+            "the second session is durable in the same store"
+        );
+        assert!(
+            app.transcript.blocks.is_empty(),
+            "the transcript view cleared: {:?}",
+            app.transcript.blocks
+        );
+        assert_eq!(app.mode, Mode::Input, "the command leaves Input mode");
+        app.turns = None;
+        join.join();
+    }
+
+    /// The resume path: one settled turn persists on a temp data dir
+    /// (a `LocalBackend` over the real JSONL sink); a SECOND
+    /// `LocalBackend` — booted over the same dir, as a fresh process
+    /// would be — reopens the session: the persisted events replay as
+    /// transcript blocks (user, tool call with its settled body,
+    /// assistant) and the next settled turn continues the log's turn
+    /// ordinal. Red on old code: the backend had no reopen path at
+    /// all.
+    ///
+    /// The FIRST backend is the test assembly (scripted driver over a
+    /// raw jsonl store), not a full boot: the booted stack's services
+    /// outlive `Host::shutdown` in-process, so a second boot over the
+    /// same dir would find the first stack's write lease still held —
+    /// a raw store drops its lease deterministically (the same reason
+    /// a second PROCESS would be the real resume shape).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resume_replays_the_persisted_conversation_and_continues_the_turn_counter() {
+        use crate::blocks::Block;
+        use prax_contract::session::{
+            SessionEventData as Event, SessionStore, SessionStoreSlot, TurnId,
+        };
+        use prax_sessions::core::SessionCore;
+        use prax_sessions::jsonl::JsonlSink;
+
+        let root = boot_dir("resume-replays");
+        let workspace = root.join("workspace");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        // FIRST: the persisted turn, through the real JSONL sink.
+        let sink = JsonlSink::open(data.join("sessions")).expect("the jsonl sink opens");
+        let store: std::sync::Arc<dyn SessionStore> =
+            std::sync::Arc::new(SessionCore::new(std::sync::Arc::new(sink)));
+        let slot = scripted_rig_over(
+            &store,
+            vec![Ok(final_step_attempt()), Ok(ghost_tool_step())],
+        );
+        let first = LocalBackend::for_test(
+            slot,
+            Arc::new(AgentRegistryService::new(std::sync::Arc::clone(&store))),
+            std::sync::Arc::clone(&store),
+        );
+        let session = first.new_session().expect("the first session mints");
+        let settled = first
+            .run_turn_streaming(&session, "summon the ghost tool", &mut |_| {})
+            .expect("the first turn settles");
+        assert_eq!(settled.steps, 2, "tool step plus final answer");
+        drop(first);
+        drop(store); // the write lease dies with the store's sink
+
+        // SECOND: a fresh boot over the SAME data dir — the log
+        // restores from disk, not from any live registry.
+        let mut second = boot_scripted(workspace, data.clone(), vec![Ok(final_step_attempt())])
+            .await
+            .expect("the second stack boots");
+        let replayed = second.reopen(&session).await.expect("the session reopens");
+        assert_eq!(replayed.turns, 1, "one turn was persisted");
+        assert_eq!(
+            replayed.blocks.len(),
+            3,
+            "user, tool call, assistant replay: {:?}",
+            replayed.blocks
+        );
+        assert_eq!(
+            replayed.blocks[0],
+            Block::User("summon the ghost tool".to_owned()),
+            "the user message replays: {:?}",
+            replayed.blocks
+        );
+        let Block::ToolCall {
+            name,
+            summary,
+            body,
+            expanded,
+        } = &replayed.blocks[1]
+        else {
+            panic!(
+                "the tool call replays as a tool block: {:?}",
+                replayed.blocks
+            );
+        };
+        assert_eq!(name, "ghost/tool", "the ledgered tool name");
+        assert_eq!(
+            summary, r#"{"command":"disintegrate"}"#,
+            "the arguments summarize as compact JSON, like the live stream"
+        );
+        assert!(
+            body.contains("tool unavailable"),
+            "the settled result fills the body: {body:?}"
+        );
+        assert!(!expanded, "replayed calls start collapsed");
+        assert_eq!(
+            replayed.blocks[2],
+            Block::Assistant("all done".to_owned()),
+            "the final text replays"
+        );
+
+        // The next settled turn continues the persisted ordinal.
+        second
+            .run_turn_streaming(&session, "one more", &mut |_| {})
+            .expect("the next turn settles");
+        let store = second
+            .context()
+            .try_service::<SessionStoreSlot>()
+            .expect("the session store resolves on the second stack");
+        let starts: Vec<TurnId> = store
+            .store
+            .open(&session)
+            .expect("the log reopens")
+            .events(None)
+            .into_iter()
+            .filter_map(|event| match event.data {
+                Event::TurnStart { turn } => Some(turn),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            vec![TurnId(1), TurnId(2)],
+            "the next settled turn continues the log's ordinal: {starts:?}"
+        );
+        second.shutdown_test_stack().await;
+        drop(second);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `--continue` opens the MOST RECENTLY MODIFIED session: two
+    /// sessions persist on one data dir (the second minted via the
+    /// /session path and settled later); the listing names the second
+    /// first, and reopening it replays the second conversation's
+    /// content. Red on old code: there was no listing and no reopen
+    /// path. (The persisting backend is the test assembly over the
+    /// real JSONL sink — see the resume test's doc comment for why the
+    /// second backend is a full boot and the first is not.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn continue_opens_the_most_recent_session() {
+        use crate::blocks::Block;
+        use prax_contract::session::SessionStore;
+        use prax_sessions::core::SessionCore;
+        use prax_sessions::jsonl::JsonlSink;
+        use prax_sessions::list_recent_sessions;
+
+        let root = boot_dir("continue-latest");
+        let workspace = root.join("workspace");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        let sink = JsonlSink::open(data.join("sessions")).expect("the jsonl sink opens");
+        let store: std::sync::Arc<dyn SessionStore> =
+            std::sync::Arc::new(SessionCore::new(std::sync::Arc::new(sink)));
+        let slot = scripted_rig_over(
+            &store,
+            vec![Ok(final_step_attempt()), Ok(final_step_attempt())],
+        );
+        let stack = LocalBackend::for_test(
+            slot,
+            Arc::new(AgentRegistryService::new(std::sync::Arc::clone(&store))),
+            std::sync::Arc::clone(&store),
+        );
+        let first = stack.new_session().expect("the first session mints");
+        stack
+            .run_turn_streaming(&first, "the first conversation", &mut |_| {})
+            .expect("the first turn settles");
+        let second = stack
+            .new_conversation()
+            .expect("the second session force-mints");
+        stack
+            .run_turn_streaming(&second, "the second conversation", &mut |_| {})
+            .expect("the second turn settles");
+        drop(stack);
+        drop(store); // the write leases die with the store's sink
+
+        // The listing `--continue` reads: later-modified first.
+        let listed = list_recent_sessions(&data.join("sessions"));
+        assert_eq!(listed.len(), 2, "both durable logs list: {listed:?}");
+        assert_eq!(
+            listed[0].0, second,
+            "the later-modified session lists first: {listed:?}"
+        );
+        assert_eq!(listed[1].0, first, "the older session lists second");
+
+        // What a fresh process continues INTO: the second
+        // conversation's content, not the first's.
+        let mut resumed = boot_scripted(workspace, data, Vec::new())
+            .await
+            .expect("the second stack boots");
+        let replayed = resumed
+            .reopen(&listed[0].0)
+            .await
+            .expect("the latest session reopens");
+        assert_eq!(replayed.turns, 1, "one turn was persisted");
+        assert_eq!(
+            replayed.blocks[0],
+            Block::User("the second conversation".to_owned()),
+            "the LATEST conversation replays: {:?}",
+            replayed.blocks
+        );
+        resumed.shutdown_test_stack().await;
+        drop(resumed);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

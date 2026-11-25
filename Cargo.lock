@@ -1402,6 +1402,7 @@ dependencies = [
  "prax-system-prompt",
  "prax-tools",
  "ratatui",
+ "serde_json",
  "tokio",
  "unicode-width 0.2.0",
  "uuid",

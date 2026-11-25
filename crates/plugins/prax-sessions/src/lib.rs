@@ -40,6 +40,7 @@ pub use prax_contract::wire;
 // Ergonomic re-exports for the crate's backbone types.
 pub use checkpoint_plugin::CheckpointPolicyPlugin;
 pub use core::{EventSink, InMemorySink, SessionCore, SessionError, SessionHandle};
+pub use jsonl::list_recent_sessions;
 pub use persistence_plugin::PersistencePlugin;
 pub use session_plugin::SessionPlugin;
 pub use wire::{from_line, to_line};

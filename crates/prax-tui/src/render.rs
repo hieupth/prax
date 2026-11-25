@@ -595,7 +595,7 @@ fn draw_slash_menu(f: &mut Frame<'_>, app: &App, anchor: Rect) {
     let items: Vec<ListItem<'_>> = SLASH_COMMANDS
         .iter()
         .enumerate()
-        .map(|(i, (name, desc))| {
+        .map(|(i, (name, desc, _))| {
             let style = if i == app.slash_selected {
                 Style::default()
                     .fg(theme.selected)
@@ -625,21 +625,33 @@ fn draw_slash_menu(f: &mut Frame<'_>, app: &App, anchor: Rect) {
     );
 }
 
-/// The help dialog.
+/// The help dialog: the fixed keys, then every slash command from the
+/// same table the menu offers (one source — /help cannot drift from
+/// the menu).
 fn draw_help(f: &mut Frame<'_>, area: Rect) {
     let theme = crate::theme::Theme::default();
-    let text = "\
-prax-tui — trợ giúp
-
-  Enter     gửi tin nhắn
-  /         menu lệnh (help · clear · theme)
-  Ctrl+O    bung/thu gọn tool block cuối
-  Esc       xoá input / huỷ turn
-  Cuộn      chuột, k/j khi chạy
-  Ctrl+C    thoát
-";
-    let h = 11;
-    let w = 34;
+    let mut text = String::from(
+        "prax-tui — trợ giúp\n\
+         \n\
+         Enter     gửi tin nhắn\n\
+         /         menu lệnh\n\
+         Ctrl+O    bung/thu gọn tool block cuối\n\
+         Esc       xoá input / huỷ turn\n\
+         Cuộn      chuột, k/j khi chạy\n\
+         Ctrl+C    thoát\n\
+         \n\
+         Lệnh:\n",
+    );
+    for (name, description, _) in SLASH_COMMANDS {
+        // `write!` to a String is infallible; the Result is discarded.
+        let _ = std::fmt::Write::write_fmt(&mut text, format_args!("  /{name:<8} {description}\n"));
+    }
+    let lines = u16::try_from(text.lines().count()).unwrap_or(u16::MAX);
+    let h = lines.saturating_add(2); // + the two border rows
+    // Wide enough for the longest line (the widest command row) —
+    // a narrower box clips commands off screen while the slash
+    // menu still offers them.
+    let w = 46;
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + (area.height.saturating_sub(h)) / 2,
@@ -828,23 +840,21 @@ mod tests {
 
     /// The help dialog lists every slash command from the same table
     /// the menu offers — one source, so /help cannot drift from the
-    /// menu (P1 slash surface: compact/session/exit are advertised).
+    /// menu.
     #[test]
     fn help_dialog_lists_every_slash_command_from_the_table() {
         let mut app = App::new("prax".to_owned(), "glm".to_owned());
         app.mode = Mode::Help;
-        let term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
             .expect("test terminal");
-        let buffer = render(&mut app.clone_buffer_hack(), (80, 24));
-        let text: Vec<String> = (0..24).map(|y| row_text(&buffer, y)).collect();
-        for command in SLASH_COMMANDS {
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let screen: Vec<String> = (0..24).map(|y| buffer_row(&term, y)).collect();
+        for (name, _, _) in SLASH_COMMANDS {
             assert!(
-                text.iter().any(|row| row.contains(command.name)),
-                "/{} is advertised in the help dialog: {text:?}",
-                command.name
+                screen.iter().any(|row| row.contains(name)),
+                "/{name} is advertised in the help dialog: {screen:?}"
             );
         }
-        let _ = term;
     }
 
     /// `/clear` followed by new content renders ONLY the new content.

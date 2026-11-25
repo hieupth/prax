@@ -3,6 +3,8 @@
 //!
 //! ```text
 //! prax-tui                          interactive over the real stack
+//! prax-tui --continue               reopen the most recent session
+//! prax-tui --resume <session-id>    reopen exactly that session
 //! prax-tui --test-script <file>     headless scripted run (fake backend)
 //! ```
 //! The scripted file: one event per line — `key:<c>` for a char,
@@ -18,17 +20,42 @@ use prax_tui::events::{CrosstermEvents, EventSource, KeyEvent, ScriptedEvents, T
 
 // A CLI's own stdout is its face; printing is the point.
 
+/// Where the conversation starts.
+enum Start {
+    /// No flag: a fresh conversation.
+    Fresh,
+    /// `--continue`: reopen the most recently modified session log in
+    /// the data dir.
+    Continue,
+    /// `--resume <id>`: reopen exactly that session.
+    Resume(prax_contract::session::SessionId),
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
-    let script = match (args.next().as_deref(), args.next()) {
-        (Some("--test-script"), Some(path)) => Some(path),
-        (None, None) => None,
-        _ => {
-            eprintln!("usage: prax-tui [--test-script <file>]");
-            std::process::exit(2);
+    let mut script = None;
+    let mut start = Start::Fresh;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--test-script" => match args.next() {
+                Some(path) => script = Some(path),
+                None => usage(),
+            },
+            "--continue" => start = Start::Continue,
+            "--resume" => match args.next() {
+                Some(id) => match id.parse::<uuid::Uuid>() {
+                    Ok(id) => start = Start::Resume(prax_contract::session::SessionId(id)),
+                    Err(error) => {
+                        eprintln!("prax-tui: --resume needs a session id (a uuid): {error}");
+                        std::process::exit(2);
+                    }
+                },
+                None => usage(),
+            },
+            _ => usage(),
         }
-    };
-    let code = match run(script) {
+    }
+    let code = match run(script, start) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("prax-tui: {error}");
@@ -36,6 +63,11 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+fn usage() -> ! {
+    eprintln!("usage: prax-tui [--continue] [--resume <session-id>] [--test-script <file>]");
+    std::process::exit(2);
 }
 
 /// The scripted backend used by --test-script: replies with one canned
@@ -79,19 +111,44 @@ impl ChatBackend for FakeBackend {
     }
 }
 
-fn run(script: Option<String>) -> Result<(), String> {
+fn run(script: Option<String>, start: Start) -> Result<(), String> {
     let dir = std::env::current_dir()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "prax".to_owned());
 
     match script {
-        None => interactive(dir),
-        Some(path) => scripted(dir, &path),
+        None => interactive(dir, start),
+        Some(path) => {
+            if !matches!(start, Start::Fresh) {
+                return Err("--test-script runs a fresh scripted conversation; \
+                            drop --continue/--resume"
+                    .to_owned());
+            }
+            scripted(dir, &path)
+        }
     }
 }
 
-fn interactive(dir: String) -> Result<(), String> {
+/// The session id the start flag names: the most recently modified log
+/// for `--continue` (the JSONL backend's `<data_dir>/sessions` layout —
+/// the same directory the boot wires), the given id for `--resume`.
+fn start_session(
+    start: Start,
+    data_dir: &std::path::Path,
+) -> Result<prax_contract::session::SessionId, String> {
+    match start {
+        Start::Fresh => Err("no session to open without --continue/--resume".to_owned()),
+        Start::Continue => prax_sessions::list_recent_sessions(&data_dir.join("sessions"))
+            .into_iter()
+            .next()
+            .map(|(id, _)| id)
+            .ok_or_else(|| "no previous session to continue".to_owned()),
+        Start::Resume(session) => Ok(session),
+    }
+}
+
+fn interactive(dir: String, start: Start) -> Result<(), String> {
     let workspace = std::env::current_dir().unwrap_or_else(|_| ".".into());
     let data_dir = std::env::var("PRAX_DATA_DIR").map_or_else(
         |_| std::path::PathBuf::from("/tmp/prax-data"),
@@ -101,9 +158,20 @@ fn interactive(dir: String) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let backend = rt.block_on(prax_tui::backend::LocalBackend::boot(workspace, data_dir))?;
+    let backend = rt.block_on(prax_tui::backend::LocalBackend::boot(
+        workspace,
+        data_dir.clone(),
+    ))?;
     let model = std::env::var("PRAX_LLM_MODEL").unwrap_or_else(|_| "glm".to_owned());
     let mut app = App::new(dir, model);
+    // The resume flags land BEFORE the first frame: the transcript
+    // opens already showing the persisted conversation, and the
+    // reopened id is the conversation (the next turn appends to it).
+    if !matches!(start, Start::Fresh) {
+        let session = start_session(start, &data_dir)?;
+        let replayed = rt.block_on(backend.reopen(&session))?;
+        app.replay_history(replayed.blocks, replayed.turns);
+    }
     // The turn worker owns turn execution off the UI thread; the event
     // loop drains its Block updates on ticks, so frames keep drawing
     // while a turn runs.

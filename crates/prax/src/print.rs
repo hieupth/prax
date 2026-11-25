@@ -110,7 +110,7 @@ struct ReportJson<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use prax::BootStackBuilder;
@@ -131,12 +131,12 @@ mod tests {
         dir
     }
 
-    fn headless_config(dir: &PathBuf) -> StackConfig {
+    fn headless_config(dir: &Path) -> StackConfig {
         StackConfig {
             gateway: false,
             permissive: true,
             selector: false,
-            workspace: dir.clone(),
+            workspace: dir.to_path_buf(),
             data_dir: dir.join("data"),
             port: 0,
             token: None,

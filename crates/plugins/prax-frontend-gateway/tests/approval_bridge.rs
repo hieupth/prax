@@ -64,6 +64,7 @@ impl TurnDriver for SettlingDriver {
                 steps: 0,
                 final_text: String::new(),
                 hit_step_limit: false,
+                usage: None,
             })
         })
     }
