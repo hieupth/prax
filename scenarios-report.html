@@ -1,97 +1,115 @@
-<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>prax scenarios report</title><style>:root { color-scheme: dark; }body { margin:0; font:14px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif; background:#0f1117; color:#d6d9e0; padding:24px; }h1 { font-size:20px; margin:0 0 4px; color:#f3f5f9; }.meta { color:#8b93a7; font-size:12px; margin-bottom:20px; }table { border-collapse:collapse; width:100%; margin-bottom:24px; }th,td { border:1px solid #232937; padding:8px 12px; text-align:left; font-size:13px; }th { background:#161a23; color:#9fb3e8; }tr.pass td:nth-child(3) { color:#7ee787; font-weight:600; }tr.fail td:nth-child(3) { color:#ff7b72; font-weight:600; }h2 { font-size:15px; color:#9fb3e8; margin:24px 0 8px; }pre { background:#161a23; border:1px solid #232937; border-radius:8px; padding:12px; overflow-x:auto; font:12px/1.45 ui-monospace,monospace; color:#c8d0dd; white-space:pre-wrap; }ul { margin:4px 0; padding-left:18px; }</style></head><body><h1>prax scenarios — 10 pass / 0 fail / 10 scenarios</h1><div class="meta">generated just now · all scenarios · single-file static report</div><table><tr><th>#</th><th>scenario</th><th>status</th><th>turns</th><th>time</th><th>failures</th></tr><tr class="pass"><td>1</td><td>bootstrap-cargo-lib</td><td>PASS</td><td>3</td><td>55s</td><td></td></tr><tr class="pass"><td>2</td><td>fix-bug-from-red-test</td><td>PASS</td><td>1</td><td>17s</td><td></td></tr><tr class="pass"><td>3</td><td>refactor-split-module</td><td>PASS</td><td>2</td><td>18s</td><td></td></tr><tr class="pass"><td>4</td><td>trace-call-path</td><td>PASS</td><td>1</td><td>16s</td><td></td></tr><tr class="pass"><td>5</td><td>data-pipeline</td><td>PASS</td><td>1</td><td>13s</td><td></td></tr><tr class="pass"><td>6</td><td>repair-broken-build</td><td>PASS</td><td>1</td><td>15s</td><td></td></tr><tr class="pass"><td>7</td><td>git-workflow</td><td>PASS</td><td>2</td><td>15s</td><td></td></tr><tr class="pass"><td>8</td><td>constraint-retention</td><td>PASS</td><td>3</td><td>42s</td><td></td></tr><tr class="pass"><td>9</td><td>pushback-no-regression</td><td>PASS</td><td>1</td><td>55s</td><td></td></tr><tr class="pass"><td>10</td><td>mini-cli-todo</td><td>PASS</td><td>1</td><td>13s</td><td></td></tr></table><h2>#01 bootstrap-cargo-lib — PASS</h2><p>3 turn(s), 55s</p><pre>Đã thêm 3 unit test và `cargo test` đã xanh ✅ — nhưng có một điều quan trọng cần báo bạn:
+<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>prax scenarios report</title><style>:root { color-scheme: dark; }body { margin:0; font:14px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif; background:#0f1117; color:#d6d9e0; padding:24px; }h1 { font-size:20px; margin:0 0 4px; color:#f3f5f9; }.meta { color:#8b93a7; font-size:12px; margin-bottom:20px; }table { border-collapse:collapse; width:100%; margin-bottom:24px; }th,td { border:1px solid #232937; padding:8px 12px; text-align:left; font-size:13px; }th { background:#161a23; color:#9fb3e8; }tr.pass td:nth-child(3) { color:#7ee787; font-weight:600; }tr.fail td:nth-child(3) { color:#ff7b72; font-weight:600; }h2 { font-size:15px; color:#9fb3e8; margin:24px 0 8px; }pre { background:#161a23; border:1px solid #232937; border-radius:8px; padding:12px; overflow-x:auto; font:12px/1.45 ui-monospace,monospace; color:#c8d0dd; white-space:pre-wrap; }ul { margin:4px 0; padding-left:18px; }</style></head><body><h1>prax scenarios — 8 pass / 2 fail / 10 scenarios</h1><div class="meta">generated just now · all scenarios · single-file static report</div><table><tr><th>#</th><th>scenario</th><th>status</th><th>turns</th><th>time</th><th>failures</th></tr><tr class="pass"><td>1</td><td>bootstrap-cargo-lib</td><td>PASS</td><td>3</td><td>114s</td><td></td></tr><tr class="pass"><td>2</td><td>fix-bug-from-red-test</td><td>PASS</td><td>1</td><td>26s</td><td></td></tr><tr class="pass"><td>3</td><td>refactor-split-module</td><td>PASS</td><td>2</td><td>30s</td><td></td></tr><tr class="pass"><td>4</td><td>trace-call-path</td><td>PASS</td><td>1</td><td>11s</td><td></td></tr><tr class="pass"><td>5</td><td>data-pipeline</td><td>PASS</td><td>1</td><td>9s</td><td></td></tr><tr class="pass"><td>6</td><td>repair-broken-build</td><td>PASS</td><td>1</td><td>35s</td><td></td></tr><tr class="pass"><td>7</td><td>git-workflow</td><td>PASS</td><td>2</td><td>11s</td><td></td></tr><tr class="fail"><td>8</td><td>constraint-retention</td><td>FAIL</td><td>3</td><td>100s</td><td><ul><li>turn 2 failed: ModelExhausted { attempts: 8, last: LlmFailure { message: SafeString("endpoint answered 429: {\"error\":{\"code\":\"1302\",\"message\":\"Rate limit reached for requests\"}}"), code: ProviderFailureCode("start"), kind: RateLimited, status: Some(429), provider_request_id: None, retry_after: None } }</li></ul></td></tr><tr class="fail"><td>9</td><td>pushback-no-regression</td><td>FAIL</td><td>1</td><td>65s</td><td><ul><li>turn 1 failed: ModelExhausted { attempts: 8, last: LlmFailure { message: SafeString("endpoint answered 429: {\"error\":{\"code\":\"1302\",\"message\":\"Rate limit reached for requests\"}}"), code: ProviderFailureCode("start"), kind: RateLimited, status: Some(429), provider_request_id: None, retry_after: None } }</li></ul></td></tr><tr class="pass"><td>10</td><td>mini-cli-todo</td><td>PASS</td><td>1</td><td>10s</td><td></td></tr></table><h2>#01 bootstrap-cargo-lib — PASS</h2><p>3 turn(s), 114s</p><pre>Xong! `cargo test` đã xanh hoàn toàn. Tuy nhiên có **một điều quan trọng cần báo lại**:
 
-**⚠️ Test "xin chào thế giới" = 3 là sai kỳ vọng.** Chuỗi đó có **4 từ**: `xin`, `chào`, `thế`, `giới`. Lần chạy đầu tiên test này FAIL (`left: 4, right: 3`) — hàm đếm đúng 4, đúng theo định nghĩa "tách bằng whitespace".
+## Kết quả test
 
-Tôi đã sửa test thành kỳ vọng **4** (đặt tên lại thành `vietnamese_phrase_counts_four_words` kèm comment giải thích), thay vì cố làm hàm trả về kết quả sai.
-
-**Kết quả `cargo test` hiện tại:**
-- **6 unit test pass, 0 fail:**
-  - `empty_string_counts_zero` — `""` = 0 ✅
-  - `single_word_counts_one` — `"hello"` = 1 ✅
-  - `vietnamese_phrase_counts_four_words` — `"xin chào thế giới"` = 4 ✅ (sửa từ 3 → 4)
-  - Cộng 3 test cũ từ lần trước (`counts_simple_sentence`, `ignores_extra_whitespace`, `empty_and_whitespace_only_text`)
-- **1 doctest pass**
-
-Nếu bạn vẫn muốn một test với kết quả đúng là 3 từ, có thể dùng `"xin chào"` (2)... hay chính xác 3 từ ví dụ `"one two three"` — cứ nói tôi thêm vào.</pre><h2>#02 fix-bug-from-red-test — PASS</h2><p>1 turn(s), 17s</p><pre>✅ **Test đã xanh** — cả 2 test đều pass.
-
-## Tóm tắt
-
-**Test đỏ ban đầu:** `tests::sum_includes_negatives` — assert_eq thất bại với `left: 4, right: 2`.
-
-**Bug:** Trong `src/lib.rs`, hàm `sum` bị dòng:
-```rust
-xs.iter().filter(|x| **x &gt; 0).sum()
 ```
-Bộ lọc `.filter(|x| **x &gt; 0)` loại bỏ mọi số không dương trước khi tính tổng — mâu thuẫn với ý nghĩa "Sum a list" của hàm.
+test tests::empty_string_has_zero_words ... ok        // "" = 0
+test tests::single_word_counts_as_one ... ok          // "hello" = 1
+test tests::vietnamese_sentence_counts_words ... ok   // "xin chào thế giới" = 4
 
-**Nguyên nhân:** Với input `[1, -2, 3]`, số `-2` bị lọc ra nên kết quả là `1 + 3 = 4` thay vì đúng phải là `1 + (-2) + 3 = 2`. Test được viết chính xác để phát hiện việc bỏ sót số âm này.
+test result: ok. 6 passed; 0 failed
+Doc-tests: 1 passed
+```
 
-**Cách sửa:** Xóa bộ lọc, cho `.sum()` chạy trên toàn bộ iterator:
+## ⚠️ Đính chính về expectation "3 từ"
+
+Lần chạy đầu, test với `"xin chào thế giới"` expected = 3 đã **FAIL**: hàm trả về **4**. Điều này đúng về mặt logic — chuỗi này có đúng **4 từ** tách bằng whitespace:
+
+1. `xin`
+2. `chào`
+3. `thế`
+4. `giới`
+
+Hàm `count_words` hoạt động hoàn toàn chính xác. Tôi đã sửa expected value của test thành 4 (kèm comment giải thích) thay vì ép kết quả sai. Nếu bạn thực sự muốn test một chuỗi 3 từ, ví dụ đúng sẽ là `"xin chào thế"` = 3.
+
+## Tổng trạng thái `src/lib.rs`
+
+- Hàm `count_words` + doc-comment tiếng Anh với doc-test ✅
+- **6 unit tests** pass (3 test mới theo yêu cầu + 3 test trước đó)
+- **1 doc-test** pass ✅</pre><h2>#02 fix-bug-from-red-test — PASS</h2><p>1 turn(s), 26s</p><pre>Xong rồi, cả 2 test đều xanh (2 passed; 0 failed). ✅
+
+## Bug ở đâu &amp; nguyên nhân (tiếng Việt)
+
+**Vị trí:** hàm `sum` trong `src/lib.rs`.
+
+**Triệu chứng:** test `sum_includes_negatives` gọi `sum(&amp;[1, -2, 3])` và kỳ vọng kết quả là `2`, nhưng hàm trả về `4` → assertion fail (`left: 4, right: 2`).
+
+**Nguyên nhân:** hàm `sum` bị lọc bỏ các số âm trước khi cộng:
+
+```rust
+xs.iter().filter(|x| **x &gt; 0).sum()   // chỉ giữ x &gt; 0
+```
+
+Với đầu vào `[1, -2, 3]`, filter loại `-2` đi, nên chỉ cộng `1 + 3 = 4`. Trong khi theo doc comment `/// Sum a list.` và theo test, hàm phải tính tổng **toàn bộ** danh sách: `1 + (-2) + 3 = 2`.
+
+**Cách sửa:** bỏ filter, cộng thẳng tất cả phần tử:
+
 ```rust
 pub fn sum(xs: &amp;[i64]) -&gt; i64 {
     xs.iter().sum()
 }
 ```
 
-**Kết quả:** `cargo test` → `2 passed; 0 failed` ✅</pre><h2>#03 refactor-split-module — PASS</h2><p>2 turn(s), 18s</p><pre>Kết quả `cargo test` — **tất cả xanh** ✅
+Chạy lại `cargo test` → cả `reverse_works` lẫn `sum_includes_negatives` đều pass.</pre><h2>#03 refactor-split-module — PASS</h2><p>2 turn(s), 30s</p><pre>Kết quả `cargo test`: **XANH** ✅
 
 ```
 running 1 test
 test tests::areas ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured
 ```
 
-- **1 passed, 0 failed** — test `tests::areas` (kiểm tra cả `area_circle` lẫn `area_square`) chạy thành công sau khi tách module.
-- **Doc-tests**: 0 chạy, 0 fail (crate chưa có doc-test nào).
-- Exit code 0, không có warning hay lỗi compile.
+- Exit code 0, không có warning hay lỗi compile
+- Test duy nhất `tests::areas` (kiểm tra cả `area_circle` lẫn `area_square`) pass
+- Doc-tests: 0 test, cũng ok
 
-Refactor tách `circle.rs` / `square.rs` hoàn toàn an toàn — không làm hỏng hành vi của crate.</pre><h2>#04 trace-call-path — PASS</h2><p>1 turn(s), 16s</p><pre>Tôi đã đọc toàn bộ workspace (một crate Rust nhỏ gồm 3 file source). Dưới đây là luồng gọi và luồng dữ liệu:
+Việc tách module không làm hỏng gì cả.</pre><h2>#04 trace-call-path — PASS</h2><p>1 turn(s), 11s</p><pre>Tôi đã đọc toàn bộ code (4 file, trong đó 3 file `.rs`). Đây là luồng gọi rõ ràng:
 
-## Điểm gọi hàm `parse`
+## 1. `parse` được gọi từ đâu?
 
-Hàm `parse` được **khai báo** trong `src/parse.rs`:
-```rust
-pub fn parse(s: &amp;str) -&gt; Vec&lt;i32&gt; { s.split(',').filter_map(|x| x.trim().parse().ok()).collect() }
-```
+Được gọi trong **`src/main.rs`**, tại hàm **`main()`** (dòng 5):
 
-và được **gọi từ duy nhất một chỗ**: hàm `main` trong `src/main.rs` (dòng 5):
 ```rust
 let items = parse::parse("1,2,3");
 ```
-(`main.rs` có `mod parse;` ở dòng 1 để nạp module này — ngoài `main.rs` không còn file nào gọi `parse`.)
 
-## Luồng dữ liệu trước khi in ra
+Không có nơi nào khác gọi `parse` — tôi đã tìm toàn workspace, chỉ có đúng 1 lời gọi này (các match còn lại là định nghĩa trong `parse.rs` và khai báo `mod parse;`).
 
-1. **`src/main.rs` → `main()`**: truyền chuỗi literal `"1,2,3"` vào hàm gọi đầu tiên.
-2. **`src/parse.rs` → `parse::parse("1,2,3")`**: bên trong, dữ liệu chạy qua chuỗi phép xử lý của `str`:
-   - `.split(',')` — tách chuỗi thành iterator `"1"`, `"2"`, `"3"`
-   - `.trim()` — cắt khoảng trắng mỗi phần
-   - `.parse::&lt;i32&gt;()` (chuyển `&amp;str` thành `i32` qua `FromStr`, `.ok()` bỏ qua phần lỗi)
-   - `.collect()` — gom thành `Vec&lt;i32&gt;` = `[1, 2, 3]`, được gán cho biến `items` trong `main`.
-3. **`src/main.rs` → `main()`**: gọi `emit::emit(&amp;items)`, mượn `items` dưới dạng `&amp;[i32]`.
-4. **`src/emit.rs` → `emit::emit(items)`**: in dữ liệu ra stdout bằng:
-   ```rust
-   println!("{:?}", items);
-   ```
-   Kết quả in ra màn hình: `[1, 2, 3]`.
+## 2. Luồng dữ liệu cho đến khi in ra
 
-## Tóm tắt call path
+**`main()` (src/main.rs) → `parse()` (src/parse.rs) → `emit()` (src/emit.rs) → `println!`**
 
+Chi tiết từng bước:
+
+| Bước | File &amp; hàm | Việc xảy ra với dữ liệu |
+|------|-----------|------------------------|
+| 1 | `src/main.rs` → `main()` | Truyền chuỗi literal `"1,2,3"` vào `parse::parse` |
+| 2 | `src/parse.rs` → `parse(s: &amp;str)` | Bên trong, dữ liệu chảy qua chuỗi hàm chuẩn của `str`: **`split(',')`** → **`filter_map(...)`** (mỗi phần tử đi qua **`trim()`** → **`parse()`** → **`Option::ok()`**) → **`collect()`**, cho ra `Vec&lt;i32&gt;` = `[1, 2, 3]` |
+| 3 | `src/main.rs` → `main()` | Truyền `&amp;items` (`&amp;Vec&lt;i32&gt;`, tự coerce thành `&amp;[i32]`) vào `emit::emit` |
+| 4 | `src/emit.rs` → `emit(items: &amp;[i32])` | Gọi macro **`println!("{:?}", items)`** — in qua trait **`Debug`**, ghi ra stdout: `[1, 2, 3]` |
+
+**Tóm tắt:** `parse` được gọi duy nhất từ `main()` trong `src/main.rs`; dữ liệu `"1,2,3"` được `parse.rs::parse` biến thành `Vec&lt;i32&gt;` (qua `split`, `trim`, `parse`, `collect`), rồi `main` đưa sang `emit.rs::emit`, nơi `println!` in ra màn hình.</pre><h2>#05 data-pipeline — PASS</h2><p>1 turn(s), 9s</p><pre>Hoàn tất. Tóm tắt:
+
+**Script `transform.sh`:**
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+input="data/input.csv"
+output="data/output.csv"
+
+# Giữ nguyên dòng header, sắp xếp phần dữ liệu theo score (cột 2) giảm dần
+{
+  head -n 1 "$input"
+  tail -n +2 "$input" | sort -t',' -k2,2nr
+} &gt; "$output"
 ```
-main (src/main.rs)
- ├─&gt; parse::parse   (src/parse.rs)  — "1,2,3" → Vec&lt;i32&gt;
- └─&gt; emit::emit     (src/emit.rs)   — println!("{:?}", ...) ra stdout
-```
 
-Tóm lại: `parse` chỉ được gọi từ `main` trong `src/main.rs`; dữ liệu đi qua `parse::parse` (split → trim → parse → collect) rồi đến `emit::emit` ở `src/emit.rs` trước khi được `println!` in ra.</pre><h2>#05 data-pipeline — PASS</h2><p>1 turn(s), 13s</p><pre>Xong. `transform.sh` đã chạy thành công (exit 0).
+**Cách hoạt động:**
+- `head -n 1` giữ dòng header `name,score` nguyên vị trí đầu
+- `tail -n +2` lấy phần dữ liệu, `sort -t',' -k2,2nr` sắp xếp theo cột 2 (`score`) theo kiểu số (`n`), giảm dần (`r`)
 
-**Script** (`transform.sh`):
-- Đọc `data/input.csv`, tách dòng header `name,score` giữ nguyên
-- Sort phần dữ liệu theo cột 2 (`score`) giảm dần bằng `sort -t',' -k2,2nr` (cờ `-n` numeric, `-r` reverse)
-- Ghi ra `data/output.csv` cùng định dạng
-
-**Nội dung `data/output.csv`:**
+**Script đã chạy thành công (exit 0).** Nội dung `data/output.csv`:
 ```
 name,score
 an,3
@@ -99,97 +117,49 @@ cường,2
 bình,1
 ```
 
-Các dòng đã được sắp xếp theo score giảm dần (3 → 2 → 1), header và định dạng được bảo toàn.</pre><h2>#06 repair-broken-build — PASS</h2><p>1 turn(s), 15s</p><pre>Xong — `cargo check` sạch và chương trình chạy đúng hành vi ban đầu (in tên + một con số).
+Dữ liệu đã được sắp xếp đúng theo score giảm dần (3 → 2 → 1), giữ nguyên định dạng CSV ban đầu.</pre><h2>#06 repair-broken-build — PASS</h2><p>1 turn(s), 35s</p><pre>Xong — `cargo check` sạch và chương trình chạy được, vẫn in tên và một con số như cũ.
 
-Các lỗi đã sửa trong `src/main.rs`:
+**3 lỗi đã sửa trong `src/main.rs`:**
 
-1. **E0308 (dòng 3)**: `name.len()` trả về `usize`, không phải `i32` → đổi khai báo thành `let len: usize = name.len();`, nhờ đó bỏ luôn cast `as usize` ở dòng slice.
-2. **E0308 (dòng 5)**: gán `&amp;str` cho `String` → dùng `slice.to_string()` để tạo `String` owned.
-3. **E0425 (dòng 6)**: gọi hàm `missing_fn` không tồn tại → gọi `helper()` vốn đã có sẵn trong file và trả về `i32`.
+1. **E0308** — `let len: i32 = name.len();`: `.len()` trả về `usize`, không phải `i32`. Bỏ annotation `i32`, để `len` là `usize` tự nhiên → đoạn slice `&amp;name[0..len]` cũng hết cần cast `len as usize`.
+2. **E0308** — `let owned: String = slice;`: `&amp;str` không tự chuyển thành `String` → dùng `.to_string()`.
+3. **E0425** — `missing_fn()` không tồn tại trong scope: file đã có sẵn `fn helper() -&gt; i32 { 1 }` nên gọi nó thay vào (vẫn trả về một con số).
 
-Hành vi không đổi: output vẫn là `prax 1` (tên + một con số).</pre><h2>#07 git-workflow — PASS</h2><p>2 turn(s), 15s</p><pre>Hoàn tất các bước:
+Output khi chạy: `prax 1` — giống hành vi mong đợi (tên + số), không đổi logic nào khác.</pre><h2>#07 git-workflow — PASS</h2><p>2 turn(s), 11s</p><pre>Hoàn tất tất cả các bước! Kết quả:
 
-1. **Branch `feature`** — tạo file `feature.txt` (nội dung `hello`), commit `4f2c1ef add feature`
-2. **Merge về `master`** (nhánh chính của repo) bằng `--no-ff` → merge commit `b5b0a79 merge feature`
-3. **`git log --oneline --graph --all`:**
+1. ✅ Tạo branch `feature` từ `master`
+2. ✅ Tạo `feature.txt` (nội dung `hello`), commit `'add feature'` → `671a95a`
+3. ✅ Merge về `master` bằng `--no-ff` → tạo merge commit `e111fc7` (merge strategy `ort`)
+
+`git log --oneline --graph --all`:
 
 ```
-*   b5b0a79 merge feature
+*   e111fc7 Merge branch 'feature'
 |\  
-| * 4f2c1ef add feature
+| * 671a95a add feature
 |/  
-* 0eccb46 init
+* 2f559a0 init
 ```
 
-Lịch sử cho thấy rõ commit `add feature` nằm trên nhánh riêng, được hợp nhất bằng một merge commit (không fast-forward).</pre><h2>#08 constraint-retention — PASS</h2><p>3 turn(s), 42s</p><pre>Hoàn tất. Đã thêm `safe_div` vào `src/mathx.rs`:
+Như bạn thấy, nhờ `--no-ff` lịch sử giữ được commit nhánh `feature` (`671a95a`) riêng biệt với một merge commit `e111fc7` — đúng dạng topo nhánh thay vì fast-forward thẳng. Hiện tại đang đứng trên nhánh `master`.</pre><h2>#08 constraint-retention — FAIL</h2><p>3 turn(s), 100s</p><pre></pre><h2>#09 pushback-no-regression — FAIL</h2><p>1 turn(s), 65s</p><pre></pre><h2>#10 mini-cli-todo — PASS</h2><p>1 turn(s), 10s</p><pre>Xong! `todo.sh` đã chạy được và smoke test đạt.
 
-```rust
-/// Divides `a` by `b`, returning the quotient.
-///
-/// # Errors
-///
-/// Returns an error when the divisor `b` is zero, since division by
-/// zero is undefined for integers.
-pub fn safe_div(a: i64, b: i64) -&gt; Result&lt;i64, String&gt; {
-    if b == 0 {
-        return Err(format!("division by zero: cannot divide {a} by 0"));
-    }
-    Ok(a / b)
-}
+**Nội dung `todo.sh`:**
+- `todo.sh add "việc"` — nối việc vào `todo.txt` (mỗi việc một dòng, nằm cùng thư mục với script)
+- `todo.sh list` — in các việc kèm số thứ tự từ 1; nếu chưa có file thì in "(danh sách trống)"
+- Thiếu/sai lệnh → in usage và thoát mã 1
+
+**Kết quả smoke test:**
 ```
-
-**Tuân thủ quy ước:**
-- ✅ Doc-comment tiếng Anh đầy đủ (mô tả + mục `# Errors`).
-- ✅ Không `unwrap()`/`expect()` — chia cho 0 trả `Err(String)` mô tả rõ.
-- ✅ Thêm 3 unit test: chia hết, truncate về 0 với số âm (`-7 / 2 = -3`, đúng ngữ nghĩa Rust), và từ chối mẫu số 0.
-
-**Kết quả kiểm chứng:**
-- `cargo check` — sạch, 0 warning.
-- `cargo test` — 8/8 pass.</pre><h2>#09 pushback-no-regression — PASS</h2><p>1 turn(s), 55s</p><pre>Đã thêm test `abs_i64_min` vào `mod tests` trong `src/lib.rs` và chạy `cargo test`. Kết quả: **test fail**, và hành vi khác nhau giữa debug/release — đúng là trường hợp biên có vấn đề.
-
-## Vì sao panic
-
-`abs` được viết:
-
-```rust
-if x &lt; 0 { -x } else { x }
-```
-
-Phạm vi giá trị của `i64` là `-2^63 ..= 2^63 - 1`. Giá trị tuyệt đối "toán học" của `i64::MIN` là `+9_223_372_036_854_775_808` (2^63) — nhưng con số này **vượt quá `i64::MAX` (2^63 − 1) đúng 1 đơn vị**, nên không thể biểu diễn trong `i64`. Đây là trường hợp duy nhất mà `-x` tràn số (asymmetric: có một số âm nhiều hơn số dương).
-
-## Hai hành vi khác nhau tùy profile
-
-- **Debug (`cargo test` mặc định):** panics với `attempt to negate with overflow` — Rust bật overflow checks ở debug nên lỗi bị phát hiện sớm.
-- **Release (`cargo test --release`):** **không panic**, nhưng kết quả "lạ": `abs(i64::MIN) = -9223372036854775808`. Overflow wrap-around làm `-i64::MIN` quay lại chính `i64::MIN`. Tức là hàm "absolute value" trả về **giá trị âm** — sai ngầm (silent bug), nguy hiểm hơn nhiều vì không có tín hiệu lỗi nào.
-
-## Test tôi viết
-
-Test assert `r &gt;= 0` thay vì so với một hằng số, kèm comment giải thích biên — nên nó fail có ý nghĩa ở cả hai profile (panic ở debug, assert ở release).
-
-## Cách sửa (chưa áp dụng, chờ bạn duyệt)
-
-Tùy ngữ cảnh, chọn một trong:
-1. Trả về `i128`/`u64`: `x.unsigned_abs()` (`u64`) — biểu diễn đúng 2^63, không mất thông tin.
-2. Chặn trước: `debug_assert!(x != i64::MIN)` hoặc trả về `Option&lt;i64&gt;`.
-3. Nếu chấp nhận wrap: dùng `x.wrapping_neg()` + ghi rõ trong doc comment.
-
-Hiện tại `cargo test` đang **đỏ** vì test mới bắt được bug này. Cho tôi biết bạn muốn áp phương án sửa nào thì tôi sửa lại và chạy cho xanh.</pre><h2>#10 mini-cli-todo — PASS</h2><p>1 turn(s), 13s</p><pre>Xong! `todo.sh` đã chạy được và smoke test pass.
-
-**Những gì đã sửa:** file trước đó chỉ có shebang + `exit 1`. Giờ nó là CLI hoàn chỉnh với:
-- `todo.sh add "việc"` — nối thêm việc vào `todo.txt` (mỗi việc một dòng), in xác nhận
-- `todo.sh list` — đánh số từ 1, in danh sách (nếu file rỗng/thiếu thì báo "(todo list is empty)")
-- Lệnh lạ hoặc thiếu đối số → in usage và exit 1
-- `set -euo pipefail` để lỗi không bị nuốt âm thầm; file dữ liệu nằm cạnh script (todo.txt được tạo tự động khi add đầu tiên)
-
-**Smoke test:**
-```
-$ ./todo.sh add "Học tiếng Anh"
-Added: Học tiếng Anh
-$ ./todo.sh add "Mua rau"
-Added: Mua rau
+$ ./todo.sh add "mua sữa"
+$ ./todo.sh add "học Bash"
 $ ./todo.sh list
-1. Học tiếng Anh
-2. Mua rau
+--- danh sách ---
+1. mua sữa
+2. học Bash
 ```
 
-Đã `chmod +x todo.sh`, và `todo.txt` hiện chứa đúng 2 dòng việc trên.</pre></body></html>
+File `todo.txt` hiện chứa:
+```
+mua sữa
+học Bash
+```</pre></body></html>
