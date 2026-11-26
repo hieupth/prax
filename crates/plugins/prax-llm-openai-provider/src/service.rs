@@ -89,7 +89,14 @@ impl LlmService {
             retry_after: None,
         })?;
         let url = format!("{}/chat/completions", route.base_url);
-        let body = request_body(&request, &route.model);
+        // The request's route IS the effective route: `model_route.model`
+        // decides the wire model (a per-child route override — the `task`
+        // tool's `model` argument — reaches every request). The route
+        // table supplies the endpoint, the key, and the DEFAULT route a
+        // caller that does not know better carries (see
+        // `RouteConfig::model_route`); the fallback chain stamps its
+        // model onto the request before the second attempt.
+        let body = request_body(&request);
         let response = self
             .http
             .post(&url)
@@ -269,7 +276,7 @@ fn truncate(text: &str, max: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-fn request_body(request: &LlmRequest, model: &str) -> serde_json::Value {
+fn request_body(request: &LlmRequest) -> serde_json::Value {
     let messages: Vec<serde_json::Value> = request
         .messages
         .iter()
@@ -278,7 +285,7 @@ fn request_body(request: &LlmRequest, model: &str) -> serde_json::Value {
         .collect();
     let tools: Vec<serde_json::Value> = request.tool_schemas.iter().map(wire_tool).collect();
     let mut body = serde_json::json!({
-        "model": model,
+        "model": request.model_route.model.as_str(),
         "messages": messages,
         "stream": true,
         "stream_options": { "include_usage": true },
@@ -423,7 +430,7 @@ mod tests {
                 is_error: false,
             },
         ]);
-        let body = request_body(&request, "mock-model");
+        let body = request_body(&request);
         let messages = body["messages"].as_array().expect("messages");
         let assistant = &messages[1];
         assert_eq!(assistant["role"], "assistant");
@@ -470,7 +477,7 @@ mod tests {
             }],
             is_error: true,
         }]);
-        let tool = &request_body(&request, "mock-model")["messages"][0];
+        let tool = &request_body(&request)["messages"][0];
         assert_eq!(tool["role"], "tool");
         assert_eq!(tool["tool_call_id"], "call-9");
         assert_eq!(
@@ -489,7 +496,7 @@ mod tests {
             }],
             is_error: false,
         }]);
-        let tool = &request_body(&ok, "mock-model")["messages"][0];
+        let tool = &request_body(&ok)["messages"][0];
         assert_eq!(tool["content"], "done", "success carries no error marker");
         assert!(tool.get("prax_is_error").is_none());
     }
@@ -511,6 +518,22 @@ mod tests {
         // Text under the bound passes through untouched.
         assert_eq!(truncate("héllo", 64), "héllo");
         assert_eq!(truncate("", 8), "");
+    }
+
+    /// The wire model is the REQUEST's `model_route.model` — never a
+    /// side parameter: the route table's configured model is only the
+    /// default a caller carries when it does not know better (fx3 — the
+    /// provider used to ship the table's model and silently drop a
+    /// per-child route override).
+    #[test]
+    fn the_wire_model_is_the_request_s_model() {
+        let mut request = request_with(vec![RequestMessage::User {
+            content: vec![ContentBlock::Text {
+                text: "hi".to_owned(),
+            }],
+        }]);
+        request.model_route.model = "child-cheap".to_owned();
+        assert_eq!(request_body(&request)["model"], "child-cheap");
     }
 
     /// Prompt caching (P2): OpenAI-compatible prefix caching is IMPLICIT —
@@ -564,8 +587,8 @@ mod tests {
             },
         ]);
 
-        let first = request_body(&first_step, "mock-model");
-        let second = request_body(&second_step, "mock-model");
+        let first = request_body(&first_step);
+        let second = request_body(&second_step);
         let first_messages = first["messages"].as_array().expect("messages");
         let second_messages = second["messages"].as_array().expect("messages");
 

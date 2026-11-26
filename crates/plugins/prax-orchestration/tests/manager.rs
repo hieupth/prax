@@ -840,3 +840,195 @@ fn delegation_with_an_exhausted_step_budget_is_refused() {
         "got {error:?}"
     );
 }
+
+/// Records the effective tool allowance each activation's job carried —
+/// the set the child turn would advertise and dispatch under.
+struct ToolsRecorder {
+    seen: Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>>,
+}
+
+impl ChildExecutor for ToolsRecorder {
+    fn run(&self, job: prax_orchestration::manager::ActivationJob) -> ChildOutcome {
+        self.seen
+            .lock()
+            .expect("seen lock poisoned")
+            .push(job.request.allowed_tools.clone());
+        ChildOutcome {
+            activation: job.activation,
+            stop: SubagentStop::Completed,
+            output: "done".to_owned(),
+        }
+    }
+}
+
+/// The tool allowance binds the whole delegation chain: the effective
+/// set a child may grant its own children is what the MANAGER recorded
+/// for that child, intersected with what the child asks. A restricted
+/// child cannot mint a wider grandchild by asking for names it never
+/// held, and it cannot mint an unrestricted grandchild by leaving
+/// `allowed_tools` out. RED on the old code: the child's request was
+/// taken as-is, so the ask escaped the grant entirely.
+#[test]
+fn a_child_cannot_grant_its_grandchild_more_than_it_holds() {
+    let (sessions, manager, session) = rig();
+    let root = AgentId(uuid::Uuid::new_v4());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder: Arc<dyn ChildExecutor> = Arc::new(ToolsRecorder {
+        seen: Arc::clone(&seen),
+    });
+
+    // Level 1: the untracked root stands by its claim, so an
+    // unrestricted root's explicit grant passes through as asked.
+    let mut child_request = child_delegation(&root, &session, "level 1");
+    child_request.allowed_tools = Some(vec!["builtin/read".to_owned()]);
+    manager
+        .start(&child_request, recorder.as_ref())
+        .expect("level 1 admits");
+    let child = child_agent_of(&sessions, &session, 0);
+
+    // Level 2a: the child re-delegates asking for a write tool it never
+    // held — the ask must be cut to the child's own allowance.
+    let mut grand_request = child_delegation(&child, &session, "level 2");
+    grand_request.allowed_tools = Some(vec!["builtin/write".to_owned()]);
+    manager
+        .start(&grand_request, recorder.as_ref())
+        .expect("level 2 admits");
+
+    // Level 2b: the child re-delegates with NO restriction at all — the
+    // missing allowance must inherit the child's own, never widen.
+    let grand_request = child_delegation(&child, &session, "level 2 again");
+    manager
+        .start(&grand_request, recorder.as_ref())
+        .expect("level 2 admits again");
+
+    let seen = seen.lock().expect("seen lock poisoned").clone();
+    assert_eq!(
+        seen.first(),
+        Some(&Some(vec!["builtin/read".to_owned()])),
+        "an unrestricted root's explicit grant passes through as asked: {seen:?}"
+    );
+    assert_eq!(
+        seen.get(1),
+        Some(&Some(vec![])),
+        "the grandchild may call nothing outside the child's own \
+         allowance — [builtin/write] ∩ [builtin/read] is empty \
+         (RED on the old code: Some([builtin/write])): {seen:?}"
+    );
+    assert_eq!(
+        seen.get(2),
+        Some(&Some(vec!["builtin/read".to_owned()])),
+        "an unrestricted ask inherits the child's own restriction \
+         (RED on the old code: None — unrestricted): {seen:?}"
+    );
+}
+
+/// Settled activations must not accumulate without bound: once the
+/// terminal is durably appended, the ledger IS the record, and the
+/// manager keeps only a bounded recent window in memory. RED on the old
+/// code: every settled activation stayed in the map forever, so the
+/// oldest activation of many still read `is_settled` long past any
+/// window and a long-lived serve process grew with every delegation it
+/// ever ran.
+#[test]
+fn settled_activations_do_not_accumulate_without_bound() {
+    let (sessions, manager, session) = rig();
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let mut first = None;
+    let mut last = None;
+    // 70 sequential settled delegations through one manager (the window
+    // is 64: the oldest six must fall out).
+    for step in 0..70 {
+        let mut one = request(&session, 0, Budget::default());
+        one.parent = AgentId(parent.0);
+        let outcome = manager
+            .start(&one, &InstantChild { output: "x" })
+            .expect("the delegation completes");
+        if step == 0 {
+            first = Some(outcome.activation.clone());
+        }
+        last = Some(outcome.activation);
+    }
+    let first = first.expect("the first activation");
+    let last = last.expect("the last activation");
+    assert!(
+        !manager.is_settled(&first),
+        "the oldest settled activation fell out of the bounded window \
+         (RED on the old code: it stayed forever)"
+    );
+    assert!(
+        manager.is_settled(&last),
+        "a recent settled activation still answers honestly"
+    );
+    // The durable truth survives eviction: every terminal is ledgered —
+    // exactly the record the control tools' `status_for` reads to
+    // answer honestly for an evicted activation.
+    let settled: Vec<ActivationId> = sessions
+        .open(&session)
+        .expect("opens")
+        .events(None)
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::Subagent(SubagentEvent::Settled { activation, .. }) => {
+                Some(ActivationId(activation.0))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settled.len(), 70, "every terminal stays in the ledger");
+    assert!(
+        settled.iter().any(|id| id.0 == first.0),
+        "the evicted activation's terminal is still in the durable ledger"
+    );
+}
+
+/// The bounded settled window keeps every post-settle answer honest:
+/// inside the window a settled activation still reports the idempotent
+/// interrupt no-op to its owner (and to nobody else), past the window
+/// the manager denies identically to unknown (no existence leak — the
+/// ledger-backed control tools carry the honest answer from the
+/// durable record). The eviction itself is proven by
+/// [`settled_activations_do_not_accumulate_without_bound`].
+#[test]
+fn the_bounded_settled_window_keeps_the_post_settle_answers_honest() {
+    let (_sessions, manager, session) = rig();
+    let parent = AgentId(uuid::Uuid::new_v4());
+    let mut first = None;
+    let mut last = None;
+    for step in 0..70 {
+        let mut one = request(&session, 0, Budget::default());
+        one.parent = AgentId(parent.0);
+        let outcome = manager
+            .start(&one, &InstantChild { output: "x" })
+            .expect("the delegation completes");
+        if step == 0 {
+            first = Some(outcome.activation.clone());
+        }
+        last = Some(outcome.activation);
+    }
+    let first = first.expect("the first activation");
+    let last = last.expect("the last activation");
+
+    // Inside the window: the owner's interrupt is the honest no-op.
+    assert_eq!(
+        manager.interrupt(&last, &parent),
+        Ok(InterruptReport::AlreadySettled),
+        "a recent settled activation reports the idempotent no-op"
+    );
+    let stranger = AgentId(uuid::Uuid::new_v4());
+    assert_eq!(
+        manager.interrupt(&last, &stranger),
+        Err(InterruptRefused),
+        "ownership is still enforced inside the window"
+    );
+    // Past the window: identical to unknown — no existence leak.
+    assert_eq!(
+        manager.interrupt(&first, &parent),
+        Err(InterruptRefused),
+        "an activation settled past the window denies like unknown"
+    );
+    assert_eq!(
+        manager.interrupt(&ActivationId(uuid::Uuid::new_v4()), &parent),
+        Err(InterruptRefused),
+        "unknown denies identically"
+    );
+}

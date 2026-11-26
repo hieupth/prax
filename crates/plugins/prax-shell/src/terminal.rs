@@ -287,21 +287,14 @@ impl TerminalService {
         // sentinel or truncate the file mid-write). Adoption is skipped
         // entirely on a kill; the previous state stands.
         let mut dropped_env = 0_usize;
+        let mut cwd_dropped = false;
         let (cwd, captured_delta) = if timed_out || cancelled {
             (shell.cwd.clone(), None)
         } else {
-            let raw = std::fs::read_to_string(&shell.state_file).unwrap_or_default();
-            let mut lines = raw.lines();
-            let cwd = lines
-                .next()
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| shell.cwd.clone(), str::to_owned);
-            let delta = lines.next().and_then(|line| {
-                let (delta, dropped) = decode_env(line)?;
-                dropped_env = dropped;
-                Some(delta)
-            });
-            (cwd, delta)
+            let adopted = adopt_state(&shell.state_file, &shell.cwd);
+            dropped_env = adopted.dropped_env;
+            cwd_dropped = adopted.cwd_dropped;
+            (adopted.cwd, adopted.delta)
         };
         let _ = std::fs::remove_file(&shell.state_file);
         if timed_out {
@@ -315,6 +308,13 @@ impl TerminalService {
                 output,
                 "\n[prax] note: {dropped_env} tracked variable(s) were \
                  dropped at capture (key/value/size bounds)"
+            );
+        }
+        if cwd_dropped {
+            let _ = write!(
+                output,
+                "\n[prax] note: the captured working directory could not \
+                 be decoded; the previous directory stands"
             );
         }
 
@@ -655,6 +655,68 @@ fn decode_value(encoded: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Decode the captured cwd line. The current wire format is `c` + base64
+/// of the UTF-8 path (fx2): bytes a line-oriented protocol cannot carry
+/// raw — a NEWLINE in a directory name — survive. A legacy file's raw
+/// absolute path (older binaries wrote a bare `%s`-PWD line) still
+/// adopts verbatim: it is a single line by construction, so nothing was
+/// truncated. Anything else is refused — the caller keeps the previous
+/// directory and notes the drop rather than adopting garbage.
+fn decode_cwd(line: &str) -> Option<String> {
+    use base64::Engine as _;
+    if let Some(encoded) = line.strip_prefix('c') {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .ok()?;
+        let decoded = String::from_utf8(bytes).ok()?;
+        if decoded.is_empty() {
+            return None;
+        }
+        return Some(decoded);
+    }
+    if line.starts_with('/') {
+        return Some(line.to_owned());
+    }
+    None
+}
+
+/// What one command's state file yielded: the adopted working
+/// directory, the environment delta it captured, whether the cwd line
+/// was undecodable (the caller notes the drop), and how many env
+/// entries were dropped at the capture bounds.
+struct AdoptedState {
+    cwd: String,
+    delta: Option<EnvDelta>,
+    cwd_dropped: bool,
+    dropped_env: usize,
+}
+
+/// Read one command's captured state off the private state file. An
+/// undecodable cwd line keeps `previous_cwd` — adopting garbage would
+/// strand every later spawn (the recovery path would then fire on a
+/// directory that never existed).
+fn adopt_state(state_file: &std::path::Path, previous_cwd: &str) -> AdoptedState {
+    let raw = std::fs::read_to_string(state_file).unwrap_or_default();
+    let mut lines = raw.lines();
+    let (cwd, cwd_dropped) = match lines.next() {
+        Some(line) if !line.is_empty() => match decode_cwd(line) {
+            Some(decoded) => (decoded, false),
+            None => (previous_cwd.to_owned(), true),
+        },
+        _ => (previous_cwd.to_owned(), false),
+    };
+    let (delta, dropped_env) = lines
+        .next()
+        .and_then(decode_env)
+        .map_or((None, 0), |(delta, dropped)| (Some(delta), dropped));
+    AdoptedState {
+        cwd,
+        delta,
+        cwd_dropped,
+        dropped_env,
+    }
+}
+
 /// Decode the captured delta (a `2` prefix, then base64 of per-entry
 /// lines: `KEY=<base64 VALUE>` for sets, bare names for removals),
 /// under the per-entry key/value bounds and the payload-size budget.
@@ -793,7 +855,11 @@ fn process_alive(pid: u32) -> bool {
 /// file-creation behavior; (g) raw multi-line values broke the
 /// line-oriented delta payload (truncated at the first newline,
 /// continuation lines decoded as phantom removals) — each changed key
-/// travels as `KEY=<base64 VALUE>`, one line-safe entry.
+/// travels as `KEY=<base64 VALUE>`, one line-safe entry; (h) a
+/// directory whose name contains a newline split the raw cwd line —
+/// truncating the adopted cwd and swallowing the delta line — so the
+/// cwd travels `c`-prefixed base64 (decoded by [`decode_cwd`]; a
+/// legacy raw absolute path still adopts).
 fn script_for(
     command: &str,
     env: &BTreeMap<String, String>,
@@ -829,7 +895,16 @@ fn script_for(
     // 0600 no matter the operator's umask (round-4 fix), while the
     // command itself keeps its operator umask. Later writes append to
     // the existing 0600 file.
-    let _ = write!(script, "( umask 077; printf '%s' \"$PWD\" > {state_q} ); ");
+    // The cwd travels `c` + base64 (fx2): a directory whose name
+    // contains a NEWLINE used to split the state file at the raw
+    // newline — the adopted cwd truncated AND that command's env delta
+    // (the next physical line) silently dropped. The `$( )` strips any
+    // trailing newline base64 might add, keeping the file's line
+    // positions exact.
+    let _ = write!(
+        script,
+        "( umask 077; printf 'c%s' \"$(printf '%s' \"$PWD\" | base64 -w0)\" > {state_q} ); "
+    );
     // The delta payload: a `2` version prefix, then base64 of the
     // changed keys (first comm: added or value-changed, each emitted as
     // `KEY=<base64 VALUE>` so a multi-line value stays ONE payload
@@ -1121,5 +1196,33 @@ mod tests {
             "a live process's state file must survive the sweep"
         );
         let _ = std::fs::remove_file(&live);
+    }
+
+    /// RED (fx2) companion at the decoder: the cwd line is `c` + base64 —
+    /// a newline in the directory name survives; a legacy raw absolute
+    /// path still adopts; anything else refuses, so the caller keeps
+    /// the previous directory instead of adopting garbage.
+    #[test]
+    fn the_cwd_line_decodes_new_format_and_legacy_but_refuses_garbage() {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+        assert_eq!(
+            decode_cwd(&format!("c{}", engine.encode("/tmp/a\nb"))),
+            Some("/tmp/a\nb".to_owned()),
+            "a newline in the directory name survives the single-line protocol"
+        );
+        assert_eq!(
+            decode_cwd("/tmp/plain"),
+            Some("/tmp/plain".to_owned()),
+            "a legacy raw absolute cwd still adopts"
+        );
+        assert_eq!(decode_cwd(""), None, "an empty line carries no cwd");
+        assert_eq!(decode_cwd("c"), None, "an empty decode refuses");
+        assert_eq!(
+            decode_cwd("garbage"),
+            None,
+            "neither our format nor an absolute path refuses"
+        );
+        assert_eq!(decode_cwd("c!!!"), None, "undecodable bytes refuse");
     }
 }

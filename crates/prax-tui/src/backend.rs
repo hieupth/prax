@@ -111,6 +111,16 @@ pub trait ChatBackend: Send + Sync + 'static {
         "permissive".to_owned()
     }
 
+    /// Whether this backend's workspace is trusted in this session —
+    /// the gate the `/mode` cycle reads: an untrusted workspace must
+    /// never be OFFERED a mutation-allowing posture. The default is
+    /// trusted: backends without a workspace-trust concept (test rigs,
+    /// the scripted binary) run the full cycle, and the boot's own
+    /// `ModeComposition` stays the real enforcement behind the seam.
+    fn is_trusted(&self) -> bool {
+        true
+    }
+
     /// Switch the permission posture to `mode` (the `/mode` path); the
     /// human-readable confirmation lands in the transcript as a note.
     /// The default refuses honestly: only a backend over a live policy
@@ -125,17 +135,20 @@ pub trait ChatBackend: Send + Sync + 'static {
     }
 
     /// Trust this workspace (the `/trust` path): persist the
-    /// `.prax/trusted` marker and swap the live policy to the default
-    /// posture, lifting the restricted boot. The human-readable
-    /// confirmation lands in the transcript as a note. The default
-    /// refuses honestly: only a backend over a booted stack with a
-    /// workspace root can trust one.
+    /// `.prax/trusted` marker and lift the live policy through the
+    /// boot's composition to the trust posture — `default` behind a
+    /// gateway, the trusted-local posture in a gateway-less boot (the
+    /// operator's explicit `/trust` IS the approval; an ask posture
+    /// with no asker would refuse everything closed). The
+    /// human-readable confirmation lands in the transcript as a note.
+    /// The default refuses honestly: only a backend over a booted
+    /// stack with a workspace root can trust one.
     ///
     /// # Errors
     ///
     /// No workspace root in this stack, the marker write refused
-    /// (read-only root), or no live policy to lift — human-readable,
-    /// and nothing changed.
+    /// (read-only root), or no live policy/composition to lift —
+    /// human-readable, and nothing changed.
     fn trust_workspace(&self) -> Result<String, String> {
         Err("backend này không có workspace để tin cậy".to_owned())
     }
@@ -210,8 +223,15 @@ struct Conversation {
 
 /// The TUI boot's label while the workspace is not yet trusted: what
 /// the status line's mode slot shows until `/trust` (or `PRAX_TRUST=1`
-/// at boot) lifts the restricted posture.
-const UNTRUSTED_MODE_LABEL: &str = "chưa tin cậy";
+/// at boot) lifts the restricted posture. The renderer reads it to give
+/// the restricted posture its prominent treatment.
+pub(crate) const UNTRUSTED_MODE_LABEL: &str = "chưa tin cậy";
+
+/// The label the status line shows when the boot's route table has no
+/// resolvable name — the provider's own honest word for it. The label
+/// never carries a hardcoded model name (fx4-tui-fixes: the old
+/// literal could disagree with the boot's actual route).
+pub(crate) const UNROUTED_LABEL: &str = "unrouted";
 
 /// The in-process backend: boots the stack (headless posture — no
 /// gateway, permissive policy unless the workspace is untrusted) and
@@ -248,11 +268,33 @@ pub struct LocalBackend {
     /// whatever `/mode` last switched to). Mutex: the UI thread reads
     /// it while turns run — shared `&self`, interior mutability.
     mode_name: std::sync::Mutex<String>,
+    /// The boot's trust read, lifted by `/trust` — the fact the
+    /// `/mode` cycle consults (an untrusted workspace is never offered
+    /// a mutation-allowing posture). The boot's `ModeComposition` is
+    /// the enforcement behind `set_mode`; this is the same fact for
+    /// the UI's cycle choice, so the two cannot disagree: both flip
+    /// together on `/trust`'s success. Atomic: the UI thread reads it
+    /// while turns run — shared `&self`, interior mutability.
+    trusted: std::sync::atomic::AtomicBool,
     /// The booted host, when this backend booted one. Test assemblies
     /// that wire the services directly carry `None` — the services are
     /// `Arc`-held and need no host fibers to stay alive.
     host: Option<prax_core::host::Host>,
     label: String,
+}
+
+/// The status-line model label: the boot's RESOLVED route name, read
+/// from the same `ModelClientService` slot the agent loop drives — the
+/// label can no longer disagree with what requests actually name
+/// (fx4-tui-fixes: it was seeded from `PRAX_LLM_MODEL` or a literal
+/// `glm` regardless of the route). A stack without the slot (a rig)
+/// labels itself [`UNROUTED_LABEL`] honestly.
+fn route_label(ctx: &cordis_core::Context) -> String {
+    ctx.try_service::<prax_contract::llm::ModelClientService>()
+        .map_or_else(
+            |_| UNROUTED_LABEL.to_owned(),
+            |slot| slot.route.provider.clone(),
+        )
 }
 
 impl LocalBackend {
@@ -315,6 +357,7 @@ impl LocalBackend {
             .ctx
             .try_service::<prax_contract::session::SessionStoreSlot>()
             .map_err(|error| format!("session store unavailable: {error}"))?;
+        let label = route_label(&stack.ctx);
         Ok(Self {
             conversation: std::sync::Mutex::new(None),
             ctx: stack.ctx,
@@ -332,8 +375,9 @@ impl LocalBackend {
             } else {
                 UNTRUSTED_MODE_LABEL.to_owned()
             }),
+            trusted: std::sync::atomic::AtomicBool::new(trusted),
             host: Some(stack.host),
-            label: "glm".to_owned(),
+            label,
         })
     }
 
@@ -380,6 +424,7 @@ impl LocalBackend {
             // The test assembly boots no policy of its own; the mode
             // rigs seat a permissive-shaped `LivePolicy` to match.
             mode_name: std::sync::Mutex::new("permissive".to_owned()),
+            trusted: std::sync::atomic::AtomicBool::new(true),
             host: None,
             label: "scripted".to_owned(),
         }
@@ -550,6 +595,10 @@ impl ChatBackend for LocalBackend {
             .clone()
     }
 
+    fn is_trusted(&self) -> bool {
+        self.trusted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn set_mode(&self, mode: &str) -> Result<String, String> {
         // The host-side switch: resolve the live policy the boot
         // published, map the name to its posture, swap. `switch_mode`
@@ -561,16 +610,22 @@ impl ChatBackend for LocalBackend {
     }
 
     fn trust_workspace(&self) -> Result<String, String> {
-        // The live-policy lift comes first (it fails only on a stack
-        // with no live policy — nothing has happened yet); the marker
-        // write second is the commit point: once it lands, every NEXT
-        // boot reads the workspace as trusted. A failed write is the
-        // operator's visible error.
-        prax::switch_mode(&self.ctx, "default")?;
-        prax::write_trust_marker(&self.workspace)
-            .map_err(|error| format!("không ghi được marker tin cậy: {error}"))?;
-        "default".clone_into(&mut self.mode_name.lock().expect("mode-name lock poisoned"));
-        Ok("đã tin cậy workspace này — chế độ quyền: default".to_owned())
+        // The composed lift: the boot's mode composition swaps the live
+        // policy to the trust posture (default behind a gateway,
+        // trusted-local permissive in this gateway-less boot) and the
+        // marker write second is the commit point: once it lands, every
+        // NEXT boot reads the workspace as trusted. A failed write is
+        // the operator's visible error.
+        let posture = prax::trust_session(&self.ctx, &self.workspace)?;
+        posture.clone_into(&mut self.mode_name.lock().expect("mode-name lock poisoned"));
+        // Same fact, UI side: the `/mode` cycle reads this to return the
+        // full offer. It flips exactly when the composition's gate
+        // lifts — the swap above is that commit.
+        self.trusted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(format!(
+            "đã tin cậy workspace này — chế độ quyền: {posture}"
+        ))
     }
 
     fn rewind_latest(&self, session: &SessionId) -> Result<String, String> {
@@ -1454,6 +1509,7 @@ mod tests {
             .ctx
             .try_service::<prax_contract::session::SessionStoreSlot>()
             .map_err(|error| format!("session store unavailable: {error}"))?;
+        let label = super::route_label(&stack.ctx);
         Ok(LocalBackend {
             conversation: std::sync::Mutex::new(None),
             ctx: stack.ctx,
@@ -1466,8 +1522,9 @@ mod tests {
             } else {
                 UNTRUSTED_MODE_LABEL.to_owned()
             }),
+            trusted: std::sync::atomic::AtomicBool::new(trusted),
             host: Some(stack.host),
-            label: "scripted".to_owned(),
+            label,
         })
     }
 
@@ -1993,20 +2050,31 @@ mod trust_tests {
     use super::tests::{boot_dir, boot_scripted};
     use super::*;
 
-    /// RED (pd6-trust): an untrusted workspace booted permissive and
-    /// the TUI had no way to trust it. The journey, end to end over
-    /// real boots: an untrusted workspace's backend reports the
-    /// restricted label and its live policy refuses a write with the
-    /// trust reason; `/trust` (the backend seam) persists the marker
-    /// and lifts the live policy to `default` (the write now ASKS, the
-    /// trust DENY is gone); a SECOND boot over the same workspace reads
-    /// the marker and is unrestricted again.
+    /// The env gate: `PRAX_TRUST` is process-global, and the two
+    /// untrusted boots below must not race each other's remove/restore
+    /// (a CI that sets `PRAX_TRUST=1` would otherwise let one test's
+    /// restore mask the other's boot read). Held for the WHOLE test —
+    /// the boot reads the env mid-test.
+    static TRUST_ENV_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// RED (pd6-trust, updated by fx1-trust-policy-sec): an untrusted
+    /// workspace booted permissive and the TUI had no way to trust it.
+    /// The journey, end to end over real boots: an untrusted workspace's
+    /// backend reports the restricted label and its live policy refuses
+    /// a write with the trust reason; `/trust` (the backend seam)
+    /// persists the marker and lifts the live policy to the
+    /// TRUSTED-LOCAL posture — gateway-less, so there is no asker behind
+    /// the ask postures; the write and the command path ALLOW outright
+    /// (an ask with no decider refuses closed, so lifting to `default`
+    /// here would leave the stack unable to act). A SECOND boot over the
+    /// same workspace reads the marker and is unrestricted again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn trust_persists_the_marker_and_lifts_the_restriction() {
         use prax_contract::tool::NamespacedName;
         use prax_permission_policy::LivePolicy;
         use prax_permission_policy::policy::Decision;
 
+        let _env_gate = TRUST_ENV_GATE.lock().await;
         let saved_env = std::env::var("PRAX_TRUST").ok();
         // SAFETY: this test owns PRAX_TRUST for its duration (the
         // approval-TTL override pattern): CI may set it to 1 globally,
@@ -2045,11 +2113,12 @@ mod trust_tests {
             other => panic!("an untrusted workspace must refuse the write: {other:?}"),
         }
 
-        // `/trust`: the marker persists, the live policy lifts to
-        // default, the label follows the backend's truth.
+        // `/trust`: the marker persists, the live policy lifts to the
+        // trusted-local posture (permissive — no asker exists in a
+        // gateway-less boot), the label follows the backend's truth.
         let note = first.trust_workspace().expect("the workspace trusts");
         assert!(
-            note.contains("default"),
+            note.contains("permissive"),
             "the confirmation names the lifted posture: {note}"
         );
         assert!(
@@ -2058,13 +2127,29 @@ mod trust_tests {
         );
         assert_eq!(
             first.mode(),
-            "default",
+            "permissive",
             "the tracked mode follows the lifted posture"
         );
         assert!(
-            matches!(live.current().decide(&write), Decision::Ask { .. }),
-            "the write now asks (default posture), the trust DENY is gone: {:?}",
+            matches!(live.current().decide(&write), Decision::Allow),
+            "the write allows outright after /trust (trusted-local): an ask \
+             posture with no asker would refuse everything closed: {:?}",
             live.current().decide(&write)
+        );
+        assert!(
+            matches!(
+                live.current().decide(&NamespacedName {
+                    namespace: "builtin".to_owned(),
+                    name: "run".to_owned(),
+                }),
+                Decision::Allow
+            ),
+            "the command path allows too — /trust is the operator's \
+             explicit approval: {:?}",
+            live.current().decide(&NamespacedName {
+                namespace: "builtin".to_owned(),
+                name: "run".to_owned(),
+            })
         );
         assert!(
             prax::workspace_trusted(&workspace),
@@ -2086,6 +2171,149 @@ mod trust_tests {
         second.shutdown_test_stack().await;
         drop(second);
 
+        let _ = std::fs::remove_dir_all(&root);
+        match saved_env {
+            // SAFETY: restoring the pre-test value this test owned.
+            Some(value) => unsafe { std::env::set_var("PRAX_TRUST", value) },
+            // SAFETY: restoring the unset pre-test state this test owned.
+            None => unsafe { std::env::remove_var("PRAX_TRUST") },
+        }
+    }
+
+    /// fx4-tui-fixes (LOW): the status-line model label could lie — the
+    /// backend labeled itself with a literal while the boot resolved
+    /// the real route. The label is now the boot's own resolved route
+    /// name, read from the SAME `ModelClientService` slot the agent
+    /// loop drives. Red on old code: the scripted boot labeled itself
+    /// "scripted" while its route resolves under the configured name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_backend_label_is_the_boots_resolved_route_name() {
+        let root = boot_dir("label-is-route");
+        let workspace = root.join("workspace");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        let mut backend = boot_scripted(workspace, data, Vec::new())
+            .await
+            .expect("the stack boots");
+        let slot = backend
+            .context()
+            .try_service::<prax_contract::llm::ModelClientService>()
+            .expect("the boot publishes the model route");
+        assert_eq!(
+            backend.label(),
+            slot.route.provider,
+            "the label IS the boot's resolved route name"
+        );
+        backend.shutdown_test_stack().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// fx4-tui-fixes (MED): pin for the WHOLE untrusted journey through
+    /// the REAL boot — the app's `/mode` path over a real untrusted
+    /// stack. The boot's `ModeComposition` (the root) refuses every
+    /// switch until `/trust`; the app's restricted cycle never offers a
+    /// mutation-allowing posture in the first place; after `/trust` the
+    /// full cycle returns, three presses reaching `accept-edits`. (The
+    /// root refusal landed with the trust composition — this pins it at
+    /// the TUI seam; the UI-layer red lives in app.rs, on the
+    /// composition-less rig.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mode_path_stays_inside_the_trust_ceiling_until_trust() {
+        use crate::app::{App, Mode, TurnWorker};
+        use crate::events::KeyEvent as K;
+        use crate::events::TermEvent;
+
+        let _env_gate = TRUST_ENV_GATE.lock().await;
+        let saved_env = std::env::var("PRAX_TRUST").ok();
+        // SAFETY: this test owns PRAX_TRUST for its duration (the
+        // approval-TTL override pattern): CI may set it to 1 globally,
+        // which would mask the untrusted boot.
+        unsafe { std::env::remove_var("PRAX_TRUST") };
+
+        let root = boot_dir("mode-trust-ceiling");
+        let workspace = root.join("workspace");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        let backend = boot_scripted(workspace.clone(), data, Vec::new())
+            .await
+            .expect("the untrusted stack boots");
+        assert_eq!(
+            backend.mode(),
+            UNTRUSTED_MODE_LABEL,
+            "the untrusted boot reports the restricted label"
+        );
+
+        // The app drives the REAL backend over the real stack.
+        let concrete = std::sync::Arc::new(backend);
+        let view: std::sync::Arc<dyn ChatBackend> =
+            std::sync::Arc::<LocalBackend>::clone(&concrete);
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        let (link, mut join) = TurnWorker::spawn(view).split();
+        app.attach_turns(link);
+        assert_eq!(
+            app.status.mode.as_deref(),
+            Some(UNTRUSTED_MODE_LABEL),
+            "the status line seeds from the restricted boot"
+        );
+
+        // The exact bypass input: three `/mode` presses in the
+        // untrusted workspace. Every press must leave the posture where
+        // it is and explain the ceiling.
+        for press in 1..=3 {
+            app.input = "/mode".to_owned();
+            app.on_event(TermEvent::Key(K::Enter));
+            assert_eq!(app.mode, Mode::Input, "the command settles into Input");
+            assert_eq!(
+                concrete.mode(),
+                UNTRUSTED_MODE_LABEL,
+                "press {press} must not move the posture while untrusted"
+            );
+            assert!(
+                app.transcript.blocks.iter().any(|block| matches!(
+                    block,
+                    crate::blocks::Block::Note(note) if note.contains("untrusted")
+                )),
+                "press {press} explains the ceiling in a note: {:?}",
+                app.transcript.blocks
+            );
+        }
+        // The root holds at the seam itself: the mutation posture is
+        // refused even on a direct call.
+        let error = concrete
+            .set_mode("accept-edits")
+            .expect_err("the ceiling holds at the seam");
+        assert!(
+            error.contains("untrusted"),
+            "the refusal names the trust gate: {error}"
+        );
+
+        // `/trust` lifts, and the full cycle returns: three presses
+        // reach accept-edits.
+        app.input = "/trust".to_owned();
+        app.on_event(TermEvent::Key(K::Enter));
+        assert_eq!(
+            concrete.mode(),
+            "permissive",
+            "the lift swaps to the gateway-less trust posture"
+        );
+        for expected in ["default", "plan", "accept-edits"] {
+            app.input = "/mode".to_owned();
+            app.on_event(TermEvent::Key(K::Enter));
+            assert_eq!(
+                concrete.mode(),
+                expected,
+                "the full cycle returns after /trust ({expected})"
+            );
+        }
+
+        app.turns = None;
+        join.join();
+        let mut backend = std::sync::Arc::try_unwrap(concrete)
+            .unwrap_or_else(|_| unreachable!("the worker joined, the Arc is unique"));
+        backend.shutdown_test_stack().await;
+        drop(backend);
         let _ = std::fs::remove_dir_all(&root);
         match saved_env {
             // SAFETY: restoring the pre-test value this test owned.

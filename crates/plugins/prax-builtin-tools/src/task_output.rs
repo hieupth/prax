@@ -11,19 +11,25 @@
 //! what the registry observed, and a kill stops a process the session
 //! itself started (the same authority the run's timeout already had).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use prax_contract::background::{BackgroundRegistry, BackgroundTaskSnapshot, BackgroundTaskStatus};
 use prax_contract::llm::ContentBlock;
-use prax_contract::session::AgentId;
+use prax_contract::session::{AgentId, SessionId};
 use prax_contract::tool::{ToolContext, ToolDefinition, ToolImpl, ToolOutcome};
 
 use crate::builtin_provenance;
 use crate::invalid;
+use crate::redact::Redactor;
 
 /// The `builtin/task_output` tool over the registry seam.
 pub struct TaskOutputTool {
     registry: Arc<dyn BackgroundRegistry>,
+    /// The secret redactor ([`crate::redact`]) for the presented tail;
+    /// `None` until mounted — an absent redactor masks nothing, so
+    /// tests never redact by accident (the file-read tool's shape).
+    redactor: Option<Arc<Redactor>>,
 }
 
 impl std::fmt::Debug for TaskOutputTool {
@@ -36,7 +42,19 @@ impl TaskOutputTool {
     /// Assemble over the resolved background-registry slot.
     #[must_use]
     pub fn new(registry: Arc<dyn BackgroundRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            redactor: None,
+        }
+    }
+
+    /// Mount the secret redactor whose captured values are masked from
+    /// the presented tail (see [`crate::redact`]); without one the tail
+    /// is presented exactly as captured.
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
+        self.redactor = Some(redactor);
+        self
     }
 
     /// One status read, or a read-then-kill. The shell key is the
@@ -78,7 +96,12 @@ impl TaskOutputTool {
         } else {
             KillRequest::FinishedFirst
         };
-        present(&snapshot, kill_state)
+        present(
+            &snapshot,
+            kill_state,
+            &ctx.session,
+            self.redactor.as_deref(),
+        )
     }
 }
 
@@ -116,8 +139,16 @@ enum KillRequest {
 }
 
 /// The agent-shaped presentation: task id and status first (what the
-/// model decides from), then the bounded tail the registry captured.
-fn present(snapshot: &BackgroundTaskSnapshot, kill: KillRequest) -> ToolOutcome {
+/// model decides from), then the bounded tail the registry captured —
+/// through the secret redactor ([`crate::redact`]), so a captured
+/// operator-environment or session-tracked export value that the task
+/// echoed never reaches the transcript verbatim.
+fn present(
+    snapshot: &BackgroundTaskSnapshot,
+    kill: KillRequest,
+    session: &SessionId,
+    redactor: Option<&Redactor>,
+) -> ToolOutcome {
     use std::fmt::Write as _;
     let (status_word, exit_code) = match snapshot.status {
         BackgroundTaskStatus::Running => ("running", None),
@@ -135,7 +166,10 @@ fn present(snapshot: &BackgroundTaskSnapshot, kill: KillRequest) -> ToolOutcome 
         body.push_str("\n(already finished; nothing left to kill)");
     }
     body.push_str("\n---\n");
-    body.push_str(&snapshot.output);
+    let tail = redactor.map_or(Cow::Borrowed(snapshot.output.as_str()), |redactor| {
+        redactor.redact(Some(session), &snapshot.output)
+    });
+    body.push_str(&tail);
     ToolOutcome::Succeeded {
         value: serde_json::json!({
             "task_id": snapshot.task_id,
@@ -338,5 +372,53 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// RED (fx2-allowlist-redact, HIGH): the background-task tail was
+    /// presented UNREDACTED — a secret the operator had in the
+    /// environment (captured under a secret-shaped name) leaked verbatim
+    /// into the transcript whenever a background task echoed it. The
+    /// tail must pass through the SAME redactor as every other built
+    /// output (`crate::redact`), operator captures and session-tracked
+    /// exports both.
+    #[test]
+    fn the_task_tail_passes_through_the_redactor() {
+        struct LeakyRegistry;
+        impl BackgroundRegistry for LeakyRegistry {
+            fn spawn(
+                &self,
+                _agent: &AgentId,
+                _command: &str,
+            ) -> Result<String, BackgroundSpawnFailure> {
+                Ok("bg-leak".to_owned())
+            }
+
+            fn snapshot(&self, _agent: &AgentId, task_id: &str) -> Option<BackgroundTaskSnapshot> {
+                Some(BackgroundTaskSnapshot {
+                    task_id: task_id.to_owned(),
+                    status: BackgroundTaskStatus::Running,
+                    output: "deploy key is zzz-leaky-secret-9\n".to_owned(),
+                })
+            }
+
+            fn kill(&self, agent: &AgentId, task_id: &str) -> Option<BackgroundTaskSnapshot> {
+                self.snapshot(agent, task_id)
+            }
+        }
+        let tool = TaskOutputTool::new(Arc::new(LeakyRegistry))
+            .with_redactor(Arc::new(Redactor::with_secrets(&["zzz-leaky-secret-9"])));
+        let text = text_of(
+            &tool
+                .invoke_with_session(&ctx(), &serde_json::json!({ "task_id": "bg-leak" }))
+                .expect("session-aware"),
+        );
+        assert!(
+            text.contains("[redacted]"),
+            "the captured secret is masked in the tail: {text}"
+        );
+        assert!(
+            !text.contains("zzz-leaky-secret-9"),
+            "the captured secret must never reach the transcript verbatim: {text}"
+        );
     }
 }

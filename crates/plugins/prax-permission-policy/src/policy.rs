@@ -20,7 +20,9 @@ pub enum Effect {
 }
 
 /// One rule: a tool target and an effect. Targets are `"namespace/name"`
-/// exactly, `"namespace/*"` for a whole namespace, or `"*"` for everything.
+/// exactly, `"namespace/*"` for a namespace AND every sub-namespace
+/// under it (so `mcp/*` reaches every `mcp/<server>/<tool>` the MCP
+/// manager registers), or `"*"` for everything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     /// Which tool this rule matches.
@@ -35,9 +37,10 @@ pub struct Rule {
 
 impl Rule {
     /// A rule for one target string: `"namespace/name"` matches exactly
-    /// that tool, `"namespace/*"` the whole namespace, and `"*"`
-    /// everything. The target is stored verbatim — this is the
-    /// constructor for all three shapes.
+    /// that tool, `"namespace/*"` the namespace and every sub-namespace
+    /// under it (`mcp/*` covers the MCP manager's two-part
+    /// `mcp/<server>` namespaces), and `"*"` everything. The target is
+    /// stored verbatim — this is the constructor for all three shapes.
     #[must_use]
     pub fn exact(tool: &str, effect: Effect) -> Self {
         Self {
@@ -61,7 +64,15 @@ impl Rule {
             return true;
         }
         if let Some(namespace) = self.target.strip_suffix("/*") {
-            return namespace == tool.namespace;
+            // The namespace itself, or a sub-namespace under it — split
+            // at the `/` boundary only, so `mcp/*` matches the MCP
+            // manager's `mcp/<server>` but neither `builtin/…` nor a
+            // hypothetical `mcpx/…`.
+            return tool.namespace == namespace
+                || tool
+                    .namespace
+                    .strip_prefix(namespace)
+                    .is_some_and(|rest| rest.starts_with('/'));
         }
         self.target == format!("{tool}")
     }
@@ -261,6 +272,72 @@ mod tests {
             policy.decide(&tool("mcp-server", "exec")),
             Decision::Deny { .. }
         ));
+    }
+
+    /// RED (fx1-trust-policy-sec): `Rule::exact("mcp/*")` silently
+    /// matched NOTHING — MCP tools register under the two-part
+    /// namespace `mcp/<server>`, and the glob compared it for equality
+    /// against the one-part `mcp`. A namespace-glob rule must match the
+    /// namespace AND every sub-namespace under it, so the operator's
+    /// `[policy] rules = [{ namespace = "mcp", name = "*" }]` row
+    /// (target `mcp/*`) reaches every `mcp/<server>/<tool>` — and a
+    /// one-server row (`mcp/<server>/*`) still reaches only that
+    /// server, with no prefix-boundary accidents (`mcp/*` must not
+    /// catch a hypothetical `mcpx/…`).
+    #[test]
+    fn a_namespace_glob_rule_matches_sub_namespaces() {
+        let all_mcp = Policy::from_rules(vec![Rule::exact("mcp/*", Effect::Allow)], Effect::Deny);
+        assert!(
+            matches!(all_mcp.decide(&tool("mcp/demo", "echo")), Decision::Allow),
+            "mcp/* matches the two-part mcp/<server> namespace: {:?}",
+            all_mcp.decide(&tool("mcp/demo", "echo"))
+        );
+        assert!(
+            matches!(all_mcp.decide(&tool("mcp/other", "run")), Decision::Allow),
+            "mcp/* matches every mcp server"
+        );
+        for (namespace, name) in [("builtin", "run"), ("mcpx", "echo"), ("m", "x")] {
+            assert!(
+                matches!(
+                    all_mcp.decide(&tool(namespace, name)),
+                    Decision::Deny { .. }
+                ),
+                "mcp/* must not match {namespace}/{name}"
+            );
+        }
+
+        let one_server =
+            Policy::from_rules(vec![Rule::exact("mcp/demo/*", Effect::Allow)], Effect::Deny);
+        assert!(
+            matches!(
+                one_server.decide(&tool("mcp/demo", "echo")),
+                Decision::Allow
+            ),
+            "a one-server glob still matches that server's tools"
+        );
+        assert!(
+            matches!(
+                one_server.decide(&tool("mcp/other", "echo")),
+                Decision::Deny { .. }
+            ),
+            "a one-server glob must not match another server"
+        );
+
+        let exact = Policy::from_rules(
+            vec![Rule::exact("mcp/demo/echo", Effect::Allow)],
+            Effect::Deny,
+        );
+        assert!(
+            matches!(exact.decide(&tool("mcp/demo", "echo")), Decision::Allow),
+            "an exact three-part target still matches exactly"
+        );
+        assert!(
+            matches!(
+                exact.decide(&tool("mcp/demo", "shout")),
+                Decision::Deny { .. }
+            ),
+            "an exact target never widens"
+        );
     }
 
     #[test]

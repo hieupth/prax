@@ -163,8 +163,10 @@ fn interactive(dir: String, start: Start) -> Result<(), String> {
         workspace,
         data_dir.clone(),
     ))?;
-    let model = std::env::var("PRAX_LLM_MODEL").unwrap_or_else(|_| "glm".to_owned());
-    let mut app = App::new(dir, model);
+    // The status line's model label is the boot's own resolved route
+    // name (fx4-tui-fixes: the old `PRAX_LLM_MODEL` seed could
+    // disagree with the route the boot actually wired).
+    let mut app = App::new(dir, backend.label());
     // The resume flags land BEFORE the first frame: the transcript
     // opens already showing the persisted conversation, and the
     // reopened id is the conversation (the next turn appends to it).

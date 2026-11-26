@@ -3,7 +3,7 @@
 //! (`model`, `allowed_tools`) must reach the child turn's limits.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use prax_contract::llm::ContentBlock;
@@ -283,5 +283,149 @@ fn a_malformed_model_argument_is_refused_honestly() {
     assert!(
         captured.is_none(),
         "a refused delegation never runs a child: {captured:?}"
+    );
+}
+
+/// A child executor that re-delegates THROUGH the same task tool — the
+/// exact surface a restricted child would use to try minting itself a
+/// wider grandchild. It re-delegates exactly once (the grandchild's own
+/// run completes without delegating) and records the grandchild's job —
+/// the witness for what the grandchild turn was actually granted.
+struct ReDelegator {
+    /// The task tool slot, bound by the test after construction (the
+    /// executor and the tool reference each other).
+    task: Arc<std::sync::OnceLock<Arc<TaskTool>>>,
+    sessions: Arc<dyn SessionStore>,
+    redone: AtomicBool,
+    grandchild: std::sync::Mutex<Option<prax_orchestration::manager::ActivationJob>>,
+}
+
+impl ChildExecutor for ReDelegator {
+    fn run(
+        &self,
+        job: prax_orchestration::manager::ActivationJob,
+    ) -> prax_orchestration::manager::ChildOutcome {
+        // The grandchild (any run after the first): record what it was
+        // actually granted, then complete normally.
+        if self.redone.swap(true, Ordering::SeqCst) {
+            *self.grandchild.lock().expect("grandchild lock poisoned") = Some(job.clone());
+            return prax_orchestration::manager::ChildOutcome {
+                activation: job.activation,
+                stop: prax_contract::orchestration::SubagentStop::Completed,
+                output: "grandchild done".to_owned(),
+            };
+        }
+        // The child: materialize its session exactly as the manager
+        // ledgered it (the real executor's crash-boundary rule), then
+        // re-delegate asking for a write tool the child never held.
+        if self
+            .sessions
+            .create_with_id(
+                job.child_session.clone(),
+                Some(job.request.parent_session.clone()),
+                now_millis(),
+            )
+            .is_err()
+        {
+            return prax_orchestration::manager::ChildOutcome {
+                activation: job.activation,
+                stop: prax_contract::orchestration::SubagentStop::Error,
+                output: "cannot create child session".to_owned(),
+            };
+        }
+        let tool = self
+            .task
+            .get()
+            .expect("the task tool is bound before the child runs");
+        let ctx = ToolContext {
+            session: SessionId(job.child_session.0),
+            agent: AgentId(job.child.0),
+            cancellation: CancellationToken::new(),
+        };
+        let outcome = tool.invoke_with_session(
+            &ctx,
+            &serde_json::json!({
+                "prompt": "grandchild task",
+                "allowed_tools": ["builtin/write"],
+            }),
+        );
+        prax_orchestration::manager::ChildOutcome {
+            activation: job.activation,
+            stop: match outcome {
+                Some(ToolOutcome::Succeeded { .. }) => {
+                    prax_contract::orchestration::SubagentStop::Completed
+                }
+                _ => prax_contract::orchestration::SubagentStop::Error,
+            },
+            output: "child done".to_owned(),
+        }
+    }
+}
+
+/// RED (fx3): a restricted child could mint an unrestricted (or wider)
+/// grandchild — the child's own `task` tool built its request from the
+/// ARGUMENTS alone, never from the allowance the child itself was
+/// granted. Here the parent grants `[builtin/read]` only; the child
+/// asks for `[builtin/write]`; the grandchild advertisement (the limits
+/// its turn is driven under) must contain neither `builtin/write` nor
+/// anything outside the parent's set.
+#[test]
+fn a_restricted_child_cannot_mint_an_unrestricted_grandchild() {
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let session = sessions.create(None, now_millis()).expect("session").id();
+    let slot: Arc<std::sync::OnceLock<Arc<TaskTool>>> = Arc::new(std::sync::OnceLock::new());
+    let redelegator = Arc::new(ReDelegator {
+        task: Arc::clone(&slot),
+        sessions: Arc::clone(&sessions),
+        redone: AtomicBool::new(false),
+        grandchild: std::sync::Mutex::new(None),
+    });
+    let executor: Arc<dyn ChildExecutor> = Arc::<ReDelegator>::clone(&redelegator);
+    let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
+    let task = Arc::new(TaskTool::new(
+        Arc::clone(&manager),
+        Arc::clone(&executor),
+        0,
+        Budget {
+            max_steps: 4,
+            max_concurrent: 4,
+        },
+    ));
+    slot.set(Arc::clone(&task)).expect("the tool binds once");
+
+    let root_ctx = ToolContext {
+        session: SessionId(session.0),
+        agent: AgentId(uuid::Uuid::new_v4()),
+        cancellation: CancellationToken::new(),
+    };
+    let outcome = task.invoke_with_session(
+        &root_ctx,
+        &serde_json::json!({
+            "prompt": "child task",
+            "allowed_tools": ["builtin/read"],
+        }),
+    );
+    assert!(
+        matches!(outcome, Some(ToolOutcome::Succeeded { .. })),
+        "the delegation chain completed: {outcome:?}"
+    );
+    let grand = redelegator
+        .grandchild
+        .lock()
+        .expect("grandchild lock poisoned")
+        .take()
+        .expect("the grandchild ran");
+    let tools = grand
+        .request
+        .allowed_tools
+        .as_ref()
+        .expect("RED on the old code: the grandchild ran unrestricted");
+    assert!(
+        !tools.iter().any(|name| name == "builtin/write"),
+        "the grandchild advertisement never contains builtin/write: {tools:?}"
+    );
+    assert!(
+        tools.iter().all(|name| name == "builtin/read"),
+        "nothing outside the parent's grant survives: {tools:?}"
     );
 }

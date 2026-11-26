@@ -828,3 +828,42 @@ async fn frame_with_content_and_usage_keeps_both_chunks() {
         "the same frame's usage is forwarded too, got chunks {chunks:?}"
     );
 }
+
+#[tokio::test]
+async fn the_request_s_route_decides_the_wire_model() {
+    // RED (fx3): the provider shipped the ROUTE TABLE's model and
+    // ignored `model_route.model` on the request — a per-child route
+    // override (the `task` tool's `model` argument) reached the service
+    // and was silently dropped: a no-op the caller believed had
+    // happened. The request's route IS the effective route (the
+    // contract types `ModelRoute` as "which provider and model a
+    // request routes to"), so the wire body must carry ITS model.
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (addr, _requests, bodies) =
+        spawn_server_capturing("HTTP/1.1 200 OK", "content-type: text/event-stream", body).await;
+    // `service_for` configures the route table with `mock-model`; the
+    // request says `child-cheap` — the divergence IS the finding.
+    let service = service_for(addr, "PRAX_TEST_LLM_KEY_MODEL");
+    let mut request = request();
+    request.model_route.model = "child-cheap".to_owned();
+    let mut stream = service.stream(request).await.expect("starts");
+    while stream.next_chunk().await.expect("chunks").is_some() {}
+
+    let wire: serde_json::Value = serde_json::from_str(
+        bodies
+            .lock()
+            .expect("bodies")
+            .first()
+            .map(String::as_str)
+            .expect("the POST body was captured"),
+    )
+    .expect("the body is JSON");
+    assert_eq!(
+        wire["model"], "child-cheap",
+        "the request's model_route.model reaches the wire, not the \
+         route table's configured default: {wire}"
+    );
+}

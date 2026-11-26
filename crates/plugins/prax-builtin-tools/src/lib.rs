@@ -262,9 +262,13 @@ impl Plugin for BuiltinToolsPlugin {
         // `task_output` beside no registry would bait the model into a
         // tool that can never answer.
         if let Some(background) = &background {
-            tools.push(Arc::new(task_output::TaskOutputTool::new(Arc::clone(
-                &background.registry,
-            ))));
+            // The task tail passes through the SAME redactor as every
+            // other built output: a background task echoing a captured
+            // secret used to leak it verbatim into the transcript.
+            tools.push(Arc::new(
+                task_output::TaskOutputTool::new(Arc::clone(&background.registry))
+                    .with_redactor(Arc::clone(&redactor)),
+            ));
         }
         for tool in tools {
             registry

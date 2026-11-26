@@ -56,7 +56,7 @@ use prax_tools::registry_plugin::ToolsPlugin;
 use serde::de::DeserializeOwned;
 
 use crate::config::{fallback_model, route_config};
-use crate::policy::{KNOWN_MODES, boot_policy, mode_policy};
+use crate::policy::boot_policy;
 use crate::summarizer::LlmSummarizer;
 
 /// What to boot. The CLI serves the full stack; `--turn`, the TUI, and
@@ -155,7 +155,11 @@ pub struct PolicyConfig {
     /// (`<workspace>/.prax/trusted`, or `PRAX_TRUST=1` for CI — the
     /// caller computes it with [`crate::config::workspace_trusted`]).
     /// `false` boots the RESTRICTED posture (the plan shape with the
-    /// trust's own refusal reason) regardless of the initial mode.
+    /// trust's own refusal reason) regardless of the initial mode AND
+    /// withholds everything else file-derived: no file rules compose,
+    /// no `[mcp.servers]` spawn, no `[hooks]` attach — loudly, with a
+    /// boot note — until the operator trusts. The raw file rules still
+    /// reach the mode composition, so a post-trust switch reloads them.
     /// `Default` is `true`: every boot that does not opt into the
     /// trust check behaves exactly as before.
     pub trusted: bool,
@@ -424,11 +428,25 @@ impl BootStackBuilder {
     /// are infallible by construction (unit-config prepare).
     pub async fn build(self) -> Result<BootedStack, String> {
         let skill_catalog = Arc::new(prax_skill::SkillCatalog::new(self.config.workspace.clone()));
+        let policy = self.policy;
+        // The trust gate gates EVERYTHING file-derived: an untrusted
+        // workspace's boot withholds the file's MCP servers and hooks
+        // wholesale (the policy rules are withheld inside
+        // `boot_policy`; the mode composition below keeps the raw rows
+        // so a post-trust switch reloads them). The withholding is
+        // loud, and the zero-server boot is byte-identical to the
+        // pre-feature boot.
+        let (mcp_servers, hooks) = if policy.trusted {
+            (self.mcp_servers, self.hooks)
+        } else {
+            emit_boot_warnings(&[UNTRUSTED_WITHHOLDING_NOTE.to_owned()]);
+            (Vec::new(), Hooks::default())
+        };
         assemble(
             &self.config,
-            &self.policy,
-            &self.mcp_servers,
-            &self.hooks,
+            &policy,
+            &mcp_servers,
+            &hooks,
             &self.sandbox,
             self.model.as_ref(),
             &self.overrides,
@@ -454,6 +472,14 @@ impl BootStackBuilder {
 pub async fn boot_stack(config: &StackConfig) -> Result<BootedStack, String> {
     BootStackBuilder::new(config.clone()).build().await
 }
+
+/// The operator-facing note an untrusted boot prints once, naming what
+/// was withheld and the way out (the config load's warning pattern).
+const UNTRUSTED_WITHHOLDING_NOTE: &str = "workspace is not trusted: the prax.toml policy \
+     rules, MCP servers and hooks are withheld and the session boots read-only \
+     restricted — /trust lifts the policy rules into this session (MCP servers \
+     and hooks arrive with the next boot); PRAX_TRUST=1 where no dialog is \
+     possible";
 
 /// The initial permission mode for a boot: the operator's configured
 /// mode, else the posture default — `permissive` headless, `default`
@@ -841,6 +867,21 @@ fn build_registry(
         PermissionPlugin::new_with_command_prefixes(initial, policy.command_prefixes.clone());
     let live_policy: Arc<LivePolicy> = permission.live_policy();
     registry.register_plugin("permission-policy", permission);
+    // The composition every mode/trust seam shares: the operator's RAW
+    // file rules (kept even when an untrusted boot withheld them — the
+    // post-trust switches reload them), the boot's gateway posture
+    // (which /trust posture a gateway-less boot lifts to), and the
+    // trust read. Published in the context so the gateway closure and
+    // `switch_mode`/`trust_session` resolve the SAME instance — a
+    // switch can never land on a bare mode posture nor lift the gate.
+    let composition = Arc::new(crate::policy::ModeComposition::new(
+        policy.file_rules.clone(),
+        config.gateway,
+        policy.trusted,
+    ));
+    let _composition_publication = ctx
+        .provide(Arc::clone(&composition))
+        .map_err(|error| format!("mode composition unavailable: {error}"))?;
     registry.register_plugin(
         "tool-executor",
         // The operator's hooks ride the executor publication (empty =
@@ -889,36 +930,13 @@ fn build_registry(
     registry.register_plugin("agent-loop", agent_loop);
     registry.register_plugin("mcp-manager", McpManagerPlugin::new(mcp_servers.to_vec()));
     if config.gateway {
-        // The compaction summarizer rides the same model route the
-        // agent loop uses (the host owns the model route, so it supplies
-        // the summarizer to the plugin by constructor). The plugin
-        // publishes the compactor under `prax/compactor`; the gateway
-        // resolves that slot, so it spawns AFTER this entry.
-        let summarizer = LlmSummarizer {
-            ctx: ctx.clone(),
-            route: route_config.model_route(),
-        };
-        registry.register_plugin(
-            "compaction",
-            CompactionPlugin::new(Arc::new(summarizer), CompactionPolicy::default()),
-        );
-        // The runtime mode switch: map the mode name to its posture and
-        // swap the live policy the permission plugin published. Unknown
-        // names are the route's 400, never a silent no-op.
-        let switch_live = Arc::clone(&live_policy);
-        let mode_switch = Arc::new(move |mode: &str| {
-            let swapped = mode_policy(mode).ok_or_else(|| {
-                format!(
-                    "unknown mode \"{mode}\" (known: {})",
-                    KNOWN_MODES.join(", ")
-                )
-            })?;
-            switch_live.swap(swapped);
-            Ok(())
-        });
-        registry.register_plugin(
-            "gateway",
-            GatewayPlugin::new(config.token.clone()).with_mode_switch(mode_switch),
+        wire_gateway(
+            &mut registry,
+            config,
+            ctx,
+            &live_policy,
+            Arc::clone(&composition),
+            &route_config,
         );
     }
     // Single-plugin swaps apply AFTER the defaults, validated
@@ -935,6 +953,45 @@ fn build_registry(
         (swap.register)(&mut registry);
     }
     Ok(registry)
+}
+
+/// The serve-mode-only wiring: the compaction plugin whose summarizer
+/// rides the model route, and the gateway with the runtime mode switch
+/// through the boot's [`ModeComposition`](crate::policy::ModeComposition)
+/// — the operator's file rules first, then the mode posture, with the
+/// trust gate holding in an untrusted workspace (its refusal is the
+/// route's 400). Unknown names are the route's 400 too, never a silent
+/// no-op.
+fn wire_gateway(
+    registry: &mut PluginRegistry,
+    config: &StackConfig,
+    ctx: &Context,
+    live_policy: &Arc<LivePolicy>,
+    composition: Arc<crate::policy::ModeComposition>,
+    route_config: &prax_llm_openai_provider::routes::RouteConfig,
+) {
+    // The compaction summarizer rides the same model route the agent
+    // loop uses (the host owns the model route, so it supplies the
+    // summarizer to the plugin by constructor). The plugin publishes
+    // the compactor under `prax/compactor`; the gateway resolves that
+    // slot, so it spawns AFTER this entry.
+    let summarizer = LlmSummarizer {
+        ctx: ctx.clone(),
+        route: route_config.model_route(),
+    };
+    registry.register_plugin(
+        "compaction",
+        CompactionPlugin::new(Arc::new(summarizer), CompactionPolicy::default()),
+    );
+    let switch_live = Arc::clone(live_policy);
+    let mode_switch = Arc::new(move |mode: &str| {
+        composition.switch(&switch_live, mode)?;
+        Ok(())
+    });
+    registry.register_plugin(
+        "gateway",
+        GatewayPlugin::new(config.token.clone()).with_mode_switch(mode_switch),
+    );
 }
 
 /// The boot's sandbox wiring, by the operator's selected mode

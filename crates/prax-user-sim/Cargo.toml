@@ -26,6 +26,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 prax = { workspace = true }
+prax-tui = { path = "../prax-tui" }
 
 [lints]
 workspace = true

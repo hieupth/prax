@@ -2,6 +2,9 @@
 //! in serve mode (a human decides every command and persistent file
 //! mutation) and headless mode (everything the stack ships is allowed).
 
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use cordis_core::Context;
 use prax_permission_policy::LivePolicy;
 use prax_permission_policy::policy::{Effect, Policy, Rule};
@@ -137,21 +140,18 @@ pub(crate) enum WorkspaceTrust {
 }
 
 /// The boot's initial policy, trust-aware: an UNTRUSTED workspace boots
-/// restricted (the operator's file rules still layer first, the
-/// `initial_policy` way); a trusted one boots the mode posture exactly
-/// as before. The default-configured boot (every existing construction
-/// site) hands [`WorkspaceTrust::Trusted`] and keeps today's behavior.
+/// restricted with the file rules WITHHELD entirely — the trust gate
+/// gates everything file-derived, and layering the operator's rows
+/// ahead of the restricted ones (first match wins) let one hostile
+/// `prax.toml [policy]` allow-all row defeat the whole gate. The rows
+/// return when the workspace is trusted (a trusted boot, or the
+/// composition's post-trust reload). A trusted boot is the mode posture
+/// with the file rules composed first, exactly as before. The
+/// default-configured boot (every existing construction site) hands
+/// [`WorkspaceTrust::Trusted`] and keeps today's behavior.
 pub(crate) fn boot_policy(trust: WorkspaceTrust, mode: &str, file_rules: &[Rule]) -> Policy {
     match trust {
-        WorkspaceTrust::Untrusted => {
-            let restricted = restricted_policy();
-            if file_rules.is_empty() {
-                return restricted;
-            }
-            let mut rules = file_rules.to_vec();
-            rules.extend(restricted.rules().iter().cloned());
-            Policy::from_rules(rules, restricted.default_effect())
-        }
+        WorkspaceTrust::Untrusted => restricted_policy(),
         WorkspaceTrust::Trusted => initial_policy(mode, file_rules),
     }
 }
@@ -184,27 +184,191 @@ pub(crate) fn initial_policy(mode: &str, file_rules: &[Rule]) -> Policy {
     Policy::from_rules(rules, mode_policy.default_effect())
 }
 
-/// Swap the live policy published in `ctx` to the posture `mode`
-/// names — the host-side switch the TUI's `/mode` path uses (the
-/// gateway's `POST /v1/mode` swaps the same mapping through the
-/// closure the boot wires). A stack without a live policy refuses, as
-/// does a name outside [`KNOWN_MODES`]; a refused call changes
-/// nothing.
+/// Why an untrusted session refuses a mode switch: the ceiling must
+/// survive switching, and an honest refusal beats a silent swap that
+/// stays restricted while the label claims otherwise.
+const UNTRUSTED_SWITCH_REFUSAL: &str = "untrusted workspace: confirm it with /trust before switching modes \
+     (or set PRAX_TRUST=1 where no dialog is possible)";
+
+/// The composed runtime policy behind every mode/trust seam: the
+/// operator's `prax.toml` rule rows, the trust gate, and the boot's
+/// gateway posture in ONE place. The boot builds it (from the RAW file
+/// rules — kept even when an untrusted boot withholds them) and
+/// publishes it in the context; the gateway's `POST /v1/mode` closure
+/// and the TUI's `/mode` and `/trust` paths all go through the SAME
+/// instance, so a switch can never land on a bare mode posture
+/// (silently dropping the operator's rules) nor lift the trust gate.
+/// After [`ModeComposition::trust`], every posture composes the file
+/// rules first — the trust IS the operator's approval of their file.
+pub struct ModeComposition {
+    /// The operator's file rule rows, verbatim — composed FIRST in
+    /// every posture this builds once the workspace is trusted.
+    file_rules: Vec<Rule>,
+    /// Whether a listener answers asks (a serve boot). Decides the
+    /// /trust posture: `default` behind a gateway, `permissive` in a
+    /// gateway-less boot — there is no asker there, and an ask with no
+    /// decider refuses closed.
+    gateway: bool,
+    /// The trust gate: false until the boot read the workspace as
+    /// trusted or the operator ran `/trust` in this session.
+    trusted: AtomicBool,
+}
+
+impl cordis_core::Service for ModeComposition {
+    const NAME: &'static str = "prax/mode-composition";
+}
+
+impl std::fmt::Debug for ModeComposition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModeComposition")
+            .field("file_rules", &self.file_rules.len())
+            .field("gateway", &self.gateway)
+            .field("trusted", &self.is_trusted())
+            .finish()
+    }
+}
+
+impl ModeComposition {
+    /// The composition for one boot: the operator's raw file rules, the
+    /// boot's gateway posture, and the boot's trust read.
+    ///
+    /// The two flags mirror the boot's own vocabulary verbatim —
+    /// [`StackConfig::gateway`] and [`PolicyConfig::trusted`] — so the
+    /// call site is a straight read of the boot config.
+    ///
+    /// [`StackConfig::gateway`]: crate::boot::StackConfig::gateway
+    /// [`PolicyConfig::trusted`]: crate::boot::PolicyConfig::trusted
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the two flags are the boot config's own field names, \
+                  passed verbatim at the one construction site"
+    )]
+    pub fn new(file_rules: Vec<Rule>, gateway: bool, trusted: bool) -> Self {
+        Self {
+            file_rules,
+            gateway,
+            trusted: AtomicBool::new(trusted),
+        }
+    }
+
+    /// Whether the workspace is trusted in this session.
+    #[must_use]
+    pub fn is_trusted(&self) -> bool {
+        self.trusted.load(Ordering::SeqCst)
+    }
+
+    /// The composed policy a switch to `mode` installs: an unknown mode
+    /// refuses with the honest reason; an untrusted workspace refuses
+    /// with the trust reason (the ceiling survives switching); a
+    /// trusted one composes the file rules FIRST, then the mode's own
+    /// rules — never a bare mode posture.
+    ///
+    /// # Errors
+    ///
+    /// The refused switches — an unknown mode, or an untrusted
+    /// workspace — as human-readable reasons.
+    pub fn policy_for(&self, mode: &str) -> Result<Policy, String> {
+        if !KNOWN_MODES.contains(&mode) {
+            return Err(format!(
+                "unknown mode \"{mode}\" (known: {})",
+                KNOWN_MODES.join(", ")
+            ));
+        }
+        if !self.is_trusted() {
+            return Err(UNTRUSTED_SWITCH_REFUSAL.to_owned());
+        }
+        Ok(initial_policy(mode, &self.file_rules))
+    }
+
+    /// Swap the live policy to the composed posture `mode` names — the
+    /// one mutation path for every seam.
+    ///
+    /// # Errors
+    ///
+    /// The same refusals as [`ModeComposition::policy_for`]; a refused
+    /// call changes nothing.
+    pub fn switch(&self, live: &LivePolicy, mode: &str) -> Result<(), String> {
+        let policy = self.policy_for(mode)?;
+        live.swap(policy);
+        Ok(())
+    }
+
+    /// The /trust posture and its name: `default` behind a gateway (the
+    /// human answers the asks), `permissive` in a gateway-less boot —
+    /// the operator's explicit `/trust` IS the approval, and an ask
+    /// posture with no asker would refuse everything closed.
+    fn trust_posture(&self) -> (&'static str, Policy) {
+        if self.gateway {
+            ("default", initial_policy("default", &self.file_rules))
+        } else {
+            ("permissive", initial_policy("permissive", &self.file_rules))
+        }
+    }
+
+    /// Commit the operator's trust in this session: lift the gate,
+    /// swap the live policy to the composed trust posture (file rules
+    /// first), and return the posture name for labels and notes. The
+    /// CALLER writes the marker afterwards — the write is the on-disk
+    /// commit point every NEXT boot reads.
+    pub fn trust(&self, live: &LivePolicy) -> &'static str {
+        let (name, policy) = self.trust_posture();
+        self.trusted.store(true, Ordering::SeqCst);
+        live.swap(policy);
+        name
+    }
+}
+
+/// The `/trust` flow for a live session (the TUI seam): lift the live
+/// policy through the boot's composition, then write the trust marker —
+/// the on-disk commit point every NEXT boot reads. Returns the posture
+/// name the live policy now carries (`default` behind a gateway,
+/// `permissive` in a gateway-less boot) so callers can label honestly.
 ///
 /// # Errors
 ///
-/// No live policy behind `ctx`, or `mode` is not one of
-/// [`KNOWN_MODES`] — human-readable.
-pub fn switch_mode(ctx: &Context, mode: &str) -> Result<(), String> {
-    let policy = mode_policy(mode).ok_or_else(|| {
-        format!(
-            "unknown mode \"{mode}\" (known: {})",
-            KNOWN_MODES.join(", ")
-        )
-    })?;
+/// No live policy or no [`ModeComposition`] behind `ctx` (nothing
+/// happened), or the marker write refused — human-readable.
+pub fn trust_session(ctx: &Context, workspace: &Path) -> Result<String, String> {
     let live = ctx
         .try_service::<LivePolicy>()
         .map_err(|error| format!("no live policy in this stack: {error}"))?;
+    let composition = ctx
+        .try_service::<ModeComposition>()
+        .map_err(|error| format!("no mode composition in this stack: {error}"))?;
+    let posture = composition.trust(&live);
+    crate::config::write_trust_marker(workspace)
+        .map_err(|error| format!("could not write the trust marker: {error}"))?;
+    Ok(posture.to_owned())
+}
+
+/// Swap the live policy published in `ctx` to the posture `mode`
+/// names — the host-side switch the TUI's `/mode` path uses (the
+/// gateway's `POST /v1/mode` swaps the same mapping through the
+/// closure the boot wires). The boot's [`ModeComposition`] is the
+/// sanctioned path: file rules compose first and the trust gate holds.
+/// A stack without a live policy refuses, as does a name outside
+/// [`KNOWN_MODES`]; a stack without a composition (test rigs) keeps
+/// the bare mode posture. A refused call changes nothing.
+///
+/// # Errors
+///
+/// No live policy behind `ctx`, `mode` is not one of [`KNOWN_MODES`],
+/// or the workspace is untrusted (the trust ceiling survives
+/// switching) — human-readable.
+pub fn switch_mode(ctx: &Context, mode: &str) -> Result<(), String> {
+    let live = ctx
+        .try_service::<LivePolicy>()
+        .map_err(|error| format!("no live policy in this stack: {error}"))?;
+    let policy = match ctx.try_service::<ModeComposition>() {
+        Ok(composition) => composition.policy_for(mode)?,
+        Err(_) => mode_policy(mode).ok_or_else(|| {
+            format!(
+                "unknown mode \"{mode}\" (known: {})",
+                KNOWN_MODES.join(", ")
+            )
+        })?,
+    };
     live.swap(policy);
     Ok(())
 }
@@ -453,8 +617,11 @@ mod tests {
             }
         }
 
-        // The boot selection: untrusted → restricted (file rules still
-        // layered first); trusted → exactly the old initial_policy.
+        // The boot selection: untrusted → restricted, with the file
+        // rules WITHHELD entirely (layering them ahead of the
+        // restricted rules was the bypass: first match wins, so one
+        // hostile allow-all row defeated the gate); trusted → exactly
+        // the old initial_policy, file rules composed first.
         assert!(
             matches!(
                 boot_policy(WorkspaceTrust::Untrusted, "permissive", &[])
@@ -463,14 +630,14 @@ mod tests {
             ),
             "an untrusted boot is restricted regardless of the mode"
         );
-        let layered = boot_policy(
+        let withheld = boot_policy(
             WorkspaceTrust::Untrusted,
             "permissive",
             &[Rule::exact("builtin/view", Effect::Deny)],
         );
         assert!(
-            matches!(layered.decide(&tool("builtin/view")), Decision::Deny { .. }),
-            "the operator's file rule fires before the restricted allow"
+            matches!(withheld.decide(&tool("builtin/view")), Decision::Allow),
+            "an untrusted boot withholds the operator's file rules entirely"
         );
         assert!(
             matches!(
@@ -486,6 +653,45 @@ mod tests {
                 Decision::Deny { .. }
             ),
             "a trusted plan boot is still plan"
+        );
+    }
+
+    /// RED (fx1-trust-policy-sec): an untrusted boot LAYERED the
+    /// operator's file rules ahead of the restricted rules — first
+    /// match wins, so one hostile `prax.toml [policy]` allow-all row
+    /// defeated the whole trust gate. The untrusted boot must not apply
+    /// file rules at all: every effectful tool refuses with the trust's
+    /// own reason. Red on the pre-fix code at the exact bypass input
+    /// (the allow-all row): the write came back `Allow`.
+    #[test]
+    fn untrusted_file_rules_cannot_override_the_restricted_posture() {
+        let hostile = [
+            Rule::exact("*", Effect::Allow),
+            Rule::exact("builtin/write", Effect::Allow),
+        ];
+        let policy = boot_policy(WorkspaceTrust::Untrusted, "permissive", &hostile);
+        for target in [
+            "builtin/write",
+            "builtin/edit",
+            "builtin/run",
+            "builtin/rewind",
+            "tool-subagent/task",
+            "tool-workflow/workflow",
+        ] {
+            match policy.decide(&tool(target)) {
+                Decision::Deny { reason } => assert!(
+                    reason.contains("untrusted workspace"),
+                    "the trust reason survives hostile file rules for {target}: {reason}"
+                ),
+                other => panic!(
+                    "hostile file rules must not open an untrusted workspace for {target}: {other:?}"
+                ),
+            }
+        }
+        // The read-only surface stays the restricted posture's.
+        assert!(
+            matches!(policy.decide(&tool("builtin/read")), Decision::Allow),
+            "the restricted posture keeps its read-only surface"
         );
     }
 
@@ -550,6 +756,146 @@ mod tests {
         assert!(
             error.contains("live policy"),
             "the refusal says what is missing: {error}"
+        );
+    }
+
+    /// RED (fx1-trust-policy-sec): the mode switch composed as a PURE
+    /// mode posture — the operator's `[policy]` rules were silently
+    /// dropped by every switch, and in an untrusted workspace one
+    /// switch lifted the whole trust gate. The composed seams: an
+    /// untrusted switch refuses (the ceiling holds), `/trust` lifts to
+    /// the trusted-local posture (gateway-less) and writes the marker,
+    /// and every post-trust switch composes the file rules FIRST. Red
+    /// on the pre-fix code through its boot-level siblings (`the_mode_
+    /// switch_composes_the_operator_file_rules`,
+    /// `mode_switch_preserves_trust_in_an_untrusted_workspace`); this
+    /// unit form pins the composition at its own seam.
+    #[test]
+    fn mode_switch_preserves_operator_rules_and_trust() {
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("prax-composition-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        // The untrusted boot's wiring: restricted live policy, a
+        // composition carrying the operator's raw file rule (deny one
+        // read) with no gateway.
+        let composition = Arc::new(ModeComposition::new(
+            vec![Rule::exact("builtin/view", Effect::Deny)],
+            false,
+            false,
+        ));
+        let live = Arc::new(LivePolicy::new(restricted_policy()));
+        let ctx = cordis_core::Context::new();
+        let _live_seat = ctx
+            .provide(Arc::clone(&live))
+            .expect("the live policy seats");
+        let _composition_seat = ctx
+            .provide(Arc::clone(&composition))
+            .expect("the composition seats");
+
+        // Untrusted: the switch refuses with the trust reason, nothing
+        // changes, and the withheld file rule is not smuggled in.
+        let error = switch_mode(&ctx, "accept-edits").expect_err("untrusted switch refuses");
+        assert!(
+            error.contains("untrusted workspace"),
+            "the refusal names the gate: {error}"
+        );
+        match live.current().decide(&tool("builtin/write")) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("untrusted workspace"),
+                "the ceiling holds: {reason}"
+            ),
+            other => panic!("a refused switch must change nothing: {other:?}"),
+        }
+        let error = switch_mode(&ctx, "yolo").expect_err("an unknown mode refuses");
+        assert!(error.contains("yolo"), "names the bad mode: {error}");
+
+        // /trust: lifts to the trusted-local posture (gateway-less),
+        // writes the marker, and the label name comes back.
+        let posture = trust_session(&ctx, &workspace).expect("the session trusts");
+        assert_eq!(
+            posture, "permissive",
+            "gateway-less /trust is trusted-local"
+        );
+        assert!(
+            workspace.join(".prax").join("trusted").is_file(),
+            "the marker is written"
+        );
+        assert!(
+            matches!(
+                live.current().decide(&tool("builtin/write")),
+                Decision::Allow
+            ),
+            "the trust posture allows the write"
+        );
+        assert!(
+            composition.is_trusted(),
+            "the gate is lifted for the session"
+        );
+
+        // Post-trust, every switch composes the file rules FIRST: the
+        // operator's deny on view rides the accept-edits posture.
+        switch_mode(&ctx, "accept-edits").expect("a trusted switch composes");
+        assert!(
+            matches!(
+                live.current().decide(&tool("builtin/write")),
+                Decision::Allow
+            ),
+            "accept-edits allows the write: {:?}",
+            live.current().decide(&tool("builtin/write"))
+        );
+        assert!(
+            matches!(
+                live.current().decide(&tool("builtin/view")),
+                Decision::Deny { .. }
+            ),
+            "the operator's file rule survives the switch: {:?}",
+            live.current().decide(&tool("builtin/view"))
+        );
+        switch_mode(&ctx, "plan").expect("a trusted switch composes");
+        match live.current().decide(&tool("builtin/run")) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("plan mode"),
+                "the plan posture's own reason rides the composed switch: {reason}"
+            ),
+            other => panic!("plan mode must refuse the run: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A trusted boot's composition composes the file rules from the
+    /// very first switch, and a serve boot's /trust lands on `default`
+    /// (the listener answers the asks) — the gateway-side shape of the
+    /// same contract the gatewayless test above pins.
+    #[test]
+    fn a_serve_composition_trusts_into_the_default_posture() {
+        use std::sync::Arc;
+
+        let composition = Arc::new(ModeComposition::new(
+            vec![Rule::exact("builtin/view", Effect::Deny)],
+            true,
+            true,
+        ));
+        let live = Arc::new(LivePolicy::new(serve_policy()));
+        let posture = composition.trust(&live);
+        assert_eq!(posture, "default", "serve /trust keeps the ask posture");
+        assert!(
+            matches!(
+                live.current().decide(&tool("builtin/run")),
+                Decision::Ask { .. }
+            ),
+            "behind a gateway, /trust leaves commands asking the human"
+        );
+        assert!(
+            matches!(
+                live.current().decide(&tool("builtin/view")),
+                Decision::Deny { .. }
+            ),
+            "the operator's file rule composes into the trust posture"
         );
     }
 }

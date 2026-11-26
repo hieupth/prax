@@ -15,11 +15,12 @@ execution confined?" with a report that never overclaims, and refuses
 - **Proof when the operator selects `bwrap`** — the bubblewrap engine
   (`[sandbox] mode = "bwrap"` in the boot's sandbox config) runs every
   command inside a bubblewrap namespace (filesystem read-only except
-  the workspace and data dir, private `/tmp`, pid + ipc + net unshared
-  unless `share_net`) and answers the same `preflight` seam with
-  `enforced: true` and machine-checkable evidence. A machine without
-  the bubblewrap binary refuses the mode — at boot and at every
-  preflight — instead of confining nothing.
+  the workspace and data dir, a fresh minimal `/dev` — never the
+  host's writable device tree, private `/tmp`, pid + ipc + net
+  unshared unless `share_net`) and answers the same `preflight` seam
+  with `enforced: true` and machine-checkable evidence. A machine
+  without the bubblewrap binary refuses the mode — at boot and at
+  every preflight — instead of confining nothing.
 
 ## Check it yourself
 

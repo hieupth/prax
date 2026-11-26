@@ -133,9 +133,11 @@ pub struct LlmPlugin {
 /// Prepared input: the built services, sealed before admission.
 pub struct LlmInput {
     service: Arc<LlmService>,
-    /// The fallback service over the derived fallback route, when
+    /// The fallback service over the derived fallback route plus the
+    /// fallback model id it resolves — the id the wrapper stamps onto
+    /// the fallback attempt's request — when
     /// [`LlmPlugin::with_fallback_model`] configured one.
-    fallback: Option<Arc<LlmService>>,
+    fallback: Option<(Arc<LlmService>, String)>,
 }
 
 impl std::fmt::Debug for LlmInput {
@@ -180,9 +182,11 @@ impl Plugin for LlmPlugin {
         let fallback = self
             .fallback_model
             .as_ref()
-            .map(|model| derived_fallback_service(&self.routes, model))
-            .transpose()?
-            .map(Arc::new);
+            .map(|model| {
+                derived_fallback_service(&self.routes, model)
+                    .map(|service| (Arc::new(service), model.clone()))
+            })
+            .transpose()?;
         Ok(LlmInput {
             service: Arc::new(service),
             fallback,
@@ -218,13 +222,14 @@ impl Plugin for LlmPlugin {
             None => Arc::new(StreamingModelClient {
                 service: Arc::clone(&input.service),
             }),
-            Some(fallback) => Arc::new(FallbackModelClient::new(
+            Some((fallback, fallback_model)) => Arc::new(FallbackModelClient::new(
                 Arc::new(StreamingModelClient {
                     service: Arc::clone(&input.service),
                 }),
                 Arc::new(StreamingModelClient {
                     service: Arc::clone(fallback),
                 }),
+                fallback_model.clone(),
             )),
         };
         let _model_publication = ctx
@@ -271,8 +276,8 @@ fn derived_fallback_service(routes: &Routes, model: &str) -> Result<LlmService, 
 /// a request the primary refuses FATALLY — authentication refused, or a
 /// request it rejects outright (the unknown/retired-model 404 class) —
 /// runs ONCE more on the fallback client, whose own route table resolves
-/// the same request to the fallback model. Everything else keeps the
-/// run-keeper's semantics untouched: rate limits wait and retry the
+/// the same route name to the fallback endpoint. Everything else keeps
+/// the run-keeper's semantics untouched: rate limits wait and retry the
 /// same route, a 5xx/transport death retries in place, context overflow
 /// stays compaction's job (a model swap would bypass the compactor), and
 /// a protocol violation stays loud (a second route would only mask the
@@ -280,12 +285,18 @@ fn derived_fallback_service(routes: &Routes, model: &str) -> Result<LlmService, 
 /// when it fails too, its failure surfaces — naming the primary cause —
 /// and no further route is tried.
 ///
-/// The wrapper never rewrites the request: the fallback client resolves
-/// `model_route.provider` in its OWN table, so the fallback route must
-/// carry the primary's route name (as [`derived_fallback_service`] does).
+/// The wrapper rewrites ONE field on the fallback attempt: the request's
+/// `model_route.model` becomes the fallback model, because the provider
+/// ships the REQUEST's model on the wire — the attempt itself then says
+/// which model it runs on. The route NAME is untouched: the fallback
+/// client resolves `model_route.provider` in its OWN table, so the
+/// fallback route must carry the primary's route name (as
+/// [`derived_fallback_service`] does).
 pub struct FallbackModelClient {
     primary: Arc<dyn ModelClient>,
     fallback: Arc<dyn ModelClient>,
+    /// The model id stamped onto the fallback attempt's request.
+    fallback_model: String,
 }
 
 impl std::fmt::Debug for FallbackModelClient {
@@ -319,10 +330,19 @@ fn combined_failure(primary: &LlmFailure, fallback: LlmFailure) -> LlmFailure {
 }
 
 impl FallbackModelClient {
-    /// Compose the primary and fallback clients under one seam.
+    /// Compose the primary and fallback clients under one seam; the
+    /// fallback attempt declares `fallback_model` on its request.
     #[must_use]
-    pub fn new(primary: Arc<dyn ModelClient>, fallback: Arc<dyn ModelClient>) -> Self {
-        Self { primary, fallback }
+    pub fn new(
+        primary: Arc<dyn ModelClient>,
+        fallback: Arc<dyn ModelClient>,
+        fallback_model: String,
+    ) -> Self {
+        Self {
+            primary,
+            fallback,
+            fallback_model,
+        }
     }
 }
 
@@ -369,8 +389,23 @@ impl ModelClient for FallbackModelClient {
                 Ok(attempt) => Ok(attempt),
                 // Fatal on the primary: exactly one fallback attempt, its
                 // result returned as-is (success or failure — no chain).
+                // The attempt SAYS its route: the provider ships the
+                // request's model, so the fallback attempt stamps the
+                // fallback model onto the request (the route NAME still
+                // resolves in the fallback client's own table).
                 Err(failure) if fallbackable(failure.kind) => {
-                    match self.fallback.complete_with(request, on_chunk).await {
+                    let fallback_request = prax_contract::llm::LlmRequest {
+                        model_route: prax_contract::llm::ModelRoute {
+                            model: self.fallback_model.clone(),
+                            ..request.model_route.clone()
+                        },
+                        ..request.clone()
+                    };
+                    match self
+                        .fallback
+                        .complete_with(&fallback_request, on_chunk)
+                        .await
+                    {
                         Ok(attempt) => Ok(attempt),
                         Err(fallback_failure) => Err(combined_failure(&failure, fallback_failure)),
                     }

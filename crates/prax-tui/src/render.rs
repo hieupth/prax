@@ -542,14 +542,25 @@ fn input_rows(app: &App, body_columns: usize) -> (Vec<InputRow>, Option<(usize, 
     let cursor_line = starts
         .partition_point(|&start| start <= cursor)
         .saturating_sub(1);
-    // The cap windows so the cursor's line stays visible: past the
-    // cap, the window shows the last rows unless the cursor sits
-    // above, then it starts at the cursor's row.
-    let window_top = cursor_line.min(starts.len().saturating_sub(INPUT_MAX_ROWS));
+    // The cap holds a WINDOW of at most [`INPUT_MAX_ROWS`] rows and
+    // the cursor's row is always inside it: the window slides with the
+    // cursor (anchored as far up as the cap allows) and clamps to the
+    // last [`INPUT_MAX_ROWS`] lines. (fx4-tui-fixes: the old start
+    // anchor rendered everything from the cursor's row down — an early
+    // cursor grew the box past the cap and crushed the transcript.)
+    let window_top = cursor_line
+        .saturating_sub(INPUT_MAX_ROWS - 1)
+        .min(starts.len().saturating_sub(INPUT_MAX_ROWS));
     let text_style = Style::default().fg(theme.text);
     let mut rows: Vec<InputRow> = Vec::new();
     let mut caret = None;
-    for (index, line) in app.input.split('\n').enumerate().skip(window_top) {
+    for (index, line) in app
+        .input
+        .split('\n')
+        .enumerate()
+        .skip(window_top)
+        .take(INPUT_MAX_ROWS)
+    {
         let line_len = line.chars().count();
         let line_chars = &chars[starts[index]..starts[index] + line_len];
         let in_line = cursor.saturating_sub(starts[index]).min(line_len);
@@ -749,46 +760,72 @@ fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
     }
 }
 
-/// The status line: model · dir · turn/step · tok total, the spinner
-/// sentence while a turn runs, the queued count when prompts are
-/// waiting.
+/// The status line. `queued: N` LEADS (fx4-tui-fixes: appended last,
+/// it was clipped off a loaded line at 80 columns exactly when the
+/// operator most needed it — first is the one slot a clipped Paragraph
+/// cannot hide), and an untrusted workspace's label leads right behind
+/// it in the error color — the restricted posture is the frame's first
+/// word, with `/mode` held to the safe cycle until `/trust`. Then
+/// model · dir · turn/step · tok total, the todo list, the active
+/// mode, the spinner sentence while a turn runs, and the help hint.
 fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
+    use crate::backend::UNTRUSTED_MODE_LABEL;
     let theme = app.theme;
+    let dim = Style::default().fg(theme.dim);
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(" ", dim)];
+    let push = |spans: &mut Vec<Span<'static>>, text: String, style: Style| {
+        if spans.len() > 1 {
+            spans.push(Span::styled(" · ", dim));
+        }
+        spans.push(Span::styled(text, style));
+    };
+    if !app.queue.is_empty() {
+        push(&mut spans, format!("queued: {}", app.queue.len()), dim);
+    }
+    let untrusted = app.status.mode.as_deref() == Some(UNTRUSTED_MODE_LABEL);
+    if untrusted {
+        let style = Style::default()
+            .fg(theme.error)
+            .add_modifier(Modifier::BOLD);
+        push(&mut spans, format!("⚠ {UNTRUSTED_MODE_LABEL}"), style);
+    }
+    push(&mut spans, app.status.model.clone(), dim);
+    push(&mut spans, app.status.dir.clone(), dim);
     let turn = app
         .status
         .last_turn
         .as_ref()
         .map_or_else(|| "—".to_owned(), |(t, s)| format!("turn {t}/{s} bước"));
-    let mut text = format!(" {} · {} · {}", app.status.model, app.status.dir, turn);
+    push(&mut spans, turn, dim);
     // The last settled turn's token total (prompt + completion); the
     // segment stays off until a provider reports usage.
     if let Some(usage) = app.status.last_usage {
-        text = format!("{text} · tok ~{}", usage.input + usage.output);
+        push(
+            &mut spans,
+            format!("tok ~{}", usage.input + usage.output),
+            dim,
+        );
     }
     // The agent's task list (the todo tool's newest session event):
     // done/total. Off until a list exists.
     if let Some((done, total)) = app.status.todo {
-        text = format!("{text} · todo {done}/{total}");
+        push(&mut spans, format!("todo {done}/{total}"), dim);
     }
     // The ACTIVE permission mode (the backend's posture, `/mode`
-    // steps it); off until a backend is attached.
-    if let Some(mode) = &app.status.mode {
-        text = format!("{text} · chế độ {mode}");
+    // steps it); off until a backend is attached. The untrusted label
+    // already leads the line in its own style.
+    if let Some(mode) = &app.status.mode
+        && !untrusted
+    {
+        push(&mut spans, format!("chế độ {mode}"), dim);
     }
     if app.mode == Mode::Working {
         let glyph = app.spinner.glyph();
         let sentence = app.spinner.sentence();
-        text = format!("{text} · {glyph} {sentence}");
+        push(&mut spans, format!("{glyph} {sentence}"), dim);
     }
-    if !app.queue.is_empty() {
-        let queued = app.queue.len();
-        text = format!("{text} · queued: {queued}");
-    }
-    text = format!("{text} · (? trợ giúp)");
-    f.render_widget(
-        Paragraph::new(Span::styled(text, Style::default().fg(theme.dim))),
-        area,
-    );
+    push(&mut spans, "(? trợ giúp)".to_owned(), dim);
+    f.render_widget(Paragraph::new(vec![Line::from(spans)]), area);
 }
 
 /// The slash menu: a floating list above the input box.
@@ -1346,6 +1383,125 @@ mod tests {
                     .any(|x| buffer[(x, y)].style().fg == Some(app.theme.selected))
         });
         assert!(highlighted, "match rows highlight: {screen:?}");
+    }
+
+    /// fx4-tui-fixes (LOW): the row cap lost its bite when the cursor
+    /// sat on an early line — the window's START was pinned at the
+    /// cursor's row and everything from there rendered, so a long
+    /// input with the cursor on line 2 grew the box past
+    /// [`INPUT_MAX_ROWS`] and crushed the transcript. The cap now
+    /// holds a WINDOW: at most [`INPUT_MAX_ROWS`] rows, the cursor's
+    /// row always inside, sliding within the cap as the cursor moves.
+    /// Red on old code: 15 lines with the cursor on the second rendered
+    /// 14 content rows (height 16 > 12).
+    #[test]
+    fn multi_line_input_caps_rows_with_the_cursor_row_visible() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.input = (0..15)
+            .map(|i| format!("dòng-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // The cursor sits at the END of the second line (`dòng-1`).
+        app.cursor = "dòng-0\ndòng-1".chars().count();
+        assert_eq!(
+            usize::from(input_box_height(&app, 80)),
+            INPUT_MAX_ROWS + 2,
+            "the cap holds with the cursor on an early line"
+        );
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        // The window anchors at the top: the first line renders and the
+        // caret sits on the box's second content row (border at y=11).
+        let first_row = buffer_row(&term, 12);
+        assert!(
+            first_row.contains("❯ dòng-0"),
+            "the window starts at the first line: {first_row:?}"
+        );
+        let pos = term.get_cursor_position().expect("cursor position");
+        assert_eq!(pos.y, 13, "the caret is on the second content row: {pos:?}");
+
+        // The window also slides WITHIN the cap: the cursor on the last
+        // line anchors the last ten rows, the caret on the box's bottom
+        // content row.
+        app.cursor = app.input.chars().count();
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let pos = term.get_cursor_position().expect("cursor position");
+        assert_eq!(pos.y, 21, "the caret rides the bottom content row: {pos:?}");
+        let last_row = buffer_row(&term, 21);
+        assert!(
+            last_row.contains("dòng-14"),
+            "the cursor's line is visible: {last_row:?}"
+        );
+        assert!(
+            !last_row.contains("dòng-0"),
+            "the early lines scrolled out of the window: {last_row:?}"
+        );
+    }
+
+    /// fx4-tui-fixes (LOW): `queued: N` was appended at the END of the
+    /// status line — behind model, dir, turn, tokens, todo, mode and
+    /// the spinner sentence — so on a loaded line at 80 columns it was
+    /// clipped off the screen exactly when it mattered. It now LEADS
+    /// the line: the one slot a clipped Paragraph cannot hide. Red on
+    /// old code: the segment was cut at the right edge.
+    #[test]
+    fn the_queued_count_leads_a_loaded_status_line_at_80_columns() {
+        let mut app = App::new("prax-parity-verify".to_owned(), "glm-4.7".to_owned());
+        app.status.last_turn = Some((12, 8));
+        app.status.last_usage = Some(prax_contract::llm::TokenUsage {
+            input: 120,
+            output: 330,
+            ..prax_contract::llm::TokenUsage::default()
+        });
+        app.status.todo = Some((3, 7));
+        app.status.mode = Some("accept-edits".to_owned());
+        app.mode = Mode::Working;
+        app.queue.extend(["một".to_owned(), "hai".to_owned()]);
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let status = buffer_row(&term, 23);
+        assert!(
+            status.contains("queued: 2"),
+            "the queued count is visible on a loaded line at 80 columns: {status:?}"
+        );
+        assert!(
+            status.trim_start().starts_with("queued: 2"),
+            "the queued segment is the FIRST segment: {status:?}"
+        );
+    }
+
+    /// fx4-tui-fixes (MED): the untrusted posture's label was a dim
+    /// mid-line segment — the same line that advertises `/mode`, the
+    /// second exit from the restricted posture. The label now LEADS
+    /// the status line in the theme's error color: the restricted
+    /// posture is the frame's first word. Red on old code: the label
+    /// rendered as a dim `· chế độ chưa tin cậy ·` mid-line.
+    #[test]
+    fn the_untrusted_label_leads_the_status_line_in_the_error_color() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.status.mode = Some("chưa tin cậy".to_owned());
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+        term.draw(|f| draw(f, &mut app)).expect("draw");
+        let status = buffer_row(&term, 23);
+        assert!(
+            status.trim_start().starts_with("⚠ chưa tin cậy"),
+            "the untrusted label leads the status line: {status:?}"
+        );
+        // The label carries the error color, not the dim status style.
+        let buffer = term.backend().buffer();
+        let styled = (0..buffer.area.width)
+            .map(|x| buffer[(x, 23)].clone())
+            .find(|cell| cell.symbol().contains('⚠'));
+        assert_eq!(
+            styled.map(|cell| cell.fg),
+            Some(app.theme.error),
+            "the untrusted label renders in the error color: {status:?}"
+        );
     }
 
     /// The status line carries the ACTIVE permission mode once a

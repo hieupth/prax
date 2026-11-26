@@ -7,11 +7,13 @@
 //! operator selects `bwrap` mode, commands stop being merely CLAIMED
 //! unconfined and run inside a bubblewrap (bwrap) mount + PID + IPC
 //! namespace — the filesystem is read-only except the workspace root
-//! and the data dir, `/tmp` is a private tmpfs, and the process, IPC,
-//! and (unless opted in) network namespaces are unshared. The refusal
-//! rules do not change: a machine without the bwrap binary refuses to
-//! select the engine — at boot, at plugin prepare, and at every
-//! preflight — instead of confining nothing while saying it does.
+//! and the data dir, the device tree is a fresh minimal `/dev`
+//! (standard device nodes only — never the host's writable `/dev`,
+//! `/dev/shm` included), `/tmp` is a private tmpfs, and the process,
+//! IPC, and (unless opted in) network namespaces are unshared. The
+//! refusal rules do not change: a machine without the bwrap binary
+//! refuses to select the engine — at boot, at plugin prepare, and at
+//! every preflight — instead of confining nothing while saying it does.
 //!
 //! # How enforcement reaches execution
 //!
@@ -127,7 +129,9 @@ pub struct BwrapConfig {
 /// drift.
 ///
 /// The shape is the approved M2 minimal step: `--ro-bind / /` (the
-/// world read-only), `--dev-bind /dev /dev`, `--proc /proc`,
+/// world read-only), `--dev /dev` (a FRESH minimal device tree — the
+/// standard nodes a build needs, `/dev/null` among them — never the
+/// host's writable `/dev`, `/dev/shm` included), `--proc /proc`,
 /// `--tmpfs /tmp` (a private, empty tmpfs), read-write binds for the
 /// workspace and data dirs, `--die-with-parent`, and the namespace
 /// subset PID + IPC + network-or-`--share-net`.
@@ -139,7 +143,7 @@ pub fn bwrap_argv(config: &BwrapConfig) -> Vec<String> {
     argv.push(config.bwrap_path.display().to_string());
     let flag_words: [&[&str]; 4] = [
         &["--ro-bind", "/", "/"],
-        &["--dev-bind", "/dev", "/dev"],
+        &["--dev", "/dev"],
         &["--proc", "/proc"],
         &["--tmpfs", "/tmp"],
     ];
@@ -290,9 +294,10 @@ impl BwrapSandboxService {
                 enforced: true,
                 details: format!(
                     "confined by bubblewrap ({ENFORCED_MODE}): the filesystem is \
-                     read-only except the workspace and data dir; /tmp is a private \
-                     tmpfs; pid and ipc namespaces are unshared; the network is \
-                     {}",
+                     read-only except the workspace and data dir; the device tree \
+                     is a fresh minimal /dev (standard device nodes only — not \
+                     the host's); /tmp is a private tmpfs; pid and ipc \
+                     namespaces are unshared; the network is {}",
                     if self.config.share_net {
                         "shared ([sandbox] share_net)"
                     } else {
@@ -549,8 +554,9 @@ mod tests {
         );
     }
 
-    /// The argv is the approved M2 shape: the world read-only, dev and
-    /// proc visible, a private tmpfs for /tmp, the two rw bind roots,
+    /// The argv is the approved M2 shape: the world read-only, a fresh
+    /// minimal device tree (never the host's writable /dev), proc
+    /// visible, a private tmpfs for /tmp, the two rw bind roots,
     /// die-with-parent, and the pid+ipc (+net unless opted in)
     /// unshares. Everything downstream — evidence and executor — rides
     /// this one function.
@@ -569,8 +575,7 @@ mod tests {
                 "--ro-bind".to_owned(),
                 "/".to_owned(),
                 "/".to_owned(),
-                "--dev-bind".to_owned(),
-                "/dev".to_owned(),
+                "--dev".to_owned(),
                 "/dev".to_owned(),
                 "--proc".to_owned(),
                 "/proc".to_owned(),
@@ -856,5 +861,60 @@ mod tests {
             "a write inside the data dir must succeed: {data_write:?}"
         );
         assert!(in_data.exists(), "the data dir write is host-visible");
+    }
+
+    /// RED (fx3): the argv must not bind the host's whole `/dev`
+    /// writably — the old shape (`--dev-bind /dev /dev`) exposed the
+    /// host device tree (the world-writable `/dev/shm` included) while
+    /// the receipt claimed the filesystem was read-only except the two
+    /// bind roots. The minimal fresh device tree (`--dev /dev`, standard
+    /// device nodes only — a build's `/dev/null` among them) is what
+    /// ships. Runs everywhere: pure argv composition.
+    #[test]
+    fn the_argv_binds_no_writable_full_dev() {
+        let config = BwrapConfig {
+            workspace: PathBuf::from("/ws"),
+            data_dir: PathBuf::from("/data"),
+            share_net: false,
+            bwrap_path: PathBuf::from(BWRAP_BIN),
+        };
+        let argv = bwrap_argv(&config);
+        for window in argv.windows(3) {
+            assert!(
+                !(window[0] == "--dev-bind" && window[1] == "/dev"),
+                "no writable host /dev bind may ship, got {argv:?}"
+            );
+        }
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "--dev" && pair[1] == "/dev"),
+            "the minimal fresh device tree is bound instead: {argv:?}"
+        );
+    }
+
+    /// RED (fx3): the receipt wording must match what is actually
+    /// bound — it names the fresh minimal device tree, never a blanket
+    /// read-only-except-two-roots claim that the writable host /dev
+    /// broke. Runs everywhere: selection probes existence only, so a
+    /// probe file stands in for the binary.
+    #[test]
+    fn the_receipt_wording_matches_the_binds() {
+        let probe = std::env::temp_dir().join(format!(
+            "prax-bwrap-probe-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&probe, b"").expect("probe file");
+        let service = BwrapSandboxService::select(config_with(probe.clone()))
+            .expect("an existing binary selects");
+        let report = service
+            .preflight_command("echo hi")
+            .expect("a selected engine answers for one command");
+        assert!(
+            report.details.contains("minimal /dev"),
+            "the receipt names the device tree as actually bound: {}",
+            report.details
+        );
+        std::fs::remove_file(probe).ok();
     }
 }

@@ -438,13 +438,17 @@ pub struct FileConfig {
     /// vocabulary at load — `None` = the posture default.
     pub mode: Option<String>,
     /// The `[policy] rules` rows (invalid ones warned and skipped at
-    /// load), layered before the mode's own rules.
+    /// load), layered before the mode's own rules. Applied only when
+    /// the boot's workspace is TRUSTED — an untrusted boot withholds
+    /// them until /trust (the load keeps parsing; the boot gates).
     pub policy_rules: Vec<Rule>,
     /// The `[policy.allow] command_prefixes` allowlist (invalid entries
     /// warned and skipped at load).
     pub command_prefixes: Vec<String>,
     /// The `[mcp.servers.<name>]` stdio server specs (invalid entries
     /// warned and skipped at load); empty = the zero-server boot.
+    /// Spawned only when the boot's workspace is TRUSTED — an
+    /// untrusted boot spawns nothing from the file.
     pub mcp_servers: Vec<ServerSpec>,
     /// The `[sandbox] mode` confinement engine: `"unconfined"` (the
     /// default) or `"bwrap"`. Unknown names are warned and skipped at
@@ -455,7 +459,8 @@ pub struct FileConfig {
     pub sandbox_share_net: bool,
     /// The `[hooks]` shell command templates around every dispatch
     /// (invalid entries warned and skipped at load); empty = the
-    /// hook-less boot.
+    /// hook-less boot. Attached only when the boot's workspace is
+    /// TRUSTED — an untrusted boot attaches nothing from the file.
     pub hooks: Hooks,
 }
 
@@ -491,6 +496,17 @@ impl std::fmt::Debug for FileConfig {
 }
 
 /// Read `prax.toml` + env overrides into a [`FileConfig`].
+///
+/// This PARSES the file — it does not decide what applies. The
+/// file-derived knobs ([`FileConfig::policy_rules`],
+/// [`FileConfig::mcp_servers`], [`FileConfig::hooks`]) reach a boot
+/// only through the trust gate: a caller boots them via
+/// [`crate::PolicyConfig`] with `trusted` from
+/// [`workspace_trusted`], and an untrusted boot withholds them
+/// wholesale (restricted posture, nothing spawns, nothing attaches)
+/// until the operator trusts — the boot builder is the enforcement
+/// point, and the raw rows still ride the mode composition so a
+/// post-trust switch reloads them.
 #[expect(
     clippy::print_stderr,
     reason = "config problems are operator-facing and belong on stderr"

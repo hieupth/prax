@@ -36,6 +36,6 @@ pub use boot::{
 pub use config::{
     FileConfig, load_config, route, route_config, workspace_trusted, write_trust_marker,
 };
-pub use policy::switch_mode;
+pub use policy::{ModeComposition, switch_mode, trust_session};
 pub use prax_contract as contract;
 pub use prax_core as core;

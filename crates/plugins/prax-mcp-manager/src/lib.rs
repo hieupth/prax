@@ -21,11 +21,13 @@
 //! slot (`prax/tool-registry`) as a first-class
 //! [`ToolImpl`](prax_contract::tool::ToolImpl) named
 //! `mcp/<server>/<tool>`, schema = the server-declared `inputSchema`
-//! verbatim — so MCP tools resolve through the frozen per-step
-//! snapshot and pass the executor's policy gate like every tool. The
-//! shipped postures carry no `mcp/*` rule: the operator allowlists
-//! servers through `[policy]` rules; anything unruly falls to the
-//! default deny.
+//! verbatim (bounded: a schema over 32 KiB skips the tool with a
+//! warning, and at most 128 tools register across the boot) — so MCP
+//! tools resolve through the frozen per-step snapshot and pass the
+//! executor's policy gate like every tool. The shipped postures carry
+//! no `mcp/*` rule: the operator allowlists through `[policy]` rules
+//! (`mcp/*` for every server, `mcp/<server>/*` for one); anything
+//! unruly falls to the default deny.
 //!
 //! # How to check this crate
 //!
@@ -63,6 +65,17 @@ const CLIENT_NAME: &str = "prax";
 /// returning new cursors is misbehaving, and the boot drops it with a
 /// warning instead of looping.
 const MAX_TOOL_PAGES: usize = 50;
+
+/// The cap on tools registered across the whole boot: a server (or a
+/// set of servers) declaring more is capped VISIBLY — a warning names
+/// the server and the cap — never silently, and never unbounded.
+const MAX_REGISTERED_TOOLS: usize = 128;
+
+/// The cap on one tool's declared input schema (serialized JSON size):
+/// a bigger schema is skipped with a warning naming the tool. The
+/// schema rides every model request, so one bloated tool would bloat
+/// every turn.
+const MAX_TOOL_SCHEMA_BYTES: usize = 32 * 1024;
 
 /// One configured MCP server: a stdio command with arguments and extra
 /// environment. Configured by the trusted profile only.
@@ -228,9 +241,14 @@ impl ServerConnection {
         Ok(())
     }
 
-    /// The full `tools/list`, following the server's cursors.
-    async fn list_tools(&self) -> Result<Vec<ToolEntry>, McpFailure> {
-        let mut tools = Vec::new();
+    /// The full `tools/list`, following the server's cursors, under the
+    /// registration caps: at most `budget` tools are kept, a tool whose
+    /// serialized schema exceeds [`MAX_TOOL_SCHEMA_BYTES`] is skipped
+    /// (counted; the first skipped name is kept for the warning), and
+    /// paging stops — with `more_tools` set — once the budget is
+    /// exhausted.
+    async fn list_tools(&self, budget: usize) -> Result<ToolListing, McpFailure> {
+        let mut listing = ToolListing::default();
         let mut cursor: Option<String> = None;
         let mut pages = 0;
         loop {
@@ -257,28 +275,45 @@ impl ServerConnection {
                         "a listed tool carries no name".to_owned(),
                     ));
                 };
-                tools.push(ToolEntry {
+                if listing.tools.len() >= budget {
+                    // The registration budget is spent: whatever this
+                    // server declares beyond it is not available.
+                    listing.more_tools = true;
+                    break;
+                }
+                // The spec makes inputSchema a required object; a
+                // server that omits it gets the permissive empty
+                // object rather than a dropped tool.
+                let input_schema = tool
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({ "type": "object" }));
+                if input_schema.to_string().len() > MAX_TOOL_SCHEMA_BYTES {
+                    listing.oversized += 1;
+                    if listing.oversized_example.is_none() {
+                        listing.oversized_example = Some(name.to_owned());
+                    }
+                    continue;
+                }
+                listing.tools.push(ToolEntry {
                     name: name.to_owned(),
                     description: tool
                         .get("description")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),
-                    // The spec makes inputSchema a required object; a
-                    // server that omits it gets the permissive empty
-                    // object rather than a dropped tool.
-                    input_schema: tool
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!({ "type": "object" })),
+                    input_schema,
                 });
+            }
+            if listing.more_tools {
+                return Ok(listing);
             }
             cursor = result
                 .get("nextCursor")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             if cursor.is_none() {
-                return Ok(tools);
+                return Ok(listing);
             }
         }
     }
@@ -305,12 +340,29 @@ fn response_for(message: &Value, id: u64) -> bool {
     }
 }
 
+/// One server's `tools/list` under the registration caps: the tools
+/// that may register, plus what the caps skipped — as bounded counters,
+/// never a hostile-length list.
+#[derive(Debug, Default)]
+struct ToolListing {
+    /// The tools under both caps, in declaration order.
+    tools: Vec<ToolEntry>,
+    /// How many declared tools were skipped for an oversized schema.
+    oversized: usize,
+    /// The first oversized tool's name, for the warning.
+    oversized_example: Option<String>,
+    /// Whether the server kept declaring tools past the budget.
+    more_tools: bool,
+}
+
 /// Spawn one server and run the protocol handshake. On any failure the
 /// child (if any) is dropped — `kill_on_drop` reaps it — and the
-/// caller turns the problem into a warning.
+/// caller turns the problem into a warning. `budget` is this server's
+/// share of the registration cap (see [`MAX_REGISTERED_TOOLS`]).
 async fn start_server(
     spec: &ServerSpec,
-) -> Result<(Vec<ToolEntry>, std::sync::Arc<ServerConnection>), McpFailure> {
+    budget: usize,
+) -> Result<(ToolListing, std::sync::Arc<ServerConnection>), McpFailure> {
     let mut command = tokio::process::Command::new(&spec.command);
     command
         .args(&spec.args)
@@ -350,8 +402,8 @@ async fn start_server(
         )
         .await?;
     connection.notify("notifications/initialized").await?;
-    let tools = connection.list_tools().await?;
-    Ok((tools, connection))
+    let listing = connection.list_tools(budget).await?;
+    Ok((listing, connection))
 }
 
 /// One live server in the manager state: its spec, declared tools, and
@@ -402,7 +454,9 @@ impl McpManagerService {
     /// previous set. A server that fails to start is dropped and
     /// recorded as a warning (see [`warnings`](Self::warnings)) — one
     /// broken server never fails the configuration, and never fails
-    /// silently.
+    /// silently. The registration caps are visible too: a tool over the
+    /// schema cap and a server past the tool cap each warn naming
+    /// themselves.
     ///
     /// # Panics
     ///
@@ -410,13 +464,41 @@ impl McpManagerService {
     pub async fn configure(&self, servers: Vec<ServerSpec>) {
         let mut live = Vec::new();
         let mut warnings = Vec::new();
+        // The registration budget is shared across the whole configure:
+        // [`MAX_REGISTERED_TOOLS`] tools total, whoever declares them.
+        let mut budget = MAX_REGISTERED_TOOLS;
         for spec in servers {
-            match start_server(&spec).await {
-                Ok((tools, connection)) => live.push(LiveServer {
-                    spec,
-                    tools,
-                    connection,
-                }),
+            match start_server(&spec, budget).await {
+                Ok((listing, connection)) => {
+                    if listing.oversized > 0 {
+                        warnings.push(format!(
+                            "mcp server `{}`: {} tool(s) skipped — input schema over the \
+                             {MAX_TOOL_SCHEMA_BYTES}-byte cap{}",
+                            spec.name,
+                            listing.oversized,
+                            listing
+                                .oversized_example
+                                .as_deref()
+                                .map(|name| format!(" (first: `{name}`)"))
+                                .unwrap_or_default(),
+                        ));
+                    }
+                    if listing.more_tools {
+                        warnings.push(format!(
+                            "mcp server `{}`: the {MAX_REGISTERED_TOOLS}-tool registration \
+                             cap is reached — the server's further tools are not available",
+                            spec.name
+                        ));
+                    }
+                    if !listing.tools.is_empty() {
+                        budget -= listing.tools.len();
+                        live.push(LiveServer {
+                            spec,
+                            tools: listing.tools,
+                            connection,
+                        });
+                    }
+                }
                 Err(failure) => warnings.push(format!(
                     "mcp server `{}` failed to start and is not available: {failure}",
                     spec.name
@@ -787,6 +869,102 @@ mod tests {
             })
             .expect("nothing to register");
         assert_eq!(registered, 0, "a dropped server registers no tools");
+    }
+
+    /// A stdio server that answers the handshake and replies to
+    /// `tools/list` with the `TOOLS_JSON` placeholder's replacement
+    /// (a JSON array the script builds or holds verbatim).
+    fn scripted_tools_server(name: &str, tools_json: &str) -> ServerSpec {
+        let script = TOOLS_LIST_PROBE.replace("TOOLS_JSON", tools_json);
+        ServerSpec {
+            name: name.to_owned(),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            env: BTreeMap::new(),
+        }
+    }
+
+    /// The stdio probe server behind [`scripted_tools_server`]: the
+    /// handshake plus a `tools/list` reply carrying `$TOOLS` — the
+    /// `TOOLS_JSON` placeholder's replacement is the assignment (or
+    /// building script) that sets it. Replies go through an external
+    /// `printf` (`env` bypasses the shell builtin) so the pipe flushes
+    /// immediately.
+    const TOOLS_LIST_PROBE: &str = r#"
+TOOLS_JSON
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"probe","version":"1.0.0"}}}\n' "$id" ;;
+    *'"initialized"'*) ;;
+    *'"method":"tools/list"'*)
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":%s}}\n' "$id" "$TOOLS" ;;
+  esac
+done
+"#;
+
+    /// RED (fx1-trust-policy-sec): `tools/list` registration was
+    /// unbounded — a server declaring 130 tools registered all 130, and
+    /// a tool whose input schema carried tens of KiB registered
+    /// verbatim. The caps: at most 128 tools register across the boot,
+    /// and a tool whose schema exceeds 32 KiB is SKIPPED with a visible
+    /// warning naming it. Red on the pre-fix tree: all 130 registered
+    /// and the oversized tool registered with no warnings.
+    #[tokio::test]
+    async fn mcp_registration_is_capped() {
+        // 130 tiny tools, built by the script itself.
+        let many_tools = r#"
+TOOLS="["
+i=1
+while [ "$i" -le 130 ]; do
+  TOOLS="$TOOLS{\"name\":\"t$i\",\"description\":\"tool $i\",\"inputSchema\":{\"type\":\"object\"}},"
+  i=$((i+1))
+done
+TOOLS="${TOOLS%,}]"
+"#;
+        // The oversized schema, 40 KiB of padding — well over the cap.
+        let heavy_tools = format!(
+            r#"TOOLS='[{{"name":"big","description":"big schema","inputSchema":{{"type":"object","properties":{{"p":{{"type":"string","description":"{}"}}}}}}}}]'"#,
+            "x".repeat(40 * 1024),
+        );
+        let manager = McpManagerService::new();
+        // The heavy server first, so its tool faces the SCHEMA cap
+        // (not a registration budget already spent by its neighbor).
+        manager
+            .configure(vec![
+                scripted_tools_server("heavy", &heavy_tools),
+                scripted_tools_server("many", many_tools),
+            ])
+            .await;
+        let status = manager.status();
+        assert!(
+            status.iter().all(|server| server.name != "heavy"),
+            "the oversized-schema tool registers nothing: {status:?}"
+        );
+        let many = status
+            .iter()
+            .find(|server| server.name == "many")
+            .expect("the small-tools server is live");
+        assert_eq!(
+            many.tools.len(),
+            128,
+            "the registration cap holds (130 declared): {}",
+            many.tools.len()
+        );
+        let warnings = manager.warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("heavy") && warning.contains("schema")),
+            "the schema-cap warning names the server and the tool: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("many") && warning.contains("registration cap")),
+            "the registration-cap warning names the server: {warnings:?}"
+        );
     }
 
     /// The spec's environment can carry credentials: Debug prints the

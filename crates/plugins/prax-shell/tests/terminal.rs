@@ -558,3 +558,55 @@ fn cwd_reports_the_configured_default_before_the_first_run() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// RED (fx2-allowlist-redact, LOW): a working directory containing a
+/// NEWLINE truncated the adopted cwd at the state-file line boundary
+/// (the raw `%s`-PWD write split at the newline) AND silently dropped
+/// that command's env delta (the second physical line was read as the
+/// env payload and refused). The cwd now travels base64-encoded on the
+/// state line, so the whole path — newline included — adopts, and
+/// exports from that command persist.
+#[test]
+fn a_working_directory_containing_a_newline_adopts_whole() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    let first = terminal
+        .run(
+            &agent,
+            "base=$(mktemp -d); d=\"$base/$(printf 'a\\nb')\"; mkdir \"$d\"; \
+             cd \"$d\"; pwd; export PRAX_NL_BASE=\"$base\" PRAX_NL_ZZ=in-tact",
+            Duration::from_secs(5),
+        )
+        .expect("the cd into the newline directory runs");
+    assert!(
+        first.output.contains("a\nb"),
+        "pwd ran inside the newline directory: {:?}",
+        first.output
+    );
+    assert!(
+        first.cwd.contains("a\nb"),
+        "the newline directory is adopted whole, got {:?}",
+        first.cwd
+    );
+    let second = terminal
+        .run(&agent, "pwd; echo $PRAX_NL_ZZ", Duration::from_secs(5))
+        .expect("the follow-up command runs");
+    assert!(
+        second.output.contains("a\nb"),
+        "the second command still runs inside the newline directory: {:?}",
+        second.output
+    );
+    assert!(
+        second.cwd.contains("a\nb"),
+        "the newline cwd persists across commands, got {:?}",
+        second.cwd
+    );
+    assert!(
+        second.output.contains("in-tact"),
+        "an export from the newline-cwd command persists: {:?}",
+        second.output
+    );
+    terminal
+        .run(&agent, "rm -rf \"$PRAX_NL_BASE\"", Duration::from_secs(5))
+        .expect("cleanup runs");
+}

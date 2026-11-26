@@ -5,7 +5,7 @@
 
 use prax_user_sim::rig;
 
-use prax_contract::approval::Decision as ApprovalDecision;
+use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision};
 use prax_contract::llm::FinishReason;
 use prax_contract::tool::ToolOutcome;
 use prax_contract::turn::TurnDriverSlot;
@@ -1106,6 +1106,1132 @@ fn assert_turn_ledgered(
     );
 }
 
+// ---------- UC15: queued typing during a working turn ----------
+
+/// ATTACKS: the Claude-Code parity queue — a prompt submitted with Enter
+/// while a turn is `Working` must land in the app's queue (never
+/// interrupt, never drop), auto-submit through the SAME worker channel
+/// the moment the running turn settles, and both turns settle IN ORDER
+/// in one durable session. Driven through the REAL TUI app over the
+/// sim's real driver: the app's own turn worker thread, queue, and
+/// settlement drain — only the backend under the app is the rig's
+/// driver adapter.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one user journey must read as one ordered sequence: \
+              submit, type over it, queue, settle twice — splitting it \
+              into helpers would scatter the frame-by-frame flow"
+)]
+async fn uc15_queued_typing_submits_on_settlement_in_order() {
+    use prax_tui::app::{App, Mode, TurnWorker};
+    use prax_tui::events::{KeyEvent as K, TermEvent};
+
+    let sim = rig::Sim::new("uc15-queue").await;
+    // Turn one is slow on purpose (a real command through the engine),
+    // so the typing window is provably open. FIFO script: run, answer,
+    // then turn two's answer.
+    {
+        let mut script = sim.model.responses.lock().expect("lock");
+        script.push_back(Ok(tool_attempt(
+            "builtin/run",
+            &serde_json::json!({ "command": "sleep 1" }),
+        )));
+        script.push_back(Ok(text_attempt("lượt một xong", FinishReason::Stop)));
+        script.push_back(Ok(text_attempt("lượt hai xong", FinishReason::Stop)));
+    }
+
+    let backend = DriverBackend::new(
+        Arc::clone(&sim.driver),
+        sim.agent.clone(),
+        sim.session.clone(),
+    );
+    let mut app = App::new("prax".to_owned(), "scripted".to_owned());
+    let (link, mut join) = TurnWorker::spawn(Arc::new(backend)).split();
+    app.attach_turns(link);
+
+    // The first prompt opens a working turn.
+    app.input = "lượt một".to_owned();
+    app.on_event(TermEvent::Key(K::Enter));
+    assert_eq!(
+        app.mode,
+        Mode::Working,
+        "the first prompt opened a working turn"
+    );
+
+    // Wait until the turn is provably mid-command (the run's ledger
+    // intent is durably open), then type the next prompt and press
+    // Enter while Working.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if run_intent_open(&sim) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first turn never opened its run intent"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    app.input = "lượt hai".to_owned();
+    app.on_event(TermEvent::Key(K::Enter));
+    assert_eq!(
+        app.mode,
+        Mode::Working,
+        "typing during Working keeps the working turn running"
+    );
+    assert_eq!(
+        app.queue.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["lượt hai"],
+        "the prompt queued instead of interrupting"
+    );
+    assert!(app.input.is_empty(), "the line cleared into the queue");
+
+    // Pump frames: turn one settles, the queue auto-submits, turn two
+    // settles — the app never leaves the settlement to the test.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.status.last_turn.is_none_or(|(turn, _)| turn < 2) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the queued prompt never settled as turn two"
+        );
+        app.on_event(TermEvent::Tick);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(app.mode, Mode::Input, "both turns settled");
+    assert!(app.queue.is_empty(), "the queue drained into the worker");
+
+    // The transcript shows turn one's answer before turn two's.
+    let answers: Vec<usize> = app
+        .transcript
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| match block {
+            prax_tui::blocks::Block::Assistant(text)
+                if text == "lượt một xong" || text == "lượt hai xong" =>
+            {
+                Some(index)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers.len(), 2, "both answers landed as transcript blocks");
+    assert!(
+        answers[0] < answers[1],
+        "turn one's answer precedes turn two's"
+    );
+
+    // The durable session log holds both turns, in order, one session.
+    let handle = sim.sessions.open(&sim.session).expect("reopen");
+    let prompts: Vec<String> = handle
+        .events(None)
+        .iter()
+        .filter_map(|event| {
+            let prax_contract::session::SessionEventData::UserMessage {
+                message: prax_contract::llm::RequestMessage::User { content },
+                ..
+            } = &event.data
+            else {
+                return None;
+            };
+            Some(
+                content
+                    .iter()
+                    .filter_map(|block| match block {
+                        prax_contract::llm::ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        vec!["lượt một".to_owned(), "lượt hai".to_owned()],
+        "both prompts committed to the same session, in order"
+    );
+    let starts: Vec<u64> = handle
+        .events(None)
+        .iter()
+        .filter_map(|event| match event.data {
+            prax_contract::session::SessionEventData::TurnStart { turn } => Some(turn.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, vec![1, 2], "the turns settled in order");
+    assert!(
+        handle.events(None).iter().all(|event| !matches!(
+            &event.data,
+            prax_contract::session::SessionEventData::TurnEnd {
+                reason: prax_contract::session::TurnEndReason::Interrupted,
+                ..
+            }
+        )),
+        "neither turn was interrupted by the queued typing"
+    );
+
+    app.turns = None;
+    join.join();
+}
+
+// ---------- UC16: permission modes gate the real tools ----------
+
+/// ATTACKS: the mode vocabulary end to end over one REAL boot with the
+/// policy config seam (`PolicyConfig`: initial mode + the operator's
+/// file rule rows): the file deny for one tool overrides the mode's own
+/// default in `default` (first match wins), `plan` refuses a write with
+/// the plan posture's own reason (and the write never lands), back in
+/// `default` the write asks and — with a decider attached, via the
+/// same decider-bridge seam the gateway publishes — proceeds, and
+/// `accept-edits` lets the write pass WITHOUT asking (the ask counter
+/// must not move). Every leg is a scripted TURN through the booted
+/// driver, not a policy-object read.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the four mode legs (file-rule deny, plan, default ask, \
+              accept-edits) are one boot's ordered story; helperizing \
+              them would hide the mode-before-each-turn shape"
+)]
+async fn uc16_policy_modes_gate_the_real_tools() {
+    let root = boot_root("uc16-modes");
+    let model = Arc::new(rig::ScriptedModel {
+        responses: std::sync::Mutex::new(std::collections::VecDeque::new()),
+    });
+    {
+        let mut script = model.responses.lock().expect("lock");
+        // Turn 1 (default + file rule): the operator deny fires first.
+        script.push_back(Ok(tool_attempt(
+            "builtin/find",
+            &serde_json::json!({ "pattern": "*.rs" }),
+        )));
+        script.push_back(Ok(text_attempt(
+            "quy tắc toán tử đã chặn find.",
+            FinishReason::Stop,
+        )));
+        // Turn 2 (plan): the write refuses.
+        script.push_back(Ok(tool_attempt(
+            "builtin/write",
+            &serde_json::json!({ "path": "uc16.txt", "content": "v1" }),
+        )));
+        script.push_back(Ok(text_attempt(
+            "chế độ kế hoạch từ chối ghi.",
+            FinishReason::Stop,
+        )));
+        // Turn 3 (default): the write asks; the decider allows it.
+        script.push_back(Ok(tool_attempt(
+            "builtin/write",
+            &serde_json::json!({ "path": "uc16.txt", "content": "v1" }),
+        )));
+        script.push_back(Ok(text_attempt(
+            "đã ghi sau khi được cho phép.",
+            FinishReason::Stop,
+        )));
+        // Turn 4 (accept-edits): the write passes without asking.
+        script.push_back(Ok(tool_attempt(
+            "builtin/write",
+            &serde_json::json!({ "path": "uc16-b.txt", "content": "v2" }),
+        )));
+        script.push_back(Ok(text_attempt(
+            "ghi thẳng trong accept-edits.",
+            FinishReason::Stop,
+        )));
+    }
+    // The human behind the ask, instrumented: a moving counter is the
+    // proof an ask happened; a still counter under a succeeding write is
+    // the proof it did not.
+    let asks = Arc::new(std::sync::Mutex::new(0_usize));
+    let decider: Arc<dyn ApprovalDecider> = Arc::new(RecordingAllow {
+        asks: Arc::clone(&asks),
+    });
+    let stack = boot_over(
+        &root,
+        prax::PolicyConfig {
+            initial_mode: Some("default".to_owned()),
+            file_rules: vec![
+                prax_permission_policy::policy::Rule::exact(
+                    "builtin/find",
+                    prax_permission_policy::policy::Effect::Deny,
+                )
+                .with_reason("operator deny: find is noisy in this workspace"),
+            ],
+            command_prefixes: Vec::new(),
+            trusted: true,
+        },
+        BootPosture::Serve,
+        &model,
+        Some(decider),
+    )
+    .await;
+
+    let agents = stack
+        .ctx
+        .try_service::<prax_contract::session::AgentRegistrySlot>()
+        .expect("the agent registry resolves after boot");
+    let agent = agents
+        .registry
+        .create(
+            prax_contract::auth::PrincipalId("operator".to_owned()),
+            prax_sessions::core::now_millis(),
+        )
+        .expect("agent creation");
+    let session = agent.session.clone();
+    let workspace = root.join("workspace");
+    let store = stack_sessions(&stack);
+
+    // default: the file rule overrides the mode's own grant for find.
+    stack_turn(&stack, &agent.id, &session, "tìm theo mẫu").await;
+    let outcomes = logged_tool_outcomes(store.as_ref(), &session);
+    assert_eq!(outcomes.len(), 1, "only the find call settled");
+    assert!(
+        matches!(outcomes[0], ToolOutcome::Failed { .. }),
+        "the operator deny refused the find, got {:?}",
+        outcomes[0]
+    );
+    assert!(
+        outcome_text(&outcomes[0]).contains("operator deny: find is noisy in this workspace"),
+        "the refusal names the operator's own reason: {}",
+        outcome_text(&outcomes[0])
+    );
+
+    // plan: the write refuses with the plan posture's reason.
+    prax::switch_mode(&stack.ctx, "plan").expect("plan is a known mode and the boot is trusted");
+    stack_turn(&stack, &agent.id, &session, "ghi tập tin").await;
+    let outcomes = logged_tool_outcomes(store.as_ref(), &session);
+    assert_eq!(outcomes.len(), 2, "only the write call settled");
+    assert!(
+        matches!(outcomes[1], ToolOutcome::Failed { .. }),
+        "plan mode refused the write, got {:?}",
+        outcomes[1]
+    );
+    assert!(
+        outcome_text(&outcomes[1]).contains("plan mode"),
+        "the refusal names the plan posture: {}",
+        outcome_text(&outcomes[1])
+    );
+    assert!(
+        !workspace.join("uc16.txt").exists(),
+        "the refused write never landed"
+    );
+
+    // default: the write asks, and the attached decider lets it proceed.
+    prax::switch_mode(&stack.ctx, "default").expect("default is a known mode");
+    stack_turn(&stack, &agent.id, &session, "ghi lại tập tin").await;
+    let outcomes = logged_tool_outcomes(store.as_ref(), &session);
+    assert_eq!(outcomes.len(), 3, "only the write call settled");
+    assert!(
+        matches!(outcomes[2], ToolOutcome::Succeeded { .. }),
+        "the ask rounds to the decider and proceeds, got {:?}",
+        outcomes[2]
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("uc16.txt")).expect("written file"),
+        "v1",
+        "the allowed write landed"
+    );
+    assert_eq!(
+        *asks.lock().expect("ask count lock poisoned"),
+        1,
+        "exactly one ask happened (the denied calls never asked)"
+    );
+
+    // accept-edits: the write passes without asking.
+    prax::switch_mode(&stack.ctx, "accept-edits").expect("accept-edits is a known mode");
+    stack_turn(&stack, &agent.id, &session, "ghi tập tin thứ hai").await;
+    let outcomes = logged_tool_outcomes(store.as_ref(), &session);
+    assert_eq!(outcomes.len(), 4, "only the write call settled");
+    assert!(
+        matches!(outcomes[3], ToolOutcome::Succeeded { .. }),
+        "accept-edits lets the write pass, got {:?}",
+        outcomes[3]
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("uc16-b.txt")).expect("written file"),
+        "v2",
+        "the second write landed"
+    );
+    assert_eq!(
+        *asks.lock().expect("ask count lock poisoned"),
+        1,
+        "accept-edits allowed the write WITHOUT asking: the counter must not move"
+    );
+
+    stack.host.shutdown().await.expect("clean teardown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------- UC17: the command-prefix allowlist ----------
+
+/// ATTACKS: the allowlist end to end over a REAL serve boot
+/// (`PolicyConfig.command_prefixes = ["echo "]`, initial mode default,
+/// `builtin/run` asks): the allowlisted line runs ask-free, a command
+/// outside it is refused, and — the live-probed bypass — a composite
+/// line whose FIRST command rides the prefix must NOT smuggle the `rm`
+/// through: the structural tokenizer splits the line, the outsider
+/// blocks the allowlist, and NOTHING executes. The refusing decider
+/// makes both proofs non-vacuous: any ask would fail the call, so
+/// `echo hi` succeeding while the decider is never consulted IS the
+/// ask-free proof, and every ask the decider DOES see carries the
+/// allowlist's own fall-through reason. Red on the pre-fx2 allowlist
+/// (a verbatim `starts_with` on the raw line): the composite line ran
+/// ask-free and the rm removed the file.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the three commands and their verdicts are one ordered \
+              conversation; splitting it would bury the bypass input"
+)]
+async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
+    let root = boot_root("uc17-allowlist");
+    let keep = root.join("workspace").join("uc17-keep");
+    std::fs::write(&keep, "keep").expect("plant the survivor file");
+
+    let model = Arc::new(rig::ScriptedModel {
+        responses: std::sync::Mutex::new(std::collections::VecDeque::new()),
+    });
+    {
+        let mut script = model.responses.lock().expect("lock");
+        script.push_back(Ok(tool_attempt(
+            "builtin/run",
+            &serde_json::json!({ "command": "echo hi" }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/run",
+            &serde_json::json!({ "command": "rm -rf uc17-keep" }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/run",
+            &serde_json::json!({ "command": "echo hi; rm -rf uc17-keep" }),
+        )));
+        script.push_back(Ok(text_attempt(
+            "chỉ dòng trong danh sách chạy được.",
+            FinishReason::Stop,
+        )));
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let decider: Arc<dyn ApprovalDecider> = Arc::new(RecordingReject {
+        seen: Arc::clone(&seen),
+    });
+    let stack = boot_over(
+        &root,
+        prax::PolicyConfig {
+            initial_mode: Some("default".to_owned()),
+            file_rules: Vec::new(),
+            command_prefixes: vec!["echo ".to_owned()],
+            trusted: true,
+        },
+        BootPosture::Serve,
+        &model,
+        Some(decider),
+    )
+    .await;
+
+    let agents = stack
+        .ctx
+        .try_service::<prax_contract::session::AgentRegistrySlot>()
+        .expect("the agent registry resolves after boot");
+    let agent = agents
+        .registry
+        .create(
+            prax_contract::auth::PrincipalId("operator".to_owned()),
+            prax_sessions::core::now_millis(),
+        )
+        .expect("agent creation");
+    let session = agent.session.clone();
+
+    stack_turn(&stack, &agent.id, &session, "chạy ba lệnh").await;
+
+    let store = stack_sessions(&stack);
+    let outcomes = logged_tool_outcomes(store.as_ref(), &session);
+    assert_eq!(outcomes.len(), 3, "the three run calls settled in order");
+
+    // 1. The allowlisted line ran ask-free: it succeeded although any
+    //    ask would have been rejected.
+    assert!(
+        matches!(outcomes[0], ToolOutcome::Succeeded { .. }),
+        "the allowlisted command ran, got {:?}",
+        outcomes[0]
+    );
+    assert!(
+        outcome_text(&outcomes[0]).contains("hi"),
+        "the command's output reached the transcript: {}",
+        outcome_text(&outcomes[0])
+    );
+
+    // 2. The outsider refused: the ask stands and nobody grants it.
+    assert!(
+        matches!(outcomes[1], ToolOutcome::Failed { .. }),
+        "the command outside the allowlist was refused, got {:?}",
+        outcomes[1]
+    );
+
+    // 3. The composite line refused: the structural tokenizer split it,
+    //    the rm blocked the allowlist, and nothing executed.
+    assert!(
+        matches!(outcomes[2], ToolOutcome::Failed { .. }),
+        "the composite line must not ride the prefix allowlist, got {:?}",
+        outcomes[2]
+    );
+
+    // The decider saw exactly two asks, each carrying the allowlist's
+    // own fall-through reason — the human is told WHY a line did not
+    // ride the list.
+    {
+        let seen = seen.lock().expect("seen asks lock poisoned");
+        assert_eq!(
+            seen.len(),
+            2,
+            "exactly the two outside-the-list lines asked: {seen:?}"
+        );
+        assert!(
+            seen[0].contains("does not match any allowlisted prefix")
+                && seen[0].contains("rm -rf uc17-keep"),
+            "the outsider's ask names the blocker: {}",
+            seen[0]
+        );
+        assert!(
+            seen[1].contains("command separator")
+                && seen[1].contains("rm -rf uc17-keep")
+                && seen[1].contains("`echo `"),
+            "the composite line's ask names the split and the outsider: {}",
+            seen[1]
+        );
+    }
+
+    // On disk: the rm never ran, in any of the three calls.
+    assert_eq!(
+        std::fs::read_to_string(&keep).expect("the survivor file"),
+        "keep",
+        "nothing removed the planted file"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, ToolOutcome::Succeeded { .. }))
+            .count(),
+        1,
+        "exactly the allowlisted command executed"
+    );
+
+    stack.host.shutdown().await.expect("clean teardown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------- UC18: the todo list and the rewind ----------
+
+/// ATTACKS: the task-list and undo parity end to end through scripted
+/// turns: `builtin/todo` replaces the WHOLE list per call (two calls,
+/// the newest event is the state), a write and an edit land, the model
+/// lists what is rewritable and restores the WRITE's snapshot (file
+/// back to the pre-write value, the edit's change gone with it), and
+/// the rewound operation refuses a second rewind on its durable
+/// marker.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "todo, write, edit, list, rewind, re-rewind is one \
+              journey; the script and its assertions belong together"
+)]
+async fn uc18_todo_replacement_and_rewind_restore_and_refuse() {
+    let sim = rig::Sim::new("uc18-todo-rewind").await;
+    std::fs::write(sim.workspace.join("uc18.txt"), "original").expect("pre-write fixture");
+
+    // Turn one: two todo calls, the write, the edit, the rewind listing.
+    {
+        let mut script = sim.model.responses.lock().expect("lock");
+        script.push_back(Ok(tool_attempt(
+            "builtin/todo",
+            &serde_json::json!({ "todos": [
+                { "content": "viết tập tin", "status": "pending" },
+                { "content": "sửa tập tin", "status": "pending" }
+            ] }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/todo",
+            &serde_json::json!({ "todos": [
+                { "content": "viết tập tin", "status": "completed" },
+                { "content": "sửa tập tin", "status": "in_progress" }
+            ] }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/write",
+            &serde_json::json!({ "path": "uc18.txt", "content": "written" }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/edit",
+            &serde_json::json!({
+                "path": "uc18.txt",
+                "old": "written",
+                "new": "edited"
+            }),
+        )));
+        script.push_back(Ok(tool_attempt("builtin/rewind", &serde_json::json!({}))));
+        script.push_back(Ok(text_attempt(
+            "đã viết, sửa và xem lại danh sách.",
+            FinishReason::Stop,
+        )));
+    }
+    sim.turn("viết, sửa rồi xem cái gì hoàn tác được")
+        .await
+        .expect("turn settles");
+    assert_eq!(
+        std::fs::read_to_string(sim.workspace.join("uc18.txt")).expect("the file"),
+        "edited",
+        "write then edit landed in order"
+    );
+
+    // The listing offers the write's snapshot: most recent first, so the
+    // write is the entry whose policy is builtin/write.
+    let outcomes = logged_tool_outcomes(sim.sessions.as_ref(), &sim.session);
+    let listing = outcomes
+        .iter()
+        .find_map(|outcome| match outcome {
+            ToolOutcome::Succeeded { value, .. } if value.get("entries").is_some() => {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+        .expect("the rewind listing settled");
+    let write_operation = listing["entries"]
+        .as_array()
+        .expect("the listing's entries")
+        .iter()
+        .find(|entry| entry["policy"] == "builtin/write")
+        .map(|entry| {
+            entry["operation"]
+                .as_str()
+                .expect("operation id")
+                .to_owned()
+        })
+        .expect("the write is rewritable");
+
+    // Turn two: rewind the write — the file returns to the pre-write
+    // value, and the edit's change is gone with it.
+    sim.model
+        .responses
+        .lock()
+        .expect("lock")
+        .push_back(Ok(tool_attempt(
+            "builtin/rewind",
+            &serde_json::json!({ "operation": write_operation }),
+        )));
+    sim.model
+        .responses
+        .lock()
+        .expect("lock")
+        .push_back(Ok(text_attempt("đã hoàn tác lần ghi.", FinishReason::Stop)));
+    sim.turn("hoàn tác lần ghi").await.expect("turn settles");
+    assert_eq!(
+        std::fs::read_to_string(sim.workspace.join("uc18.txt")).expect("the file"),
+        "original",
+        "the rewind restored the pre-write content"
+    );
+    let after_rewind = logged_tool_outcomes(sim.sessions.as_ref(), &sim.session);
+    assert!(
+        matches!(after_rewind.last(), Some(ToolOutcome::Succeeded { .. })),
+        "the restore settled as a success, got {:?}",
+        after_rewind.last()
+    );
+
+    // Turn three: the same operation refuses a second rewind.
+    sim.model
+        .responses
+        .lock()
+        .expect("lock")
+        .push_back(Ok(tool_attempt(
+            "builtin/rewind",
+            &serde_json::json!({ "operation": write_operation }),
+        )));
+    sim.model
+        .responses
+        .lock()
+        .expect("lock")
+        .push_back(Ok(text_attempt(
+            "lần thứ hai bị từ chối.",
+            FinishReason::Stop,
+        )));
+    sim.turn("hoàn tác lần nữa").await.expect("turn settles");
+    let after_second = logged_tool_outcomes(sim.sessions.as_ref(), &sim.session);
+    let second = after_second
+        .last()
+        .expect("the second rewind settled an outcome");
+    assert!(
+        matches!(second, ToolOutcome::Failed { .. }),
+        "the rewound operation refuses a second rewind, got {second:?}"
+    );
+    assert!(
+        outcome_text(second).contains("not rewritable"),
+        "the refusal names the durable rewound marker: {}",
+        outcome_text(second)
+    );
+    assert_eq!(
+        std::fs::read_to_string(sim.workspace.join("uc18.txt")).expect("the file"),
+        "original",
+        "the refused second rewind changed nothing"
+    );
+
+    // The todo state reads back: two lists were written, the newest IS
+    // the state (whole-list replacement).
+    let handle = sim.sessions.open(&sim.session).expect("reopen");
+    let lists: Vec<prax_contract::session::TodoList> = handle
+        .events(None)
+        .into_iter()
+        .filter_map(|event| match event.data {
+            prax_contract::session::SessionEventData::Todo(list) => Some(list),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lists.len(), 2, "both todo calls committed an event");
+    let newest = lists
+        .last()
+        .expect("the replacement list is the newest event");
+    assert_eq!(
+        newest
+            .items
+            .iter()
+            .map(|item| item.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["viết tập tin", "sửa tập tin"],
+        "the replacement list carried the full contents"
+    );
+    assert!(
+        matches!(
+            newest.items[0].status,
+            prax_contract::session::TodoStatus::Completed
+        ) && matches!(
+            newest.items[1].status,
+            prax_contract::session::TodoStatus::InProgress
+        ),
+        "the newest list's statuses replaced the first list's entirely"
+    );
+}
+
+// ---------- UC19: background tasks ----------
+
+/// ATTACKS: the background-task parity end to end over the real
+/// registry: `run_in_background` returns the task id while the command
+/// still runs (the whole turn settles in under a second against a
+/// `sleep 5`), `builtin/task_output` reads `running` then `completed`
+/// with the command's echo in the tail, and `kill: true` really stops
+/// the process — a heartbeat the task writes every 200ms goes silent
+/// after the kill and never restarts.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "spawn, poll, complete, kill, silence-proof is one \
+              task's lifetime; the timing asserts belong beside it"
+)]
+async fn uc19_background_tasks_return_now_and_die_on_kill() {
+    let sim = rig::Sim::new("uc19-bg").await;
+    {
+        let mut script = sim.model.responses.lock().expect("lock");
+        script.push_back(Ok(tool_attempt(
+            "builtin/run",
+            &serde_json::json!({
+                "command": "sleep 5 && echo BG-MARK",
+                "run_in_background": true
+            }),
+        )));
+        script.push_back(Ok(text_attempt("đã chạy nền.", FinishReason::Stop)));
+    }
+
+    let started = std::time::Instant::now();
+    sim.turn("chạy việc nền").await.expect("turn settles");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "the backgrounded call returned immediately, took {:?}",
+        started.elapsed()
+    );
+
+    let outcomes = logged_tool_outcomes(sim.sessions.as_ref(), &sim.session);
+    let task_id = match &outcomes[0] {
+        ToolOutcome::Succeeded { value, .. } => value["task_id"]
+            .as_str()
+            .expect("the spawn carries the task id")
+            .to_owned(),
+        other => panic!("the backgrounded run succeeded, got {other:?}"),
+    };
+
+    // The task door is mounted beside the executor seam, exactly where
+    // the terminal plugin publishes it; polls drive the SAME executor
+    // path a model call takes.
+    let snapshot = sim.registry.snapshot();
+    let task_output = sim
+        .registry
+        .resolve(&snapshot, "builtin/task_output")
+        .expect("the task door is mounted");
+    let poll = |task_id: &str, kill: bool| {
+        outcome_text(
+            &task_output
+                .implementation
+                .invoke_with_session(
+                    &ctx_for(&sim.session),
+                    &serde_json::json!({ "task_id": task_id, "kill": kill }),
+                )
+                .expect("session-aware call"),
+        )
+    };
+
+    let first = poll(&task_id, false);
+    assert!(
+        first.contains("status: running"),
+        "the task is running right after the spawn: {first}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let done = loop {
+        let text = poll(&task_id, false);
+        if text.contains("status: completed") {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the task never completed: {text}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert!(
+        done.contains("BG-MARK"),
+        "the tail carries the command's echo: {done}"
+    );
+
+    // The kill variant: a task that heartbeats every 200ms, killed
+    // through the same door, is REALLY gone — its heartbeat file stops
+    // growing and never restarts.
+    let run_tool = sim
+        .registry
+        .resolve(&snapshot, "builtin/run")
+        .expect("run mounted");
+    let heartbeat = sim.workspace.join("uc19-heartbeat");
+    let outcome = run_tool
+        .implementation
+        .invoke_with_session(
+            &ctx_for(&sim.session),
+            &serde_json::json!({
+                "command": format!(
+                    "i=0; while [ $i -lt 100 ]; do echo tick >> '{}'; sleep 0.2; i=$((i+1)); done",
+                    heartbeat.display()
+                ),
+                "run_in_background": true
+            }),
+        )
+        .expect("session-aware call");
+    let killer_id = match &outcome {
+        ToolOutcome::Succeeded { value, .. } => value["task_id"]
+            .as_str()
+            .expect("the spawn carries the task id")
+            .to_owned(),
+        other => panic!("the heartbeat task spawned, got {other:?}"),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if heartbeat.exists() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the heartbeat task never wrote its first tick"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let killed = poll(&killer_id, true);
+    assert!(
+        killed.contains("status: killed"),
+        "the kill reported the honest killed status: {killed}"
+    );
+    // A drain wait, then the silence proof: two counts a live task
+    // (a tick every 200ms) could not fail to separate.
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let quiet = std::fs::read_to_string(&heartbeat)
+        .expect("heartbeat readable")
+        .lines()
+        .count();
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    let later = std::fs::read_to_string(&heartbeat)
+        .expect("heartbeat readable")
+        .lines()
+        .count();
+    assert_eq!(
+        quiet, later,
+        "no heartbeat after the kill: {quiet} ticks before, {later} after"
+    );
+}
+
+// ---------- UC20: secret redaction ----------
+
+/// ATTACKS: the redaction parity end to end over the REAL stack — the
+/// plugin captures the operator environment's secret-shaped values at
+/// mount time, so a command that echoes one back never shows the raw
+/// value in the tool output or anywhere in the durable transcript
+/// (`[redacted]` in its place), while a non-secret variable passes
+/// through verbatim.
+#[tokio::test(flavor = "multi_thread")]
+async fn uc20_operator_secret_redacts_but_plain_env_passes() {
+    // SAFETY: the variable is this test's fixture (a name no other test
+    // in this crate reads), and the plugin captures the operator
+    // environment at apply time — it must be set BEFORE the sim mounts.
+    unsafe { std::env::set_var("SECRET_TOKEN", "hunter-two-operator-secret") };
+    // SAFETY: same fixture ownership as SECRET_TOKEN above.
+    unsafe { std::env::set_var("PRAX_NOTE", "plain-pass-through-value") };
+    let sim = rig::Sim::new("uc20-redact").await;
+    {
+        let mut script = sim.model.responses.lock().expect("lock");
+        script.push_back(Ok(tool_attempt(
+            "builtin/run",
+            &serde_json::json!({ "command": "echo $SECRET_TOKEN" }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/run",
+            &serde_json::json!({ "command": "echo $PRAX_NOTE" }),
+        )));
+        script.push_back(Ok(text_attempt("in xong môi trường.", FinishReason::Stop)));
+    }
+
+    sim.turn("in giá trị môi trường")
+        .await
+        .expect("turn settles");
+
+    let outcomes = logged_tool_outcomes(sim.sessions.as_ref(), &sim.session);
+    assert_eq!(outcomes.len(), 2, "the two echo calls settled");
+
+    let secret_output = outcome_text(&outcomes[0]);
+    assert!(
+        secret_output.contains("[redacted]"),
+        "the captured secret is masked: {secret_output}"
+    );
+    assert!(
+        !secret_output.contains("hunter-two-operator-secret"),
+        "the raw secret must never reach the output: {secret_output}"
+    );
+    let plain_output = outcome_text(&outcomes[1]);
+    assert!(
+        plain_output.contains("plain-pass-through-value"),
+        "a non-secret variable passes through: {plain_output}"
+    );
+    assert!(
+        !plain_output.contains("[redacted]"),
+        "the plain value is not masked: {plain_output}"
+    );
+
+    // The durable transcript holds no raw secret anywhere.
+    let handle = sim.sessions.open(&sim.session).expect("reopen");
+    for event in handle.events(None) {
+        let wire = serde_json::to_string(&event.data).expect("wire");
+        assert!(
+            !wire.contains("hunter-two-operator-secret"),
+            "the secret leaked into the log: {wire}"
+        );
+    }
+
+    // SAFETY: restoring the unset pre-test state this test owned.
+    unsafe { std::env::remove_var("SECRET_TOKEN") };
+    // SAFETY: restoring the unset pre-test state this test owned.
+    unsafe { std::env::remove_var("PRAX_NOTE") };
+}
+
+// ---------- UC21: session resume ----------
+
+/// ATTACKS: the resume parity end to end on a temp data dir: one
+/// settled turn persists through the real JSONL sink; after shutdown,
+/// the resume path a fresh process drives (list the durable logs, open
+/// the session over a fresh core) replays the transcript EXACTLY as
+/// the log held it; a follow-up prompt through a NEW boot's driver
+/// appends to the SAME session with the turn ordinal continuing, and
+/// turn one's events stay untouched.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "persist, die, replay, boot again, append is the resume \
+              journey itself; the phases must stay in one read"
+)]
+async fn uc21_session_resume_appends_to_the_same_log() {
+    let root = boot_root("uc21-resume");
+    let sessions_dir = root.join("data").join("sessions");
+
+    // FIRST process: one settled turn on the fresh data dir, driven by
+    // the rig-shaped driver (scripted model, real registry/executor/
+    // prompt) over the RAW JSONL store — the same shape the TUI resume
+    // test rides for its persisting side. A booted stack's services
+    // outlive `Host::shutdown` in-process (their fibers hold context
+    // clones), so the write lease a boot takes would never free inside
+    // this process; the raw store drops its lease deterministically,
+    // which is exactly what a first PROCESS dying does for real. The
+    // second boot below IS a full boot — a fresh process's stand-in.
+    let model_one = Arc::new(rig::ScriptedModel {
+        responses: std::sync::Mutex::new(std::collections::VecDeque::new()),
+    });
+    model_one
+        .responses
+        .lock()
+        .expect("lock")
+        .push_back(Ok(text_attempt("một xong", FinishReason::Stop)));
+    let (session, before) = {
+        let sink =
+            prax_sessions::jsonl::JsonlSink::open(&sessions_dir).expect("open the log directory");
+        let store: Arc<dyn SessionStore> =
+            Arc::new(prax_sessions::core::SessionCore::new(Arc::new(sink)));
+        let session = store
+            .create(None, prax_sessions::core::now_millis())
+            .expect("session creation")
+            .id();
+        let registry: Arc<dyn prax_contract::tool::ToolRegistry> =
+            Arc::new(prax_tools::registry::ToolRegistryService::new());
+        let executor: Arc<dyn prax_contract::tool::ToolExecutor> = Arc::new(
+            prax_tools::executor::ToolExecutorService::new(Arc::clone(&registry), 2),
+        );
+        let prompt: Arc<dyn prax_contract::prompt::SystemPrompt> = Arc::new(
+            prax_system_prompt::prompt::SystemPromptService::new("sim".to_owned()),
+        );
+        let model_client: Arc<dyn prax_contract::llm::ModelClient> =
+            std::sync::Arc::<rig::ScriptedModel>::clone(&model_one);
+        let driver = Arc::new(prax_durable_react_agent_loop::driver::ReactDriver::new(
+            Arc::clone(&store),
+            registry,
+            executor,
+            prompt,
+            model_client,
+            prax_contract::llm::ModelRoute {
+                provider: "sim".to_owned(),
+                model: "scripted".to_owned(),
+            },
+            prax_durable_react_agent_loop::driver::BackoffPolicy::default(),
+        ));
+        let report = driver
+            .run_turn(
+                prax_contract::session::AgentId(session.0),
+                &session,
+                "turn đầu",
+            )
+            .await
+            .expect("the first turn settles as a report");
+        assert_eq!(report.final_text, "một xong", "the first turn settles");
+        let before: Vec<(u64, String)> = store
+            .open(&session)
+            .expect("reopen")
+            .events(None)
+            .iter()
+            .map(|event| {
+                (
+                    event.seq.0,
+                    serde_json::to_string(&event.data).expect("wire"),
+                )
+            })
+            .collect();
+        assert!(before.len() >= 4, "a settled turn commits its events");
+        // The first "process" dies here: the driver and the store drop,
+        // and the sink's write lease with them.
+        (session, before)
+    };
+
+    // The resume path: list the durable logs, reopen over a fresh core.
+    let listed = prax_sessions::list_recent_sessions(&sessions_dir);
+    assert_eq!(listed.len(), 1, "one durable log");
+    assert_eq!(listed[0].0, session, "the turn's session is on disk");
+    {
+        let sink: Arc<dyn prax_sessions::core::EventSink> = Arc::new(
+            prax_sessions::jsonl::JsonlSink::open(&sessions_dir).expect("reopen the log directory"),
+        );
+        let restarted = prax_sessions::core::SessionCore::new(sink);
+        let handle = restarted.open(&session).expect("reopen the session");
+        let events = handle.events(None);
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(
+                event.seq.0,
+                u64::try_from(index).unwrap_or(0),
+                "the replay is gap-free"
+            );
+        }
+        let replayed: Vec<(u64, String)> = events
+            .iter()
+            .map(|event| {
+                (
+                    event.seq.0,
+                    serde_json::to_string(&event.data).expect("wire"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            replayed, before,
+            "the replayed transcript matches the log exactly"
+        );
+    }
+
+    // The follow-up: a fresh boot's driver appends to the SAME session,
+    // the ordinal continues, and turn one's events stay untouched.
+    let model_two = Arc::new(rig::ScriptedModel {
+        responses: std::sync::Mutex::new(std::collections::VecDeque::new()),
+    });
+    model_two
+        .responses
+        .lock()
+        .expect("lock")
+        .push_back(Ok(text_attempt("hai xong", FinishReason::Stop)));
+    let second = boot_over(
+        &root,
+        prax::PolicyConfig::default(),
+        BootPosture::Headless,
+        &model_two,
+        None,
+    )
+    .await;
+    let agents = second
+        .ctx
+        .try_service::<prax_contract::session::AgentRegistrySlot>()
+        .expect("the agent registry resolves after boot");
+    let agent = agents
+        .registry
+        .create(
+            prax_contract::auth::PrincipalId("operator".to_owned()),
+            prax_sessions::core::now_millis(),
+        )
+        .expect("agent creation");
+    let report = stack_turn(&second, &agent.id, &session, "turn sau").await;
+    assert_eq!(report.final_text, "hai xong", "the follow-up settles");
+
+    let store = stack_sessions(&second);
+    let handle = store.open(&session).expect("reopen the same session");
+    let events = handle.events(None);
+    let starts: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event.data {
+            prax_contract::session::SessionEventData::TurnStart { turn } => Some(turn.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        vec![1, 2],
+        "the follow-up continues the persisted ordinal"
+    );
+    let after: Vec<(u64, String)> = events
+        .iter()
+        .map(|event| {
+            (
+                event.seq.0,
+                serde_json::to_string(&event.data).expect("wire"),
+            )
+        })
+        .collect();
+    assert!(
+        after.len() > before.len(),
+        "the follow-up appended to the same session"
+    );
+    assert_eq!(
+        &after[..before.len()],
+        before.as_slice(),
+        "turn one's events are untouched by the follow-up"
+    );
+    assert!(
+        after[before.len()..]
+            .iter()
+            .any(|(_, wire)| wire.contains("turn sau")),
+        "the follow-up's prompt is in the same log"
+    );
+
+    second.host.shutdown().await.expect("clean teardown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn run_for(sim: &rig::Sim) -> prax_builtin_tools::RunTool {
     prax_builtin_tools::RunTool::new(
         Arc::new(prax_shell::terminal_plugin::ConcreteTerminalExecutor {
@@ -1218,4 +2344,319 @@ fn interrupted_turn_end(sim: &rig::Sim) -> bool {
             }
         )
     })
+}
+
+// ---------- rig: real boots, the decider bridge, the TUI adapter ----------
+
+/// A temp root for the boot-backed use cases: `<tmp>/prax-user-sim-<tag>-<pid>`
+/// holding a fresh `workspace/`. Cleared first so a leftover from an
+/// earlier run cannot leak state in; the `data/` dir is the boot's to make.
+///
+/// # Panics
+///
+/// Panics on filesystem failures creating the workspace.
+fn boot_root(tag: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("prax-user-sim-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("workspace")).expect("boot workspace dir");
+    root
+}
+
+/// The boot posture a use case stands in, by name: `Headless` is the
+/// TUI/scenario shape (the `permissive` boot — everything shipped
+/// allows), `Serve` is the gateway-less serve shape (the mode's posture
+/// decides, so `ask` refuses or rounds to the bridge decider).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootPosture {
+    Headless,
+    Serve,
+}
+
+/// One real boot over `root` (`workspace/` + `data/`) with the model seam
+/// scripted and the operator's policy knobs handed in verbatim. `decider`,
+/// when present, rides a plugin override of the `approval` plugin — the
+/// same decider-bridge seam the gateway publishes after boot — so a
+/// gateway-less boot answers `ask` verdicts the way a serve boot would.
+///
+/// # Panics
+///
+/// Panics if the boot refuses: a refused boot here is rig wiring, not a
+/// scenario outcome.
+async fn boot_over(
+    root: &std::path::Path,
+    policy: prax::PolicyConfig,
+    posture: BootPosture,
+    model: &Arc<rig::ScriptedModel>,
+    decider: Option<Arc<dyn ApprovalDecider>>,
+) -> prax::BootedStack {
+    let model_client: Arc<dyn prax_contract::llm::ModelClient> =
+        std::sync::Arc::<rig::ScriptedModel>::clone(model);
+    let mut builder = prax::BootStackBuilder::new(prax::StackConfig {
+        gateway: false,
+        permissive: matches!(posture, BootPosture::Headless),
+        selector: false,
+        workspace: root.join("workspace"),
+        data_dir: root.join("data"),
+        port: 0,
+        token: None,
+    })
+    .with_policy_config(policy)
+    .model_client(model_client);
+    if let Some(decider) = decider {
+        builder = builder.plugin_override("approval", DeciderBridgePlugin { decider });
+    }
+    builder
+        .build()
+        .await
+        .expect("boot with the scripted model seam")
+}
+
+/// The approval plugin stand-in for a gateway-less boot: it publishes the
+/// SAME `ApprovalLedgerSlot` the real `ApprovalPlugin` publishes, plus the
+/// contract decider bridge the gateway would publish — so the mounted
+/// tools round `ask` verdicts to a decider the test controls.
+#[derive(Clone)]
+struct DeciderBridgePlugin {
+    decider: Arc<dyn ApprovalDecider>,
+}
+
+impl cordis_core::Plugin for DeciderBridgePlugin {
+    type Config = ();
+    type Input = prax_approval::ApprovalInput;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = prax_approval::ApprovalPluginError;
+
+    fn prepare(&self, (): ()) -> Result<Self::Input, std::convert::Infallible> {
+        Ok(prax_approval::ApprovalInput)
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
+    )]
+    async fn apply(
+        &self,
+        ctx: cordis_core::Context,
+        _input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let sessions = ctx.try_service::<SessionStoreSlot>().map_err(|error| {
+            prax_approval::ApprovalPluginError(format!(
+                "approvals audit into a session log; spawn the session plugin first: {error}"
+            ))
+        })?;
+        let ledger: Arc<dyn prax_contract::approval::ApprovalLedger> = Arc::new(
+            prax_approval::approval::ApprovalService::new(Arc::clone(&sessions.store)),
+        );
+        let _seat_ledger = ctx
+            .provide(Arc::new(prax_contract::approval::ApprovalLedgerSlot {
+                ledger,
+            }))
+            .map_err(|error| prax_approval::ApprovalPluginError(error.to_string()))?;
+        let _seat_decider = ctx
+            .provide(Arc::new(prax_contract::approval::ApprovalDeciderService {
+                decider: Arc::clone(&self.decider),
+            }))
+            .map_err(|error| prax_approval::ApprovalPluginError(error.to_string()))?;
+        Ok(())
+    }
+}
+
+/// The ask-answering human, instrumented: counts every ask and allows
+/// once — a succeeding write with a still counter is the proof it ran
+/// WITHOUT asking.
+struct RecordingAllow {
+    asks: Arc<std::sync::Mutex<usize>>,
+}
+
+impl std::fmt::Debug for RecordingAllow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingAllow").finish_non_exhaustive()
+    }
+}
+
+impl ApprovalDecider for RecordingAllow {
+    fn decide(&self, _ask: &ApprovalAsk) -> ApprovalDecision {
+        *self.asks.lock().expect("ask count lock poisoned") += 1;
+        ApprovalDecision::AllowOnce
+    }
+}
+
+/// A rejecting human that records every ask it saw — the ask summary is
+/// where the policy's (and the allowlist's fall-through) reason lives.
+struct RecordingReject {
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl std::fmt::Debug for RecordingReject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingReject").finish_non_exhaustive()
+    }
+}
+
+impl ApprovalDecider for RecordingReject {
+    fn decide(&self, ask: &ApprovalAsk) -> ApprovalDecision {
+        self.seen
+            .lock()
+            .expect("seen asks lock poisoned")
+            .push(ask.summary.clone());
+        ApprovalDecision::Reject
+    }
+}
+
+/// The TUI's backend over the sim's real driver — the uc15 queue path
+/// runs the app's OWN turn worker, and this adapter is what that worker
+/// calls. One deliberate divergence from the production backend: turns
+/// ride the rig's driver directly (no booted stack); everything else —
+/// the worker thread, the queue, the settlement updates — is the app's.
+struct DriverBackend {
+    driver: Arc<prax_durable_react_agent_loop::driver::ReactDriver>,
+    agent: prax_contract::session::AgentId,
+    session: SessionId,
+}
+
+impl DriverBackend {
+    /// Over the sim's driver and its pre-minted conversation: the app's
+    /// session id IS the sim's, so the durable log assertions line up.
+    fn new(
+        driver: Arc<prax_durable_react_agent_loop::driver::ReactDriver>,
+        agent: prax_contract::session::AgentId,
+        session: SessionId,
+    ) -> Self {
+        Self {
+            driver,
+            agent,
+            session,
+        }
+    }
+}
+
+impl prax_tui::backend::ChatBackend for DriverBackend {
+    fn new_session(&self) -> Result<SessionId, String> {
+        Ok(self.session.clone())
+    }
+
+    fn run_turn(
+        &self,
+        session: &SessionId,
+        text: &str,
+        sink: &mut (dyn FnMut(prax_tui::blocks::Block) + Send),
+    ) -> Result<prax_tui::backend::TurnOutcome, String> {
+        let driver = Arc::clone(&self.driver);
+        let agent = self.agent.clone();
+        let session = session.clone();
+        let text = text.to_owned();
+        // The app's worker thread is a plain thread (no runtime), so the
+        // blocking bridge is a passthrough there and a fresh
+        // current-thread runtime drives the async turn — the same shape
+        // the production backend's worker uses.
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?
+                .block_on(async move {
+                    driver
+                        .run_turn(agent, &session, &text)
+                        .await
+                        .map(|report| prax_tui::backend::TurnOutcome {
+                            final_text: report.final_text,
+                            steps: report.steps,
+                            tools: Vec::new(),
+                            usage: report.usage,
+                            todo: None,
+                        })
+                        .map_err(|error| format!("turn failed: {error:?}"))
+                })
+                .inspect(|_| {
+                    sink(prax_tui::blocks::Block::Note("turn settled".to_owned()));
+                })
+        })
+    }
+
+    fn cancel(&self) {
+        let _ = self.driver.cancel_turn(&self.agent);
+    }
+
+    fn label(&self) -> String {
+        "scripted".to_owned()
+    }
+}
+
+/// One turn through a booted stack's real driver, to settlement.
+///
+/// # Panics
+///
+/// Panics when the driver slot is unresolvable (rig wiring) or the turn
+/// fails — a failed turn here is a scenario outcome the caller asserts on
+/// only through the log, so a driver error is a hard stop.
+async fn stack_turn(
+    stack: &prax::BootedStack,
+    agent: &prax_contract::session::AgentId,
+    session: &SessionId,
+    text: &str,
+) -> prax_contract::turn::TurnReport {
+    let driver = stack
+        .ctx
+        .try_service::<prax_contract::turn::TurnDriverSlot>()
+        .expect("the driver resolves after boot");
+    driver
+        .driver
+        .run_turn(agent.clone(), session, text)
+        .await
+        .expect("the turn settles as a report")
+}
+
+/// The session store a booted stack persists through.
+///
+/// # Panics
+///
+/// Panics when the slot is unresolvable — rig wiring, not an outcome.
+fn stack_sessions(stack: &prax::BootedStack) -> Arc<dyn SessionStore> {
+    Arc::clone(
+        &stack
+            .ctx
+            .try_service::<SessionStoreSlot>()
+            .expect("the session store resolves after boot")
+            .store,
+    )
+}
+
+/// The session log's settled tool outcomes, in ledger order.
+///
+/// # Panics
+///
+/// Panics when the session cannot be reopened — a lost log is rig
+/// breakage, not an outcome.
+fn logged_tool_outcomes(store: &dyn SessionStore, session: &SessionId) -> Vec<ToolOutcome> {
+    store
+        .open(session)
+        .expect("reopen the session")
+        .events(None)
+        .into_iter()
+        .filter_map(|event| match event.data {
+            prax_contract::session::SessionEventData::ToolResult { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The model-visible text of one settled tool outcome (its Text blocks).
+///
+/// # Panics
+///
+/// Panics on an unsettled outcome (NotStarted/UnknownEffect) — the use
+/// cases assert on settled calls only.
+fn outcome_text(outcome: &ToolOutcome) -> String {
+    let content = match outcome {
+        ToolOutcome::Succeeded { content, .. } | ToolOutcome::Failed { content, .. } => content,
+        other => panic!("expected a settled outcome, got {other:?}"),
+    };
+    content
+        .iter()
+        .filter_map(|block| match block {
+            prax_contract::llm::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }

@@ -151,8 +151,15 @@ impl Sim {
         let registry = Arc::new(ToolRegistryService::new());
         let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions)));
         let approval = Arc::new(ApprovalService::new(Arc::clone(&sessions)));
+        // One engine shared by both seams the terminal plugin publishes
+        // in production: the executor slot below and the tracked
+        // background-task registry here. Without the registry seat,
+        // `builtin/run` refuses `run_in_background` honestly and
+        // `builtin/task_output` is not advertised — so a sim without it
+        // cannot exercise the parity background path at all.
+        let engine = Arc::new(TerminalService::with_default_cwd(&workspace));
         let executor = Arc::new(ConcreteTerminalExecutor {
-            engine: Arc::new(TerminalService::with_default_cwd(&workspace)),
+            engine: Arc::clone(&engine),
         });
 
         // Mount the builtin tools through the plugin's real apply: the
@@ -174,6 +181,13 @@ impl Sim {
                 executor,
             }))
             .expect("provide executor");
+        let _seat_background = ctx
+            .provide(Arc::new(
+                prax_contract::background::BackgroundRegistrySlot {
+                    registry: Arc::new(prax_shell::background::BackgroundTaskRegistry::new(engine)),
+                },
+            ))
+            .expect("provide background registry");
         let verdicts = Arc::new(PermissionPolicyService {
             policy: Arc::new(Policy::from_rules(
                 vec![Rule::exact("builtin/*", Effect::Allow)],

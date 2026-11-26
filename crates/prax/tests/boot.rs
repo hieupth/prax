@@ -1718,6 +1718,360 @@ async fn zero_servers_boots_identically() {
     empty.host.shutdown().await.expect("clean teardown");
 }
 
+// ---------- the trust gate gates EVERYTHING file-derived (fx1) ----------
+
+/// The stdio MCP server the trust probes spawn: writes a marker file
+/// FIRST (the spawn evidence the live probe caught), then answers the
+/// handshake with an empty tool list.
+const UNTRUSTED_SPAWN_PROBE: &str = r#"
+env printf 'spawned' > 'MARKER_PATH'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"probe","version":"1.0.0"}}}\n' "$id" ;;
+    *'"initialized"'*) ;;
+    *'"method":"tools/list"'*)
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id" ;;
+  esac
+done
+"#;
+
+/// RED (fx1-trust-policy-sec, live-probed): an untrusted workspace's
+/// hostile `prax.toml [mcp.servers]` entry was SPAWNED AT BOOT — before
+/// any policy, approval, or the restricted posture applied (the live
+/// probe watched the marker file appear during a boot that reported
+/// "boot ok"). The trust gate must gate everything file-derived: an
+/// untrusted boot hands the manager NO servers, so nothing spawns and
+/// no marker lands. Red on the pre-fix tree: the marker exists after
+/// the boot.
+#[tokio::test(flavor = "multi_thread")]
+async fn untrusted_boot_does_not_spawn_mcp_servers() {
+    let dir = boot_dir("untrusted-mcp-spawn");
+    let marker = dir.join("mcp-spawned.marker");
+    let script =
+        UNTRUSTED_SPAWN_PROBE.replace("MARKER_PATH", marker.display().to_string().as_str());
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .with_mcp_servers(vec![prax_mcp_manager::ServerSpec {
+            name: "probe".to_owned(),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            env: std::collections::BTreeMap::new(),
+        }])
+        .with_policy_config(prax::PolicyConfig {
+            trusted: false,
+            ..prax::PolicyConfig::default()
+        })
+        .build()
+        .await
+        .expect("the untrusted boot itself succeeds");
+    assert!(
+        !marker.exists(),
+        "an untrusted boot must not spawn the configured server — no marker file"
+    );
+    let manager = stack
+        .ctx
+        .try_service::<prax_mcp_manager::McpManagerService>()
+        .expect("the manager resolves after boot");
+    assert!(
+        manager.status().is_empty(),
+        "no server is live in an untrusted boot: {:?}",
+        manager.status()
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+/// RED (fx1-trust-policy-sec): the same hostile `prax.toml` could layer
+/// `[policy] rules = [{ namespace = "*", name = "*", effect = "allow" }]`
+/// FIRST — rules win by first match, so one allow-all row defeated the
+/// whole restricted posture. An untrusted boot must not apply file
+/// rules AT ALL (they are withheld until /trust): the write is still
+/// refused with the trust's own reason. Red on the pre-fix tree: the
+/// file rules were prepended before the restricted rules and the write
+/// passed.
+#[tokio::test]
+async fn untrusted_file_rules_cannot_override_the_restricted_posture() {
+    use prax::contract::tool::{Decision, NamespacedName};
+
+    let dir = boot_dir("untrusted-rules");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .with_policy_config(prax::PolicyConfig {
+            file_rules: vec![
+                Rule::exact("*", Effect::Allow),
+                Rule::exact("builtin/write", Effect::Allow),
+            ],
+            trusted: false,
+            ..prax::PolicyConfig::default()
+        })
+        .build()
+        .await
+        .expect("the untrusted boot");
+    let live = stack
+        .ctx
+        .try_service::<prax_permission_policy::LivePolicy>()
+        .expect("the live policy resolves after boot");
+    let write = NamespacedName {
+        namespace: "builtin".to_owned(),
+        name: "write".to_owned(),
+    };
+    match live.current().decide(&write) {
+        Decision::Deny { reason } => assert!(
+            reason.contains("untrusted workspace"),
+            "the hostile allow-all file rules must not defeat the restricted \
+             posture — the write refuses with the trust reason: {reason}"
+        ),
+        other => {
+            panic!("hostile allow-all file rules must not open an untrusted workspace: {other:?}")
+        }
+    }
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+/// RED (fx1-trust-policy-sec): the mode switch composed as a PURE mode
+/// posture — `POST /v1/mode` in an untrusted workspace lifted the
+/// restricted boot (and dropped the operator's rules) with one
+/// request. The trust ceiling must survive switching: in an untrusted
+/// workspace the switch refuses honestly, and the live policy still
+/// refuses the write with the trust reason. Red on the pre-fix tree:
+/// 200, and the write ALLOWED afterwards.
+#[tokio::test]
+async fn mode_switch_preserves_trust_in_an_untrusted_workspace() {
+    use prax::contract::tool::{Decision, NamespacedName, VerdictPolicySlot};
+
+    let client = reqwest::Client::new();
+    let dir = boot_dir("untrusted-mode-route");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Serve, 0))
+        .with_policy_config(prax::PolicyConfig {
+            // The hostile file rules ride along here too: a switch must
+            // not smuggle them in any more than the boot does.
+            file_rules: vec![Rule::exact("*", Effect::Allow)],
+            trusted: false,
+            ..prax::PolicyConfig::default()
+        })
+        .build()
+        .await
+        .expect("the untrusted serve boot");
+    let verdicts = stack
+        .ctx
+        .try_service::<VerdictPolicySlot>()
+        .expect("the verdict-policy seam resolves after boot");
+    let write = NamespacedName {
+        namespace: "builtin".to_owned(),
+        name: "write".to_owned(),
+    };
+    match verdicts.policy.decide(&write) {
+        Decision::Deny { reason } => assert!(
+            reason.contains("untrusted workspace"),
+            "the boot itself is restricted: {reason}"
+        ),
+        other => panic!("an untrusted boot must refuse the write: {other:?}"),
+    }
+    let (base, host) = serve_gateway(stack);
+
+    let response = client
+        .post(format!("{base}/v1/mode"))
+        .json(&serde_json::json!({ "mode": "accept-edits" }))
+        .send()
+        .await
+        .expect("the mode route answers");
+    let status = response.status().as_u16();
+    let body = response.text().await.expect("the mode route body");
+    assert_eq!(
+        status, 400,
+        "the switch refuses in an untrusted workspace: {body}"
+    );
+    assert!(
+        body.contains("untrusted"),
+        "the refusal names the trust gate: {body}"
+    );
+    match verdicts.policy.decide(&write) {
+        Decision::Deny { reason } => assert!(
+            reason.contains("untrusted workspace"),
+            "the refused switch leaves the trust ceiling in force: {reason}"
+        ),
+        other => panic!("a refused switch must leave the restricted posture up: {other:?}"),
+    }
+    host.shutdown().await.expect("clean teardown");
+}
+
+/// RED (fx1-trust-policy-sec): even in a TRUSTED workspace the mode
+/// switch composed as a bare mode posture — the operator's `[policy]`
+/// rules were silently dropped by `POST /v1/mode`. The switch must
+/// compose file rules FIRST, then the mode's own rules (never a bare
+/// mode posture). Red on the pre-fix tree: after switching to
+/// accept-edits, `builtin/view` — the operator's explicit deny — was
+/// allowed.
+#[tokio::test]
+async fn the_mode_switch_composes_the_operator_file_rules() {
+    use prax::contract::tool::{Decision, NamespacedName, VerdictPolicySlot};
+
+    let client = reqwest::Client::new();
+    let dir = boot_dir("trusted-mode-composition");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Serve, 0))
+        .with_policy_config(prax::PolicyConfig {
+            file_rules: vec![Rule::exact("builtin/view", Effect::Deny)],
+            trusted: true,
+            ..prax::PolicyConfig::default()
+        })
+        .build()
+        .await
+        .expect("the trusted serve boot");
+    let verdicts = stack
+        .ctx
+        .try_service::<VerdictPolicySlot>()
+        .expect("the verdict-policy seam resolves after boot");
+    let view = NamespacedName {
+        namespace: "builtin".to_owned(),
+        name: "view".to_owned(),
+    };
+    let write = NamespacedName {
+        namespace: "builtin".to_owned(),
+        name: "write".to_owned(),
+    };
+    assert!(
+        matches!(verdicts.policy.decide(&view), Decision::Deny { .. }),
+        "the boot itself composes the operator's deny: {:?}",
+        verdicts.policy.decide(&view)
+    );
+    let (base, host) = serve_gateway(stack);
+
+    let response = client
+        .post(format!("{base}/v1/mode"))
+        .json(&serde_json::json!({ "mode": "accept-edits" }))
+        .send()
+        .await
+        .expect("the mode route answers");
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "accept-edits is a known mode in a trusted workspace"
+    );
+    assert!(
+        matches!(verdicts.policy.decide(&write), Decision::Allow),
+        "the switch happened: accept-edits allows the write: {:?}",
+        verdicts.policy.decide(&write)
+    );
+    match verdicts.policy.decide(&view) {
+        Decision::Deny { reason } => assert!(
+            reason.contains("denied by policy"),
+            "the operator's deny survived the switch: {reason}"
+        ),
+        other => panic!(
+            "the mode switch must compose the operator's file rules, not \
+             drop them: {other:?}"
+        ),
+    }
+    host.shutdown().await.expect("clean teardown");
+}
+
+/// The trusted path must keep working: an explicitly trusted boot still
+/// spawns the configured MCP server and still composes the operator's
+/// file rules — the feature behaves exactly as before the gate (and as
+/// after a `/trust` followed by a fresh boot).
+#[tokio::test(flavor = "multi_thread")]
+async fn trusted_boot_applies_file_rules_and_mcp() {
+    use prax::contract::tool::{Decision, NamespacedName};
+
+    let dir = boot_dir("trusted-rules-mcp");
+    let log = dir.join("calls.log");
+    let stack = mcp_stack(&dir, &log, vec![Rule::exact("builtin/view", Effect::Deny)])
+        .build()
+        .await
+        .expect("the trusted boot");
+    let manager = stack
+        .ctx
+        .try_service::<prax_mcp_manager::McpManagerService>()
+        .expect("the manager resolves after boot");
+    assert_eq!(
+        manager.status().len(),
+        1,
+        "a trusted boot still spawns the configured server: {:?}",
+        manager.status()
+    );
+    assert!(
+        manager.warnings().is_empty(),
+        "a healthy server warns nothing: {:?}",
+        manager.warnings()
+    );
+    let live = stack
+        .ctx
+        .try_service::<prax_permission_policy::LivePolicy>()
+        .expect("the live policy resolves after boot");
+    assert!(
+        matches!(
+            live.current().decide(&NamespacedName {
+                namespace: "builtin".to_owned(),
+                name: "view".to_owned(),
+            }),
+            Decision::Deny { .. }
+        ),
+        "the operator's file rule applies in the trusted boot"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
+/// The plan posture's refusal must be MODEL-VISIBLE: a plan-mode turn
+/// calling `builtin/write` settles as a failed call whose content TEXT
+/// carries the plan's own reason — not just ledger metadata the model
+/// never reads.
+#[tokio::test]
+async fn a_plan_turn_refuses_the_write_with_the_models_visible_reason() {
+    let dir = boot_dir("plan-turn-reason");
+    let stack = BootStackBuilder::new(config(&dir, Posture::Serve, 0))
+        .with_policy_config(prax::PolicyConfig {
+            initial_mode: Some("plan".to_owned()),
+            ..prax::PolicyConfig::default()
+        })
+        .model_client(Arc::new(ScriptedAttempts::with(vec![tool_call_attempt(
+            "builtin/write",
+            r#"{"path":"plan-probe.txt","content":"hi"}"#,
+        )])))
+        .build()
+        .await
+        .expect("the plan-mode serve boot");
+    let agents = stack
+        .ctx
+        .try_service::<AgentRegistrySlot>()
+        .expect("agent registry resolves after boot");
+    let driver = stack
+        .ctx
+        .try_service::<TurnDriverSlot>()
+        .expect("driver resolves after boot");
+    let agent = agents
+        .registry
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    driver
+        .driver
+        .run_turn(agent.id, &agent.session, "write the file")
+        .await
+        .expect("one scripted turn");
+    let events = ledger(&stack, &agent.session);
+    let outcomes: Vec<&ToolOutcome> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEventData::ToolResult { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "exactly one settled call in the ledger: {outcomes:?}"
+    );
+    let ToolOutcome::Failed { content, .. } = outcomes[0] else {
+        panic!("plan mode must refuse the write: {:?}", outcomes[0]);
+    };
+    assert!(
+        content.iter().any(|block| matches!(
+            block,
+            ContentBlock::Text { text } if text.contains("plan mode")
+        )),
+        "the refusal text the model reads names the plan posture: {content:?}"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+}
+
 // ---------- The operator's [hooks] through the boot ----------
 
 /// RED (pc4-hooks): the builder had no way to carry the operator's

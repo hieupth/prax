@@ -647,6 +647,55 @@ fn the_queued_prompt_auto_submits_after_the_turn_settles() {
     join.join();
 }
 
+/// fx4-tui-fixes (MED): the queued auto-submit destroyed the live
+/// draft — `drain_turns` popped the queue and submitted over whatever
+/// the user was typing mid-turn. The draft now survives the handoff:
+/// it is lifted out before the queued text takes the line and is back
+/// the same frame, for the whole queued turn. Red on old code: the
+/// draft was gone the moment the queued prompt fired.
+#[test]
+fn the_queued_auto_submit_preserves_the_live_draft() {
+    let (mut app, backend, mut join) =
+        harness(ScriptedBackend::new(std::time::Duration::from_millis(150)));
+    submit_text(&mut app, "một");
+    assert_eq!(app.mode, Mode::Working, "the slow first turn runs");
+    submit_text(&mut app, "hai");
+    assert_eq!(app.queue.len(), 1, "the second prompt queued");
+
+    // The user composes a draft while the first turn runs.
+    for c in "draft".chars() {
+        app.on_event(TermEvent::Key(KeyEvent::Char(c)));
+    }
+    assert_eq!(app.input, "draft", "the draft is live in the box");
+
+    // The first turn settles: the queued prompt auto-submits. The draft
+    // must come back — it never leaves the box for more than a frame.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while backend.turns() < 2 && std::time::Instant::now() < deadline {
+        app.on_event(TermEvent::Tick);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        backend.turns(),
+        2,
+        "the queued prompt became the second turn"
+    );
+    assert_eq!(app.mode, Mode::Working, "the queued turn is running");
+    assert_eq!(app.input, "draft", "the draft is back in the box");
+    assert_eq!(
+        app.cursor,
+        "draft".chars().count(),
+        "the cursor follows the draft"
+    );
+
+    // The queued turn settles too: the draft is still there, untouched.
+    settle(&mut app);
+    assert_eq!(app.mode, Mode::Input, "both turns settled");
+    assert_eq!(app.input, "draft", "the draft survives the whole drain");
+    drop(app);
+    join.join();
+}
+
 /// A backend turn that panics must not strand the UI in Working.
 /// A backend turn that panics must not strand the UI in Working.
 /// (The panic lives in a diverging helper: workspace style keeps
