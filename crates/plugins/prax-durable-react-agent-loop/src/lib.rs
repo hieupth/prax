@@ -50,7 +50,9 @@ use prax_contract::session::SessionStoreSlot;
 use prax_contract::tool::{ToolExecutorSlot, ToolRegistrySlot};
 use prax_contract::turn::TurnDriverSlot;
 
-use crate::driver::{BackoffPolicy, PromptIdentity, ReactDriver, SkillSummarySource};
+use crate::driver::{
+    BackoffPolicy, PromptIdentity, PromptTrustSource, ReactDriver, SkillSummarySource,
+};
 
 /// Failure while publishing the service.
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +73,9 @@ pub struct ReactLoopPlugin {
 
     /// Live skill summaries for the model prompt (see the driver).
     available_skills: Option<SkillSummarySource>,
+    /// The live trust fact the file-derived prompt inputs gate on (see
+    /// the driver).
+    prompt_trust: Option<PromptTrustSource>,
 }
 
 impl std::fmt::Debug for ReactLoopPlugin {
@@ -78,6 +83,7 @@ impl std::fmt::Debug for ReactLoopPlugin {
         f.debug_struct("ReactLoopPlugin")
             .field("backoff", &self.backoff)
             .field("available_skills", &self.available_skills.is_some())
+            .field("prompt_trust", &self.prompt_trust.is_some())
             .field("identity", &self.identity)
             .field("step_selector_mounted", &self.step_selector.is_some())
             .finish()
@@ -89,6 +95,7 @@ pub struct ReactLoopInput {
     backoff: BackoffPolicy,
     identity: PromptIdentity,
     step_selector: Option<std::sync::Arc<dyn driver::StepSelector>>,
+    prompt_trust: Option<PromptTrustSource>,
 }
 
 impl std::fmt::Debug for ReactLoopInput {
@@ -97,6 +104,7 @@ impl std::fmt::Debug for ReactLoopInput {
             .field("backoff", &self.backoff)
             .field("identity", &self.identity)
             .field("step_selector_mounted", &self.step_selector.is_some())
+            .field("prompt_trust", &self.prompt_trust.is_some())
             .finish()
     }
 }
@@ -112,6 +120,7 @@ impl ReactLoopPlugin {
             identity: PromptIdentity::default(),
             step_selector: None,
             available_skills: None,
+            prompt_trust: None,
         }
     }
 
@@ -145,6 +154,15 @@ impl ReactLoopPlugin {
         self.available_skills = Some(source);
         self
     }
+
+    /// The live trust fact the file-derived prompt inputs (workspace
+    /// instructions, skill catalogue) gate on, re-read at every step.
+    /// Wired by the composition root from the boot's mode composition.
+    #[must_use]
+    pub fn with_prompt_trust(mut self, source: PromptTrustSource) -> Self {
+        self.prompt_trust = Some(source);
+        self
+    }
 }
 
 impl Plugin for ReactLoopPlugin {
@@ -158,6 +176,7 @@ impl Plugin for ReactLoopPlugin {
             backoff: self.backoff.clone(),
             identity: self.identity.clone(),
             step_selector: self.step_selector.clone(),
+            prompt_trust: self.prompt_trust.clone(),
         })
     }
 
@@ -213,6 +232,12 @@ impl Plugin for ReactLoopPlugin {
             self.available_skills
                 .clone()
                 .unwrap_or_else(|| std::sync::Arc::new(Vec::new)),
+        )
+        .with_prompt_trust(
+            input
+                .prompt_trust
+                .clone()
+                .unwrap_or_else(|| std::sync::Arc::new(|| true)),
         );
         let driver = match &input.step_selector {
             Some(selector) => driver.with_step_selector(std::sync::Arc::clone(selector)),

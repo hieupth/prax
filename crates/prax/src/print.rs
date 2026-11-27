@@ -1,5 +1,6 @@
-//! The headless one-shot face (`-p/--print`, `--output-format`): run
-//! one turn and render its settled report for stdout consumers.
+//! The headless one-shot quiet face (`-p/--print`, and `--turn
+//! --output-format json`, which rides the same path): run one turn and
+//! render its settled report for stdout consumers.
 //!
 //! The quiet rule: stdout carries ONLY the result — the bare final
 //! text, or one JSON object built by a crate-local serializer over the
@@ -40,8 +41,9 @@ impl OutputFormat {
 }
 
 /// One agent, one session, one prompt, driven to settlement — the
-/// quiet face: narration goes to stderr, and the return value is what
-/// belongs on stdout (the rendered report).
+/// quiet face behind both one-shot flags (`-p`, and `--turn` with
+/// `--output-format json`): narration goes to stderr, and the return
+/// value is what belongs on stdout (the rendered report).
 ///
 /// # Errors
 ///

@@ -275,6 +275,75 @@ fn backgrounded_grandchild_is_reaped_when_leader_exits() {
     );
 }
 
+/// RED (live-probed, F2): `setsid` moves a descendant into a NEW session
+/// and process group, so a group kill cannot touch it — yet the module
+/// docs promise the engine reaps what the command left behind. A setsid
+/// escaper backgrounded behind a leader that exits NORMALLY must be dead
+/// by the time `run` returns settles (killed via its ancestry, which
+/// setsid does not change).
+#[test]
+fn an_escaper_session_does_not_survive_a_normal_leader_exit() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    let marker = format!("PRAX_ESC_NORM_{}", uuid::Uuid::new_v4().simple());
+    // The marker rides the escaper BASH's own argv, which must stay
+    // alive for the whole window: `bash -c 'sleep 30'` (and any
+    // `VAR=1; sleep 30` list) TAIL-EXECS into `sleep`, dropping the
+    // marker from every cmdline; waiting on a FIRST sleep keeps the
+    // bash — and the marker in its argv — alive while the second runs.
+    let command = format!("setsid bash -c '{marker}=1; sleep 30; sleep 30' & sleep 0.2");
+    let outcome = terminal
+        .run(&agent, &command, Duration::from_secs(10))
+        .expect("the leader runs");
+    assert_eq!(outcome.exit_code, Some(0), "the leader exits cleanly");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut alive = process_with_marker_alive(&marker);
+    while alive && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        alive = process_with_marker_alive(&marker);
+    }
+    if alive {
+        // Only reachable when the tree reap is missing: stop the leaked
+        // escaper before failing, so a red run leaves nothing behind.
+        let _ = Command::new("pkill").arg("-f").arg(&marker).status();
+    }
+    assert!(
+        !alive,
+        "a setsid escaper must not outlive its leader's NORMAL exit"
+    );
+}
+
+/// RED (live-probed, F2): the same escape behind a TIMEOUT — the group
+/// kill reaps the leader and its group, but a setsid escaper sits in a
+/// session of its own and must be caught by the tree kill instead.
+#[test]
+fn an_escaper_session_does_not_survive_a_timeout() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent = agent();
+    let marker = format!("PRAX_ESC_TIMEOUT_{}", uuid::Uuid::new_v4().simple());
+    let outcome = terminal
+        .run(
+            &agent,
+            &format!("setsid bash -c '{marker}=1; sleep 30; sleep 30' & sleep 30"),
+            Duration::from_millis(300),
+        )
+        .expect("spawn works");
+    assert!(outcome.timed_out, "must report the timeout");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut alive = process_with_marker_alive(&marker);
+    while alive && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        alive = process_with_marker_alive(&marker);
+    }
+    if alive {
+        let _ = Command::new("pkill").arg("-f").arg(&marker).status();
+    }
+    assert!(
+        !alive,
+        "a setsid escaper must not survive the timeout kill either"
+    );
+}
+
 /// Whether any live process command line contains `marker` (a /proc scan,
 /// so the check itself never spawns anything that could match).
 fn process_with_marker_alive(marker: &str) -> bool {

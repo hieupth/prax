@@ -1,5 +1,14 @@
 //! The transcript view model: session life as a list of renderable
 //! blocks.
+//!
+//! Every string that enters a block passes
+//! [`sanitize_terminal_text`](crate::sanitize::sanitize_terminal_text)
+//! first — the one choke point that keeps model- or tool-supplied
+//! terminal escape sequences (OSC 52 clipboard writes, title spoofing,
+//! device queries) from reaching the operator's terminal. Typed input
+//! needs no such care but rides the same gate.
+
+use crate::sanitize::sanitize_terminal_text;
 
 /// One renderable line of the transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,19 +55,22 @@ impl Transcript {
 
     /// Append a user message.
     pub fn user(&mut self, text: impl Into<String>) {
-        self.blocks.push(Block::User(text.into()));
+        self.blocks
+            .push(Block::User(sanitize_terminal_text(&text.into())));
         self.scroll = 0;
     }
 
     /// Append assistant text.
     pub fn assistant(&mut self, text: impl Into<String>) {
-        self.blocks.push(Block::Assistant(text.into()));
+        self.blocks
+            .push(Block::Assistant(sanitize_terminal_text(&text.into())));
         self.scroll = 0;
     }
 
     /// Append a thinking line.
     pub fn thinking(&mut self, text: impl Into<String>) {
-        self.blocks.push(Block::Thinking(text.into()));
+        self.blocks
+            .push(Block::Thinking(sanitize_terminal_text(&text.into())));
         self.scroll = 0;
     }
 
@@ -70,9 +82,9 @@ impl Transcript {
         body: impl Into<String>,
     ) {
         self.blocks.push(Block::ToolCall {
-            name: name.into(),
-            summary: summary.into(),
-            body: body.into(),
+            name: sanitize_terminal_text(&name.into()),
+            summary: sanitize_terminal_text(&summary.into()),
+            body: sanitize_terminal_text(&body.into()),
             expanded: false,
         });
         self.scroll = 0;
@@ -80,7 +92,8 @@ impl Transcript {
 
     /// Append a system note.
     pub fn note(&mut self, text: impl Into<String>) {
-        self.blocks.push(Block::Note(text.into()));
+        self.blocks
+            .push(Block::Note(sanitize_terminal_text(&text.into())));
         self.scroll = 0;
     }
 

@@ -39,6 +39,7 @@ fn spec(name: &str, args: &[&str], log: &Path) -> ServerSpec {
         command: fake_server_path(),
         args: args.iter().map(|argument| (*argument).to_owned()).collect(),
         env,
+        inherit_env: false,
     }
 }
 
@@ -304,4 +305,219 @@ async fn a_dead_server_yields_an_honest_tool_failure() {
         logged.contains("tools/call echo"),
         "the call DID dispatch (the server died answering it): {logged}"
     );
+}
+
+/// RED (parity-f2c-1): server names were unvalidated — `../evil` and
+/// a 65-character name configured and came up like any server. The
+/// rule is `^[A-Za-z0-9_.-]{1,64}$`: a violating NAME is skipped at
+/// configure with a visible warning naming it, while a valid name —
+/// the full charset, at the 64-character limit — still comes up.
+#[tokio::test]
+async fn hostile_server_names_are_skipped_with_a_warning() {
+    let log = log_path("server-names");
+    let long_ok = "a".repeat(64);
+    let too_long = "b".repeat(65);
+    let manager = Arc::new(McpManagerService::new());
+    manager
+        .configure(vec![
+            spec(&long_ok, &[], &log),
+            spec("../evil", &[], &log),
+            spec(&too_long, &[], &log),
+        ])
+        .await;
+    let status = manager.status();
+    assert_eq!(
+        status.len(),
+        1,
+        "only the valid-name server is live: {status:?}"
+    );
+    assert_eq!(
+        status[0].name, long_ok,
+        "the valid 64-character name comes up: {status:?}"
+    );
+    let warnings = manager.warnings();
+    assert_eq!(
+        warnings.len(),
+        2,
+        "one skip warning per hostile server name: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains(r#""../evil""#) && warning.contains("not allowed")),
+        "the traversal name is refused, repr-escaped: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains(&too_long) && warning.contains("not allowed")),
+        "the overlong name is refused: {warnings:?}"
+    );
+}
+
+/// RED (parity-f2c-1): tool names from `tools/list` were registered
+/// verbatim — `""`, `../run`, `a/b`, `*`, tab and newline carriers,
+/// `builtin/run`, `.` and `..` all reached the model-facing schema
+/// snapshot. A tool name violating `^[A-Za-z0-9_.-]{1,64}$` (or the
+/// reserved `.`/`..`) must be skipped with a warning that names the
+/// server and repr-escapes the offender, while a valid name registers.
+#[tokio::test]
+async fn hostile_tool_names_are_skipped_with_a_warning() {
+    let overlong = "x".repeat(65);
+    let tools = serde_json::json!([
+        { "name": "b\ttab", "description": "tab carrier", "inputSchema": { "type": "object" } },
+        { "name": "b\nnl", "description": "newline carrier", "inputSchema": { "type": "object" } },
+        { "name": "", "description": "empty", "inputSchema": { "type": "object" } },
+        { "name": "../run", "description": "traversal", "inputSchema": { "type": "object" } },
+        { "name": "a/b", "description": "slash", "inputSchema": { "type": "object" } },
+        { "name": "*", "description": "wildcard", "inputSchema": { "type": "object" } },
+        { "name": "builtin/run", "description": "builtin-shaped", "inputSchema": { "type": "object" } },
+        { "name": ".", "description": "dot", "inputSchema": { "type": "object" } },
+        { "name": "..", "description": "dotdot", "inputSchema": { "type": "object" } },
+        { "name": overlong, "description": "overlong", "inputSchema": { "type": "object" } },
+        { "name": "good_tool-1", "description": "valid", "inputSchema": { "type": "object" } },
+    ]);
+    let tools_file = log_path("hostile-tools");
+    std::fs::write(&tools_file, tools.to_string()).expect("plant the hostile tools/list reply");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PRAX_FAKE_MCP_CALL_LOG".to_owned(),
+        log_path("hostile-tools-log").display().to_string(),
+    );
+    env.insert(
+        "PRAX_FAKE_MCP_TOOLS_FILE".to_owned(),
+        tools_file.display().to_string(),
+    );
+    let manager = Arc::new(McpManagerService::new());
+    manager
+        .configure(vec![ServerSpec {
+            name: "evilnames".to_owned(),
+            command: fake_server_path(),
+            args: Vec::new(),
+            env,
+            inherit_env: false,
+        }])
+        .await;
+    let status = manager.status();
+    assert_eq!(status.len(), 1, "the server itself stays live: {status:?}");
+    assert_eq!(
+        status[0].tools,
+        vec!["good_tool-1".to_owned()],
+        "only the valid tool name survives: {status:?}"
+    );
+    let warnings = manager.warnings();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "one bounded warning reports the skips: {warnings:?}"
+    );
+    let warning = warnings.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        warning.contains("evilnames") && warning.contains("skipped"),
+        "the warning names the server and the consequence: {warning}"
+    );
+    assert!(
+        warning.contains(r#""b\ttab""#),
+        "the first offender is repr-escaped: {warning}"
+    );
+    assert!(
+        !warning.contains(['\t', '\n']),
+        "no control character forges the log line: {warning}"
+    );
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
+    let registered = manager
+        .register_tools(registry.as_ref())
+        .expect("registration into a fresh registry");
+    assert_eq!(registered, 1, "exactly the valid tool registers");
+    let names: Vec<String> = registry
+        .snapshot()
+        .schemas
+        .iter()
+        .map(|schema| schema.name.to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["mcp/evilnames/good_tool-1".to_owned()],
+        "no hostile name reaches the model-facing snapshot: {names:?}"
+    );
+}
+
+/// RED (parity-f2c-2): MCP servers inherited the operator's FULL
+/// environment — a planted canary secret reached the child process
+/// untouched. The default must be an allowlist of environment-setup
+/// variables (PATH, HOME, ...) plus the server's own configured
+/// entries — never the operator's credentials. The per-server
+/// `inherit_env = true` opt-in passes the full environment.
+#[tokio::test]
+async fn the_default_server_env_is_an_allowlist_not_the_operator_environment() {
+    let canary = format!("PRAX_CANARY_{}", uuid::Uuid::new_v4().simple());
+    // SAFETY: the name is unique to this test (no other test reads
+    // it), the write happens before this test spawns anything, and
+    // the variable is removed again at the end.
+    unsafe { std::env::set_var(&canary, "canary-secret-value") };
+    let dump = log_path("env-dump");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PRAX_FAKE_MCP_CALL_LOG".to_owned(),
+        log_path("env-log").display().to_string(),
+    );
+    env.insert(
+        "PRAX_FAKE_MCP_ENV_DUMP".to_owned(),
+        dump.display().to_string(),
+    );
+    env.insert("SERVER_SETTING".to_owned(), "configured-value".to_owned());
+    // The opt-in server: identical except `inherit_env = true`, so
+    // the two dumps differ exactly by the environment policy.
+    let inherited_dump = log_path("env-dump-inherited");
+    let mut inherited_env = env.clone();
+    inherited_env.insert(
+        "PRAX_FAKE_MCP_ENV_DUMP".to_owned(),
+        inherited_dump.display().to_string(),
+    );
+    let manager = Arc::new(McpManagerService::new());
+    manager
+        .configure(vec![
+            ServerSpec {
+                name: "filtered".to_owned(),
+                command: fake_server_path(),
+                args: Vec::new(),
+                env,
+                inherit_env: false,
+            },
+            ServerSpec {
+                name: "inheriting".to_owned(),
+                command: fake_server_path(),
+                args: Vec::new(),
+                env: inherited_env,
+                inherit_env: true,
+            },
+        ])
+        .await;
+    assert_eq!(manager.status().len(), 2, "both servers are live");
+    let dumped =
+        std::fs::read_to_string(&dump).expect("the server dumped the environment it received");
+    assert!(
+        dumped.contains("PATH=") && dumped.contains("HOME="),
+        "environment-setup variables pass: {dumped}"
+    );
+    assert!(
+        dumped.contains("SERVER_SETTING=configured-value"),
+        "the configured env entries pass on top: {dumped}"
+    );
+    assert!(
+        !dumped.contains(&canary),
+        "the planted operator secret is withheld: {dumped}"
+    );
+    assert!(
+        !dumped.contains("canary-secret-value"),
+        "the secret value never reaches the child: {dumped}"
+    );
+    let inherited = std::fs::read_to_string(&inherited_dump)
+        .expect("the opt-in server dumped the environment it received");
+    assert!(
+        inherited.contains(&canary) && inherited.contains("canary-secret-value"),
+        "inherit_env = true passes the operator's full environment: {inherited}"
+    );
+    // SAFETY: the same uniquely-named variable this test planted.
+    unsafe { std::env::remove_var(&canary) };
 }

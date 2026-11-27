@@ -112,11 +112,12 @@ pub trait ChatBackend: Send + Sync + 'static {
     }
 
     /// Whether this backend's workspace is trusted in this session —
-    /// the gate the `/mode` cycle reads: an untrusted workspace must
-    /// never be OFFERED a mutation-allowing posture. The default is
-    /// trusted: backends without a workspace-trust concept (test rigs,
-    /// the scripted binary) run the full cycle, and the boot's own
-    /// `ModeComposition` stays the real enforcement behind the seam.
+    /// the gate the `/mode` path reads: an untrusted workspace is not
+    /// OFFERED a switch at all (the command shows one honest note
+    /// until `/trust`). The default is trusted: backends without a
+    /// workspace-trust concept (test rigs, the scripted binary) run
+    /// the full cycle, and the boot's own `ModeComposition` stays the
+    /// real enforcement behind the seam.
     fn is_trusted(&self) -> bool {
         true
     }
@@ -134,21 +135,24 @@ pub trait ChatBackend: Send + Sync + 'static {
         Err("backend này không có công tắc chế độ".to_owned())
     }
 
-    /// Trust this workspace (the `/trust` path): persist the
-    /// `.prax/trusted` marker and lift the live policy through the
-    /// boot's composition to the trust posture — `default` behind a
-    /// gateway, the trusted-local posture in a gateway-less boot (the
-    /// operator's explicit `/trust` IS the approval; an ask posture
-    /// with no asker would refuse everything closed). The
-    /// human-readable confirmation lands in the transcript as a note.
-    /// The default refuses honestly: only a backend over a booted
-    /// stack with a workspace root can trust one.
+    /// Trust this workspace (the `/trust` path): persist the trust
+    /// record in the operator-level store (outside the workspace, so
+    /// the tree under gate cannot vouch for itself) and lift the live
+    /// policy through the boot's composition to the trust posture —
+    /// `default` behind a gateway, the trusted-local posture in a
+    /// gateway-less boot (the operator's explicit `/trust` IS the
+    /// approval; an ask posture with no asker would refuse everything
+    /// closed). The record write comes FIRST: a failed write refuses
+    /// and the session stays restricted. The human-readable
+    /// confirmation lands in the transcript as a note. The default
+    /// refuses honestly: only a backend over a booted stack with a
+    /// workspace root can trust one.
     ///
     /// # Errors
     ///
-    /// No workspace root in this stack, the marker write refused
-    /// (read-only root), or no live policy/composition to lift —
-    /// human-readable, and nothing changed.
+    /// No workspace root in this stack, the trust-store write refused
+    /// (read-only config home), or no live policy/composition to lift
+    /// — human-readable, and nothing changed.
     fn trust_workspace(&self) -> Result<String, String> {
         Err("backend này không có workspace để tin cậy".to_owned())
     }
@@ -234,8 +238,9 @@ pub(crate) const UNTRUSTED_MODE_LABEL: &str = "chưa tin cậy";
 pub(crate) const UNROUTED_LABEL: &str = "unrouted";
 
 /// The in-process backend: boots the stack (headless posture — no
-/// gateway, permissive policy unless the workspace is untrusted) and
-/// drives turns through the driver.
+/// gateway; the operator's `prax.toml` from the workspace root applies
+/// under the boot's trust contract, defaulting to the permissive
+/// posture) and drives turns through the driver.
 ///
 /// The `host` field is only held, never read, outside the test build
 /// (holding the Host keeps the booted stack alive; dropped = torn down
@@ -268,14 +273,13 @@ pub struct LocalBackend {
     /// whatever `/mode` last switched to). Mutex: the UI thread reads
     /// it while turns run — shared `&self`, interior mutability.
     mode_name: std::sync::Mutex<String>,
-    /// The boot's trust read, lifted by `/trust` — the fact the
-    /// `/mode` cycle consults (an untrusted workspace is never offered
-    /// a mutation-allowing posture). The boot's `ModeComposition` is
-    /// the enforcement behind `set_mode`; this is the same fact for
-    /// the UI's cycle choice, so the two cannot disagree: both flip
-    /// together on `/trust`'s success. Atomic: the UI thread reads it
-    /// while turns run — shared `&self`, interior mutability.
-    trusted: std::sync::atomic::AtomicBool,
+    /// The operator-level trust store this boot reads and `/trust`
+    /// records into — `${XDG_CONFIG_HOME:-$HOME/.config}/prax/
+    /// trusted.toml` in production; a test store in the rigs. The
+    /// boot's `ModeComposition` is the single source of the trust FACT
+    /// (`is_trusted` reads it there), and this is where the fact
+    /// persists for the NEXT boot.
+    trust_store: std::path::PathBuf,
     /// The booted host, when this backend booted one. Test assemblies
     /// that wire the services directly carry `None` — the services are
     /// `Arc`-held and need no host fibers to stay alive.
@@ -299,7 +303,8 @@ fn route_label(ctx: &cordis_core::Context) -> String {
 
 impl LocalBackend {
     /// Boot the stack for `workspace`; the shell opens there, logs go
-    /// under `data_dir`.
+    /// under `data_dir`. Trust is read from the operator-level store
+    /// (`${XDG_CONFIG_HOME:-$HOME/.config}/prax/trusted.toml`).
     ///
     /// # Errors
     ///
@@ -308,13 +313,15 @@ impl LocalBackend {
         workspace: std::path::PathBuf,
         data_dir: std::path::PathBuf,
     ) -> Result<Self, String> {
-        Self::boot_inner(workspace, data_dir, None).await
+        Self::boot_inner(workspace, data_dir, None, prax::trust_store_path(None)).await
     }
 
     /// The boot behind both entries: production resolves the real
     /// provider, the test rig scripts the model through the real stack
     /// (the boot.rs red-team rig's shape) so the driver, the session
-    /// store, and the jsonl sink behave exactly as in production.
+    /// store, and the jsonl sink behave exactly as in production. The
+    /// trust store is a parameter so the rigs read and write an
+    /// isolated operator store, never the process owner's real one.
     ///
     /// # Errors
     ///
@@ -323,6 +330,7 @@ impl LocalBackend {
         workspace: std::path::PathBuf,
         data_dir: std::path::PathBuf,
         model: Option<std::sync::Arc<dyn prax_contract::llm::ModelClient>>,
+        trust_store: std::path::PathBuf,
     ) -> Result<Self, String> {
         let config = prax::StackConfig {
             gateway: false,
@@ -333,14 +341,48 @@ impl LocalBackend {
             port: 0,
             token: None,
         };
-        // The trust read decides the boot posture: a workspace without
-        // the marker boots RESTRICTED (the shell stays read-only until
-        // `/trust`), and the tracked mode label says so.
-        let trusted = prax::workspace_trusted(&workspace);
-        let builder = prax::BootStackBuilder::new(config).with_policy_config(prax::PolicyConfig {
-            trusted,
-            ..prax::PolicyConfig::default()
-        });
+        // The trust read decides the boot posture: a launch directory
+        // absent from the operator-level store boots RESTRICTED (the
+        // shell stays read-only until `/trust`), and the tracked mode
+        // label says so. The trust key is the directory booted over —
+        // the same root the config is loaded from, never a value read
+        // out of that file.
+        let trusted = prax::trusted_from(
+            &trust_store,
+            &workspace,
+            std::env::var("PRAX_TRUST").ok().as_deref(),
+        );
+        // The operator's `prax.toml`, read from THIS workspace root
+        // through the same loader the CLI uses (round 5: the TUI boot
+        // used to build its own PolicyConfig and silently ignore the
+        // file). Under the SAME trust contract: a trusted workspace's
+        // file-derived knobs — policy rules, mode, command prefixes,
+        // hooks, sandbox mode, MCP servers — reach the boot; an
+        // untrusted one has them withheld by the boot builder (the
+        // CLI's withholding logic, reused — not duplicated). The TUI
+        // keeps its own workspace/data-dir choice: it boots the
+        // directory it launched in, so `PRAX_WORKSPACE` /
+        // `[workspace].root` stay CLI-only and `FileConfig.workspace`
+        // is not consulted here.
+        // A security-posture typo (an unknown mode, an invalid rule
+        // row) refuses the boot — fail closed, the same load the CLI
+        // runs.
+        let file = prax::load_config_at(&workspace)?;
+        let initial_mode = file.mode.clone().unwrap_or_else(|| "permissive".to_owned());
+        let builder = prax::BootStackBuilder::new(config)
+            .with_policy_config(prax::PolicyConfig {
+                initial_mode: file.mode,
+                file_rules: file.policy_rules,
+                command_prefixes: file.command_prefixes,
+                trusted,
+            })
+            .with_mcp_servers(file.mcp_servers)
+            .with_hooks(file.hooks)
+            .with_sandbox_config(prax::SandboxConfig {
+                mode: file.sandbox_mode,
+                share_net: file.sandbox_share_net,
+                ..prax::SandboxConfig::default()
+            });
         let stack = match model {
             Some(model) => builder.model_client(model).build().await?,
             None => builder.build().await?,
@@ -365,17 +407,18 @@ impl LocalBackend {
             driver,
             agents: std::sync::Arc::clone(&agents.registry),
             sessions: std::sync::Arc::clone(&sessions.store),
-            // The TUI boot is the headless posture (`permissive: true`)
-            // — unless the workspace is untrusted, in which case the
-            // boot's policy is RESTRICTED and the tracked name says so
-            // until `/trust` swaps to `default`. `/mode` keeps the name
-            // current after every switch.
+            // The TUI boot is the headless posture — the operator's
+            // configured mode when the trusted file names one, else
+            // `permissive` — unless the workspace is untrusted, in
+            // which case the boot's policy is RESTRICTED and the
+            // tracked name says so until `/trust` swaps to `default`.
+            // `/mode` keeps the name current after every switch.
             mode_name: std::sync::Mutex::new(if trusted {
-                "permissive".to_owned()
+                initial_mode
             } else {
                 UNTRUSTED_MODE_LABEL.to_owned()
             }),
-            trusted: std::sync::atomic::AtomicBool::new(trusted),
+            trust_store,
             host: Some(stack.host),
             label,
         })
@@ -424,7 +467,7 @@ impl LocalBackend {
             // The test assembly boots no policy of its own; the mode
             // rigs seat a permissive-shaped `LivePolicy` to match.
             mode_name: std::sync::Mutex::new("permissive".to_owned()),
-            trusted: std::sync::atomic::AtomicBool::new(true),
+            trust_store: std::path::PathBuf::new(),
             host: None,
             label: "scripted".to_owned(),
         }
@@ -596,7 +639,15 @@ impl ChatBackend for LocalBackend {
     }
 
     fn is_trusted(&self) -> bool {
-        self.trusted.load(std::sync::atomic::Ordering::SeqCst)
+        // The composition is the SINGLE source of the trust fact (the
+        // `/mode` path and the enforcement behind `set_mode` read the
+        // same cell, so the two cannot diverge — that divergence was
+        // what made a failed trust write visible as a lifted session
+        // under an "untrusted" label). A rig without a composition
+        // runs the full cycle: the trait default.
+        self.ctx
+            .try_service::<prax::ModeComposition>()
+            .map_or(true, |composition| composition.is_trusted())
     }
 
     fn set_mode(&self, mode: &str) -> Result<String, String> {
@@ -610,21 +661,19 @@ impl ChatBackend for LocalBackend {
     }
 
     fn trust_workspace(&self) -> Result<String, String> {
-        // The composed lift: the boot's mode composition swaps the live
+        // The composed lift: the trust record is persisted FIRST (the
+        // fail-closed order — a failed write leaves the session fully
+        // restricted), then the boot's mode composition swaps the live
         // policy to the trust posture (default behind a gateway,
-        // trusted-local permissive in this gateway-less boot) and the
-        // marker write second is the commit point: once it lands, every
-        // NEXT boot reads the workspace as trusted. A failed write is
-        // the operator's visible error.
-        let posture = prax::trust_session(&self.ctx, &self.workspace)?;
+        // trusted-local permissive in this gateway-less boot). The
+        // composition is the one source of the fact, so `is_trusted`
+        // follows the lift with no second flag to flip.
+        let posture = prax::trust_session(&self.ctx, &self.trust_store, &self.workspace)?;
         posture.clone_into(&mut self.mode_name.lock().expect("mode-name lock poisoned"));
-        // Same fact, UI side: the `/mode` cycle reads this to return the
-        // full offer. It flips exactly when the composition's gate
-        // lifts — the swap above is that commit.
-        self.trusted
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(format!(
-            "đã tin cậy workspace này — chế độ quyền: {posture}"
+            "đã tin cậy workspace này — chế độ quyền: {posture} \
+             (MCP server và hook bị giữ lại trong prax.toml sẽ có hiệu \
+             lực từ lần khởi động kế tiếp)"
         ))
     }
 
@@ -922,6 +971,10 @@ fn tool_body(outcome: prax_contract::tool::ToolOutcome) -> String {
     } else {
         text
     };
+    // Sanitize BEFORE the bound cut (the same gate every block passes
+    // at insertion): a sequence straddling the cut can never leave half
+    // of itself behind.
+    let text = crate::sanitize::sanitize_terminal_text(&text);
     if text.chars().count() <= MAX_TOOL_BODY_CHARS {
         return text;
     }
@@ -1025,7 +1078,11 @@ fn replay_blocks(events: &[prax_contract::session::SessionEvent]) -> Vec<crate::
 /// streamed one.
 fn summarize_arguments(raw: &str) -> String {
     const LIMIT: usize = 120;
-    let compact = match serde_json::from_str::<serde_json::Value>(raw) {
+    // Sanitize before the parse AND the cut: raw escape bytes would
+    // fail the JSON parse (dropping the compact-JSON shape) and a cut
+    // sequence could otherwise leave its parameter garbage visible.
+    let raw = crate::sanitize::sanitize_terminal_text(raw);
+    let compact = match serde_json::from_str::<serde_json::Value>(&raw) {
         Ok(value) => value.to_string(),
         Err(_) => raw.trim().to_owned(),
     };
@@ -1132,7 +1189,7 @@ mod tests {
     use prax_tools::executor::ToolExecutorService;
     use prax_tools::registry::ToolRegistryService;
 
-    use super::{ChatBackend, LocalBackend, StreamEvent, UNTRUSTED_MODE_LABEL};
+    use super::{ChatBackend, LocalBackend, StreamEvent};
 
     /// The shared rig behind the driver-backed tests: an EMPTY tool
     /// registry on purpose (a `ToolCall` event fires when the call is
@@ -1465,67 +1522,45 @@ mod tests {
     }
 
     /// The REAL stack over `data_dir` with a scripted model — the
-    /// boot.rs red-team rig's shape. Everything else (driver, session
-    /// store, jsonl sink, compaction plugin) is production wiring, so
-    /// the reopen path under test behaves exactly as it will in the
-    /// binary.
+    /// boot.rs red-team rig's shape, through the PRODUCTION
+    /// `boot_inner` (including the operator-config load), so every boot
+    /// test exercises exactly what the binary boots. The trust store is
+    /// a fresh per-rig operator store under the rig root: reading or
+    /// recording trust never touches the process owner's real config
+    /// home.
     pub(super) async fn boot_scripted(
         workspace: std::path::PathBuf,
         data_dir: std::path::PathBuf,
         responses: Vec<Result<AssembledAttempt, prax_contract::llm::LlmFailure>>,
     ) -> Result<LocalBackend, String> {
-        let config = prax::StackConfig {
-            gateway: false,
-            permissive: true,
-            selector: false,
-            workspace: workspace.clone(),
-            data_dir,
-            port: 0,
-            token: None,
-        };
-        // The production boot_inner wiring: the trust read decides the
-        // posture and the tracked label.
-        let trusted = prax::workspace_trusted(&workspace);
+        let store = store_for_rig(&workspace);
+        boot_scripted_over_store(workspace, data_dir, responses, store).await
+    }
+
+    /// [`boot_scripted`] with an explicit operator trust store — the
+    /// trust-journey rigs pass one so `/trust` records into a store the
+    /// test can read back.
+    pub(super) async fn boot_scripted_over_store(
+        workspace: std::path::PathBuf,
+        data_dir: std::path::PathBuf,
+        responses: Vec<Result<AssembledAttempt, prax_contract::llm::LlmFailure>>,
+        trust_store: std::path::PathBuf,
+    ) -> Result<LocalBackend, String> {
         let model: Arc<dyn prax_contract::llm::ModelClient> = Arc::new(ScriptedModel {
             responses: Mutex::new(responses),
         });
-        let stack = prax::BootStackBuilder::new(config)
-            .with_policy_config(prax::PolicyConfig {
-                trusted,
-                ..prax::PolicyConfig::default()
-            })
-            .model_client(model)
-            .build()
-            .await?;
-        let driver = stack
-            .ctx
-            .try_service::<prax_contract::turn::TurnDriverSlot>()
-            .map_err(|error| format!("driver unavailable: {error}"))?;
-        let agents = stack
-            .ctx
-            .try_service::<prax_contract::session::AgentRegistrySlot>()
-            .map_err(|error| format!("agent registry unavailable: {error}"))?;
-        let sessions = stack
-            .ctx
-            .try_service::<prax_contract::session::SessionStoreSlot>()
-            .map_err(|error| format!("session store unavailable: {error}"))?;
-        let label = super::route_label(&stack.ctx);
-        Ok(LocalBackend {
-            conversation: std::sync::Mutex::new(None),
-            ctx: stack.ctx,
-            workspace,
-            driver,
-            agents: std::sync::Arc::clone(&agents.registry),
-            sessions: std::sync::Arc::clone(&sessions.store),
-            mode_name: std::sync::Mutex::new(if trusted {
-                "permissive".to_owned()
-            } else {
-                UNTRUSTED_MODE_LABEL.to_owned()
-            }),
-            trusted: std::sync::atomic::AtomicBool::new(trusted),
-            host: Some(stack.host),
-            label,
-        })
+        LocalBackend::boot_inner(workspace, data_dir, Some(model), trust_store).await
+    }
+
+    /// The per-rig operator trust store: next to the rig's workspace,
+    /// under a name no production path reads.
+    pub(super) fn store_for_rig(workspace: &std::path::Path) -> std::path::PathBuf {
+        workspace
+            .parent()
+            .unwrap_or(workspace)
+            .join("operator-config")
+            .join("prax")
+            .join("trusted.toml")
     }
 
     /// A compactor that records the sessions it was asked to compact —
@@ -1555,6 +1590,42 @@ mod tests {
                 Ok(CompactionId(uuid::Uuid::new_v4()))
             })
         }
+    }
+
+    /// RED (round 5): the compaction plugin registered ONLY behind the
+    /// gateway flag, so the gateway-less TUI boot never published the
+    /// slot `/compact` resolves — the command could never work. Through
+    /// the REAL TUI boot (the production wiring, scripted model): the
+    /// `CompactorSlot` resolves, and the backend's `/compact` seam runs
+    /// the REAL compactor through it — a fresh session gets the real
+    /// engine's own "too short" verdict, not the "no compactor" refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_real_tui_boot_publishes_the_compactor_slot() {
+        let root = boot_dir("tui-compactor-slot");
+        let workspace = root.join("workspace");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        let mut backend = boot_scripted(workspace, data, Vec::new())
+            .await
+            .expect("the stack boots");
+        assert!(
+            backend
+                .context()
+                .try_service::<prax_contract::session::CompactorSlot>()
+                .is_ok(),
+            "the gateway-less TUI boot publishes the compactor slot"
+        );
+        let session = backend.new_session().expect("session mints");
+        let outcome = backend.compact_session(&session).expect_err(
+            "a fresh session is too short to compact — but the REAL compactor must answer",
+        );
+        assert!(
+            outcome.contains("too short"),
+            "/compact reached the real compactor through the slot: {outcome}"
+        );
+        backend.shutdown_test_stack().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// /compact runs the compactor THROUGH THE SLOT: the backend
@@ -2057,19 +2128,23 @@ mod trust_tests {
     /// the boot reads the env mid-test.
     static TRUST_ENV_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// RED (pd6-trust, updated by fx1-trust-policy-sec): an untrusted
+    /// RED (pd6-trust, updated by fx1-trust-store): an untrusted
     /// workspace booted permissive and the TUI had no way to trust it.
     /// The journey, end to end over real boots: an untrusted workspace's
     /// backend reports the restricted label and its live policy refuses
     /// a write with the trust reason; `/trust` (the backend seam)
-    /// persists the marker and lifts the live policy to the
-    /// TRUSTED-LOCAL posture — gateway-less, so there is no asker behind
-    /// the ask postures; the write and the command path ALLOW outright
-    /// (an ask with no decider refuses closed, so lifting to `default`
-    /// here would leave the stack unable to act). A SECOND boot over the
-    /// same workspace reads the marker and is unrestricted again.
+    /// records the directory in the OPERATOR-LEVEL trust store
+    /// (outside the workspace — the tree under gate cannot vouch for
+    /// itself) and lifts the live policy to the TRUSTED-LOCAL posture —
+    /// gateway-less, so there is no asker behind the ask postures; the
+    /// write and the command path ALLOW outright (an ask with no
+    /// decider refuses closed, so lifting to `default` here would
+    /// leave the stack unable to act). A SECOND boot over the same
+    /// workspace reads the store and is unrestricted again. An
+    /// in-workspace `.prax/trusted` marker (the retired record) no
+    /// longer decides anything.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn trust_persists_the_marker_and_lifts_the_restriction() {
+    async fn trust_persists_the_record_and_lifts_the_restriction() {
         use prax_contract::tool::NamespacedName;
         use prax_permission_policy::LivePolicy;
         use prax_permission_policy::policy::Decision;
@@ -2085,6 +2160,7 @@ mod trust_tests {
         let workspace = root.join("workspace");
         let data = root.join("data");
         std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let store = tests::store_for_rig(&workspace);
 
         let write = NamespacedName {
             namespace: "builtin".to_owned(),
@@ -2093,9 +2169,14 @@ mod trust_tests {
 
         // FIRST boot, untrusted: the restricted posture, honestly
         // labeled.
-        let mut first = boot_scripted(workspace.clone(), data.clone(), Vec::new())
-            .await
-            .expect("the first stack boots");
+        let mut first = tests::boot_scripted_over_store(
+            workspace.clone(),
+            data.clone(),
+            Vec::new(),
+            store.clone(),
+        )
+        .await
+        .expect("the first stack boots");
         assert_eq!(
             first.mode(),
             UNTRUSTED_MODE_LABEL,
@@ -2113,22 +2194,30 @@ mod trust_tests {
             other => panic!("an untrusted workspace must refuse the write: {other:?}"),
         }
 
-        // `/trust`: the marker persists, the live policy lifts to the
-        // trusted-local posture (permissive — no asker exists in a
-        // gateway-less boot), the label follows the backend's truth.
+        // `/trust`: the record lands in the operator store, the live
+        // policy lifts to the trusted-local posture (permissive — no
+        // asker exists in a gateway-less boot), the label follows the
+        // backend's truth, and the confirmation carries the caveat the
+        // boot note carries (withheld MCP servers and hooks start on
+        // the NEXT boot).
         let note = first.trust_workspace().expect("the workspace trusts");
         assert!(
-            note.contains("permissive"),
-            "the confirmation names the lifted posture: {note}"
+            note.contains("permissive") && note.contains("kế tiếp"),
+            "the confirmation names the lifted posture and the next-boot \
+             caveat: {note}"
         );
         assert!(
-            workspace.join(".prax").join("trusted").is_file(),
-            "the trust marker persists on disk"
+            prax::is_trusted(&store, &workspace),
+            "the operator-level trust store lists the launch directory"
         );
         assert_eq!(
             first.mode(),
             "permissive",
             "the tracked mode follows the lifted posture"
+        );
+        assert!(
+            first.is_trusted(),
+            "the UI-side gate reads the composition's lifted fact"
         );
         assert!(
             matches!(live.current().decide(&write), Decision::Allow),
@@ -2151,26 +2240,68 @@ mod trust_tests {
                 name: "run".to_owned(),
             })
         );
-        assert!(
-            prax::workspace_trusted(&workspace),
-            "the marker is what a boot reads back"
-        );
         first.shutdown_test_stack().await;
         drop(first);
         drop(live);
 
-        // SECOND boot over the same workspace: unrestricted.
-        let mut second = LocalBackend::boot(workspace.clone(), data)
-            .await
-            .expect("the second stack boots");
+        // A retired in-workspace marker does not decide anything: see
+        // the dedicated migration pin below.
+        //
+        // SECOND boot over the same workspace and store: unrestricted.
+        let mut second =
+            tests::boot_scripted_over_store(workspace.clone(), data, Vec::new(), store)
+                .await
+                .expect("the second stack boots");
         assert_eq!(
             second.mode(),
             "permissive",
-            "a second boot over a trusted workspace is unrestricted"
+            "a second boot over a recorded workspace is unrestricted"
         );
         second.shutdown_test_stack().await;
         drop(second);
 
+        let _ = std::fs::remove_dir_all(&root);
+        match saved_env {
+            // SAFETY: restoring the pre-test value this test owned.
+            Some(value) => unsafe { std::env::set_var("PRAX_TRUST", value) },
+            // SAFETY: restoring the unset pre-test state this test owned.
+            None => unsafe { std::env::remove_var("PRAX_TRUST") },
+        }
+    }
+
+    /// The fx1 migration pin: a workspace whose only trust record is
+    /// the retired in-workspace `.prax/trusted` marker boots
+    /// RESTRICTED — the record moved to the operator-level store, and
+    /// a file the gated tree ships can never vouch for the tree
+    /// again. The one-time migration is "run /trust once".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_legacy_in_workspace_marker_boots_untrusted() {
+        let _env_gate = TRUST_ENV_GATE.lock().await;
+        let saved_env = std::env::var("PRAX_TRUST").ok();
+        // SAFETY: this test owns PRAX_TRUST for its duration (the
+        // approval-TTL override pattern): CI may set it to 1 globally,
+        // which would mask the untrusted boot.
+        unsafe { std::env::remove_var("PRAX_TRUST") };
+
+        let root = boot_dir("trust-legacy-marker");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join(".prax")).expect("the .prax dir");
+        std::fs::write(workspace.join(".prax").join("trusted"), "").expect("the legacy marker");
+        let mut backend = tests::boot_scripted_over_store(
+            workspace.clone(),
+            root.join("data"),
+            Vec::new(),
+            tests::store_for_rig(&workspace),
+        )
+        .await
+        .expect("the legacy-marker stack boots");
+        assert_eq!(
+            backend.mode(),
+            UNTRUSTED_MODE_LABEL,
+            "the in-workspace legacy marker is ignored — run /trust once"
+        );
+        backend.shutdown_test_stack().await;
+        drop(backend);
         let _ = std::fs::remove_dir_all(&root);
         match saved_env {
             // SAFETY: restoring the pre-test value this test owned.
@@ -2209,15 +2340,14 @@ mod trust_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// fx4-tui-fixes (MED): pin for the WHOLE untrusted journey through
-    /// the REAL boot — the app's `/mode` path over a real untrusted
-    /// stack. The boot's `ModeComposition` (the root) refuses every
-    /// switch until `/trust`; the app's restricted cycle never offers a
-    /// mutation-allowing posture in the first place; after `/trust` the
-    /// full cycle returns, three presses reaching `accept-edits`. (The
-    /// root refusal landed with the trust composition — this pins it at
-    /// the TUI seam; the UI-layer red lives in app.rs, on the
-    /// composition-less rig.)
+    /// fx4-tui-fixes, rewritten by fx1-honest-offer: pin for the WHOLE
+    /// untrusted journey through the REAL boot — the app's `/mode` path
+    /// over a real untrusted stack. While untrusted the command does
+    /// NOT cycle at all (the old two-stop cycle offered stops the
+    /// composition refuses — an offer that did not exist): every press
+    /// leaves the posture where it is and shows the one honest note;
+    /// the help row says the same. After `/trust` the full cycle
+    /// returns, three presses reaching `accept-edits`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_mode_path_stays_inside_the_trust_ceiling_until_trust() {
         use crate::app::{App, Mode, TurnWorker};
@@ -2244,6 +2374,10 @@ mod trust_tests {
             UNTRUSTED_MODE_LABEL,
             "the untrusted boot reports the restricted label"
         );
+        assert!(
+            !backend.is_trusted(),
+            "the backend reads its untrusted fact from the composition"
+        );
 
         // The app drives the REAL backend over the real stack.
         let concrete = std::sync::Arc::new(backend);
@@ -2258,9 +2392,9 @@ mod trust_tests {
             "the status line seeds from the restricted boot"
         );
 
-        // The exact bypass input: three `/mode` presses in the
-        // untrusted workspace. Every press must leave the posture where
-        // it is and explain the ceiling.
+        // The exact probed input: `/mode` presses in the untrusted
+        // workspace. Each one must leave the posture where it is and
+        // show the ONE honest note (no offer, no cycle).
         for press in 1..=3 {
             app.input = "/mode".to_owned();
             app.on_event(TermEvent::Key(K::Enter));
@@ -2273,9 +2407,10 @@ mod trust_tests {
             assert!(
                 app.transcript.blocks.iter().any(|block| matches!(
                     block,
-                    crate::blocks::Block::Note(note) if note.contains("untrusted")
+                    crate::blocks::Block::Note(note)
+                        if note.contains("chưa thể đổi chế độ quyền")
                 )),
-                "press {press} explains the ceiling in a note: {:?}",
+                "press {press} shows the honest no-cycle note: {:?}",
                 app.transcript.blocks
             );
         }
@@ -2297,6 +2432,10 @@ mod trust_tests {
             concrete.mode(),
             "permissive",
             "the lift swaps to the gateway-less trust posture"
+        );
+        assert!(
+            concrete.is_trusted(),
+            "the composition is the one source: is_trusted follows the lift"
         );
         for expected in ["default", "plan", "accept-edits"] {
             app.input = "/mode".to_owned();
@@ -2321,5 +2460,360 @@ mod trust_tests {
             // SAFETY: restoring the unset pre-test state this test owned.
             None => unsafe { std::env::remove_var("PRAX_TRUST") },
         }
+    }
+
+    // ---------- the operator's prax.toml reaches the TUI boot (round 5) ----------
+
+    /// Whether the rig's workspace is recorded in the operator trust
+    /// store.
+    #[derive(Clone, Copy)]
+    enum Trust {
+        Trusted,
+        Untrusted,
+    }
+
+    /// A workspace rooted at a temp dir whose `prax.toml` carries
+    /// `toml_body`, with (`Trust::Trusted`) the launch directory
+    /// recorded in the rig's own operator trust store — the rig for
+    /// the config-reaches-the-TUI-boot pins.
+    fn config_workspace(
+        tag: &str,
+        toml_body: &str,
+        trust: Trust,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let root = boot_dir(tag);
+        let workspace = root.join("workspace");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        std::fs::write(workspace.join("prax.toml"), toml_body).expect("the operator's prax.toml");
+        let store = tests::store_for_rig(&workspace);
+        if matches!(trust, Trust::Trusted) {
+            prax::write_trust(&store, &workspace).expect("the trust record writes");
+        }
+        (root, workspace, data, store)
+    }
+
+    /// RED (round 5): the TUI boot built its own `PolicyConfig` and never
+    /// loaded `prax.toml` — the operator's `[policy] rules` and
+    /// `[policy] mode` were silently ignored there (a DENY rule never
+    /// applied in the TUI). Through the REAL boot over a TRUSTED
+    /// workspace whose file sets mode `plan` and denies `builtin/view`:
+    /// the boot carries the configured posture, and the file's deny rule
+    /// composes FIRST — the view refuses even though the plan posture
+    /// itself allows it — while the write still refuses with the PLAN
+    /// reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_trusted_tui_boot_applies_the_operators_policy_file() {
+        use prax_contract::tool::NamespacedName;
+        use prax_permission_policy::LivePolicy;
+        use prax_permission_policy::policy::Decision;
+
+        let (root, workspace, data, store) = config_workspace(
+            "tui-config-trusted",
+            "[policy]\nmode = \"plan\"\nrules = [{ namespace = \"builtin\", \
+             name = \"view\", effect = \"deny\" }]\n",
+            Trust::Trusted,
+        );
+        let mut backend = tests::boot_scripted_over_store(workspace, data, Vec::new(), store)
+            .await
+            .expect("the trusted boot");
+        assert_eq!(
+            backend.mode(),
+            "plan",
+            "the file's [policy] mode is the boot posture"
+        );
+        let live = backend
+            .context()
+            .try_service::<LivePolicy>()
+            .expect("the live policy publishes");
+        let name = |tool: &str| NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: tool.to_owned(),
+        };
+        assert!(
+            matches!(live.current().decide(&name("view")), Decision::Deny { .. }),
+            "the file's deny rule fires ahead of the plan posture's own allow: {:?}",
+            live.current().decide(&name("view"))
+        );
+        match live.current().decide(&name("write")) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("plan mode"),
+                "the configured posture holds the write with its own reason: {reason}"
+            ),
+            other => panic!("a trusted plan boot must refuse the write: {other:?}"),
+        }
+        backend.shutdown_test_stack().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same file in an UNTRUSTED workspace is withheld exactly as in
+    /// the CLI: the boot stays restricted (the trust label leads), the
+    /// read-only surface keeps `view` allowed DESPITE the file's deny
+    /// (the rule is withheld, not layered), and the write refuses with
+    /// the trust reason. (Pins the withholding side of the contract; the
+    /// trusted side above carries the red.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_untrusted_tui_boot_withholds_the_operators_policy_file() {
+        use prax_contract::tool::NamespacedName;
+        use prax_permission_policy::LivePolicy;
+        use prax_permission_policy::policy::Decision;
+
+        let _env_gate = TRUST_ENV_GATE.lock().await;
+        let saved_env = std::env::var("PRAX_TRUST").ok();
+        // SAFETY: this test owns PRAX_TRUST for its duration (the
+        // approval-TTL override pattern): CI may set it to 1 globally,
+        // which would mask the untrusted boot.
+        unsafe { std::env::remove_var("PRAX_TRUST") };
+
+        let (root, workspace, data, store) = config_workspace(
+            "tui-config-untrusted",
+            "[policy]\nmode = \"plan\"\nrules = [{ namespace = \"builtin\", \
+             name = \"view\", effect = \"deny\" }]\n",
+            Trust::Untrusted,
+        );
+        let mut backend = tests::boot_scripted_over_store(workspace, data, Vec::new(), store)
+            .await
+            .expect("the untrusted boot");
+        assert_eq!(
+            backend.mode(),
+            UNTRUSTED_MODE_LABEL,
+            "the untrusted boot keeps the restricted label, whatever the file says"
+        );
+        let live = backend
+            .context()
+            .try_service::<LivePolicy>()
+            .expect("the live policy publishes");
+        let name = |tool: &str| NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: tool.to_owned(),
+        };
+        assert!(
+            matches!(live.current().decide(&name("view")), Decision::Allow),
+            "the file's rules are WITHHELD, not layered ahead of the restricted posture: {:?}",
+            live.current().decide(&name("view"))
+        );
+        match live.current().decide(&name("write")) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("untrusted workspace"),
+                "the trust reason holds the write: {reason}"
+            ),
+            other => panic!("an untrusted workspace must refuse the write: {other:?}"),
+        }
+        backend.shutdown_test_stack().await;
+        let _ = std::fs::remove_dir_all(&root);
+        match saved_env {
+            // SAFETY: restoring the pre-test value this test owned.
+            Some(value) => unsafe { std::env::set_var("PRAX_TRUST", value) },
+            // SAFETY: restoring the unset pre-test state this test owned.
+            None => unsafe { std::env::remove_var("PRAX_TRUST") },
+        }
+    }
+
+    /// RED (round 5): `[hooks]` and `[mcp.servers]` in a TRUSTED
+    /// workspace's `prax.toml` never reached the TUI boot — no hook ever
+    /// vetoed, no configured server ever spawned there. Through the REAL
+    /// boot over a trusted workspace whose file carries both: the file's
+    /// `pre_tool` hook vetoes a dispatched call (a `SecurityDenied`
+    /// carrying the hook's own expanded output), and the file's MCP
+    /// server SPAWNS (its marker lands — the manager then drops it
+    /// loudly for its dead handshake, but the spawn is the evidence the
+    /// file reached the boot).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_trusted_tui_boot_applies_hooks_and_spawns_mcp_servers() {
+        use prax_contract::error::Error;
+        use prax_contract::session::{AgentId, SessionId, StepId, TurnId, now_millis};
+        use prax_contract::tool::{
+            NamespacedName, ToolBatch, ToolCall, ToolCallId, ToolExecutorSlot, ToolRegistrySlot,
+        };
+
+        let root = boot_dir("tui-config-hooks-mcp");
+        let workspace = root.join("workspace");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let marker = workspace.join("spawned.marker");
+        let toml = format!(
+            "[hooks]\npre_tool = [\"echo vetoed:{{tool}}; exit 5\"]\n\n\
+             [mcp.servers.probe]\ncommand = \"sh\"\n\
+             args = [\"-c\", \"printf spawned > '{}'\"]\n",
+            marker.display()
+        );
+        std::fs::write(workspace.join("prax.toml"), &toml).expect("the operator's prax.toml");
+        let store = tests::store_for_rig(&workspace);
+        prax::write_trust(&store, &workspace).expect("the trust record writes");
+
+        let mut backend = tests::boot_scripted_over_store(workspace, data, Vec::new(), store)
+            .await
+            .expect("the trusted boot");
+
+        // The hook: the veto boundary wraps the one dispatch path every
+        // call takes — here a direct executor dispatch (the model's
+        // exact invoke path), whose refusal must carry the file's own
+        // template output.
+        let registry = backend
+            .context()
+            .try_service::<ToolRegistrySlot>()
+            .expect("the registry resolves after boot");
+        let executor = backend
+            .context()
+            .try_service::<ToolExecutorSlot>()
+            .expect("the executor resolves after boot");
+        let batch = ToolBatch {
+            agent: AgentId(uuid::Uuid::new_v4()),
+            session: SessionId(uuid::Uuid::new_v4()),
+            step: (TurnId(1), StepId(1)),
+            snapshot: registry.registry.snapshot(),
+            calls: vec![ToolCall {
+                call_id: ToolCallId("hook-probe".to_owned()),
+                name: NamespacedName {
+                    namespace: "builtin".to_owned(),
+                    name: "view".to_owned(),
+                },
+                arguments: serde_json::json!({}),
+            }],
+            cancellation: prax_contract::tool::CancellationToken::new(),
+        };
+        let settled = executor.executor.execute(&batch, now_millis());
+        assert_eq!(settled.len(), 1, "the refusal settles in the batch");
+        let prax_contract::tool::ToolOutcome::Failed { error, content } = &settled[0].outcome
+        else {
+            panic!(
+                "the file's pre_tool hook must veto the call, got {:?}",
+                settled[0].outcome
+            );
+        };
+        assert!(
+            matches!(error, Error::SecurityDenied { .. }),
+            "the hook refusal is a security denial: {error:?}"
+        );
+        assert!(
+            content.iter().any(|block| matches!(
+                block,
+                prax_contract::llm::ContentBlock::Text { text }
+                    if text.contains("vetoed:builtin/view")
+            )),
+            "the refusal carries the hook's own EXPANDED output: {content:?}"
+        );
+
+        // The MCP server: the file's entry reached the boot and spawned.
+        assert!(
+            marker.is_file(),
+            "the file's [mcp.servers] entry spawned in the TUI boot"
+        );
+        backend.shutdown_test_stack().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// RED (round 5): `[sandbox] mode` never reached the TUI boot — the
+    /// TUI always booted the honest-unconfined engine, whatever the file
+    /// said. Through the REAL boot over a TRUSTED workspace whose file
+    /// selects bwrap: the preflight seam answers PROVEN confinement
+    /// naming the bwrap engine — or, where bubblewrap is absent, the
+    /// boot refuses loudly naming it (never a silent unconfined
+    /// downgrade).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_trusted_tui_boot_applies_the_sandbox_mode() {
+        use prax_contract::sandbox::SandboxPreflightSlot;
+
+        let (root, workspace, data, store) = config_workspace(
+            "tui-config-sandbox",
+            "[sandbox]\nmode = \"bwrap\"\n",
+            Trust::Trusted,
+        );
+        match tests::boot_scripted_over_store(workspace, data, Vec::new(), store).await {
+            Ok(mut backend) => {
+                let preflight = backend
+                    .context()
+                    .try_service::<SandboxPreflightSlot>()
+                    .expect("the sandbox preflight seam resolves");
+                let report = preflight
+                    .preflight
+                    .preflight_command("echo hi")
+                    .expect("the confined engine answers for one command");
+                assert!(
+                    report.enforced,
+                    "the file's bwrap selection is PROVEN confinement"
+                );
+                assert_eq!(
+                    report.evidence["engine"], "bwrap",
+                    "the file's engine selection reached the TUI boot"
+                );
+                backend.shutdown_test_stack().await;
+            }
+            Err(error) => {
+                assert!(
+                    error.contains("bwrap") && error.contains("absent"),
+                    "without the binary the file's selection must refuse the \
+                     boot loudly, naming the engine: {error}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The truncation points sanitize FIRST (the same gate every block
+    /// passes at insertion): a sequence straddling the bound cannot
+    /// leave its introducer or parameter garbage behind, and the bound
+    /// itself still cuts.
+    #[test]
+    fn tool_body_sanitizes_before_the_bound_cut() {
+        use prax_contract::tool::{Provenance, ToolOutcome};
+        let body = |text: &str| {
+            super::tool_body(ToolOutcome::Succeeded {
+                value: serde_json::Value::Null,
+                content: vec![prax_contract::llm::ContentBlock::Text {
+                    text: text.to_owned(),
+                }],
+                provenance: Provenance {
+                    provider: "test".to_owned(),
+                    operation: None,
+                    policy: None,
+                },
+            })
+        };
+        // A sequence starting just before the bound: a
+        // sanitize-after-cut order would keep the introducer in the cut
+        // text.
+        let straddling = format!(
+            "{}\u{1b}]52;c;PWNED\u{7}tail",
+            "a".repeat(MAX_TOOL_BODY_CHARS - 10)
+        );
+        let cut = body(&straddling);
+        assert!(!cut.contains('\u{1b}'), "ESC survived the cut: {cut:?}");
+        assert!(!cut.contains("]52;"), "OSC body survived the cut: {cut:?}");
+        assert!(
+            cut.contains("tail"),
+            "text after the sequence kept: {cut:?}"
+        );
+        // The bound itself still applies to clean text: the marker text
+        // sits just inside the kept region, filler beyond the bound.
+        let long = format!(
+            "{}TAIL{}",
+            "a".repeat(MAX_TOOL_BODY_CHARS - 4),
+            "x".repeat(60)
+        );
+        let bound = body(&long);
+        let expected = MAX_TOOL_BODY_CHARS + "\n… (cắt bớt)".chars().count();
+        assert_eq!(bound.chars().count(), expected, "the bound still cuts");
+        assert!(bound.contains("TAIL"), "the kept prefix still ends in text");
+    }
+
+    /// The argument summary sanitizes before its cut, and raw escape
+    /// bytes (which would break the compact-JSON parse) stay out.
+    #[test]
+    fn argument_summary_sanitizes() {
+        let summary = super::summarize_arguments("{\"command\":\"ls \u{1b}]0;T\u{7}\"}");
+        assert!(
+            !summary.contains('\u{1b}'),
+            "ESC survived the summary: {summary:?}"
+        );
+        assert!(
+            summary.contains("ls"),
+            "the argument text kept: {summary:?}"
+        );
     }
 }

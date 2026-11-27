@@ -714,8 +714,13 @@ impl ReactDriver {
         // first, then the workspace instructions among the extra
         // instructions, then the skill catalogue section. Both blocks
         // are deterministic per step; absent inputs render nothing.
+        // Both blocks are file-derived prompt input, so the trust gate
+        // consults the boot's trust fact PER STEP: while the workspace
+        // is untrusted, neither block is read or sent.
         let mut extra_instructions = Vec::new();
-        if let Some(instructions) = self.workspace_instructions() {
+        if self.prompt_inputs_trusted()
+            && let Some(instructions) = self.workspace_instructions()
+        {
             extra_instructions.push(format!("Workspace instructions:\n{instructions}"));
         }
         // The prompt presents the REAL identity the composition root
@@ -747,16 +752,31 @@ impl ReactDriver {
     }
 
     /// The workspace instructions, read ONCE per driver at the first
-    /// step and cached; `None` = no file found, no block.
+    /// TRUSTED step and cached; `None` = no file found, no block. The
+    /// trust gate never calls this while untrusted, so an untrusted
+    /// session reads nothing from the workspace.
     fn workspace_instructions(&self) -> Option<String> {
         self.workspace_instructions
             .get_or_init(|| read_workspace_instructions(&self.identity.workspace))
             .clone()
     }
 
-    /// This step's skill-catalogue summary; an unwired source means an
-    /// empty catalogue — no section renders.
+    /// Whether file-derived prompt inputs may apply THIS step: the
+    /// boot's trust fact, re-evaluated per step so the workspace
+    /// instructions and the skill catalogue appear from the FIRST step
+    /// after a mid-session `/trust`. Unwired (test rigs), they apply —
+    /// the pre-trust-gate behavior.
+    fn prompt_inputs_trusted(&self) -> bool {
+        self.prompt_trust.as_ref().is_none_or(|source| source())
+    }
+
+    /// This step's skill-catalogue summary — empty while the workspace
+    /// is untrusted (the skill bodies are workspace text too); an
+    /// unwired source means an empty catalogue — no section renders.
     fn available_skill_summaries(&self) -> Vec<SkillSummary> {
+        if !self.prompt_inputs_trusted() {
+            return Vec::new();
+        }
         match &self.available_skills {
             Some(source) => source(),
             None => Vec::new(),

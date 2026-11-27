@@ -7,7 +7,8 @@
 //! SAME engine path as a foreground command — the agent's shell context,
 //! one process group per task, bounded output — but its lifetime is the
 //! registry's, not its spawning call's: no timeout applies, the task
-//! survives every call, and the group dies only at [`kill`](BackgroundTaskRegistry::kill)
+//! survives every call, and the whole task process tree (a `setsid`
+//! escapee included) dies only at [`kill`](BackgroundTaskRegistry::kill)
 //! or when the registry itself is dropped (prax exit).
 
 use std::collections::BTreeMap;
@@ -20,7 +21,7 @@ use prax_contract::background::{
 use prax_contract::session::AgentId;
 
 use crate::terminal::{
-    OUTPUT_BOUND_BYTES, TerminalService, drain_available, kill_process_group_by_pid,
+    OUTPUT_BOUND_BYTES, TerminalService, drain_available, kill_process_tree_by_pid,
     set_stdout_nonblocking, spawn_shell, wrapper_preamble,
 };
 
@@ -128,7 +129,7 @@ impl Drop for BackgroundTaskRegistry {
             };
             if task.status == BackgroundTaskStatus::Running {
                 task.status = BackgroundTaskStatus::Killed;
-                kill_process_group_by_pid(entry.pid);
+                kill_process_tree_by_pid(entry.pid);
             }
         }
     }
@@ -285,7 +286,7 @@ impl BackgroundRegistry for BackgroundTaskRegistry {
         // snapshot — the kill is a no-op, never a lie.
         if state.status == BackgroundTaskStatus::Running {
             state.status = BackgroundTaskStatus::Killed;
-            kill_process_group_by_pid(entry.pid);
+            kill_process_tree_by_pid(entry.pid);
         }
         Some(BackgroundTaskSnapshot {
             task_id: task_id.to_owned(),

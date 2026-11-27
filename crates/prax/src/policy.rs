@@ -21,6 +21,11 @@ pub(crate) fn serve_policy() -> Policy {
             Rule::exact("builtin/view", Effect::Allow),
             Rule::exact("builtin/find", Effect::Allow),
             Rule::exact("builtin/search", Effect::Allow),
+            // A background task the human approved to start (`builtin/
+            // run` with `run_in_background`) stays pollable and killable
+            // — the task door is part of that approval, not a new
+            // effect.
+            Rule::exact("builtin/task_output", Effect::Allow),
             Rule::exact("skill/*", Effect::Allow),
             Rule::exact("tool-subagent/*", Effect::Allow),
             Rule::exact("tool-workflow/*", Effect::Allow),
@@ -83,6 +88,10 @@ pub(crate) fn plan_policy() -> Policy {
             // rewind restores files, which plan mode refuses like any
             // other mutation.
             Rule::exact("builtin/todo", Effect::Allow),
+            // Read-only polling of a task the operator approved to
+            // start; its `kill` only ever touches a task plan mode
+            // could not have started itself.
+            Rule::exact("builtin/task_output", Effect::Allow),
             Rule::exact("builtin/rewind", Effect::Deny).with_reason(PLAN_MODE_DENY_REASON),
         ],
         Effect::Deny,
@@ -102,10 +111,13 @@ const TRUST_DENY_REASON: &str =
     "untrusted workspace: read-only until /trust confirms it (or PRAX_TRUST=1)";
 
 /// The restricted posture for a workspace nobody has trusted yet: the
-/// plan shape (reads, searches, skills and the todo bookkeeping
-/// allowed) with the trust's own refusal reason instead of the plan's.
-/// This is what boots when `<workspace>/.prax/trusted` is absent and
-/// `PRAX_TRUST` does not say `1`.
+/// plan shape (reads, searches and the todo bookkeeping allowed) with
+/// the trust's own refusal reason instead of the plan's. The skill
+/// door refuses too (fx1-prompt-trust): skill bodies are workspace
+/// text, and "nothing file-derived applies before trust" must hold for
+/// the prompt surface as well as the effects. This is what boots when
+/// the launch directory is absent from the operator-level trust store
+/// and `PRAX_TRUST` does not say `1`.
 pub(crate) fn restricted_policy() -> Policy {
     Policy::from_rules(
         vec![
@@ -113,13 +125,17 @@ pub(crate) fn restricted_policy() -> Policy {
             Rule::exact("builtin/view", Effect::Allow),
             Rule::exact("builtin/find", Effect::Allow),
             Rule::exact("builtin/search", Effect::Allow),
-            Rule::exact("skill/*", Effect::Allow),
             Rule::exact("tool-subagent/*", Effect::Deny).with_reason(TRUST_DENY_REASON),
             Rule::exact("tool-workflow/*", Effect::Deny).with_reason(TRUST_DENY_REASON),
+            Rule::exact("skill/*", Effect::Deny).with_reason(TRUST_DENY_REASON),
             Rule::exact("builtin/write", Effect::Deny).with_reason(TRUST_DENY_REASON),
             Rule::exact("builtin/edit", Effect::Deny).with_reason(TRUST_DENY_REASON),
             Rule::exact("builtin/run", Effect::Deny).with_reason(TRUST_DENY_REASON),
             Rule::exact("builtin/rewind", Effect::Deny).with_reason(TRUST_DENY_REASON),
+            // The task door can act (a `kill`), so it refuses with the
+            // trust reason like every other effectful door — though
+            // nothing can start a task here for it to act on.
+            Rule::exact("builtin/task_output", Effect::Deny).with_reason(TRUST_DENY_REASON),
             Rule::exact("builtin/todo", Effect::Allow),
         ],
         Effect::Deny,
@@ -129,8 +145,8 @@ pub(crate) fn restricted_policy() -> Policy {
 /// Whether the booting workspace is trusted for full-posture effects —
 /// the two-variant enum (not a bool) so the boot call site reads by
 /// name. Computed by the composition root from
-/// [`crate::config::workspace_trusted`] (the marker file, or
-/// `PRAX_TRUST=1` for CI).
+/// [`crate::config::workspace_trusted`] (the operator-level trust
+/// store, or `PRAX_TRUST=1` for CI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceTrust {
     /// Full posture: the resolved initial mode decides the door.
@@ -190,6 +206,15 @@ pub(crate) fn initial_policy(mode: &str, file_rules: &[Rule]) -> Policy {
 const UNTRUSTED_SWITCH_REFUSAL: &str = "untrusted workspace: confirm it with /trust before switching modes \
      (or set PRAX_TRUST=1 where no dialog is possible)";
 
+/// Why a serve boot refuses the `permissive` switch at ANY point in
+/// the session (fx1-serve-permissive): `permissive` auto-approves
+/// `builtin/run`, and behind a reachable listener that is exactly the
+/// posture the boot itself refuses (`refused_posture` — one token-less
+/// request used to convert the human gate into auto-approve).
+const SERVE_PERMISSIVE_REFUSAL: &str = "refused: \"permissive\" behind a gateway listens on the \
+     network while auto-approving every `builtin/run` — serve mode keeps the human \
+     gate (switch to default, plan, or accept-edits)";
+
 /// The composed runtime policy behind every mode/trust seam: the
 /// operator's `prax.toml` rule rows, the trust gate, and the boot's
 /// gateway posture in ONE place. The boot builds it (from the RAW file
@@ -210,8 +235,11 @@ pub struct ModeComposition {
     /// decider refuses closed.
     gateway: bool,
     /// The trust gate: false until the boot read the workspace as
-    /// trusted or the operator ran `/trust` in this session.
-    trusted: AtomicBool,
+    /// trusted or the operator ran `/trust` in this session. Arc'd so
+    /// the composition can hand readers a live handle (the driver's
+    /// prompt-input gate) instead of a copied snapshot — the
+    /// composition stays the single source of the fact.
+    trusted: std::sync::Arc<AtomicBool>,
 }
 
 impl cordis_core::Service for ModeComposition {
@@ -248,7 +276,7 @@ impl ModeComposition {
         Self {
             file_rules,
             gateway,
-            trusted: AtomicBool::new(trusted),
+            trusted: std::sync::Arc::new(AtomicBool::new(trusted)),
         }
     }
 
@@ -258,22 +286,39 @@ impl ModeComposition {
         self.trusted.load(Ordering::SeqCst)
     }
 
+    /// A live handle on the trust fact — the same cell [`ModeComposition::is_trusted`]
+    /// reads, so a holder sees every later `/trust` lift. The
+    /// composition root hands this to the agent loop's prompt-input
+    /// gate: file-derived prompt content (workspace instructions, the
+    /// skill catalogue) may only reach the model once the workspace is
+    /// trusted, and it must appear from the FIRST step after the lift.
+    #[must_use]
+    pub fn trust_source(&self) -> std::sync::Arc<AtomicBool> {
+        std::sync::Arc::clone(&self.trusted)
+    }
+
     /// The composed policy a switch to `mode` installs: an unknown mode
-    /// refuses with the honest reason; an untrusted workspace refuses
-    /// with the trust reason (the ceiling survives switching); a
-    /// trusted one composes the file rules FIRST, then the mode's own
-    /// rules — never a bare mode posture.
+    /// refuses with the honest reason; `permissive` behind this boot's
+    /// gateway refuses with the serve-posture reason (the live
+    /// counterpart of the boot's own refusal); an untrusted workspace
+    /// refuses with the trust reason (the ceiling survives switching);
+    /// a trusted one composes the file rules FIRST, then the mode's
+    /// own rules — never a bare mode posture.
     ///
     /// # Errors
     ///
-    /// The refused switches — an unknown mode, or an untrusted
-    /// workspace — as human-readable reasons.
+    /// The refused switches — an unknown mode, a serve-boot
+    /// `permissive`, or an untrusted workspace — as human-readable
+    /// reasons.
     pub fn policy_for(&self, mode: &str) -> Result<Policy, String> {
         if !KNOWN_MODES.contains(&mode) {
             return Err(format!(
                 "unknown mode \"{mode}\" (known: {})",
                 KNOWN_MODES.join(", ")
             ));
+        }
+        if self.gateway && mode == "permissive" {
+            return Err(SERVE_PERMISSIVE_REFUSAL.to_owned());
         }
         if !self.is_trusted() {
             return Err(UNTRUSTED_SWITCH_REFUSAL.to_owned());
@@ -309,8 +354,9 @@ impl ModeComposition {
     /// Commit the operator's trust in this session: lift the gate,
     /// swap the live policy to the composed trust posture (file rules
     /// first), and return the posture name for labels and notes. The
-    /// CALLER writes the marker afterwards — the write is the on-disk
-    /// commit point every NEXT boot reads.
+    /// CALLER has already persisted the trust record (see
+    /// [`trust_session`], which writes BEFORE calling this — the
+    /// fail-closed order, so a failed write never lifts).
     pub fn trust(&self, live: &LivePolicy) -> &'static str {
         let (name, policy) = self.trust_posture();
         self.trusted.store(true, Ordering::SeqCst);
@@ -319,26 +365,35 @@ impl ModeComposition {
     }
 }
 
-/// The `/trust` flow for a live session (the TUI seam): lift the live
-/// policy through the boot's composition, then write the trust marker —
-/// the on-disk commit point every NEXT boot reads. Returns the posture
-/// name the live policy now carries (`default` behind a gateway,
-/// `permissive` in a gateway-less boot) so callers can label honestly.
+/// The `/trust` flow for a live session (the TUI seam): persist the
+/// operator-level trust record FIRST, then lift the live policy
+/// through the boot's composition. The order is the fail-closed one
+/// (fx1-trust-order): a failed write returns `Err` and the session
+/// stays fully restricted — the old lift-first order left the session
+/// permissive behind an error and an "untrusted" label. Returns the
+/// posture name the live policy now carries (`default` behind a
+/// gateway, `permissive` in a gateway-less boot) so callers can label
+/// honestly.
 ///
 /// # Errors
 ///
 /// No live policy or no [`ModeComposition`] behind `ctx` (nothing
-/// happened), or the marker write refused — human-readable.
-pub fn trust_session(ctx: &Context, workspace: &Path) -> Result<String, String> {
+/// happened), or the trust-store write refused (the session stays
+/// restricted) — human-readable.
+pub fn trust_session(
+    ctx: &Context,
+    trust_store: &Path,
+    launch_dir: &Path,
+) -> Result<String, String> {
     let live = ctx
         .try_service::<LivePolicy>()
         .map_err(|error| format!("no live policy in this stack: {error}"))?;
     let composition = ctx
         .try_service::<ModeComposition>()
         .map_err(|error| format!("no mode composition in this stack: {error}"))?;
+    crate::config::write_trust(trust_store, launch_dir)
+        .map_err(|error| format!("could not write the trust record: {error}"))?;
     let posture = composition.trust(&live);
-    crate::config::write_trust_marker(workspace)
-        .map_err(|error| format!("could not write the trust marker: {error}"))?;
     Ok(posture.to_owned())
 }
 
@@ -522,6 +577,43 @@ mod tests {
         );
     }
 
+    /// RED (round 5): `builtin/task_output` had no row in any posture
+    /// factory, so it fell to the default Deny — a background task
+    /// started WITH human approval (`builtin/run` +
+    /// `run_in_background`) could then never be polled or killed.
+    /// Polling and killing a task the operator approved to start is
+    /// part of that approval: allow in serve, accept-edits, and plan
+    /// (read-only polling there; its `kill` only ever touches a task
+    /// the operator approved). Permissive allows it through
+    /// `builtin/*`; the restricted posture denies — nothing can start a
+    /// background task there — with the trust reason like every other
+    /// effectful door it names.
+    #[test]
+    fn task_output_is_reachable_wherever_tasks_can_start() {
+        for (name, posture) in [
+            ("serve", serve_policy()),
+            ("permissive", permissive_policy()),
+            ("accept-edits", accept_edits_policy()),
+            ("plan", plan_policy()),
+        ] {
+            assert!(
+                matches!(
+                    posture.decide(&tool("builtin/task_output")),
+                    Decision::Allow
+                ),
+                "{name} keeps the approved background task reachable: {:?}",
+                posture.decide(&tool("builtin/task_output"))
+            );
+        }
+        match restricted_policy().decide(&tool("builtin/task_output")) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("untrusted workspace"),
+                "the restricted posture refuses the task door with the trust reason: {reason}"
+            ),
+            other => panic!("an untrusted workspace must refuse the task door: {other:?}"),
+        }
+    }
+
     /// The four known modes resolve to distinct, honest postures: plan
     /// refuses everything that can act with the plan's own reason;
     /// accept-edits allows the file effects and still asks for
@@ -585,7 +677,11 @@ mod tests {
     /// ever confirmed the directory. The restricted posture refuses
     /// everything that can act with the trust's own reason (the way
     /// out: `/trust`), keeps the read-only surface, and layers operator
-    /// file rules first, exactly like the mode postures do.
+    /// file rules first, exactly like the mode postures do. RED
+    /// (fx1-prompt-trust): the skill bodies are workspace text too, so
+    /// `skill/*` refuses with the trust reason like every other
+    /// file-derived prompt input — an untrusted boot injects nothing
+    /// the workspace controls.
     #[test]
     fn the_restricted_posture_refuses_effects_with_the_trust_reason() {
         let restricted = restricted_policy();
@@ -607,6 +703,7 @@ mod tests {
             "builtin/rewind",
             "tool-subagent/task",
             "tool-workflow/workflow",
+            "skill/docs",
         ] {
             match restricted.decide(&tool(target)) {
                 Decision::Deny { reason } => assert!(
@@ -764,9 +861,10 @@ mod tests {
     /// dropped by every switch, and in an untrusted workspace one
     /// switch lifted the whole trust gate. The composed seams: an
     /// untrusted switch refuses (the ceiling holds), `/trust` lifts to
-    /// the trusted-local posture (gateway-less) and writes the marker,
-    /// and every post-trust switch composes the file rules FIRST. Red
-    /// on the pre-fix code through its boot-level siblings (`the_mode_
+    /// the trusted-local posture (gateway-less) after recording the
+    /// directory in the operator store, and every post-trust switch
+    /// composes the file rules FIRST. Red on the pre-fix code through
+    /// its boot-level siblings (`the_mode_
     /// switch_composes_the_operator_file_rules`,
     /// `mode_switch_preserves_trust_in_an_untrusted_workspace`); this
     /// unit form pins the composition at its own seam.
@@ -814,15 +912,17 @@ mod tests {
         assert!(error.contains("yolo"), "names the bad mode: {error}");
 
         // /trust: lifts to the trusted-local posture (gateway-less),
-        // writes the marker, and the label name comes back.
-        let posture = trust_session(&ctx, &workspace).expect("the session trusts");
+        // records the directory in the operator-level store, and the
+        // label name comes back.
+        let store = root.join("operator-store").join("trusted.toml");
+        let posture = trust_session(&ctx, &store, &workspace).expect("the session trusts");
         assert_eq!(
             posture, "permissive",
             "gateway-less /trust is trusted-local"
         );
         assert!(
-            workspace.join(".prax").join("trusted").is_file(),
-            "the marker is written"
+            crate::config::is_trusted(&store, &workspace),
+            "the trust store lists the launch directory"
         );
         assert!(
             matches!(
@@ -897,5 +997,104 @@ mod tests {
             ),
             "the operator's file rule composes into the trust posture"
         );
+    }
+
+    /// RED (fx1-serve-permissive, live-probed): `POST /v1/mode
+    /// {"mode":"permissive"}` on a trusted SERVE boot returned 200 and
+    /// converted the listener into auto-approve — the exact posture the
+    /// boot itself refuses (`refused_posture` checked only the INITIAL
+    /// mode). The composition must refuse `permissive` whenever the
+    /// boot carries a gateway, mirroring the boot refusal; gateway-less
+    /// boots (the TUI, headless turns) keep permissive — their
+    /// operator's explicit /trust or headless posture IS the approval.
+    #[test]
+    fn a_gateway_composition_refuses_the_permissive_switch() {
+        use std::sync::Arc;
+
+        let serve = ModeComposition::new(Vec::new(), true, true);
+        let error = serve
+            .policy_for("permissive")
+            .expect_err("permissive behind a gateway must refuse");
+        assert!(
+            error.contains("permissive") && error.contains("gateway"),
+            "the refusal names the posture and the listener: {error}"
+        );
+        // The refusal survives the switch seam, and the live policy is
+        // untouched (still the boot's ask posture).
+        let live = Arc::new(LivePolicy::new(serve_policy()));
+        let error = serve.switch(&live, "permissive").expect_err("refused");
+        assert!(error.contains("permissive"), "{error}");
+        assert!(
+            matches!(
+                live.current().decide(&tool("builtin/run")),
+                Decision::Ask { .. }
+            ),
+            "a refused switch leaves the human gate in force"
+        );
+        // The ask-posture modes still switch behind the gateway.
+        for mode in ["default", "plan", "accept-edits"] {
+            assert!(
+                serve.policy_for(mode).is_ok(),
+                "{mode} stays switchable behind the gateway"
+            );
+        }
+
+        // The gateway-less boots keep permissive: the TUI and headless
+        // turns have no asker, and that pairing is the boot's own.
+        let headless = ModeComposition::new(Vec::new(), false, true);
+        let policy = headless
+            .policy_for("permissive")
+            .expect("gateway-less permissive is allowed");
+        assert!(
+            matches!(policy.decide(&tool("builtin/run")), Decision::Allow),
+            "the headless permissive posture auto-approves commands"
+        );
+    }
+
+    /// RED (fx1-trust-order, live-probed): `/trust` lifted the session
+    /// BEFORE the on-disk write — a failed write (read-only location)
+    /// left the operator staring at an error and an "untrusted" label
+    /// while the live policy was already permissive. The record is
+    /// persisted FIRST: a failed write returns `Err` and the session
+    /// stays fully restricted (fail closed).
+    #[test]
+    fn trust_persists_before_it_lifts() {
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("prax-trust-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        // An unwritable store: the parent path is a REGULAR FILE, so
+        // creating the store's directory chain fails.
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, "a file, not a directory").expect("the blocker file");
+        let store = blocker.join("prax").join("trusted.toml");
+
+        let composition = Arc::new(ModeComposition::new(Vec::new(), false, false));
+        let live = Arc::new(LivePolicy::new(restricted_policy()));
+        let ctx = cordis_core::Context::new();
+        let _live_seat = ctx
+            .provide(Arc::clone(&live))
+            .expect("the live policy seats");
+        let _composition_seat = ctx
+            .provide(Arc::clone(&composition))
+            .expect("the composition seats");
+
+        let error = trust_session(&ctx, &store, &workspace)
+            .expect_err("an unwritable trust store must refuse the lift");
+        assert!(
+            error.contains("trust record"),
+            "the refusal names the write that failed: {error}"
+        );
+        assert!(!composition.is_trusted(), "the session's gate did not lift");
+        match live.current().decide(&tool("builtin/write")) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("untrusted workspace"),
+                "the failed lift leaves the restricted posture in force: {reason}"
+            ),
+            other => panic!("a failed trust write must leave the session restricted: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

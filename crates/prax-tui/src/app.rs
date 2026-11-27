@@ -46,7 +46,7 @@ pub const SLASH_COMMANDS: [(&str, &str, SlashAction); 11] = [
     ("exit", "thoát (như Ctrl+C)", slash_exit),
     (
         "mode",
-        "vòng chế độ quyền (default → plan → accept-edits)",
+        "đổi chế độ quyền (default → plan → accept-edits) — cần /trust trước",
         slash_mode,
     ),
     (
@@ -65,18 +65,10 @@ pub const SLASH_COMMANDS: [(&str, &str, SlashAction); 11] = [
 
 /// The permission modes `/mode` cycles, in cycle order. `permissive`
 /// stays out of the cycle — it is the headless boot posture, never a
-/// stop; a boot in `permissive` enters the cycle at `default`.
+/// stop; a boot in `permissive` enters the cycle at `default`. While
+/// the workspace is UNTRUSTED the command does not cycle at all (see
+/// [`slash_mode`]) — the honest offer is no offer.
 const MODE_CYCLE: [&str; 3] = ["default", "plan", "accept-edits"];
-
-/// The cycle an UNTRUSTED workspace may step (fx4-tui-fixes: `/mode`
-/// was an undocumented second exit from the restricted posture — three
-/// presses reached the mutation-allowing `accept-edits` without
-/// `/trust`). It offers the ask-shape and plan only: every posture
-/// that lets the agent mutate (`permissive`, `accept-edits`) stays out
-/// of reach until `/trust`. The boot's `ModeComposition` refuses every
-/// switch until trust anyway — this cycle never offers what that seam
-/// must refuse.
-const UNTRUSTED_MODE_CYCLE: [&str; 2] = ["default", "plan"];
 
 /// The next mode in `cycle` after `current`; a current outside the
 /// cycle (the permissive boot, the untrusted label) enters at the head.
@@ -178,15 +170,17 @@ fn slash_mode(app: &mut App) {
         app.transcript.note("no turn worker attached".to_owned());
         return;
     };
-    // The trust ceiling shapes the offer: an untrusted workspace never
-    // sees a mutation-allowing stop (see [`UNTRUSTED_MODE_CYCLE`]);
-    // after `/trust` the full cycle returns.
-    let cycle: &[&'static str] = if link.is_trusted() {
-        &MODE_CYCLE
-    } else {
-        &UNTRUSTED_MODE_CYCLE
-    };
-    let next = next_mode(&link.mode(), cycle);
+    // The trust ceiling shapes the offer: while untrusted the
+    // composition refuses EVERY switch, so the command offers nothing
+    // (fx1-honest-offer — the old restricted cycle advertised stops the
+    // seam would refuse) and says so in one note. After `/trust` the
+    // full cycle returns.
+    if !link.is_trusted() {
+        app.transcript
+            .note("chưa thể đổi chế độ quyền trước khi /trust".to_owned());
+        return;
+    }
+    let next = next_mode(&link.mode(), &MODE_CYCLE);
     match link.set_mode(next) {
         Ok(note) => {
             app.status.mode = Some(next.to_owned());
@@ -846,7 +840,10 @@ impl App {
                     for (index, tool) in tools.iter().enumerate().rev() {
                         if !used[index] && &tool.name == name {
                             used[index] = true;
-                            body.clone_from(&tool.body);
+                            // This write bypasses the `Transcript`
+                            // insertion methods: sanitize here too, or
+                            // a settled body could feed the terminal.
+                            *body = crate::sanitize::sanitize_terminal_text(&tool.body);
                             break;
                         }
                     }
@@ -1060,7 +1057,9 @@ impl App {
         if let crate::blocks::Block::ToolCall { body, .. } = &mut self.transcript.blocks[at]
             && body.is_empty()
         {
-            *body = String::from(body_tail);
+            // Same gate as the `Transcript` insertion methods: the
+            // driver's streamed tail bypasses them.
+            *body = crate::sanitize::sanitize_terminal_text(body_tail);
         }
     }
 
@@ -1876,116 +1875,30 @@ fn attaching_seeds_the_status_model_from_the_backend_label() {
     join.join();
 }
 
-// ---------- /mode vs the trust ceiling (fx4-tui-fixes) ----------
+// ---------- /mode vs the trust ceiling (fx4-tui-fixes, fx1) ----------
 
-/// A backend shaped like a boot WITHOUT the trust composition (the
-/// `prax::switch_mode` fallback keeps bare mode swaps working there):
-/// the untrusted label tracks the trusted flag, and every named mode
-/// switches. With this rig the UI's cycle gate is the only layer left —
-/// exactly the shape the gate exists for.
-#[cfg(test)]
-struct UntrustedCycleBackend(std::sync::Mutex<(bool, String)>);
-
-#[cfg(test)]
-impl ChatBackend for UntrustedCycleBackend {
-    fn new_session(&self) -> Result<prax_contract::session::SessionId, String> {
-        Ok(prax_contract::session::SessionId(uuid::Uuid::new_v4()))
-    }
-
-    fn run_turn(
-        &self,
-        _session: &prax_contract::session::SessionId,
-        _text: &str,
-        _sink: &mut (dyn FnMut(crate::blocks::Block) + Send),
-    ) -> Result<crate::backend::TurnOutcome, String> {
-        unreachable!("no turn is driven here")
-    }
-
-    fn cancel(&self) {}
-
-    fn label(&self) -> String {
-        "scripted".to_owned()
-    }
-
-    fn mode(&self) -> String {
-        self.0.lock().expect("cycle lock poisoned").1.clone()
-    }
-
-    fn set_mode(&self, mode: &str) -> Result<String, String> {
-        self.0.lock().expect("cycle lock poisoned").1 = mode.to_owned();
-        Ok(format!("đã chuyển chế độ quyền: {mode}"))
-    }
-
-    fn is_trusted(&self) -> bool {
-        self.0.lock().expect("cycle lock poisoned").0
-    }
-
-    fn trust_workspace(&self) -> Result<String, String> {
-        let mut state = self.0.lock().expect("cycle lock poisoned");
-        state.0 = true;
-        state.1 = "permissive".to_owned();
-        Ok("đã tin cậy workspace này — chế độ quyền: permissive".to_owned())
-    }
-}
-
-/// RED (fx4-tui-fixes, MED — the undocumented second exit from the
-/// untrusted posture): `/mode`'s cycle offered `accept-edits` in an
-/// UNTRUSTED workspace — three presses lifted the restricted boot into
-/// a mutation-allowing posture without `/trust`. While untrusted, the
-/// cycle must offer the ask-shape and plan only; after `/trust` the
-/// full cycle returns. Red on old code: press three landed on
-/// `accept-edits`.
+/// RED (fx4-tui-fixes, rewritten by fx1-honest-offer): `/mode`'s help
+/// row once advertised a cycle the seam does not always honor — while
+/// the workspace is untrusted the command does not cycle at all, so
+/// the row must say the trust requirement out loud. The behavior side
+/// (no presses move the posture until `/trust`; the full cycle after)
+/// is pinned on a REAL booted composition in
+/// `backend::trust_tests::the_mode_path_stays_inside_the_trust_
+/// ceiling_until_trust`; this pins the advertised offer to the honest
+/// one. Red on old code: the row named the cycle without any trust
+/// caveat.
 #[test]
-fn the_mode_cycle_never_reaches_a_mutation_posture_while_untrusted() {
-    use crate::events::KeyEvent as K;
-    use crate::events::TermEvent;
-
-    let backend = std::sync::Arc::new(UntrustedCycleBackend(std::sync::Mutex::new((
-        false,
-        "chưa tin cậy".to_owned(),
-    ))));
-    let mut app = App::new("prax".to_owned(), "glm".to_owned());
-    let worker_backend: std::sync::Arc<dyn ChatBackend> =
-        std::sync::Arc::<UntrustedCycleBackend>::clone(&backend);
-    let (link, mut join) = TurnWorker::spawn(worker_backend).split();
-    app.attach_turns(link);
-    assert_eq!(
-        app.status.mode.as_deref(),
-        Some("chưa tin cậy"),
-        "the untrusted boot labels the status line"
+fn the_mode_help_row_names_the_trust_requirement() {
+    let (_, description, _) = SLASH_COMMANDS
+        .iter()
+        .find(|(name, _, _)| *name == "mode")
+        .expect("the /mode row stays in the table");
+    assert!(
+        description.contains("/trust"),
+        "the help row names the trust requirement: {description}"
     );
-
-    // Six presses through the typed command: every stop keeps the
-    // mutation-allowing postures out of reach while untrusted.
-    for press in 1..=6 {
-        app.input = "/mode".to_owned();
-        app.on_event(TermEvent::Key(K::Enter));
-        let mode = backend.mode();
-        assert!(
-            matches!(mode.as_str(), "chưa tin cậy" | "default" | "plan"),
-            "press {press} offered {mode:?} in an untrusted workspace — \
-             the mutation-allowing postures must stay out of the cycle"
-        );
-    }
-
-    // `/trust` restores the full cycle: three presses reach
-    // accept-edits.
-    app.input = "/trust".to_owned();
-    app.on_event(TermEvent::Key(K::Enter));
-    assert_eq!(
-        backend.mode(),
-        "permissive",
-        "the lift swaps to the gateway-less posture"
+    assert!(
+        description.contains("default") && description.contains("accept-edits"),
+        "the help row still advertises the trusted cycle: {description}"
     );
-    for expected in ["default", "plan", "accept-edits"] {
-        app.input = "/mode".to_owned();
-        app.on_event(TermEvent::Key(K::Enter));
-        assert_eq!(
-            backend.mode(),
-            expected,
-            "after /trust the full cycle returns ({expected})"
-        );
-    }
-    app.turns = None;
-    join.join();
 }

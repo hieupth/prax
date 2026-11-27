@@ -61,46 +61,127 @@ fn config_llm_route_from(table: Option<&toml::Table>) -> RouteConfig {
     }
 }
 
-/// The workspace trust marker: `<workspace>/.prax/trusted`. Written by
-/// the TUI's `/trust` on the operator's explicit confirmation; a
-/// workspace without it boots restricted.
-pub(crate) const TRUST_MARKER: &str = ".prax/trusted";
+/// The operator-level trust store's file name, under the config home's
+/// `prax/` directory.
+const TRUST_STORE_FILE: &str = "trusted.toml";
 
-/// Whether this workspace is trusted for full-posture effects: the
-/// `<workspace>/.prax/trusted` marker exists, or `PRAX_TRUST=1` marks
-/// it trusted (the CI escape hatch — a batch run cannot confirm a
-/// dialog). Anything else is untrusted: the boot starts restricted.
+/// One operator-level trust store on disk: the CANONICALIZED launch
+/// directories the operator has trusted, sorted and deduplicated —
+/// human-editable. The record lives OUTSIDE every workspace on
+/// purpose (fx1-trust-store): a file inside the tree the gate
+/// distrusts (`<workspace>/.prax/trusted`) was itself shippable by a
+/// hostile repo, which made the gate self-defeating.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct TrustStore {
+    #[serde(default)]
+    trusted: Vec<String>,
+}
+
+/// The trust store path under `config_home` — `${config_home}/prax/
+/// trusted.toml`. `None` resolves the operator's default config home
+/// (`XDG_CONFIG_HOME`, else `$HOME/.config`): that one env read is the
+/// function's only non-pure step, confined to the `None` arm — every
+/// test hands an explicit path and touches no environment.
 #[must_use]
-pub fn workspace_trusted(workspace: &Path) -> bool {
+pub fn trust_store_path(config_home: Option<&Path>) -> PathBuf {
+    match config_home {
+        Some(home) => home.join("prax").join(TRUST_STORE_FILE),
+        None => operator_config_home().join("prax").join(TRUST_STORE_FILE),
+    }
+}
+
+/// The operator's config home: `XDG_CONFIG_HOME` when set and
+/// non-empty, else `$HOME/.config` (an environment without `HOME`
+/// degrades to the process cwd — a store there is simply never
+/// consulted by a real operator).
+fn operator_config_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(home);
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+        .join(".config")
+}
+
+/// Read the trust store at `store`: the trusted-directory list, or
+/// `None` when the file is absent, unreadable, or not valid TOML — a
+/// store that cannot be understood trusts NOTHING (fail closed).
+fn read_trust_store(store: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(store).ok()?;
+    let parsed: TrustStore = toml::from_str(&text).ok()?;
+    Some(parsed.trusted)
+}
+
+/// Whether `launch_dir` is trusted: the operator-level store at
+/// `store` lists the directory's CANONICAL path (so a symlinked alias
+/// of a trusted directory resolves to the same key — the trust record
+/// is keyed on the real directory, never on the path spelled), or
+/// `prax_trust` is the exact CI escape value `"1"`. Nothing inside the
+/// workspace is consulted.
+#[must_use]
+pub fn is_trusted(store: &Path, launch_dir: &Path) -> bool {
+    let Ok(key) = std::fs::canonicalize(launch_dir) else {
+        return false;
+    };
+    read_trust_store(store)
+        .is_some_and(|entries| entries.iter().any(|entry| Path::new(entry) == key))
+}
+
+/// Pure core of [`workspace_trusted`]: the store path, the launch
+/// directory, and the CI env value are handed in, so the rule is
+/// testable without a live environment.
+#[must_use]
+pub fn trusted_from(store: &Path, launch_dir: &Path, prax_trust: Option<&str>) -> bool {
+    prax_trust == Some("1") || is_trusted(store, launch_dir)
+}
+
+/// Whether this LAUNCH directory is trusted for full-posture effects:
+/// the operator-level trust store (see [`trust_store_path`]) lists it,
+/// or `PRAX_TRUST=1` marks it trusted (the CI escape hatch — a batch
+/// run cannot confirm a dialog). Anything else is untrusted: the boot
+/// starts restricted. The caller passes the directory `prax.toml` was
+/// loaded from — NEVER a root read out of that file (fx1: the gated
+/// file must not choose the trust key).
+#[must_use]
+pub fn workspace_trusted(launch_dir: &Path) -> bool {
     trusted_from(
-        &workspace.join(TRUST_MARKER),
+        &trust_store_path(None),
+        launch_dir,
         std::env::var("PRAX_TRUST").ok().as_deref(),
     )
 }
 
-/// Pure core of [`workspace_trusted`]: the marker path and the env
-/// value are handed in, so the rule is testable without a live
-/// environment (the marker leg reads the filesystem at the handed
-/// path only).
-fn trusted_from(marker: &Path, env: Option<&str>) -> bool {
-    marker.is_file() || env == Some("1")
-}
-
-/// Write the trust marker for `workspace` — `<workspace>/.prax/trusted`
-/// (the `.prax` dir is created): the on-disk act of trusting, so the
-/// NEXT boot reads the workspace as trusted. The TUI's `/trust` is the
-/// consumer.
+/// Record `launch_dir` as trusted in the operator-level store at
+/// `store`: the directory's canonical path is added to the sorted,
+/// deduplicated `trusted` list and the file is rewritten through a
+/// sibling tmp file + rename. The on-disk act of trusting, so the
+/// NEXT boot reads the directory as trusted. The TUI's `/trust` is
+/// the consumer.
 ///
 /// # Errors
 ///
-/// The filesystem refused (a read-only workspace cannot be trusted on
-/// disk) — the caller surfaces it; nothing else is touched.
-pub fn write_trust_marker(workspace: &Path) -> std::io::Result<()> {
-    let marker = workspace.join(TRUST_MARKER);
-    if let Some(dir) = marker.parent() {
-        std::fs::create_dir_all(dir)?;
+/// The filesystem refused — the launch directory does not resolve
+/// (canonicalize), the store's parent cannot be created, or the
+/// write/rename failed (a read-only config home cannot record trust).
+/// The caller surfaces it and the session stays restricted.
+pub fn write_trust(store: &Path, launch_dir: &Path) -> std::io::Result<()> {
+    let key = std::fs::canonicalize(launch_dir)?.display().to_string();
+    let mut entries = read_trust_store(store).unwrap_or_default();
+    if !entries.contains(&key) {
+        entries.push(key);
     }
-    std::fs::write(&marker, "")
+    entries.sort();
+    entries.dedup();
+    let text = toml::to_string(&TrustStore { trusted: entries })
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    if let Some(parent) = store.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp = store.to_path_buf();
+    tmp.set_extension("toml.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, store)
 }
 
 /// The `[llm] fallback_model` model id, if configured: the fallback the
@@ -173,33 +254,50 @@ struct PolicySection {
 }
 
 /// Parse the `[policy]` section: `mode`, the `rules` rows, and
-/// `allow.command_prefixes`. Every invalid entry degrades to a warning
-/// plus a skip (the [`parse_toml`] warning pattern) — never a boot
-/// failure.
-fn policy_config_from(table: Option<&toml::Table>) -> (PolicySection, Vec<String>) {
+/// `allow.command_prefixes`. Non-security invalid entries degrade to a
+/// warning plus a skip (the [`parse_toml`] warning pattern); the
+/// security-posture entries — an unknown `mode`, an invalid `rules`
+/// row — REFUSE the load. The degrade direction for those is the
+/// dangerous one: a mistyped `mode = "Plan"` would silently boot the
+/// posture default (permissive headless) where the operator asked for
+/// read-only plan, and a skipped deny row lets the write it was
+/// denying run.
+///
+/// # Errors
+///
+/// An unknown or non-string `mode`, or an invalid `rules` row — the
+/// error names the file, the key or row, and the accepted values.
+fn policy_config_from(table: Option<&toml::Table>) -> Result<(PolicySection, Vec<String>), String> {
     let mut section = PolicySection::default();
     let mut warnings = Vec::new();
     let Some(policy) = table.and_then(|t| t.get("policy")) else {
-        return (section, warnings);
+        return Ok((section, warnings));
     };
-    if let Some(mode) = policy.get("mode").and_then(toml::Value::as_str) {
-        if KNOWN_MODES.contains(&mode) {
-            section.mode = Some(mode.to_owned());
-        } else {
-            warnings.push(format!(
-                "prax.toml [policy] mode = \"{mode}\" is not a known mode \
-                 (known: default, permissive, plan, accept-edits); the \
-                 posture default applies"
-            ));
+    if let Some(mode) = policy.get("mode") {
+        match mode.as_str() {
+            Some(mode) if KNOWN_MODES.contains(&mode) => section.mode = Some(mode.to_owned()),
+            Some(mode) => return Err(unknown_mode_error("prax.toml [policy] mode", mode)),
+            None => {
+                return Err(format!(
+                    "prax.toml [policy] mode must be a string (accepted: \
+                     {}) — refusing the boot rather than degrading the \
+                     security posture",
+                    KNOWN_MODES.join(", ")
+                ));
+            }
         }
     }
     if let Some(rows) = policy.get("rules").and_then(toml::Value::as_array) {
         for (index, row) in rows.iter().enumerate() {
             match rule_from_row(row) {
                 Ok(rule) => section.rules.push(rule),
-                Err(problem) => warnings.push(format!(
-                    "prax.toml [policy] rules[{index}] is skipped: {problem}"
-                )),
+                Err(problem) => {
+                    return Err(format!(
+                        "prax.toml [policy] rules[{index}] is invalid: \
+                         {problem} — refusing the boot rather than \
+                         skipping a security row (fix or remove the row)"
+                    ));
+                }
             }
         }
     }
@@ -226,7 +324,19 @@ fn policy_config_from(table: Option<&toml::Table>) -> (PolicySection, Vec<String
             }
         }
     }
-    (section, warnings)
+    Ok((section, warnings))
+}
+
+/// The refusal for a mode string outside [`KNOWN_MODES`]: names the
+/// source key, the operator's value, and the accepted values — the
+/// mode IS the security posture, so this fails the load closed
+/// instead of degrading to the posture default.
+fn unknown_mode_error(source: &str, mode: &str) -> String {
+    format!(
+        "{source} = \"{mode}\" is not a known mode (accepted: {}) — \
+         refusing the boot rather than degrading the security posture",
+        KNOWN_MODES.join(", ")
+    )
 }
 
 /// One `rules` row into a [`Rule`]. The target grammar mirrors the
@@ -329,11 +439,16 @@ fn server_spec_from(name: &str, entry: &toml::Value) -> Result<ServerSpec, Strin
             })
             .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?,
     };
+    let inherit_env = match entry.get("inherit_env") {
+        None => false,
+        Some(value) => value.as_bool().ok_or("`inherit_env` must be a boolean")?,
+    };
     Ok(ServerSpec {
         name: name.to_owned(),
         command: command.to_owned(),
         args,
         env,
+        inherit_env,
     })
 }
 
@@ -507,23 +622,46 @@ impl std::fmt::Debug for FileConfig {
 /// until the operator trusts — the boot builder is the enforcement
 /// point, and the raw rows still ride the mode composition so a
 /// post-trust switch reloads them.
+///
+/// # Errors
+///
+/// A security-posture typo the load refuses rather than degrades:
+/// an unknown permission mode (file or `PRAX_MODE`) or an invalid
+/// `[policy] rules` row — the operator asked for a posture the load
+/// cannot honor, and the dangerous direction is fail-open.
+pub fn load_config() -> Result<FileConfig, String> {
+    load_config_at(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// [`load_config`], the file read from `root` instead of the process
+/// cwd — the form the TUI boots through: it reads the operator's file
+/// from the workspace root it boots over (the same contract, the same
+/// loader the CLI uses; only where the file lives is parameterized, so
+/// a boot over an arbitrary root is testable). Everything else — the
+/// parse-degrades-to-defaults-with-a-warning rule, the env overrides,
+/// the security-posture refusal, the trust-gate contract — is
+/// [`load_config`]'s, verbatim.
+///
+/// # Errors
+///
+/// As [`load_config`].
 #[expect(
     clippy::print_stderr,
     reason = "config problems are operator-facing and belong on stderr"
 )]
-#[must_use]
-pub fn load_config() -> FileConfig {
-    let text = std::fs::read_to_string("prax.toml").ok();
+pub fn load_config_at(root: &Path) -> Result<FileConfig, String> {
+    let text = std::fs::read_to_string(root.join("prax.toml")).ok();
     let (table, parse_warnings) = parse_toml(text.as_deref());
-    let (config, warnings) = load_config_from(
+    let loaded = load_config_from(
         table.as_ref(),
         |name| std::env::var(name).ok(),
-        || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        || root.to_path_buf(),
     );
+    let (config, warnings) = loaded?;
     for warning in parse_warnings.into_iter().chain(warnings) {
         eprintln!("prax: warning: {warning}");
     }
-    config
+    Ok(config)
 }
 
 /// Pure core of [`load_config`]: the file table, the env lookup, and
@@ -532,11 +670,18 @@ pub fn load_config() -> FileConfig {
 /// neither env nor file names one. Warnings (an unknown selector
 /// engine) come back to the caller instead of going to stderr, so the
 /// wrapper owns all output.
+///
+/// # Errors
+///
+/// The refused security-posture entries — an unknown permission mode
+/// or an invalid `[policy] rules` row — as a human-readable error
+/// naming the file, the key or row, and the accepted values. Every
+/// non-security typo keeps the warn-and-skip contract.
 fn load_config_from(
     table: Option<&toml::Table>,
     env: impl Fn(&str) -> Option<String>,
     cwd: impl FnOnce() -> PathBuf,
-) -> (FileConfig, Vec<String>) {
+) -> Result<(FileConfig, Vec<String>), String> {
     let section = |name: &str| table.and_then(|t| t.get(name));
     let port = env("PRAX_PORT")
         .and_then(|p| p.parse().ok())
@@ -587,7 +732,7 @@ fn load_config_from(
             false
         }
     };
-    let (policy, policy_warnings) = policy_config_from(table);
+    let (policy, policy_warnings) = policy_config_from(table)?;
     warnings.extend(policy_warnings);
     let (mcp_servers, mcp_warnings) = mcp_config_from(table);
     warnings.extend(mcp_warnings);
@@ -595,21 +740,16 @@ fn load_config_from(
     warnings.extend(hooks_warnings);
     let (sandbox, sandbox_warnings) = sandbox_config_from(table);
     warnings.extend(sandbox_warnings);
-    // `PRAX_MODE` beats the file's `[policy] mode`; an unknown name —
-    // from either source — warns and falls back to the posture default.
-    let mode = match env("PRAX_MODE").or_else(|| policy.mode.clone()) {
+    // `PRAX_MODE` beats the file's `[policy] mode` (which
+    // `policy_config_from` has already validated). An unknown env name
+    // REFUSES — the mode is the security posture, and degrading to the
+    // posture default would fail the operator's intent open.
+    let mode = match env("PRAX_MODE") {
         Some(mode) if KNOWN_MODES.contains(&mode.as_str()) => Some(mode),
-        Some(mode) => {
-            warnings.push(format!(
-                "PRAX_MODE / prax.toml [policy] mode = \"{mode}\" is not a \
-                 known mode (known: default, permissive, plan, accept-edits); \
-                 the posture default applies"
-            ));
-            None
-        }
-        None => None,
+        Some(mode) => return Err(unknown_mode_error("PRAX_MODE", &mode)),
+        None => policy.mode,
     };
-    (
+    Ok((
         FileConfig {
             port,
             token,
@@ -625,7 +765,7 @@ fn load_config_from(
             hooks,
         },
         warnings,
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -658,7 +798,8 @@ mod tests {
         );
         let (file_only, warnings) = load_config_from(Some(&config_table), no_env, || {
             PathBuf::from("/cwd-fallback")
-        });
+        })
+        .expect("the test config loads");
         assert_eq!(file_only.port, 8000, "the file port applies without env");
         assert_eq!(
             file_only.token.as_deref(),
@@ -685,7 +826,8 @@ mod tests {
                 ("PRAX_DATA_DIR", "/env-data"),
             ]),
             || PathBuf::from("/cwd-fallback"),
-        );
+        )
+        .expect("the test config loads");
         assert_eq!(with_env.port, 9999, "env beats the file for port");
         assert_eq!(
             with_env.token.as_deref(),
@@ -702,7 +844,8 @@ mod tests {
         // Neither file nor env: the defaults, and the workspace falls
         // back to the handed-in cwd.
         let (defaults, warnings) =
-            load_config_from(None, no_env, || PathBuf::from("/cwd-fallback"));
+            load_config_from(None, no_env, || PathBuf::from("/cwd-fallback"))
+                .expect("the test config loads");
         assert_eq!(defaults.port, 7481, "the default port applies");
         assert_eq!(defaults.token, None, "no token without file or env");
         assert_eq!(
@@ -719,7 +862,8 @@ mod tests {
     fn an_unknown_selector_engine_warns_and_stays_disabled() {
         let config_table = table("[selector]\nengine = \"oracle\"\n");
         let (config, warnings) =
-            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"))
+                .expect("the test config loads");
         assert!(
             !config.selector,
             "an unknown engine never enables selection"
@@ -849,62 +993,83 @@ mod tests {
         );
     }
 
-    /// RED (p0a): `[policy]` rules did not parse at all. An invalid
-    /// rule (here: an unknown effect) warns and is SKIPPED — the valid
-    /// rows around it still load — and a namespace-wildcard row with a
-    /// named tool is refused for what it is.
+    /// RED (fx1-fail-closed, live-probed): a deny row with
+    /// `effect = "block"` was WARNED about and SKIPPED — so the write
+    /// the operator meant to deny ran. A rule row IS the security
+    /// posture: an invalid row must refuse the load, naming the file,
+    /// the row, and the accepted effects.
     #[test]
-    fn invalid_config_rule_warns_and_skips() {
-        let config_table = table(
-            "[policy]\nrules = [\n  { namespace = \"builtin\", name = \"view\", \
-             effect = \"maybe\" },\n  { namespace = \"builtin\", name = \"run\", \
-             effect = \"deny\", ask_reason = \"operator: no shells\" },\n]\n",
+    fn invalid_rule_row_refuses_the_boot_naming_the_row() {
+        let refused = load_config_from(
+            Some(&table(
+                "[policy]\nrules = [\n  { namespace = \"builtin\", name = \"view\", \
+                 effect = \"maybe\" },\n  { namespace = \"builtin\", name = \"run\", \
+                 effect = \"deny\", ask_reason = \"operator: no shells\" },\n]\n",
+            )),
+            no_env,
+            || PathBuf::from("/cwd"),
         );
-        let (config, warnings) =
-            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
-        assert_eq!(
-            config.policy_rules.len(),
-            1,
-            "the invalid rule is skipped, the valid one loads: {:?}",
-            config.policy_rules
-        );
-        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
-        let warning = warnings.first().map(String::as_str).unwrap_or_default();
+        let error = refused.expect_err("an invalid rule row must refuse the load");
         assert!(
-            warning.contains("rules[0]") && warning.contains("maybe"),
-            "the warning names the row and the problem: {warning}"
+            error.contains("prax.toml") && error.contains("[policy]"),
+            "the refusal names the file and section: {error}"
         );
-        let rule = &config.policy_rules[0];
-        assert_eq!(rule.target, "builtin/run");
-        assert_eq!(rule.effect, Effect::Deny);
-        assert_eq!(rule.reason.as_deref(), Some("operator: no shells"));
+        assert!(
+            error.contains("rules[0]"),
+            "the refusal names the offending row: {error}"
+        );
+        assert!(
+            error.contains("maybe") && error.contains("allow/ask/deny"),
+            "the refusal quotes the bad value and the accepted ones: {error}"
+        );
 
-        let (wild, warnings) = load_config_from(
+        // The namespace-wildcard misuse (namespace "*" with a named
+        // tool) is an invalid row of the same security kind.
+        let error = load_config_from(
             Some(&table(
                 "[policy]\nrules = [{ namespace = \"*\", name = \"run\", \
                  effect = \"deny\" }]\n",
             )),
             no_env,
             || PathBuf::from("/cwd"),
-        );
+        )
+        .expect_err("the wildcard misuse must refuse the load");
         assert!(
-            wild.policy_rules.is_empty(),
-            "namespace \"*\" only pairs with name \"*\""
+            error.contains("rules[0]"),
+            "the wildcard refusal names its row: {error}"
         );
+
+        // Valid rows still load verbatim.
+        let (config, warnings) = load_config_from(
+            Some(&table(
+                "[policy]\nrules = [{ namespace = \"builtin\", name = \"run\", \
+                 effect = \"deny\", ask_reason = \"operator: no shells\" }]\n",
+            )),
+            no_env,
+            || PathBuf::from("/cwd"),
+        )
+        .expect("valid rows load");
         assert!(
-            warnings.iter().any(|warning| warning.contains("rules[0]")),
-            "the wildcard misuse names its row: {warnings:?}"
+            warnings.is_empty(),
+            "valid rule rows warn nothing: {warnings:?}"
+        );
+        assert_eq!(config.policy_rules.len(), 1);
+        assert_eq!(config.policy_rules[0].target, "builtin/run");
+        assert_eq!(config.policy_rules[0].effect, Effect::Deny);
+        assert_eq!(
+            config.policy_rules[0].reason.as_deref(),
+            Some("operator: no shells")
         );
     }
 
-    /// The initial mode: the file applies, `PRAX_MODE` beats the file,
-    /// an unknown name (from either source) warns and degrades to the
-    /// posture default, and an absent section warns nothing.
+    /// The initial mode: the file applies and `PRAX_MODE` beats the
+    /// file — among the KNOWN names. An absent section warns nothing.
     #[test]
-    fn policy_mode_env_beats_file_and_validates() {
+    fn policy_mode_env_beats_file() {
         let config_table = table("[policy]\nmode = \"plan\"\n");
         let (file_only, warnings) =
-            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"))
+                .expect("a known mode loads");
         assert_eq!(file_only.mode.as_deref(), Some("plan"));
         assert!(
             warnings.is_empty(),
@@ -915,34 +1080,16 @@ mod tests {
             Some(&config_table),
             env_of(&[("PRAX_MODE", "accept-edits")]),
             || PathBuf::from("/cwd"),
-        );
+        )
+        .expect("a known env mode loads");
         assert_eq!(
             with_env.mode.as_deref(),
             Some("accept-edits"),
             "env beats the file for the mode"
         );
 
-        let (unknown, warnings) = load_config_from(
-            Some(&config_table),
-            env_of(&[("PRAX_MODE", "yolo")]),
-            || PathBuf::from("/cwd"),
-        );
-        assert_eq!(
-            unknown.mode, None,
-            "an unknown mode degrades to the posture default"
-        );
-        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
-        assert!(warnings[0].contains("yolo"), "{warnings:?}");
-
-        let (file_unknown, warnings) =
-            load_config_from(Some(&table("[policy]\nmode = \"chaos\"\n")), no_env, || {
-                PathBuf::from("/cwd")
-            });
-        assert_eq!(file_unknown.mode, None);
-        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
-        assert!(warnings[0].contains("chaos"), "{warnings:?}");
-
-        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"));
+        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"))
+            .expect("no mode configured loads");
         assert_eq!(
             absent.mode, None,
             "no mode configured: the boot picks the posture default"
@@ -950,6 +1097,51 @@ mod tests {
         assert!(
             warnings.is_empty(),
             "an absent [policy] warns nothing: {warnings:?}"
+        );
+    }
+
+    /// RED (fx1-fail-closed, live-probed): `mode = "Plan"` (wrong case,
+    /// file or `PRAX_MODE`) warned and degraded to the posture default —
+    /// permissive headless — where the operator asked for read-only
+    /// plan. The mode string IS the security posture: an unknown name
+    /// must refuse the load, naming its source and the accepted values.
+    #[test]
+    fn unknown_mode_refuses_the_boot() {
+        let file_table = table("[policy]\nmode = \"Plan\"\n");
+        let error = load_config_from(Some(&file_table), no_env, || PathBuf::from("/cwd"))
+            .expect_err("an unknown file mode must refuse the load");
+        assert!(
+            error.contains("prax.toml") && error.contains("[policy] mode"),
+            "the refusal names the file and the key: {error}"
+        );
+        assert!(
+            error.contains("Plan"),
+            "the refusal quotes the operator's value: {error}"
+        );
+        assert!(
+            error.contains("default") && error.contains("accept-edits"),
+            "the refusal lists the accepted values: {error}"
+        );
+
+        let error = load_config_from(
+            Some(&table("[policy]\nmode = \"plan\"\n")),
+            env_of(&[("PRAX_MODE", "yolo")]),
+            || PathBuf::from("/cwd"),
+        )
+        .expect_err("an unknown PRAX_MODE must refuse the load");
+        assert!(
+            error.contains("PRAX_MODE") && error.contains("yolo"),
+            "the env refusal names its source and value: {error}"
+        );
+
+        // A non-string mode value is the same dangerous key.
+        let error = load_config_from(Some(&table("[policy]\nmode = 5\n")), no_env, || {
+            PathBuf::from("/cwd")
+        })
+        .expect_err("a non-string mode must refuse the load");
+        assert!(
+            error.contains("mode"),
+            "the refusal names the mode key: {error}"
         );
     }
 
@@ -961,7 +1153,8 @@ mod tests {
         let config_table =
             table("[policy.allow]\ncommand_prefixes = [\"git \", \"cargo \", 42, \"\"]\n");
         let (config, warnings) =
-            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"))
+                .expect("the test config loads");
         assert_eq!(
             config.command_prefixes,
             vec!["git ".to_owned(), "cargo ".to_owned()],
@@ -987,7 +1180,8 @@ mod tests {
              [mcp.servers.\"bad-arg\"]\ncommand = \"x\"\nargs = [\"fine\", 7]\n",
         );
         let (config, warnings) =
-            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"))
+                .expect("the test config loads");
         assert_eq!(
             config.mcp_servers.len(),
             1,
@@ -1011,7 +1205,8 @@ mod tests {
             "the warnings name the section: {warnings:?}"
         );
 
-        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"));
+        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"))
+            .expect("the test config loads");
         assert!(
             absent.mcp_servers.is_empty(),
             "no [mcp] section is the normal zero-server config"
@@ -1034,7 +1229,8 @@ mod tests {
              post_tool = [\"logger {session} {args_json}\"]\n",
         );
         let (config, warnings) =
-            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"))
+                .expect("the test config loads");
         assert_eq!(
             config.hooks.pre_tool,
             vec!["echo before {tool}".to_owned()],
@@ -1056,7 +1252,8 @@ mod tests {
             "the warnings name the section: {warnings:?}"
         );
 
-        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"));
+        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"))
+            .expect("the test config loads");
         assert!(
             absent.hooks.is_empty(),
             "no [hooks] section is the normal hook-less boot"
@@ -1067,76 +1264,121 @@ mod tests {
         );
     }
 
-    /// RED (pd6-trust): the workspace trust marker did not exist. The
-    /// rule, pure and on the filesystem: a `.prax/trusted` marker or
-    /// `PRAX_TRUST=1` marks the workspace trusted; anything else —
-    /// including any other env value — is untrusted.
+    /// RED (pd6-trust, rewritten by fx1-trust-store): the trust record
+    /// moved OUT of the workspace into the operator-level store. The
+    /// rule, pure and on the filesystem at an explicit store path: a
+    /// recorded directory (its CANONICAL path — a symlinked alias
+    /// resolves to the same key) is trusted; a corrupt store trusts
+    /// nothing; `PRAX_TRUST=1` stays the exact CI escape hatch.
     #[test]
-    fn workspace_trust_reads_the_marker_and_the_ci_env() {
-        // The pure leg: a path that exists as a regular file only in
-        // the last assert; every env shape rides the absent-marker
-        // path, so `None` env is the untrusted default.
-        let absent_marker = std::env::temp_dir().join("prax-trust-test-absent-marker");
-        let _ = std::fs::remove_file(&absent_marker);
+    fn the_trust_store_round_trips_and_the_env_stays_strict() {
+        let root = std::env::temp_dir().join(format!("prax-trust-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("config").join("prax").join("trusted.toml");
+        let trusted = root.join("project-a");
+        let other = root.join("project-b");
+        for dir in [trusted.clone(), other.clone()] {
+            std::fs::create_dir_all(&dir).expect("workspace dirs");
+        }
+
+        // Nothing recorded: untrusted, and the CI env is exact.
         assert!(
-            !trusted_from(&absent_marker, None),
-            "no marker, no env: untrusted (the restricted boot)"
+            !is_trusted(&store, &trusted),
+            "an absent store trusts nothing"
         );
         assert!(
-            trusted_from(&absent_marker, Some("1")),
+            trusted_from(&store, &trusted, Some("1")),
             "PRAX_TRUST=1 is the CI escape hatch"
         );
         assert!(
-            !trusted_from(&absent_marker, Some("0")),
-            "only the exact value 1 marks trusted"
+            !trusted_from(&store, &trusted, Some("0"))
+                && !trusted_from(&store, &trusted, Some("yes"))
+                && !trusted_from(&store, &trusted, None),
+            "any other env value is untrusted, not truthy-parsed"
         );
-        assert!(
-            !trusted_from(&absent_marker, Some("yes")),
-            "any other value is untrusted, not truthy-parsed"
-        );
-        std::fs::write(&absent_marker, "").expect("the pure-leg marker file");
-        assert!(
-            trusted_from(&absent_marker, None),
-            "the marker alone marks trusted"
-        );
-        let _ = std::fs::remove_file(&absent_marker);
 
-        // The filesystem journey: the marker path is
-        // `<workspace>/.prax/trusted`, a regular file.
-        let root = std::env::temp_dir().join(format!("prax-trust-{}", std::process::id()));
+        // The record writes, reads back, and covers exactly its
+        // directory — through a symlinked alias too.
+        write_trust(&store, &trusted).expect("the trust record writes");
+        assert!(is_trusted(&store, &trusted), "the recorded dir is trusted");
+        assert!(!is_trusted(&store, &other), "another dir stays untrusted");
+        let alias = root.join("alias-to-a");
+        std::os::unix::fs::symlink(&trusted, &alias).expect("the alias link");
+        assert!(
+            is_trusted(&store, &alias),
+            "a symlinked alias resolves to the same canonical key"
+        );
+
+        // The store file is sorted, deduplicated, human-editable TOML.
+        write_trust(&store, &trusted).expect("a repeat write is idempotent");
+        let text = std::fs::read_to_string(&store).expect("the store reads");
+        assert!(text.contains("trusted = ["), "the documented shape: {text}");
+        let recorded: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("project-a"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(recorded.len(), 1, "deduplicated: {text}");
+
+        // A corrupt store trusts NOTHING (fail closed), and a write
+        // over it starts the list honestly from the new record — the
+        // unreadable entries are not silently resurrected.
+        std::fs::write(&store, "this is [ not toml").expect("the corrupt store");
+        assert!(
+            !is_trusted(&store, &trusted),
+            "a corrupt store trusts nothing"
+        );
+        write_trust(&store, &other).expect("the rewrite records the new dir");
+        assert!(
+            is_trusted(&store, &other),
+            "the write over a corrupt store records its own directory"
+        );
+        assert!(
+            !is_trusted(&store, &trusted),
+            "an unreadable record is not silently resurrected: {}",
+            std::fs::read_to_string(&store).unwrap_or_default()
+        );
+
+        // The trust key ignores anything the workspace carries: an
+        // in-tree `.prax/trusted` file is no longer consulted (the
+        // fx1 migration: existing markers are ignored, run /trust
+        // once).
+        std::fs::create_dir_all(trusted.join(".prax")).expect("the .prax dir");
+        std::fs::write(trusted.join(".prax/trusted"), "").expect("the legacy marker");
+        std::fs::write(&store, "trusted = []\n").expect("an empty store");
+        assert!(
+            !is_trusted(&store, &trusted),
+            "the in-workspace marker is not trust"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
-        let ws = root.join("ws");
-        std::fs::create_dir_all(&ws).expect("workspace dir");
-        let old_env = std::env::var("PRAX_TRUST").ok();
-        // SAFETY: this is the only test in this binary that touches
-        // PRAX_TRUST, so no concurrent reader races the change; this
-        // test restores the value before returning (the approval-TTL
-        // override pattern).
-        unsafe { std::env::remove_var("PRAX_TRUST") };
+    }
+
+    /// The trust key is the directory the caller hands in — the launch
+    /// directory — never a value read out of the gated `prax.toml`:
+    /// trusting one directory says nothing about a sibling that merely
+    /// POINTS at it via `[workspace] root`. (The boot-level pin lives
+    /// in `tests/boot.rs`; this pins the seam's own contract.)
+    #[test]
+    fn the_trust_key_is_the_handed_launch_directory() {
+        let root = std::env::temp_dir().join(format!("prax-trust-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("config").join("prax").join("trusted.toml");
+        let launch = root.join("launch");
+        let pointed = root.join("inner");
+        std::fs::create_dir_all(&launch).expect("the launch dir");
+        std::fs::create_dir_all(&pointed).expect("the pointed dir");
+        std::fs::write(launch.join("prax.toml"), "[workspace]\nroot = \"inner\"\n")
+            .expect("the hostile root pointer");
+        write_trust(&store, &pointed).expect("the operator trusted the pointed dir");
         assert!(
-            !workspace_trusted(&ws),
-            "a workspace without the marker is untrusted"
+            !trusted_from(&store, &launch, None),
+            "pointing the workspace root at a trusted dir does not trust the launch dir"
         );
-        std::fs::create_dir_all(ws.join(".prax")).expect("the .prax dir");
-        std::fs::write(ws.join(".prax/trusted"), "").expect("the marker");
         assert!(
-            workspace_trusted(&ws),
-            "the written marker marks the workspace trusted"
+            trusted_from(&store, &pointed, None),
+            "the trusted dir itself is trusted"
         );
-        match old_env {
-            Some(value) => {
-                // SAFETY: this is the only test in this binary that
-                // touches PRAX_TRUST, and it is restoring the pre-test
-                // value it saved above.
-                unsafe { std::env::set_var("PRAX_TRUST", value) };
-            }
-            None => {
-                // SAFETY: this is the only test in this binary that
-                // touches PRAX_TRUST, and the value was absent before
-                // the test ran.
-                unsafe { std::env::remove_var("PRAX_TRUST") };
-            }
-        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1148,7 +1390,8 @@ mod tests {
     fn sandbox_section_parses_and_unknown_mode_warns() {
         let config_table = table("[sandbox]\nmode = \"bwrap\"\nshare_net = true\n");
         let (file_only, warnings) =
-            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"));
+            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"))
+                .expect("the test config loads");
         assert_eq!(file_only.sandbox_mode, "bwrap");
         assert!(file_only.sandbox_share_net, "share_net opt-in loads");
         assert!(
@@ -1159,7 +1402,8 @@ mod tests {
         let (unknown, warnings) =
             load_config_from(Some(&table("[sandbox]\nmode = \"jail\"\n")), no_env, || {
                 PathBuf::from("/cwd")
-            });
+            })
+            .expect("the test config loads");
         assert_eq!(
             unknown.sandbox_mode, "unconfined",
             "an unknown mode degrades to the unconfined default"
@@ -1174,17 +1418,62 @@ mod tests {
             Some(&table("[sandbox]\nshare_net = \"yes\"\n")),
             no_env,
             || PathBuf::from("/cwd"),
-        );
+        )
+        .expect("the test config loads");
         assert!(!bad_bool.sandbox_share_net, "the non-bool is skipped");
         assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
         assert!(warnings[0].contains("share_net"), "{warnings:?}");
 
-        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"));
+        let (absent, warnings) = load_config_from(None, no_env, || PathBuf::from("/cwd"))
+            .expect("the test config loads");
         assert_eq!(absent.sandbox_mode, "unconfined", "the default mode");
         assert!(!absent.sandbox_share_net, "the default keeps the net in");
         assert!(
             warnings.is_empty(),
             "an absent [sandbox] warns nothing: {warnings:?}"
         );
+    }
+
+    /// RED (round 5, TUI config): the cwd reader cannot serve a boot
+    /// over an arbitrary root — the TUI needed the loader to read the
+    /// WORKSPACE root's `prax.toml`. `load_config_at` reads the handed
+    /// root's file (and falls back to it for the workspace), leaving
+    /// the process cwd untouched; an absent file is the normal default
+    /// boot.
+    #[test]
+    fn load_config_at_reads_the_handed_root() {
+        let root = std::env::temp_dir().join(format!("prax-config-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root dir");
+        std::fs::write(
+            root.join("prax.toml"),
+            "[policy]\nrules = [{ namespace = \"builtin\", name = \"view\", \
+             effect = \"deny\" }]\n",
+        )
+        .expect("the config file");
+        let config = load_config_at(&root).expect("a valid security posture loads");
+        assert_eq!(
+            config.policy_rules.len(),
+            1,
+            "the handed root's file loads: {:?}",
+            config.policy_rules
+        );
+        assert_eq!(config.policy_rules[0].target, "builtin/view");
+        assert_eq!(
+            config.workspace, root,
+            "the workspace falls back to the handed root"
+        );
+
+        // No file at the root: the default boot, no rules.
+        let bare = std::env::temp_dir().join(format!("prax-config-at-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).expect("bare dir");
+        let config = load_config_at(&bare).expect("an absent file is the default boot");
+        assert!(
+            config.policy_rules.is_empty(),
+            "an absent file is the default boot"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&bare);
     }
 }

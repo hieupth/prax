@@ -2,9 +2,15 @@
 //! honestly: there is no secret store, no detection of what a secret IS.
 //! The filter masks values it has SEEN under secret-shaped names:
 //!
-//! 1. **operator environment** — every variable whose NAME contains
-//!    `token`, `key`, `secret`, `password`, or `credential`
-//!    (case-insensitive) had its value captured when the plugin applied;
+//! 1. **operator environment** — every variable whose NAME contains a
+//!    credential marker — `token`, `key`, `secret`, `password`,
+//!    `credential`, `pass`, `passwd`, `auth`, `cert`, `private`,
+//!    `pwd`, `cookie`, `bearer`, or `signature` — where the marker is
+//!    NOT followed by another ASCII letter (case-insensitive) had its
+//!    value captured when the plugin applied. The boundary rule keeps
+//!    compounds alive: `GIT_AUTHOR_NAME` survives (`auth` is followed
+//!    by `o`) while `MY_AUTH`, `SSH_PRIVATE_KEY`, and
+//!    `PRAX_DEPLOY_PASS` are caught;
 //! 2. **session-tracked exports** — every `export NAME=value` literal a
 //!    model ran through `builtin/run` under a secret-shaped name is
 //!    captured for THAT session.
@@ -29,13 +35,60 @@ pub(crate) const REDACTED: &str = "[redacted]";
 /// appearing in ordinary words would redact half the transcript.
 const MIN_SECRET_LEN: usize = 4;
 
-/// Whether a variable NAME is secret-shaped (the pattern above).
+/// The credential markers a variable NAME is matched against
+/// (case-insensitive substrings). `passwd` needs its own entry: `pass`
+/// is bounded by the following-letter rule inside it.
+const MARKERS: [&str; 14] = [
+    "token",
+    "key",
+    "secret",
+    "password",
+    "credential",
+    "pass",
+    "passwd",
+    "auth",
+    "cert",
+    "private",
+    "pwd",
+    "cookie",
+    "bearer",
+    "signature",
+];
+
+/// Whether a variable NAME is secret-shaped: it contains one of the
+/// [`MARKERS`] at a position where the marker is NOT followed by
+/// another ASCII letter (a digit still counts — `TOKEN2` is
+/// secret-shaped). The boundary keeps compounds alive
+/// (`GIT_AUTHOR_NAME` survives, `MY_AUTH` is caught) and rejects
+/// lookalikes (`PASSPORT_NO`, `CERTAINTY`, `PRAX_DEPLOY_PATH`). A
+/// false negative leaks, so the rule errs wide; a false positive only
+/// carries a value around that never appears.
 #[must_use]
 pub(crate) fn is_secret_name(name: &str) -> bool {
     let lowered = name.to_lowercase();
-    ["token", "key", "secret", "password", "credential"]
+    MARKERS
         .iter()
-        .any(|marker| lowered.contains(marker))
+        .any(|marker| contains_marker(&lowered, marker))
+}
+
+/// Whether `lowered` holds `marker` at a position whose following
+/// character is not another ASCII letter.
+fn contains_marker(lowered: &str, marker: &str) -> bool {
+    let mut haystack = lowered;
+    while let Some(start) = haystack.find(marker) {
+        let after = &haystack[start + marker.len()..];
+        match after.chars().next() {
+            // End of name, or a non-letter (`_`, a digit): a marker
+            // occurrence.
+            None => return true,
+            Some(next) if !next.is_ascii_alphabetic() => return true,
+            // Swallowed by a compound (`AUTHOR` over `auth`): keep
+            // searching after this occurrence.
+            _ => {}
+        }
+        haystack = after;
+    }
+    false
 }
 
 /// One `export NAME=value` literal parsed out of a command line: the
@@ -206,12 +259,68 @@ mod tests {
         for name in ["PATH", "HOME", "EDITOR"] {
             assert!(!is_secret_name(name), "{name} must not match");
         }
-        // A known false positive of the substring pattern — documented,
-        // accepted: it only means a value that never appears verbatim is
-        // carried around.
+        // The following-letter boundary rule turned this old substring
+        // false positive into a clean negative: the `token` inside
+        // TOKENIZE is followed by `e`, so the name matches nothing.
         assert!(
-            is_secret_name("TOKENIZE_STOPWORDS_FILE"),
-            "the substring pattern matches TOKEN inside a longer name"
+            !is_secret_name("TOKENIZE_STOPWORDS_FILE"),
+            "a marker swallowed by a compound no longer matches"
+        );
+    }
+
+    /// RED (f2a-redact, LOW — live-probed): `PRAX_DEPLOY_PASS` leaked
+    /// verbatim — the marker list knew `password` but not `pass`, and
+    /// the other common credential spellings (`auth`, `cert`,
+    /// `private`, `pwd`, `cookie`, `bearer`, `signature`) were blind
+    /// too. A marker matches only where it is NOT followed by another
+    /// ASCII letter, so compounds survive: `GIT_AUTHOR_NAME` (`auth`
+    /// followed by `o`) and `PRAX_DEPLOY_PATH` match nothing, while
+    /// `MY_AUTH`, `CLIENT_CERT`, `SSH_PRIVATE_KEY`, and `DB_PASSWD` are
+    /// caught.
+    #[test]
+    fn credential_markers_match_without_swallowing_compounds() {
+        for name in [
+            "PRAX_DEPLOY_PASS",
+            "MY_AUTH",
+            "CLIENT_CERT",
+            "SSH_PRIVATE_KEY",
+            "DB_PASSWD",
+            "SESSION_COOKIE",
+            "ROOT_PWD",
+            "GIT_BEARER",
+            "RELEASE_SIGNATURE",
+        ] {
+            assert!(is_secret_name(name), "{name} must match");
+        }
+        for name in [
+            "PRAX_DEPLOY_PATH",
+            "GIT_AUTHOR_NAME",
+            "PASSPORT_NO",
+            "CERTAINTY",
+        ] {
+            assert!(!is_secret_name(name), "{name} must not match");
+        }
+    }
+
+    /// The widened markers work end to end: a secret-shaped export is
+    /// captured and masked, a lookalike non-secret name is not
+    /// captured at all.
+    #[test]
+    fn the_widened_markers_capture_exports_and_mask_outputs() {
+        let redactor = Redactor::empty();
+        let session = fresh_session();
+        redactor.capture_command(&session, "export PRAX_DEPLOY_PASS=hunter2-secret");
+        assert_eq!(
+            redactor.redact(Some(&session), "pass is hunter2-secret ok"),
+            "pass is [redacted] ok",
+            "the live-probed leak masks now"
+        );
+        let plain = fresh_session();
+        redactor.capture_command(&plain, "export PRAX_DEPLOY_PATH=/opt/deploy");
+        assert_eq!(
+            redactor.redact(Some(&plain), "deploying to /opt/deploy"),
+            "deploying to /opt/deploy",
+            "a lookalike non-secret name is never captured"
         );
     }
 

@@ -17,6 +17,17 @@
 //! Tools-only this wave: resources stay out, and a dead server's tool
 //! call settles as an honest failure (no reconnect).
 //!
+//! Two hard lines guard what a server can influence. Names: a server
+//! or tool name must match `^[A-Za-z0-9_.-]{1,64}$` (a tool name is
+//! additionally never `.` or `..`) — a violating server is not
+//! started, a violating tool is skipped, and the warning repr-escapes
+//! the offending name so control characters cannot forge log lines.
+//! Environment: a server process receives a curated allowlist of
+//! environment-setup variables by default ([`INHERITED_ENV_ALLOWLIST`]
+//! plus the `LC_*` family, then its configured `env` on top) — the
+//! operator's full environment passes only with the per-server
+//! `inherit_env = true` opt-in, never by default.
+//!
 //! Each server-declared tool registers through the CONTRACT registry
 //! slot (`prax/tool-registry`) as a first-class
 //! [`ToolImpl`](prax_contract::tool::ToolImpl) named
@@ -77,6 +88,90 @@ const MAX_REGISTERED_TOOLS: usize = 128;
 /// every turn.
 const MAX_TOOL_SCHEMA_BYTES: usize = 32 * 1024;
 
+/// The longest allowed server or tool name; with the character rule
+/// the full pattern is `^[A-Za-z0-9_.-]{1,64}$` (see
+/// [`is_valid_component_name`]).
+const MAX_NAME_LEN: usize = 64;
+
+/// The operator environment variables an MCP server receives BY
+/// DEFAULT: names a server needs to find its runtime and its way out —
+/// shell paths, user identity, locale, terminal, temp and XDG dirs,
+/// proxies, certificate bundles — and never credentials. Every other
+/// operator variable (API keys, tokens, cloud secrets) is withheld
+/// unless the operator opted the server in with `inherit_env = true`.
+/// The `LC_*` prefix passes as a family; the server's own configured
+/// `env` entries always pass, on top.
+const INHERITED_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "COLORTERM",
+    "TERMINFO",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+];
+
+/// Whether `name` is a valid server or tool name: 1–64 characters of
+/// ASCII letters, digits, `_`, `.`, `-` — the pattern
+/// `^[A-Za-z0-9_.-]{1,64}$`. Anything else (empty, `/` or other path
+/// tricks, `*`, control characters, non-ASCII, overlong) is refused
+/// before it can reach the model-facing registry.
+fn is_valid_component_name(name: &str) -> bool {
+    (1..=MAX_NAME_LEN).contains(&name.len())
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-')
+        })
+}
+
+/// A tool name additionally never carries the reserved path
+/// components `.` or `..`: the `mcp/<server>/<tool>` registry name
+/// must stay unambiguous.
+fn is_valid_tool_name(name: &str) -> bool {
+    is_valid_component_name(name) && name != "." && name != ".."
+}
+
+/// The operator-environment slice a default server passes: every
+/// [`INHERITED_ENV_ALLOWLIST`] name plus the whole `LC_*` family,
+/// skipping anything not valid Unicode.
+fn inheritable_environment() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for (key, value) in std::env::vars_os() {
+        let Ok(key) = key.into_string() else {
+            continue;
+        };
+        if !INHERITED_ENV_ALLOWLIST.contains(&key.as_str()) && !key.starts_with("LC_") {
+            continue;
+        }
+        if let Ok(value) = value.into_string() {
+            env.insert(key, value);
+        }
+    }
+    env
+}
+
 /// One configured MCP server: a stdio command with arguments and extra
 /// environment. Configured by the trusted profile only.
 #[derive(Clone, PartialEq, Eq)]
@@ -89,7 +184,16 @@ pub struct ServerSpec {
     pub args: Vec<String>,
     /// Extra environment for the child. Values are credentials as
     /// often as not — [`Debug for ServerSpec`] prints the keys only.
+    /// These entries always pass, whatever the environment policy.
     pub env: BTreeMap<String, String>,
+    /// Whether the child receives the operator's FULL environment.
+    /// The default, `false`, passes a curated allowlist of
+    /// environment-setup variables only — see
+    /// [`INHERITED_ENV_ALLOWLIST`] — because a third-party server is
+    /// not entitled to the operator's API keys. Set `inherit_env =
+    /// true` in the server's `prax.toml` table to pass everything;
+    /// do it only for servers the operator fully trusts.
+    pub inherit_env: bool,
 }
 
 impl std::fmt::Debug for ServerSpec {
@@ -101,6 +205,7 @@ impl std::fmt::Debug for ServerSpec {
             .field("command", &self.command)
             .field("args", &self.args)
             .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("inherit_env", &self.inherit_env)
             .finish()
     }
 }
@@ -244,9 +349,10 @@ impl ServerConnection {
     /// The full `tools/list`, following the server's cursors, under the
     /// registration caps: at most `budget` tools are kept, a tool whose
     /// serialized schema exceeds [`MAX_TOOL_SCHEMA_BYTES`] is skipped
-    /// (counted; the first skipped name is kept for the warning), and
-    /// paging stops — with `more_tools` set — once the budget is
-    /// exhausted.
+    /// (counted; the first skipped name is kept for the warning), a
+    /// tool whose name violates [`is_valid_tool_name`] is skipped the
+    /// same way, and paging stops — with `more_tools` set — once the
+    /// budget is exhausted.
     async fn list_tools(&self, budget: usize) -> Result<ToolListing, McpFailure> {
         let mut listing = ToolListing::default();
         let mut cursor: Option<String> = None;
@@ -275,6 +381,17 @@ impl ServerConnection {
                         "a listed tool carries no name".to_owned(),
                     ));
                 };
+                if !is_valid_tool_name(name) {
+                    // A name outside the rule (or the reserved `.` and
+                    // `..`) never reaches the registry: counted, and
+                    // the first offender kept repr-escaped so control
+                    // characters cannot forge the warning line.
+                    listing.invalid_names += 1;
+                    if listing.invalid_name_example.is_none() {
+                        listing.invalid_name_example = Some(format!("{name:?}"));
+                    }
+                    continue;
+                }
                 if listing.tools.len() >= budget {
                     // The registration budget is spent: whatever this
                     // server declares beyond it is not available.
@@ -351,6 +468,12 @@ struct ToolListing {
     oversized: usize,
     /// The first oversized tool's name, for the warning.
     oversized_example: Option<String>,
+    /// How many declared tools were skipped for a name that violates
+    /// the name rule.
+    invalid_names: usize,
+    /// The first violating tool's name, repr-escaped at capture so
+    /// control characters cannot forge the warning line.
+    invalid_name_example: Option<String>,
     /// Whether the server kept declaring tools past the budget.
     more_tools: bool,
 }
@@ -366,13 +489,23 @@ async fn start_server(
     let mut command = tokio::process::Command::new(&spec.command);
     command
         .args(&spec.args)
-        .envs(&spec.env)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         // The server's own stderr stays visible to the operator — the
         // spec reserves it for logs exactly so this is safe.
         .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true);
+    // The environment policy: an opted-in server gets everything,
+    // every other server gets the curated allowlist — in both cases
+    // the configured `env` entries win on top.
+    if spec.inherit_env {
+        command.envs(&spec.env);
+    } else {
+        command
+            .env_clear()
+            .envs(inheritable_environment())
+            .envs(&spec.env);
+    }
     let mut child = command.spawn().map_err(|error| {
         McpFailure::Connection(format!("could not spawn `{}`: {error}", spec.command))
     })?;
@@ -454,9 +587,12 @@ impl McpManagerService {
     /// previous set. A server that fails to start is dropped and
     /// recorded as a warning (see [`warnings`](Self::warnings)) — one
     /// broken server never fails the configuration, and never fails
-    /// silently. The registration caps are visible too: a tool over the
-    /// schema cap and a server past the tool cap each warn naming
-    /// themselves.
+    /// silently. A server whose name violates the name rule
+    /// ([`is_valid_component_name`]) is skipped the same way, the
+    /// offending name repr-escaped, as is every tool whose name
+    /// violates [`is_valid_tool_name`]. The registration caps are
+    /// visible too: a tool over the schema cap and a server past the
+    /// tool cap each warn naming themselves.
     ///
     /// # Panics
     ///
@@ -468,8 +604,26 @@ impl McpManagerService {
         // [`MAX_REGISTERED_TOOLS`] tools total, whoever declares them.
         let mut budget = MAX_REGISTERED_TOOLS;
         for spec in servers {
+            if !is_valid_component_name(&spec.name) {
+                warnings.push(format!(
+                    "mcp server name {:?} is not allowed — the server is not started \
+                     (allowed: 1-{MAX_NAME_LEN} characters of [A-Za-z0-9_.-])",
+                    spec.name
+                ));
+                continue;
+            }
             match start_server(&spec, budget).await {
                 Ok((listing, connection)) => {
+                    if listing.invalid_names > 0 {
+                        warnings.push(format!(
+                            "mcp server `{}`: {} tool(s) skipped — name not allowed \
+                             (allowed: 1-{MAX_NAME_LEN} characters of [A-Za-z0-9_.-]; \
+                             first: {})",
+                            spec.name,
+                            listing.invalid_names,
+                            listing.invalid_name_example.as_deref().unwrap_or("?"),
+                        ));
+                    }
                     if listing.oversized > 0 {
                         warnings.push(format!(
                             "mcp server `{}`: {} tool(s) skipped — input schema over the \
@@ -849,6 +1003,7 @@ mod tests {
                 command: "/no-such-binary-prax-mcp-test".to_owned(),
                 args: Vec::new(),
                 env: BTreeMap::new(),
+                inherit_env: false,
             }])
             .await;
         assert!(
@@ -881,6 +1036,7 @@ mod tests {
             command: "sh".to_owned(),
             args: vec!["-c".to_owned(), script],
             env: BTreeMap::new(),
+            inherit_env: false,
         }
     }
 
@@ -978,6 +1134,7 @@ TOOLS="${TOOLS%,}]"
             command: "demo-server".to_owned(),
             args: vec!["--fast".to_owned()],
             env,
+            inherit_env: false,
         };
         let rendered = format!("{spec:?}");
         assert!(
@@ -1001,6 +1158,7 @@ TOOLS="${TOOLS%,}]"
             command: "/no-such-binary-prax-mcp-test".to_owned(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            inherit_env: false,
         }]);
         let input = plugin.prepare(()).expect("infallible prepare");
         let ctx = Context::new();

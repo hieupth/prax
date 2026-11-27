@@ -29,6 +29,7 @@ pub mod backend;
 pub mod blocks;
 pub mod events;
 pub mod render;
+mod sanitize;
 pub mod spinner;
 pub mod theme;
 

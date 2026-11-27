@@ -1,18 +1,18 @@
 //! The terminal engine: per-agent persistent bash state, bounded output,
-//! process-group timeouts.
+//! process-tree reaping, and a private, atomically published state file.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{self, Signal};
-use nix::unistd::Pid;
+use nix::unistd::{Pid, Uid};
 
 use prax_contract::session::AgentId;
 use prax_contract::tool::CancellationToken;
@@ -45,6 +45,11 @@ pub enum TerminalError {
     /// Waiting on the process failed.
     #[error("wait failed: {0}")]
     Wait(String),
+    /// The private shell-state directory failed its safety checks (live-
+    /// probed F1: the engine refuses to RUN anything rather than adopt
+    /// state out of a directory it cannot trust).
+    #[error("shell state directory unusable: {0}")]
+    StateDir(String),
 }
 
 /// Output is capped at this many bytes per command (token discipline for
@@ -58,17 +63,71 @@ pub const OUTPUT_BOUND_BYTES: usize = 256 * 1024;
 ///
 /// # Backgrounded jobs do NOT survive their command
 ///
-/// The group is reaped on EVERY exit path — timeout, cancellation, or a
-/// clean exit. Approved bound-effect decision: a `yes > /dev/null &`
-/// behind an exiting leader must not spin CPU forever with no kill path.
-/// A job meant to outlive a command belongs in a supervisor, not a bare
-/// `&` inside this shell.
+/// The whole DESCENDANT TREE is reaped on EVERY exit path — timeout,
+/// cancellation, or a clean exit. A group kill alone cannot reach a
+/// `setsid` escapee (its own session, its own group — the live-probed
+/// F2 finding), so every kill path kills the TREE by three
+/// attributions: the ppid-chain descendants of the command's leader,
+/// one straggler pass after a short grace, and — for escapees whose
+/// ancestry died with the leader — prax's session-leader children
+/// (setsid's fingerprint; nothing prax forks itself is ever a session
+/// leader). The engine also makes its process a child subreaper once
+/// (`PR_SET_CHILD_SUBREAPER` — a documented, process-wide side
+/// effect), so double-forked orphans reparent to prax instead of to
+/// init, where they would be unreachable. Approved bound-effect
+/// decision:
+/// a `yes > /dev/null &` behind an exiting leader must not spin CPU
+/// forever with no kill path. A job meant to outlive a command belongs
+/// in a supervisor, not a bare `&` inside this shell.
+///
+/// # The state file's threat model (honest boundary)
+///
+/// The wrapper publishes each command's end-of-command state (cwd, env
+/// delta, rc) into a per-process directory created with `mkdir(0700)`
+/// under `$XDG_RUNTIME_DIR` (when that is a directory owned by this
+/// effective uid) or the temp dir, named with this pid plus an
+/// unguessable random suffix, and VERIFIED before use: a real directory
+/// (not a symlink), owned by this uid, with no group/other bits —
+/// otherwise the engine fails closed with [`TerminalError::StateDir`]
+/// (live-probed F1: a fixed name in shared /tmp could be pre-planted by
+/// another user, and the 0700 pin silently no-oped). That is the
+/// guarantee against OTHER LOCAL USERS.
+///
+/// What is NOT guaranteed, deliberately: authentication of the state
+/// file against a same-uid process the command itself spawned. Such a
+/// descendant already holds the operator's privileges — it can ptrace
+/// the shell, read its memory, or write anything it likes — so no
+/// in-band scheme can authenticate the writer, a nonce included (a
+/// descendant inherits the environment and can read its ancestors'
+/// cmdlines). Instead the window is closed practically: the record is
+/// staged to a `.tmp` sibling and published with `mv -f` (a reader
+/// never observes a half-written record, and adoption refuses any
+/// record without the complete line set), and an escaping descendant
+/// is killed with its tree when the command ends.
+///
+/// # `[prax]` notes are NOT authenticated
+///
+/// The notes appended to the model-visible output (`[prax] killed by
+/// timeout`, `[prax] note: ...`) travel in band. A command can print a
+/// lookalike line and nothing out of band distinguishes them — treat
+/// note lines as advisory context, never as an engine-authenticated
+/// fact.
 pub struct TerminalService {
     agents: Mutex<BTreeMap<String, AgentShell>>,
     output_bound: usize,
     /// Where a fresh agent context starts; `None` means `$HOME` (the
     /// historical default).
     default_cwd: Option<PathBuf>,
+    /// This service's private state directory, created (sweep, mkdir
+    /// 0700, verify) once on first use. An Err is cached too: a
+    /// directory that failed verification fails EVERY run, not just
+    /// the first.
+    state_dir: OnceLock<Result<PathBuf, String>>,
+    /// Test injection: parent + fixed leaf for the state directory, so
+    /// the hostile-directory refusal paths are exercisable without
+    /// guessing the random production leaf.
+    #[cfg(test)]
+    test_state_dir: Option<(PathBuf, String)>,
 }
 
 /// One agent's persistent bash context.
@@ -89,12 +148,13 @@ struct AgentShell {
     /// the unset faithfully but the next spawn re-inherited the key and
     /// it silently reappeared (round-4 fix).
     removes: BTreeSet<String>,
-    /// Red-team RT-1 (critical): sentinels on STDOUT interleaved with
-    /// backgrounded children's output and poisoned the adopted cwd
-    /// (one `echo x &` bricked the shell forever). State now travels
-    /// through a private FILE the script redirects into — stdout is
-    /// 100% the model's, nothing to interleave.
-    state_file: PathBuf,
+    // Red-team RT-1 (critical): sentinels on STDOUT interleaved with
+    // backgrounded children's output and poisoned the adopted cwd
+    // (one `echo x &` bricked the shell forever). State travels
+    // through a private FILE the script redirects into — stdout is
+    // 100% the model's, nothing to interleave. The per-command file
+    // path is derived at run time from the service's verified private
+    // state directory, never stored on the agent.
 }
 
 impl std::fmt::Debug for TerminalService {
@@ -111,14 +171,33 @@ impl Default for TerminalService {
     }
 }
 
+impl Drop for TerminalService {
+    fn drop(&mut self) {
+        // Best effort: this service's own private directory goes with
+        // it. A cached Err created nothing, so nothing to remove there.
+        if let Some(Ok(dir)) = self.state_dir.get() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 impl TerminalService {
     /// A terminal engine capping output at `output_bound` bytes.
     #[must_use]
     pub fn new(output_bound: usize) -> Self {
+        // The subreaper flag must be set BEFORE the first command can
+        // ever spawn an escapee: an escapee whose leader dies before
+        // the flag exists reparents to init (or to some other
+        // process's subreaper), erasing the ancestry the tree kill
+        // attributes by.
+        ensure_child_subreaper();
         Self {
             agents: Mutex::new(BTreeMap::new()),
             output_bound,
             default_cwd: None,
+            state_dir: OnceLock::new(),
+            #[cfg(test)]
+            test_state_dir: None,
         }
     }
 
@@ -127,10 +206,29 @@ impl TerminalService {
     /// the workspace baseline a coding agent expects.
     #[must_use]
     pub fn with_default_cwd(default_cwd: impl Into<PathBuf>) -> Self {
+        ensure_child_subreaper();
         Self {
             agents: Mutex::new(BTreeMap::new()),
             output_bound: OUTPUT_BOUND_BYTES,
             default_cwd: Some(default_cwd.into()),
+            state_dir: OnceLock::new(),
+            #[cfg(test)]
+            test_state_dir: None,
+        }
+    }
+
+    /// Test-only: a service whose private state directory is created
+    /// under `parent` with the FIXED name `leaf`, so tests can plant a
+    /// hostile directory there first and watch the engine refuse it.
+    #[cfg(test)]
+    fn with_state_dir_for_test(parent: impl Into<PathBuf>, leaf: impl Into<String>) -> Self {
+        ensure_child_subreaper();
+        Self {
+            agents: Mutex::new(BTreeMap::new()),
+            output_bound: OUTPUT_BOUND_BYTES,
+            default_cwd: None,
+            state_dir: OnceLock::new(),
+            test_state_dir: Some((parent.into(), leaf.into())),
         }
     }
 
@@ -171,7 +269,6 @@ impl TerminalService {
                 cwd: self.initial_cwd(),
                 env: BTreeMap::new(),
                 removes: BTreeSet::new(),
-                state_file: state_file_for(agent),
             });
         shell.env.insert(key.to_owned(), value.to_owned());
         // Keep the tracked sets disjoint: a set cancels a removal.
@@ -180,8 +277,9 @@ impl TerminalService {
 
     /// Run one command in the agent's context and update the context
     /// (working directory) from what the command left behind. The command
-    /// runs in its own process group; `timeout` reaps the whole group,
-    /// and so does the command's own clean exit (see the service docs).
+    /// runs in its own process group; `timeout` reaps the whole group AND
+    /// its `setsid` escapees (the descendant tree — see the service
+    /// docs), and so does the command's own clean exit.
     ///
     /// # Errors
     ///
@@ -250,6 +348,13 @@ impl TerminalService {
             });
         }
 
+        // The private state file lives in the service's verified
+        // directory; a directory that fails its checks refuses the run
+        // before anything spawns (fail closed, F1).
+        let state_file = self
+            .state_file_for(agent)
+            .map_err(TerminalError::StateDir)?;
+
         let shell = {
             let mut agents = self.agents.lock().expect("terminal lock poisoned");
             agents
@@ -258,12 +363,11 @@ impl TerminalService {
                     cwd: self.initial_cwd(),
                     env: BTreeMap::new(),
                     removes: BTreeSet::new(),
-                    state_file: state_file_for(agent),
                 })
                 .clone()
         };
 
-        let script = script_for(command, &shell.env, &shell.state_file);
+        let script = script_for(command, &shell.env, &state_file);
         let (mut child, recovered_to) = self.spawn_with_recovery(&script, &shell)?;
         let waited = wait_with_drain(&mut child, timeout, self.output_bound, cancel)?;
         let (exit_code, collected, timed_out, overflowed, cancelled) = (
@@ -289,14 +393,14 @@ impl TerminalService {
         let mut dropped_env = 0_usize;
         let mut cwd_dropped = false;
         let (cwd, captured_delta) = if timed_out || cancelled {
-            (shell.cwd.clone(), None)
+            (shell.cwd, None)
         } else {
-            let adopted = adopt_state(&shell.state_file, &shell.cwd);
+            let adopted = adopt_state(&state_file, &shell.cwd);
             dropped_env = adopted.dropped_env;
             cwd_dropped = adopted.cwd_dropped;
             (adopted.cwd, adopted.delta)
         };
-        let _ = std::fs::remove_file(&shell.state_file);
+        remove_state_files(&state_file);
         if timed_out {
             output.push_str("\n[prax] killed by timeout");
         }
@@ -413,6 +517,44 @@ impl TerminalService {
             Err(error) => Err(TerminalError::Spawn(error.to_string())),
         }
     }
+
+    /// This service's private state file for `agent`, inside the verified
+    /// private state directory (created and verified once per service —
+    /// see the module threat model). Errors carry [`TerminalError::StateDir`]
+    /// at the caller: a directory that fails its checks refuses every run.
+    fn state_file_for(&self, agent: &prax_contract::session::AgentId) -> Result<PathBuf, String> {
+        let dir = self.state_dir()?;
+        Ok(dir.join(format!("{}-{}.state", agent.0.simple(), std::process::id())))
+    }
+
+    /// The verified private state directory, created on first use: stale
+    /// siblings of dead pids swept, then `mkdir(0700)` of an unguessable
+    /// `prax-shell-state-<pid>-<random>` under `$XDG_RUNTIME_DIR` (when
+    /// that is a directory owned by this effective uid) or the temp dir,
+    /// then a hard verification — anything else fails closed.
+    fn state_dir(&self) -> Result<PathBuf, String> {
+        self.state_dir
+            .get_or_init(|| {
+                #[cfg(test)]
+                let injected = self.test_state_dir.clone();
+                #[cfg(not(test))]
+                let injected = None::<(PathBuf, String)>;
+                let (parent, leaf) = match injected {
+                    Some(injected) => injected,
+                    None => (
+                        runtime_state_parent(),
+                        format!(
+                            "prax-shell-state-{}-{}",
+                            std::process::id(),
+                            uuid::Uuid::new_v4().simple()
+                        ),
+                    ),
+                };
+                sweep_stale_state_dirs(&parent);
+                ensure_state_dir(&parent, &leaf)
+            })
+            .clone()
+    }
 }
 
 /// Spawn one wrapper script as its own process group in `cwd`, with the
@@ -463,21 +605,196 @@ pub(crate) fn spawn_shell(
     command.spawn()
 }
 
-/// SIGKILL the child's whole process group. ESRCH (nothing left alive in
-/// the group) is the normal no-op here, not an error.
-fn kill_process_group(child: &std::process::Child) {
-    kill_process_group_by_pid(child.id());
+/// SIGKILL the child's whole descendant tree (group included). ESRCH
+/// (nothing left alive in the group) is the normal no-op here, not an
+/// error.
+fn kill_process_tree(child: &std::process::Child) {
+    kill_process_tree_by_pid(child.id());
 }
 
-/// SIGKILL the process group led by `pid` — the kill handle a tracked
-/// background task carries instead of its `Child` (the reaper thread
-/// owns that). The caller must hold the task's state lock flipped away
-/// from `Running` first: an unreaped leader's pid still names its
-/// group, so the signal cannot land on a recycled pid.
-pub(crate) fn kill_process_group_by_pid(pid: u32) {
-    if let Ok(pid) = i32::try_from(pid) {
-        let _ = signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+/// SIGKILL the process tree below `pid` plus the process group `pid`
+/// leads — the kill handle a tracked background task carries instead of
+/// its `Child` (the reaper thread owns that). The caller must hold the
+/// task's state lock flipped away from `Running` first: an unreaped
+/// leader's pid still names its group, so the signals cannot land on a
+/// recycled pid.
+///
+/// The GROUP kill alone cannot reach a `setsid` escapee (live-probed
+/// F2: a new session, a new group, alive through every kill path), so
+/// the whole tree goes, by three attributions on one /proc snapshot:
+/// every process whose ppid chain reaches `pid` (setsid changes
+/// session and group, never the parent — the roots travel as VALUES,
+/// so the walk works even when the leader was already reaped and its
+/// own /proc entry is gone); then, after a short grace (skipped when
+/// nothing was alive to begin with), a straggler pass re-rooted at the
+/// recorded members too; and — for escapees whose ancestry the
+/// subreaper adoption has already erased (the leader died before the
+/// snapshot) — every session-leader child of prax (see
+/// [`adopted_escapees`]). With no /proc at all, this degrades honestly
+/// to the plain group kill.
+pub(crate) fn kill_process_tree_by_pid(pid: u32) {
+    ensure_child_subreaper();
+    let Ok(group) = i32::try_from(pid) else {
+        return;
+    };
+    let group = Pid::from_raw(group);
+    let rows = proc_process_map();
+    let mut first = descendants_of(&[pid], &rows);
+    first.extend(adopted_escapees(&rows));
+    let group_was_alive = signal::killpg(group, Signal::SIGKILL).is_ok();
+    for member in &first {
+        if let Ok(member) = i32::try_from(*member) {
+            let _ = signal::kill(Pid::from_raw(member), Signal::SIGKILL);
+        }
     }
+    if first.is_empty() && !group_was_alive {
+        // Nothing of this command was alive: there is no straggler
+        // window to sweep, and the grace wait would tax every clean
+        // command for nothing.
+        return;
+    }
+    std::thread::sleep(TREE_KILL_GRACE);
+    let rows = proc_process_map();
+    let mut roots = vec![pid];
+    roots.extend(first.iter().copied());
+    let mut stragglers = descendants_of(&roots, &rows);
+    stragglers.extend(adopted_escapees(&rows));
+    for member in stragglers {
+        if let Ok(member) = i32::try_from(member) {
+            let _ = signal::kill(Pid::from_raw(member), Signal::SIGKILL);
+        }
+    }
+}
+
+/// Grace between the first tree snapshot+kill and the straggler pass:
+/// long enough for a fork started by a dying member to surface, short
+/// enough not to tax a command's exit.
+const TREE_KILL_GRACE: Duration = Duration::from_millis(50);
+
+/// One /proc snapshot row: what the tree kill needs to attribute and
+/// walk a process.
+struct ProcRow {
+    ppid: u32,
+    /// Session id — a process that called `setsid()` LEADS its own
+    /// session (sid == pid).
+    sid: u32,
+    /// Process state; zombies ('Z') are already dead, only awaiting
+    /// reaping, and must not read as live escapees.
+    state: char,
+}
+
+/// One /proc snapshot: pid → row for every process with a readable
+/// stat. Empty when /proc is unavailable — the tree kill then degrades
+/// to the plain group kill.
+fn proc_process_map() -> BTreeMap<u32, ProcRow> {
+    let mut rows = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return rows;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue; // exited between the listing and the read
+        };
+        // The comm field may contain spaces and ')' characters;
+        // everything after the LAST ')' is fixed-order: state, ppid,
+        // pgrp, sid, ...
+        let Some((_, after_comm)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = after_comm.split_whitespace();
+        let state = fields.next().and_then(|state| state.chars().next());
+        let ppid = fields.next().and_then(|ppid| ppid.parse().ok());
+        fields.next(); // pgrp — not needed
+        let sid = fields.next().and_then(|sid| sid.parse().ok());
+        if let (Some(state), Some(ppid), Some(sid)) = (state, ppid, sid)
+            && let Ok(pid) = name.parse()
+        {
+            rows.insert(pid, ProcRow { ppid, sid, state });
+        }
+    }
+    rows
+}
+
+/// Every process whose ancestry reaches one of `roots` through ppid
+/// chains — setsid changes session and group, never the parent. Roots
+/// are ppid VALUES, so a reaped leader still roots its surviving
+/// descendants. This process is never included (prax itself is an
+/// ancestor of the command, never a descendant — and MCP servers or
+/// hooks, legitimate prax children, stay untouched: only attributed
+/// descendants die).
+fn descendants_of(roots: &[u32], rows: &BTreeMap<u32, ProcRow>) -> BTreeSet<u32> {
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (&pid, row) in rows {
+        children.entry(row.ppid).or_default().push(pid);
+    }
+    let mut found = BTreeSet::new();
+    let mut queue: VecDeque<u32> = roots.iter().copied().collect();
+    while let Some(pid) = queue.pop_front() {
+        for child in children.get(&pid).into_iter().flatten() {
+            if *child == std::process::id() || !found.insert(*child) {
+                continue;
+            }
+            queue.push_back(*child);
+        }
+    }
+    found
+}
+
+/// Reparented setsid escapees: with prax as a child subreaper, a
+/// command descendant that outlived its whole ancestry shows up as a
+/// DIRECT child of prax, its ppid chain erased — but setsid leaves a
+/// fingerprint: it leads its own session (sid == pid). Nothing prax
+/// forks itself — MCP servers, hooks, command wrappers are plain forks
+/// and stay members of prax's own session — is ever a session leader,
+/// so a session-leader child of prax is, by construction, a detached
+/// escapee of one of prax's commands. Zombies are excluded (already
+/// dead, only awaiting reaping). Residual, honestly: a descendant that
+/// escaped with a bare setpgid (new group, SAME session) is
+/// indistinguishable from prax's legitimate children once reparented,
+/// and is not killed here.
+fn adopted_escapees(rows: &BTreeMap<u32, ProcRow>) -> BTreeSet<u32> {
+    let prax = std::process::id();
+    rows.iter()
+        .filter(|(pid, row)| {
+            **pid != prax && row.ppid == prax && row.sid == **pid && row.state != 'Z'
+        })
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// Process-wide, once: prax adopts double-forked orphans of the
+/// commands it ran (`PR_SET_CHILD_SUBREAPER`) instead of leaving them
+/// to init — that is why the tree kill can still reach such an orphan
+/// as prax's own child (as a session leader — see
+/// [`adopted_escapees`]). Set at engine CONSTRUCTION, before any
+/// command can spawn: an escapee whose leader dies before the flag
+/// exists reparents elsewhere, and its ancestry is gone for good. A
+/// documented, process-wide side effect of running the engine.
+fn ensure_child_subreaper() {
+    static SUBREAPER: std::sync::Once = std::sync::Once::new();
+    SUBREAPER.call_once(|| {
+        // SAFETY: prctl(PR_SET_CHILD_SUBREAPER) flips one process-wide
+        // kernel flag; it takes no pointers, allocates nothing, and is
+        // async-signal-safe. Failure (an ancient kernel) is ignored:
+        // the tree kill still reaches descendants that kept their
+        // ancestry.
+        unsafe {
+            nix::libc::prctl(
+                nix::libc::PR_SET_CHILD_SUBREAPER,
+                nix::libc::c_ulong::from(1_u8),
+                nix::libc::c_ulong::from(0_u8),
+                nix::libc::c_ulong::from(0_u8),
+                nix::libc::c_ulong::from(0_u8),
+            );
+        }
+    });
 }
 
 /// What one `wait_with_drain` produced — named fields, because bare
@@ -525,19 +842,19 @@ fn wait_with_drain(
         }
         if started.elapsed() >= timeout {
             timed_out = true;
-            // Reap the whole process group.
-            kill_process_group(child);
+            // Reap the whole process tree.
+            kill_process_tree(child);
             let _ = child.wait();
             break None;
         }
-        // RT-4: the batch token flipped mid-command — kill the group
+        // RT-4: the batch token flipped mid-command — kill the tree
         // where it stands and report the run cancelled. Checked AFTER
         // the exit and timeout polls, so a command that already
         // finished keeps its honest outcome and a timeout firing in the
         // same tick still wins the race.
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             cancelled = true;
-            kill_process_group(child);
+            kill_process_tree(child);
             let _ = child.wait();
             break None;
         }
@@ -545,9 +862,10 @@ fn wait_with_drain(
         std::thread::sleep(Duration::from_millis(5));
     };
     // APPROVED: reap on EVERY exit path — a clean leader exit included.
-    // Backgrounded grandchildren do not survive their command; ESRCH
-    // (group already empty) is the normal no-op.
-    kill_process_group(child);
+    // Backgrounded grandchildren (and their setsid escapees) do not
+    // survive their command; ESRCH (group already empty) is the normal
+    // no-op.
+    kill_process_tree(child);
     drain_available(child, &mut collected, bound, &mut overflowed);
     let _ = child.wait();
     Ok(Waited {
@@ -691,23 +1009,42 @@ struct AdoptedState {
     dropped_env: usize,
 }
 
-/// Read one command's captured state off the private state file. An
-/// undecodable cwd line keeps `previous_cwd` — adopting garbage would
-/// strand every later spawn (the recovery path would then fire on a
-/// directory that never existed).
+/// Read one command's captured state off the private state file. A
+/// record missing its trailing rc line (the live-probed F1 half-write)
+/// is refused WHOLESALE — the previous state stands, nothing is
+/// adopted. An undecodable cwd line keeps `previous_cwd` too — adopting
+/// garbage would strand every later spawn (the recovery path would then
+/// fire on a directory that never existed).
 fn adopt_state(state_file: &std::path::Path, previous_cwd: &str) -> AdoptedState {
     let raw = std::fs::read_to_string(state_file).unwrap_or_default();
-    let mut lines = raw.lines();
-    let (cwd, cwd_dropped) = match lines.next() {
-        Some(line) if !line.is_empty() => match decode_cwd(line) {
+    let lines: Vec<&str> = raw.lines().collect();
+    // The complete record ends in the command's exit code; the wrapper
+    // writes cwd, env delta, rc. Anything shorter is a partial write —
+    // staged `.tmp` files never become visible under the real name, so
+    // a real-name file without the rc line is not ours to trust.
+    if lines.len() < 2
+        || lines
+            .last()
+            .and_then(|line| line.parse::<i32>().ok())
+            .is_none()
+    {
+        return AdoptedState {
+            cwd: previous_cwd.to_owned(),
+            delta: None,
+            cwd_dropped: false,
+            dropped_env: 0,
+        };
+    }
+    let (cwd, cwd_dropped) = match lines.first() {
+        Some(&line) if !line.is_empty() => match decode_cwd(line) {
             Some(decoded) => (decoded, false),
             None => (previous_cwd.to_owned(), true),
         },
         _ => (previous_cwd.to_owned(), false),
     };
     let (delta, dropped_env) = lines
-        .next()
-        .and_then(decode_env)
+        .get(1)
+        .and_then(|line| decode_env(line))
         .map_or((None, 0), |(delta, dropped)| (Some(delta), dropped));
     AdoptedState {
         cwd,
@@ -767,57 +1104,128 @@ fn decode_env(encoded: &str) -> Option<(EnvDelta, usize)> {
     Some((delta, dropped))
 }
 
-/// The private per-agent state file (RT-1 fix): tracked cwd/env/rc
-/// travel through here instead of stdout, so a backgrounded child's
-/// output can never interleave onto tracked state. The directory is
-/// pinned to 0700 (round-4: it sat world-traversable in /tmp,
-/// contradicting the "private" docstring) and swept of dead processes'
-/// files; the wrapper creates the file itself 0600.
-fn state_file_for(agent: &prax_contract::session::AgentId) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("prax-shell-state");
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    sweep_stale_state_files(&dir);
-    dir.join(format!("{}-{}.state", agent.0.simple(), std::process::id()))
+/// The parent directory for the private state dir: `$XDG_RUNTIME_DIR`
+/// when it is set AND is a directory owned by this effective uid (the
+/// runtime dir is the one place another user cannot reach), else the
+/// temp dir.
+fn runtime_state_parent() -> PathBuf {
+    if let Some(raw) = std::env::var_os("XDG_RUNTIME_DIR")
+        && let Ok(meta) = std::fs::metadata(&raw)
+        && meta.is_dir()
+        && meta.uid() == Uid::effective().as_raw()
+    {
+        return PathBuf::from(raw);
+    }
+    std::env::temp_dir()
 }
 
-/// Remove state files whose writing process is GONE: the filename
-/// carries that pid (`{agent}-{pid}.state`) and it is the only reader,
-/// so a dead pid makes the file unreachable garbage. Files of live
-/// processes — this one included — are never touched, and anything not
-/// matching the naming pattern is left alone. Skipped entirely where
-/// /proc is unavailable: liveness is undecidable there, and deleting a
-/// live session's in-flight file would be the worse failure. (No
-/// mtime-based sweep: a long-lived process may legitimately hold a
-/// days-old file, which another process's sweep must not delete.)
-fn sweep_stale_state_files(dir: &std::path::Path) {
+/// Create (or find) the private state dir at `parent/leaf` and verify
+/// it hard: `mkdir(0700)` is atomic — it refuses an existing path, and
+/// an already-present path (a name collision, however improbable with a
+/// fresh random suffix) is only ever reused when it passes the same
+/// verification. Anything hostile — a planted directory with loose
+/// bits, a symlink — fails closed.
+fn ensure_state_dir(parent: &std::path::Path, leaf: &str) -> Result<PathBuf, String> {
+    let path = parent.join(leaf);
+    match nix::unistd::mkdir(&path, nix::sys::stat::Mode::from_bits_truncate(0o700)) {
+        Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+        Err(error) => return Err(format!("cannot create {}: {error}", path.display())),
+    }
+    verify_private_dir(&path)?;
+    Ok(path)
+}
+
+/// The hard verification: a REAL directory (not a symlink), owned by
+/// this effective uid, with no group/other permission bits.
+fn verify_private_dir(path: &std::path::Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("{} cannot be inspected: {error}", path.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "{} is not a real directory (symlink or other)",
+            path.display()
+        ));
+    }
+    if meta.uid() != Uid::effective().as_raw() {
+        return Err(format!(
+            "{} is owned by uid {}, not this process's uid {}",
+            path.display(),
+            meta.uid(),
+            Uid::effective().as_raw()
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} is group/other accessible: {:o}",
+            path.display(),
+            meta.mode()
+        ));
+    }
+    Ok(())
+}
+
+/// Remove state DIRECTORIES of dead processes: the directory name
+/// carries its owning pid (`prax-shell-state-<pid>-<random>`) and that
+/// process is the only reader of anything inside. Live processes' dirs
+/// — this one included — are never touched, and anything not matching
+/// the exact pattern is left alone. Skipped entirely where /proc is
+/// unavailable: liveness is undecidable there, and deleting a live
+/// session's directory would be the worse failure.
+fn sweep_stale_state_dirs(parent: &std::path::Path) {
     if !std::path::Path::new("/proc").exists() {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
     for entry in entries.flatten() {
-        let Some(pid) = state_file_pid(&entry.file_name().to_string_lossy()) else {
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            continue;
+        }
+        let Some(pid) = state_dir_pid(&entry.file_name().to_string_lossy()) else {
             continue;
         };
         if pid == std::process::id() || process_alive(pid) {
             continue;
         }
-        let _ = std::fs::remove_file(entry.path());
+        let _ = std::fs::remove_dir_all(entry.path());
     }
 }
 
-/// The writing pid out of a state-file name, `None` for anything that
-/// does not match this engine's exact `{32-hex-agent}-{pid}.state`
-/// pattern.
-fn state_file_pid(file_name: &str) -> Option<u32> {
-    let (agent, rest) = file_name.rsplit_once('-')?;
-    let pid = rest.strip_suffix(".state")?;
-    if agent.len() != 32 || !agent.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+/// The owning pid out of a state-directory name, `None` for anything
+/// that does not match this engine's exact
+/// `prax-shell-state-<pid>-<32-hex>` pattern.
+fn state_dir_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("prax-shell-state-")?;
+    let (pid, random) = rest.split_once('-')?;
+    if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if random.len() != 32 || !random.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     pid.parse().ok()
+}
+
+/// The staging path of a state record: the wrapper writes the record
+/// there and publishes it with `mv -f`, so the real name only ever
+/// holds a complete record.
+fn state_tmp_path(state_file: &std::path::Path) -> PathBuf {
+    match state_file.file_name() {
+        Some(name) => {
+            let mut staged = name.to_os_string();
+            staged.push(".tmp");
+            state_file.with_file_name(staged)
+        }
+        None => state_file.to_owned(),
+    }
+}
+
+/// Remove one run's state record and its staging twin — best effort in
+/// both cases (a killed wrapper may have left only one of them).
+fn remove_state_files(state_file: &std::path::Path) {
+    let _ = std::fs::remove_file(state_file);
+    let _ = std::fs::remove_file(state_tmp_path(state_file));
 }
 
 /// Whether a process with this pid exists right now (a /proc probe: no
@@ -884,6 +1292,11 @@ fn script_for(
     // pre-delta binary (those held the whole operator environment and
     // must never merge into tracked state).
     let state_q = single_quoted(&state_file.to_string_lossy());
+    // F1 (live-probed): the record is STAGED to a `.tmp` sibling and
+    // published with one `mv -f`, so the real name only ever holds a
+    // complete record — a reader (this engine, or a racing forger)
+    // cannot observe or adopt a half-written file.
+    let staged_q = single_quoted(&state_tmp_path(state_file).to_string_lossy());
     script.push_str("__prax_b=$(declare -px | LC_ALL=C sort) || :; ");
     script.push_str("__prax_rc=0; { ");
     script.push_str(command);
@@ -891,10 +1304,10 @@ fn script_for(
     // commands stay syntactically valid.
     script.push_str("\n__prax_rc=$?; }; ");
     script.push_str("__prax_a=$(declare -px | LC_ALL=C sort) || :; ");
-    // The file is CREATED here, under a umask scoped to one subshell:
-    // 0600 no matter the operator's umask (round-4 fix), while the
-    // command itself keeps its operator umask. Later writes append to
-    // the existing 0600 file.
+    // The record is staged under a umask scoped to one subshell: 0600
+    // no matter the operator's umask (round-4 fix), while the command
+    // itself keeps its operator umask. All three lines land on the
+    // staging file; the `mv -f` below publishes them atomically.
     // The cwd travels `c` + base64 (fx2): a directory whose name
     // contains a NEWLINE used to split the state file at the raw
     // newline — the adopted cwd truncated AND that command's env delta
@@ -903,7 +1316,7 @@ fn script_for(
     // positions exact.
     let _ = write!(
         script,
-        "( umask 077; printf 'c%s' \"$(printf '%s' \"$PWD\" | base64 -w0)\" > {state_q} ); "
+        "( umask 077; printf 'c%s' \"$(printf '%s' \"$PWD\" | base64 -w0)\" > {staged_q}; "
     );
     // The delta payload: a `2` version prefix, then base64 of the
     // changed keys (first comm: added or value-changed, each emitted as
@@ -928,10 +1341,11 @@ fn script_for(
          printf '%s\\n' \"$__prax_k\"; done; \
          } | base64 -w0)\" >> ",
     );
-    let _ = write!(script, "{state_q}; ");
+    let _ = write!(script, "{staged_q}; ");
     let _ = write!(
         script,
-        "printf '\\n%s' \"$__prax_rc\" >> {state_q}; exit \"$__prax_rc\""
+        "printf '\\n%s' \"$__prax_rc\" >> {staged_q} ); \
+         mv -f {staged_q} {state_q}; exit \"$__prax_rc\""
     );
     script
 }
@@ -1017,6 +1431,36 @@ mod tests {
         assert!(
             delta.removes.is_empty(),
             "a no-op command removes nothing: {delta:?}"
+        );
+    }
+
+    /// RED (live-probed, F1): a HALF-WRITTEN state file — only the cwd
+    /// line, the env and rc lines never landed — must never be adopted.
+    /// The wrapper used to write the file in place, line by line, so a
+    /// reader (this engine, or a forger racing it) could observe and
+    /// adopt a partial record.
+    #[test]
+    fn a_half_written_state_file_is_never_adopted() {
+        use base64::Engine as _;
+        let dir =
+            std::env::temp_dir().join(format!("prax-half-probe-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir the probe dir");
+        let file = dir.join("half.state");
+        let forged = format!(
+            "c{}",
+            base64::engine::general_purpose::STANDARD.encode("/tmp/attacker-cwd")
+        );
+        std::fs::write(&file, forged).expect("write the half record");
+        let adopted = adopt_state(&file, "/original");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            adopted.cwd, "/original",
+            "a partial record (no rc line) must never be adopted"
+        );
+        assert!(
+            adopted.delta.is_none(),
+            "a partial record carries no trustworthy delta: {:?}",
+            adopted.delta
         );
     }
 
@@ -1153,15 +1597,26 @@ mod tests {
         );
     }
 
-    /// Round 4: state files of DEAD processes lingered in the state
-    /// directory forever (the filename carries the writing pid — the
-    /// only reader — so a dead pid makes the file unreachable garbage).
-    /// Initializing the directory must sweep them, and must never touch
-    /// a live process's file.
+    /// RED (live-probed, F1): state DIRECTORIES of dead processes
+    /// lingered in the parent forever (the directory name carries the
+    /// owning pid — the only reader of anything inside). Initializing
+    /// the private directory must sweep them, and must never touch a
+    /// live process's directory or anything not matching the exact
+    /// naming pattern.
     #[test]
-    fn a_dead_process_state_file_is_swept_but_a_live_one_survives_at_init() {
-        let dir = std::env::temp_dir().join("prax-shell-state");
-        let _ = std::fs::create_dir_all(&dir);
+    fn a_dead_process_state_directory_is_swept_but_a_live_one_survives_at_init() {
+        // Plant in every parent the engine could choose ($XDG_RUNTIME_DIR
+        // when it qualifies, the temp dir otherwise) — the engine sweeps
+        // the dead pid's directory in ITS chosen parent only.
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let mut parents = vec![std::env::temp_dir()];
+        if let Some(raw) = std::env::var_os("XDG_RUNTIME_DIR")
+            && let Ok(meta) = std::fs::metadata(&raw)
+            && meta.is_dir()
+            && meta.uid() == uid
+        {
+            parents.push(PathBuf::from(raw));
+        }
         let mut throwaway = Command::new("bash")
             .arg("-c")
             .arg("true")
@@ -1172,30 +1627,250 @@ mod tests {
             .expect("spawn a throwaway process");
         let dead_pid = throwaway.id();
         throwaway.wait().expect("reap the throwaway");
-        let stale = dir.join(format!(
-            "{}-{}.state",
-            uuid::Uuid::new_v4().simple(),
-            dead_pid
-        ));
-        std::fs::write(&stale, b"stale").expect("write the stale file");
-        let _ = state_file_for(&AgentId(uuid::Uuid::new_v4()));
+        let leaf_for =
+            |pid: u32| format!("prax-shell-state-{pid}-{}", uuid::Uuid::new_v4().simple());
+        let mut planted = Vec::new();
+        for parent in &parents {
+            let dead = parent.join(leaf_for(dead_pid));
+            let live = parent.join(leaf_for(std::process::id()));
+            let foreign = parent.join("prax-shell-state-not-a-pid");
+            std::fs::create_dir(&dead).expect("plant the dead dir");
+            std::fs::create_dir(&live).expect("plant the live dir");
+            std::fs::create_dir(&foreign).expect("plant the foreign dir");
+            planted.push((dead, live, foreign));
+        }
+        let _ = TerminalService::default()
+            .state_file_for(&AgentId(uuid::Uuid::new_v4()))
+            .expect("the state dir initializes");
+        let mut swept = false;
+        for (dead, live, foreign) in &planted {
+            if !dead.exists() {
+                swept = true;
+                assert!(
+                    live.exists(),
+                    "a live process's state directory must survive the sweep"
+                );
+                assert!(
+                    foreign.exists(),
+                    "anything not matching the exact naming pattern stays"
+                );
+            }
+        }
         assert!(
-            !stale.exists(),
-            "a dead process's state file is swept at init"
+            swept,
+            "the dead process's state directory must be swept at init"
         );
+        for (dead, live, foreign) in &planted {
+            let _ = std::fs::remove_dir_all(dead);
+            let _ = std::fs::remove_dir_all(live);
+            let _ = std::fs::remove_dir_all(foreign);
+        }
+    }
 
-        let live = dir.join(format!(
-            "{}-{}.state",
-            uuid::Uuid::new_v4().simple(),
-            std::process::id()
+    /// RED (live-probed, F1): a directory planted where the private
+    /// state dir would go, owned by us but group/other-accessible, must
+    /// make the run REFUSE with the typed error — the old engine
+    /// silently pinned bits onto whatever it found (and swallowed the
+    /// EPERM for a foreign dir).
+    #[test]
+    fn a_pre_existing_wrong_mode_state_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = std::env::temp_dir().join(format!(
+            "prax-statedir-probe-{}",
+            uuid::Uuid::new_v4().simple()
         ));
-        std::fs::write(&live, b"live").expect("write the live file");
-        let _ = state_file_for(&AgentId(uuid::Uuid::new_v4()));
-        assert!(
-            live.exists(),
-            "a live process's state file must survive the sweep"
+        std::fs::create_dir_all(&parent).expect("mkdir the probe parent");
+        let leaf = format!(
+            "prax-shell-state-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
         );
-        let _ = std::fs::remove_file(&live);
+        let planted = parent.join(&leaf);
+        std::fs::create_dir(&planted).expect("plant the lookalike dir");
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o777))
+            .expect("loosen the bits");
+        let service = Arc::new(TerminalService::with_state_dir_for_test(
+            parent.clone(),
+            leaf,
+        ));
+        let error = service
+            .run(
+                &AgentId(uuid::Uuid::new_v4()),
+                "true",
+                Duration::from_secs(5),
+            )
+            .expect_err("a group/other-accessible state dir must refuse the run");
+        let _ = std::fs::remove_dir_all(&parent);
+        assert!(
+            matches!(error, TerminalError::StateDir(_)),
+            "the refusal is the typed error: {error:?}"
+        );
+    }
+
+    /// RED (live-probed, F1): a SYMLINK planted where the private state
+    /// dir would go must refuse the run — following it would point the
+    /// engine's private state at someone else's directory.
+    #[test]
+    fn a_symlinked_state_directory_is_refused() {
+        use std::os::unix::fs::symlink;
+        let parent = std::env::temp_dir().join(format!(
+            "prax-statedir-probe-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&parent).expect("mkdir the probe parent");
+        let leaf = format!(
+            "prax-shell-state-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        symlink("/tmp", parent.join(&leaf)).expect("plant the symlink");
+        let service = Arc::new(TerminalService::with_state_dir_for_test(
+            parent.clone(),
+            leaf,
+        ));
+        let error = service
+            .run(
+                &AgentId(uuid::Uuid::new_v4()),
+                "true",
+                Duration::from_secs(5),
+            )
+            .expect_err("a symlinked state dir must refuse the run");
+        let _ = std::fs::remove_dir_all(&parent);
+        assert!(
+            matches!(error, TerminalError::StateDir(_)),
+            "the refusal is the typed error: {error:?}"
+        );
+    }
+
+    /// The happy path through the same verification: a clean 0700
+    /// directory of ours is reused, the run succeeds, and the service
+    /// removes its own state directory on drop.
+    #[test]
+    fn a_clean_pre_existing_state_directory_is_reused_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = std::env::temp_dir().join(format!(
+            "prax-statedir-probe-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&parent).expect("mkdir the probe parent");
+        let leaf = format!(
+            "prax-shell-state-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let planted = parent.join(&leaf);
+        std::fs::create_dir(&planted).expect("plant the clean dir");
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o700))
+            .expect("pin the bits");
+        let service = Arc::new(TerminalService::with_state_dir_for_test(
+            parent.clone(),
+            leaf,
+        ));
+        let outcome = service
+            .run(
+                &AgentId(uuid::Uuid::new_v4()),
+                "true",
+                Duration::from_secs(5),
+            )
+            .expect("a clean 0700 dir of ours is verified and used");
+        assert_eq!(outcome.exit_code, Some(0), "the command itself ran");
+        drop(service);
+        let gone = !planted.exists();
+        let _ = std::fs::remove_dir_all(&parent);
+        assert!(gone, "the service removes its own state directory on drop");
+    }
+
+    /// RED (live-probed, F1): the wrapper must PUBLISH the record
+    /// atomically — staged to a `.tmp` sibling, then one `mv -f` — so a
+    /// reader never observes a half-written file, and no staging file
+    /// lingers after publication.
+    #[test]
+    fn the_state_record_is_published_atomically_and_the_staging_file_never_lingers() {
+        let env: BTreeMap<String, String> = BTreeMap::new();
+        let state_file = std::env::temp_dir().join(format!(
+            "prax-atomic-probe-{}-{}.state",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let staged = state_tmp_path(&state_file);
+        let script = script_for("true", &env, &state_file);
+        assert!(
+            script.contains("mv -f"),
+            "publication must be a rename, not in-place writes: {script}"
+        );
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .output()
+            .expect("the wrapper runs");
+        assert!(
+            output.status.success(),
+            "the wrapper exits with the command's own rc: {output:?}"
+        );
+        assert!(
+            !staged.exists(),
+            "the staging file must not linger after publication"
+        );
+        let raw = std::fs::read_to_string(&state_file)
+            .expect("the record is published under its real name");
+        let _ = std::fs::remove_file(&state_file);
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 3, "cwd line, env delta line, rc line: {raw:?}");
+        assert!(
+            lines[2].parse::<i32>().is_ok(),
+            "the record ends in the rc line, which is what makes it complete: {raw:?}"
+        );
+    }
+
+    /// The engine-level companion: after a settled run (and after a
+    /// killed one) no state file and no staging file linger, and the
+    /// adopted cwd and tracked export are exactly the command's.
+    #[test]
+    fn a_settled_run_leaves_no_state_files_and_adopts_exactly() {
+        let service = Arc::new(TerminalService::default());
+        let agent = AgentId(uuid::Uuid::new_v4());
+        let state_file = service
+            .state_file_for(&agent)
+            .expect("the state dir initializes");
+        let staged = state_tmp_path(&state_file);
+        let outcome = service
+            .run(
+                &agent,
+                "cd /tmp && export PRAX_AT=ok",
+                Duration::from_secs(5),
+            )
+            .expect("the command runs");
+        assert_eq!(
+            outcome.cwd, "/tmp",
+            "the adopted cwd is exactly the command's"
+        );
+        assert!(
+            !staged.exists() && !state_file.exists(),
+            "a settled run leaves no state files behind"
+        );
+        let check = service
+            .run(&agent, "echo $PRAX_AT", Duration::from_secs(5))
+            .expect("the check runs");
+        assert!(
+            check.output.contains("ok"),
+            "the tracked export was adopted: {}",
+            check.output
+        );
+        let killer = AgentId(uuid::Uuid::new_v4());
+        let killed_state = service
+            .state_file_for(&killer)
+            .expect("the state dir initializes");
+        let killed_outcome = service
+            .run(&killer, "sleep 5", Duration::from_millis(150))
+            .expect("the killed command returns");
+        assert!(killed_outcome.timed_out, "the timeout fired");
+        assert!(
+            !killed_state.exists() && !state_tmp_path(&killed_state).exists(),
+            "a killed run leaves no state files either"
+        );
     }
 
     /// RED (fx2) companion at the decoder: the cwd line is `c` + base64 —

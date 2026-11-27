@@ -198,3 +198,169 @@ async fn absent_inputs_add_no_blocks() {
         "no file, no block: {system}"
     );
 }
+
+// ---------- the trust gate on the file-derived prompt inputs (fx1) ----------
+
+/// The full fixture: workspace instructions on disk, a wired skill
+/// catalogue, and the handed trust fact.
+fn trusted_rig(
+    model: Arc<dyn ModelClient>,
+    workspace: &std::path::Path,
+    trusted: Arc<std::sync::atomic::AtomicBool>,
+) -> (ReactDriver, SessionId) {
+    let (driver, session) = rig(model);
+    (
+        driver
+            .with_identity(
+                PrincipalId("operator".to_owned()),
+                WorkspaceId(workspace.display().to_string()),
+            )
+            .with_available_skills(Arc::new(|| {
+                vec![SkillSummary {
+                    name: "deploy".to_owned(),
+                    description: "Ship the service safely".to_owned(),
+                }]
+            }))
+            .with_prompt_trust(Arc::new(move || {
+                trusted.load(std::sync::atomic::Ordering::SeqCst)
+            })),
+        session,
+    )
+}
+
+/// RED (fx1-prompt-trust, live-probed INFO): an UNTRUSTED boot still
+/// auto-injected workspace-controlled prompt content — the workspace
+/// instructions file and the skill catalogue — and that content stays
+/// in the context after a mid-session `/trust`. While untrusted, the
+/// recorded model prompt must carry NEITHER block (the restricted
+/// posture refuses `skill/*` with the trust reason on the prax side;
+/// this pins the prompt side).
+#[tokio::test]
+async fn an_untrusted_workspace_injects_neither_workspace_block() {
+    let workspace =
+        std::env::temp_dir().join(format!("prax-prompt-inputs-untrust-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&workspace);
+    std::fs::create_dir_all(&workspace).expect("fixture workspace");
+    std::fs::write(
+        workspace.join("WORKSPACE_INSTRUCTIONS.md"),
+        "Always begin replies with PINEAPPLE.",
+    )
+    .expect("writes instructions");
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let trusted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (driver, session) = trusted_rig(
+        Arc::new(SystemRecorder(Arc::clone(&seen))),
+        &workspace,
+        Arc::clone(&trusted),
+    );
+
+    let outcome = driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "hi")
+        .await;
+    let _ = std::fs::remove_dir_all(&workspace);
+    outcome.expect("the turn settles");
+
+    let seen = seen.lock().expect("recorder lock poisoned");
+    let system = seen.first().expect("the model saw a system prompt");
+    assert!(
+        !system.contains("Workspace instructions"),
+        "untrusted: no workspace-controlled instructions reach the model: {system}"
+    );
+    assert!(
+        !system.contains("deploy"),
+        "untrusted: the skill catalogue (workspace text) reaches the model: {system}"
+    );
+}
+
+/// The trust fact is re-read at EVERY step: a driver whose workspace
+/// starts untrusted sends no workspace blocks, and after the flag
+/// lifts (a `/trust` mid-session) the VERY NEXT step carries them —
+/// nothing was cached away while untrusted.
+#[tokio::test]
+async fn the_trust_lift_reaches_the_next_step_of_the_same_driver() {
+    let workspace =
+        std::env::temp_dir().join(format!("prax-prompt-inputs-lift-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&workspace);
+    std::fs::create_dir_all(&workspace).expect("fixture workspace");
+    std::fs::write(
+        workspace.join("WORKSPACE_INSTRUCTIONS.md"),
+        "Always begin replies with PINEAPPLE.",
+    )
+    .expect("writes instructions");
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let trusted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (driver, session) = trusted_rig(
+        Arc::new(SystemRecorder(Arc::clone(&seen))),
+        &workspace,
+        Arc::clone(&trusted),
+    );
+
+    driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "first turn")
+        .await
+        .expect("the untrusted turn settles");
+    trusted.store(true, std::sync::atomic::Ordering::SeqCst);
+    driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "second turn")
+        .await
+        .expect("the trusted turn settles");
+    let _ = std::fs::remove_dir_all(&workspace);
+
+    let seen = seen.lock().expect("recorder lock poisoned");
+    assert_eq!(seen.len(), 2, "both turns reached the model: {seen:?}");
+    assert!(
+        !seen[0].contains("Workspace instructions") && !seen[0].contains("deploy"),
+        "the first (untrusted) step sent no workspace block: {}",
+        seen[0]
+    );
+    assert!(
+        seen[1].contains("Workspace instructions")
+            && seen[1].contains("Always begin replies with PINEAPPLE.")
+            && seen[1].contains("deploy"),
+        "the first step after the lift carries both blocks: {}",
+        seen[1]
+    );
+}
+
+/// A wired TRUSTED boot is unchanged: both blocks present — the gate
+/// only ever withholds, never rewrites a trusted session's inputs.
+#[tokio::test]
+async fn a_wired_trusted_boot_keeps_both_blocks() {
+    let workspace =
+        std::env::temp_dir().join(format!("prax-prompt-inputs-trust-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&workspace);
+    std::fs::create_dir_all(&workspace).expect("fixture workspace");
+    std::fs::write(
+        workspace.join("WORKSPACE_INSTRUCTIONS.md"),
+        "Always begin replies with PINEAPPLE.",
+    )
+    .expect("writes instructions");
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let trusted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (driver, session) = trusted_rig(
+        Arc::new(SystemRecorder(Arc::clone(&seen))),
+        &workspace,
+        Arc::clone(&trusted),
+    );
+
+    let outcome = driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &session, "hi")
+        .await;
+    let _ = std::fs::remove_dir_all(&workspace);
+    outcome.expect("the turn settles");
+
+    let seen = seen.lock().expect("recorder lock poisoned");
+    let system = seen.first().expect("the model saw a system prompt");
+    assert!(
+        system.contains("Workspace instructions")
+            && system.contains("Always begin replies with PINEAPPLE."),
+        "the trusted boot keeps the instructions block: {system}"
+    );
+    assert!(
+        system.contains("deploy"),
+        "the trusted boot keeps the catalogue block: {system}"
+    );
+}

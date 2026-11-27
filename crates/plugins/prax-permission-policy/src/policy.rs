@@ -123,6 +123,10 @@ impl Policy {
                 // bookkeeping in the session log only.
                 Rule::exact("builtin/todo", Effect::Allow),
                 Rule::exact("builtin/rewind", Effect::Allow),
+                // The task door: polling/killing a background task the
+                // operator already approved to start is part of that
+                // approval.
+                Rule::exact("builtin/task_output", Effect::Allow),
                 Rule::exact("builtin/run", Effect::Ask),
             ],
             Effect::Deny,

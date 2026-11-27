@@ -185,13 +185,22 @@ impl LivePolicy {
     /// The same, with the command-prefix allowlist: a call whose
     /// command line is structurally safe for prefix matching — every
     /// simple command in it starts with the SAME prefix from
-    /// `command_prefixes` (config order) and the line carries no
-    /// command or process substitution — is allowed outright where the
-    /// policy would ask (see the `VerdictPolicy for LivePolicy` impl
-    /// below for the precise guarantee). A deny is never widened;
-    /// prefixes are meant for command lines, so a trailing space is
-    /// part of the match (`"git "` covers `git status`, not
-    /// `gitignore …`).
+    /// `command_prefixes` (config order), and the line carries no
+    /// command or process substitution, no unquoted shell redirection,
+    /// and (when the program is `git`) no exec surface the prefix
+    /// cannot audit — is allowed outright where the policy would ask
+    /// (see the `VerdictPolicy for LivePolicy` impl below for the
+    /// precise guarantee). A deny is never widened; prefixes are meant
+    /// for command lines, so a trailing space is part of the match
+    /// (`"git "` covers `git status`, not `gitignore …`).
+    ///
+    /// THE TRUST BOUNDARY, plainly: an allowlisted prefix trusts that
+    /// program's ENTIRE execution surface. A `git ` prefix answers for
+    /// the repository hooks and the aliases already installed in the
+    /// user's gitconfig; `sh `, `python `, `node `, `make `, and
+    /// `npm ` prefixes run arbitrary code by design. Prefer
+    /// full-command prefixes (`git status`, `git log `, `git diff`)
+    /// over bare program names.
     #[must_use]
     pub fn with_command_prefixes(policy: Policy, command_prefixes: Vec<String>) -> Self {
         Self {
@@ -243,14 +252,21 @@ impl LivePolicy {
                     .to_owned(),
             );
         }
-        let Some((commands, separator)) = split_simple_commands(args_summary) else {
+        let Some(split) = split_simple_commands(args_summary) else {
             return AllowlistOutcome::FallThrough(
                 "the line ends inside an unterminated quote or escape".to_owned(),
             );
         };
-        let Some(first) = commands.first() else {
+        let Some(first) = split.pieces.first() else {
             return AllowlistOutcome::FallThrough("the line is empty".to_owned());
         };
+        if let Some(character) = split.redirection {
+            return AllowlistOutcome::FallThrough(format!(
+                "the line carries an unquoted shell redirection \
+                 (`{character}`) — an ask-free read or write the \
+                 allowlist can never cover"
+            ));
+        }
         // First-match table semantics, as before: the first configured
         // prefix (config order) the FIRST simple command starts with is
         // the one whose coverage is required of every simple command.
@@ -266,14 +282,24 @@ impl LivePolicy {
                 "the command does not match any allowlisted prefix".to_owned(),
             );
         };
-        let Some(outsider) = commands
+        let Some(outsider) = split
+            .pieces
             .iter()
             .find(|command| !command.starts_with(prefix.as_str()))
         else {
+            // Every simple command rides the prefix — the last gate:
+            // `git`'s own exec surface must not ride it either.
+            if let Some(blocker) = split
+                .pieces
+                .iter()
+                .find_map(|command| git_exec_blocker(command))
+            {
+                return AllowlistOutcome::FallThrough(blocker);
+            }
             return AllowlistOutcome::Allow;
         };
         let outsider = outsider.trim();
-        AllowlistOutcome::FallThrough(match separator {
+        AllowlistOutcome::FallThrough(match split.separator {
             Some(sep) => format!(
                 "the line splits at the command separator {sep:?} and \
                  `{outsider}` does not start with the allowlisted prefix \
@@ -323,6 +349,21 @@ enum QuoteState {
     Double,
 }
 
+/// One line split the way bash would run it: the simple commands, the
+/// first top-level control separator (for the refusal wording), and
+/// whether an unquoted redirection operator stands anywhere in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SimpleCommands {
+    /// One piece per simple command (quoted text stays inside).
+    pieces: Vec<String>,
+    /// The first top-level `;` / `|` / `&` / newline byte, if any.
+    separator: Option<char>,
+    /// The first unquoted, unescaped `<` or `>` in the line — a shell
+    /// redirection bash would perform. Quoted and backslash-escaped
+    /// forms are word bytes, not operators.
+    redirection: Option<char>,
+}
+
 /// Split a bash command line the way bash would run it: one piece per
 /// simple command, cut at the top-level `;`, `|`, `&`, and newline
 /// control operators (`&&`, `||`, `;;` collapse — consecutive
@@ -332,23 +373,26 @@ enum QuoteState {
 /// stripped — bash attaches it to nothing, and `git status && git log`
 /// runs `git log`, not `" git log"`; the FIRST piece matches verbatim,
 /// so a line with LEADING whitespace never rides the allowlist (the
-/// live-probed control). Returns the pieces AND the first top-level
-/// separator byte, for the refusal wording. `None` when the line cannot
-/// be proven safe to prefix-match — an unterminated quote or a trailing
-/// escape: bash would run something this split cannot see, so the
-/// caller must fall back to the policy verdict.
+/// live-probed control). Returns the pieces, the first top-level
+/// separator byte (for the refusal wording), and the first unquoted
+/// redirection character, if the line redirects anything at all.
+/// `None` when the line cannot be proven safe to prefix-match — an
+/// unterminated quote or a trailing escape: bash would run something
+/// this split cannot see, so the caller must fall back to the policy
+/// verdict.
 ///
 /// Known simplifications, both in the SAFE direction (an extra Ask,
 /// never an unwarranted Allow): `${…}` and arithmetic are not parsed as
-/// a quoting context, so a separator inside one splits (an Ask on an
-/// exotic form); separators inside a quoted word are never splits,
-/// which is what bash does too.
-fn split_simple_commands(line: &str) -> Option<(Vec<String>, Option<char>)> {
+/// a quoting context, so a separator or a redirection inside one
+/// refuses the line (an Ask on an exotic form); separators inside a
+/// quoted word are never splits, which is what bash does too.
+fn split_simple_commands(line: &str) -> Option<SimpleCommands> {
     let mut quote = QuoteState::Outside;
     let mut escaped = false;
     let mut piece = String::new();
     let mut pieces: Vec<String> = Vec::new();
     let mut separator: Option<char> = None;
+    let mut redirection: Option<char> = None;
     for character in line.chars() {
         if escaped {
             // `\X` travels literally: an escaped `;` is an argument, an
@@ -387,6 +431,18 @@ fn split_simple_commands(line: &str) -> Option<(Vec<String>, Option<char>)> {
                     }
                     pieces.push(std::mem::take(&mut piece));
                 }
+                '<' | '>' => {
+                    // A redirection operator in the making: `>`, `>>`,
+                    // `<<`, `<>`, `>|`, the fd-numbered `2>`, and
+                    // `&>`/`>&` all hang off an unquoted `<`/`>`. It
+                    // stays in its piece (it is a word byte to the
+                    // split); the caller refuses a line that carries
+                    // one.
+                    if redirection.is_none() {
+                        redirection = Some(character);
+                    }
+                    piece.push(character);
+                }
                 _ => piece.push(character),
             },
         }
@@ -402,7 +458,88 @@ fn split_simple_commands(line: &str) -> Option<(Vec<String>, Option<char>)> {
         *later = later.trim_start().to_owned();
     }
     pieces.retain(|piece| !piece.trim().is_empty());
-    Some((pieces, separator))
+    Some(SimpleCommands {
+        pieces,
+        separator,
+        redirection,
+    })
+}
+
+/// The `git` execution surfaces a prefix allowlist must never cover:
+/// `-c` and `--config-env` install one-shot config (an alias
+/// `!command` runs a model-chosen program; hooksPath, pager,
+/// sshCommand, and fsmonitor ride the same flag), `--exec-path`
+/// redirects every subcommand's binary, and the `config` subcommand
+/// PERSISTS an alias or hook for every later call. Returns the refusal
+/// naming the surface, or `None` when the command line touches none of
+/// them.
+///
+/// The scan runs over the words between the program and the first
+/// non-option word (the subcommand) — git's global-option region.
+/// Global options that consume a separate value (`-C`, `--git-dir`,
+/// …) skip their value, so a path word is not mistaken for the
+/// subcommand; quoting anywhere in that region refuses outright, since
+/// `"-"` `"c"`-style concatenation could hide a flag from the exact
+/// matches.
+fn git_exec_blocker(command: &str) -> Option<String> {
+    /// Global options that consume the NEXT word as their value.
+    const VALUE_TAKING: [&str; 5] = [
+        "-C",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+    ];
+    let mut words = command.split_whitespace();
+    let program = words.next()?;
+    let basename = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if basename != "git" {
+        return None;
+    }
+    let mut value_pending = false;
+    for word in words {
+        if value_pending {
+            value_pending = false;
+            continue;
+        }
+        if word.contains('\'') || word.contains('"') {
+            return Some(
+                "the `git` arguments before the subcommand carry \
+                 quoting this check cannot see through"
+                    .to_owned(),
+            );
+        }
+        if word == "-c"
+            || word == "--config-env"
+            || word == "--exec-path"
+            || word.starts_with("--config-env=")
+            || word.starts_with("--exec-path=")
+        {
+            return Some(format!(
+                "`{word}` drives `git` through an execution surface the \
+                 allowlist cannot see: one-shot config (aliases \
+                 `!command`, hooksPath, pager, sshCommand) or a \
+                 redirected binary path"
+            ));
+        }
+        if word.starts_with('-') {
+            if VALUE_TAKING.contains(&word) {
+                value_pending = true;
+            }
+            continue;
+        }
+        // The first non-option word is the subcommand.
+        if word == "config" {
+            return Some(
+                "`git config` edits the user and repository \
+                 configuration — aliases and hooks the allowlist \
+                 cannot see"
+                    .to_owned(),
+            );
+        }
+        return None;
+    }
+    None
 }
 
 /// The live policy through the executor's contract seam: the same gate
@@ -422,16 +559,26 @@ impl prax_contract::tool::PolicyGate for LivePolicy {
 ///
 /// THE GUARANTEE, precisely: the allowlist auto-approves only when
 /// EVERY simple command in the line starts with the SAME allowlisted
-/// prefix (the first configured match on the first simple command) and
-/// the line contains no command or process substitution anywhere. The
-/// line is split the way bash would run it — at top-level `;`, `|`,
-/// `&`, and newline, honoring quotes and backslash escapes — and
-/// anything the split cannot prove safe (a substitution anywhere, an
+/// prefix (the first configured match on the first simple command), the
+/// line contains no command or process substitution anywhere, no
+/// simple command carries an unquoted redirection operator (`>`, `>>`,
+/// `<>`, `>|`, `<`, `<<`, `<<<`, the fd-numbered `2>`, `&>`/`>&` — any
+/// spelling bash honors hanging off an unquoted `<`/`>`; an
+/// auto-approved line can never read or write a file the ask would
+/// have disclosed), and, when the program is `git`, the arguments
+/// before its subcommand touch none of `-c`/`--config-env`/
+/// `--exec-path` and the subcommand is not `config` — those drive
+/// git's own exec surface (one-shot aliases, hooks, pager, ssh, a
+/// redirected binary) past the prefix's promise. The line is split the
+/// way bash would run it — at top-level `;`, `|`, `&`, and newline,
+/// honoring quotes and backslash escapes — and anything the split
+/// cannot prove safe (a substitution anywhere, a redirection, an
 /// unterminated quote or escape, an empty line, a piece outside the
 /// prefix) falls back to the policy's own Ask, whose reason then names
 /// what blocked the allowlist. Pre-fix, a verbatim `starts_with` on the
 /// raw line let `git status; rm -rf x` run ask-free under a `git `
-/// allowlist.
+/// allowlist; before f2a, a redirection rode it too (`git status >>
+/// ~/.bashrc` ran ask-free) and so did `git -c alias.x='!cmd' x`.
 impl prax_contract::tool::VerdictPolicy for LivePolicy {
     fn decide(&self, tool: &prax_contract::tool::NamespacedName) -> crate::policy::Decision {
         self.current().decide(tool)
@@ -791,6 +938,99 @@ mod tests {
         }
     }
 
+    /// RED (f2a-redirection, MEDIUM — live-probed): the allowlist
+    /// covered shell redirections — `git status > file`, `git status >>
+    /// ~/.bashrc`, `git status 2>&1`, `git push 2>file`, `git status <>
+    /// f`, `git status >| f` all ran Allow under a `git ` prefix: an
+    /// ask-free write to an arbitrary operator file (the probe appended
+    /// model-chosen text to `~/.bashrc`). An UNQUOTED redirection
+    /// character in any simple command must fall back to the policy
+    /// Ask, whose reason names the redirection; a QUOTED `>` is a word
+    /// byte (argument data, not an operator) and stays allowlisted.
+    #[test]
+    fn a_redirection_line_never_rides_the_prefix_allowlist() {
+        use prax_contract::tool::VerdictPolicy;
+        let run = tool("builtin", "run");
+        let live = LivePolicy::with_command_prefixes(
+            Policy::from_rules(vec![Rule::exact("builtin/run", Effect::Ask)], Effect::Deny),
+            vec!["git ".to_owned()],
+        );
+        // Every redirection spelling the probe listed, plus heredoc and
+        // herestring: each must ask, naming the redirection.
+        for line in [
+            "git status > file",
+            "git status >> ~/.bashrc",
+            "git status 2>&1",
+            "git push 2>file",
+            "git status <> f",
+            "git status >| f",
+            "git status < f",
+            "git log <<EOF",
+            "git log <<< \"x\"",
+        ] {
+            match live.decide_call(&run, line) {
+                Decision::Ask { reason } => assert!(
+                    reason.contains("redirection"),
+                    "{line:?} must fall back to an Ask naming the \
+                     redirection: {reason}"
+                ),
+                other => panic!("{line:?} must not ride the allowlist: {other:?}"),
+            }
+        }
+        // Controls: a bare allowlisted line, and a quoted `>` that is
+        // argument data, stay allowlisted.
+        for control in ["git status", "git log --grep=\">\""] {
+            assert!(
+                matches!(live.decide_call(&run, control), Decision::Allow),
+                "{control:?} carries no unquoted redirection and must \
+                 stay allowlisted"
+            );
+        }
+    }
+
+    /// RED (f2a-git-exec, LOW — live-probed): `git`'s own exec surface
+    /// ran ask-free under the prefix — `git -c alias.x='!touch PWN' x`
+    /// executes a model-chosen command (`-c` also installs hooksPath,
+    /// pager, sshCommand, fsmonitor), `--exec-path` redirects every
+    /// subcommand's binary, and `git config alias.y '!cmd'` PERSISTS an
+    /// alias for every later call. When the program is `git`, those
+    /// forms refuse the auto-allow, naming the surface; the plain
+    /// forms — including the global `-C` path flag — stay allowlisted.
+    #[test]
+    fn the_git_exec_surface_never_rides_the_prefix_allowlist() {
+        use prax_contract::tool::VerdictPolicy;
+        let run = tool("builtin", "run");
+        let live = LivePolicy::with_command_prefixes(
+            Policy::from_rules(vec![Rule::exact("builtin/run", Effect::Ask)], Effect::Deny),
+            vec!["git ".to_owned()],
+        );
+        for (line, named) in [
+            ("git -c alias.x='!touch PWN' x", "-c"),
+            ("git -C /tmp -c x=1 status", "-c"),
+            ("git --config-env=x=ENV_X status", "--config-env"),
+            ("git --exec-path status", "--exec-path"),
+            ("git --exec-path=/tmp status", "--exec-path"),
+            ("git config alias.y '!touch PWN'", "config"),
+            ("git config user.name x", "config"),
+        ] {
+            match live.decide_call(&run, line) {
+                Decision::Ask { reason } => assert!(
+                    reason.contains(named),
+                    "{line:?} must ask, naming the exec surface \
+                     {named:?}: {reason}"
+                ),
+                other => panic!("{line:?} must not ride the allowlist: {other:?}"),
+            }
+        }
+        for control in ["git status", "git commit -m \"x\"", "git -C /tmp status"] {
+            assert!(
+                matches!(live.decide_call(&run, control), Decision::Allow),
+                "{control:?} touches no git exec surface and must stay \
+                 allowlisted"
+            );
+        }
+    }
+
     /// An empty (or all-whitespace) configured prefix must never match:
     /// `starts_with("")` is true of every line and would approve every
     /// call ask-free.
@@ -816,18 +1056,18 @@ mod tests {
     #[test]
     fn the_tokenizer_splits_only_where_bash_would() {
         assert_eq!(
-            split_simple_commands("git status && git log").map(|(pieces, _)| pieces),
+            split_simple_commands("git status && git log").map(|split| split.pieces),
             Some(vec!["git status ".to_owned(), "git log".to_owned()]),
             "the control operator splits into two simple commands, the \
              second stripped of the insignificant leading space"
         );
         assert_eq!(
-            split_simple_commands("git log 'a;b'").map(|(pieces, _)| pieces),
+            split_simple_commands("git log 'a;b'").map(|split| split.pieces),
             Some(vec!["git log 'a;b'".to_owned()]),
             "a separator inside quotes is a word byte, not a split"
         );
         assert_eq!(
-            split_simple_commands("git status \\; rm x").map(|(pieces, _)| pieces),
+            split_simple_commands("git status \\; rm x").map(|split| split.pieces),
             Some(vec!["git status \\; rm x".to_owned()]),
             "an escaped separator is a literal argument, not a split"
         );
@@ -840,9 +1080,28 @@ mod tests {
             "a trailing escape cannot be proven safe"
         );
         assert_eq!(
-            split_simple_commands(";; ;").map(|(pieces, _)| pieces),
+            split_simple_commands(";; ;").map(|split| split.pieces),
             Some(vec![]),
             "a line of separators alone runs nothing"
+        );
+        // The pipe family and the single `&` split exactly like `;` and
+        // `&&`: a `|` missing from the separator set would prefix-match
+        // `git status | sh` as ONE piece and ride the allowlist (f2a
+        // INFO — these direct cases pin the set).
+        assert_eq!(
+            split_simple_commands("git status | sh").map(|split| split.pieces),
+            Some(vec!["git status ".to_owned(), "sh".to_owned()]),
+            "a top-level pipe splits into two simple commands"
+        );
+        assert_eq!(
+            split_simple_commands("git status || git log").map(|split| split.pieces),
+            Some(vec!["git status ".to_owned(), "git log".to_owned()]),
+            "the `||` operator splits the same way"
+        );
+        assert_eq!(
+            split_simple_commands("git status & git log").map(|split| split.pieces),
+            Some(vec!["git status ".to_owned(), "git log".to_owned()]),
+            "the single `&` sequencer splits the same way"
         );
     }
 }

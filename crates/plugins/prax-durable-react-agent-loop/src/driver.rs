@@ -70,6 +70,14 @@ type TurnSink<'a> = Option<&'a mut (dyn FnMut(TurnEvent) + Send)>;
 /// (rescan + `summaries()`); the loop itself never names it.
 pub type SkillSummarySource = std::sync::Arc<dyn Fn() -> Vec<SkillSummary> + Send + Sync>;
 
+/// Live source of the boot's workspace-trust fact, consulted at EVERY
+/// `step_request` so the file-derived prompt inputs (workspace
+/// instructions, the skill catalogue) apply only while the workspace
+/// is trusted — and appear from the FIRST step after a mid-session
+/// `/trust`. The composition root adapts the boot's `ModeComposition`
+/// trust flag here; the loop never names it.
+pub type PromptTrustSource = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Emit one event into the live sink, when one is attached.
 pub(super) fn emit_turn_event(sink: &mut TurnSink<'_>, event: TurnEvent) {
     if let Some(sink) = sink {
@@ -125,10 +133,16 @@ pub struct ReactDriver {
     /// The live skill-catalogue source (see [`SkillSummarySource`]);
     /// `None` = unwired, and then no skill section ever renders.
     available_skills: Option<SkillSummarySource>,
+    /// The live trust fact (see [`PromptTrustSource`]); `None` =
+    /// unwired — rigs keep the pre-trust-gate behavior and every
+    /// file-derived prompt input applies.
+    prompt_trust: Option<PromptTrustSource>,
     /// The workspace instructions file, read ONCE per driver at the
-    /// first `step_request` and cached; `None` = no file found, no
-    /// block. Lazy because the real workspace path arrives through
-    /// `with_identity`, which runs after `new`.
+    /// first TRUSTED `step_request` and cached; `None` = no file
+    /// found, no block. Lazy because the real workspace path arrives
+    /// through `with_identity`, which runs after `new` — and the gate
+    /// consults it only while trusted, so an untrusted session reads
+    /// nothing from the workspace at all.
     workspace_instructions: std::sync::OnceLock<Option<String>>,
 }
 
@@ -168,6 +182,7 @@ impl ReactDriver {
             step_selector: None,
             cancellations: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             available_skills: None,
+            prompt_trust: None,
             workspace_instructions: std::sync::OnceLock::new(),
         }
     }
@@ -199,6 +214,16 @@ impl ReactDriver {
     #[must_use]
     pub fn with_available_skills(mut self, source: SkillSummarySource) -> Self {
         self.available_skills = Some(source);
+        self
+    }
+
+    /// Wire the live trust fact the prompt inputs gate on (the
+    /// composition root adapts the boot's `ModeComposition` trust
+    /// flag). Unwired, the file-derived prompt inputs apply as they
+    /// always did — the test rigs' behavior.
+    #[must_use]
+    pub fn with_prompt_trust(mut self, source: PromptTrustSource) -> Self {
+        self.prompt_trust = Some(source);
         self
     }
 }

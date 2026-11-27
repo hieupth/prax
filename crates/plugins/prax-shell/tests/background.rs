@@ -184,6 +184,45 @@ fn kill_stops_the_whole_process_group() {
     );
 }
 
+/// RED (live-probed, F2): a task command that escapes its own process
+/// group (`setsid ...`) used to survive `kill` — the kill is a `killpg`
+/// and the escaper sits in a session of its own. The kill must reap the
+/// task's whole descendant tree, ancestry not session membership.
+#[test]
+fn an_escaper_session_does_not_survive_a_background_kill() {
+    let registry = registry();
+    let task_agent = agent();
+    let marker = format!("PRAX_ESC_BG_{}", uuid::Uuid::new_v4().simple());
+    // The `sleep 317 & wait` keeps the leader (the tracked group's bash)
+    // alive so the kill path is exercised while the task is Running; the
+    // setsid'd bash is the escapee the group kill cannot reach. The
+    // marker text also sits in the tracked task bash's script, so the
+    // kill is armed only after a short settle that outlasts the escaper's
+    // fork (a few ms), and the post-kill check requires the marker GONE —
+    // pre-fix that can only mean the escaper survived.
+    let task_id = registry
+        .spawn(
+            &task_agent,
+            &format!("setsid bash -c '{marker}=1; sleep 30; sleep 30' & sleep 317 & wait"),
+        )
+        .expect("the task spawns");
+    until(
+        Duration::from_secs(10),
+        || live_matches(&marker) >= 1 && live_matches("sleep 317") >= 1,
+        "see the task and its escaper come up",
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let snapshot = registry
+        .kill(&task_agent, &task_id)
+        .expect("our own task kills");
+    assert_eq!(snapshot.status, BackgroundTaskStatus::Killed);
+    until(
+        Duration::from_secs(10),
+        || live_matches(&marker) == 0 && live_matches("sleep 317") == 0,
+        "reap the setsid escaper with the task",
+    );
+}
+
 /// RED (pc6): an already-finished task kills as a no-op and its
 /// finished snapshot stands — idempotence, never a spurious error.
 #[test]

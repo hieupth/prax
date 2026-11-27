@@ -2,7 +2,7 @@
 //! All headless through ratatui's `TestBackend`; no API, no terminal.
 
 use prax_tui::app::{App, Mode, TurnWorker};
-use prax_tui::backend::{ChatBackend, SettledTool, TurnOutcome};
+use prax_tui::backend::{ChatBackend, SettledTool, StreamEvent, TurnOutcome};
 use prax_tui::blocks::{Block, Transcript};
 use prax_tui::events::{EventSource, KeyEvent, ScriptedEvents, TermEvent};
 use prax_tui::theme::Theme;
@@ -1082,4 +1082,291 @@ fn no_line_exceeds_terminal_width() {
         assert_eq!(buffer.area.width, size.0);
         assert_eq!(buffer.area.height, size.1);
     }
+}
+
+// ---------- terminal-escape injection (the sanitizer's acceptance) ----------
+
+/// The probed payload: an OSC 52 clipboard write, an OSC 0 title
+/// change, a `CSI 6n` cursor-position report, an SGR, a bare BEL, a CR
+/// and a C1 CSI — wrapped in plain Vietnamese that must survive.
+const POISON: &str = "trước\u{1b}]52;c;eyJldmls\u{7}sau\n\
+                      \u{1b}]0;PWNED-TITLE\u{7}\n\
+                      \u{1b}[6n\u{1b}[31mđỏ\u{7}\r\u{9b}31m\nkết thúc";
+
+/// The whole buffer as one string — what a real terminal would have
+/// received to draw.
+fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+    (0..buffer.area.height)
+        .map(|y| row_text(buffer, y))
+        .collect()
+}
+
+/// No control character or sequence body may reach the rendered buffer.
+fn assert_clean_render(text: &str) {
+    for (needle, what) in [
+        ('\u{1b}', "ESC"),
+        ('\u{7}', "BEL"),
+        ('\r', "CR"),
+        ('\u{9b}', "C1 CSI"),
+    ] {
+        assert!(
+            !text.contains(needle),
+            "{what} reached the buffer: {text:?}"
+        );
+    }
+    for body in ["]52;", "eyJldmls", "PWNED-TITLE", "[6n", "31m"] {
+        assert!(
+            !text.contains(body),
+            "sequence body {body:?} reached the buffer: {text:?}"
+        );
+    }
+}
+
+/// The STORED block text must be as clean as the rendered one: the
+/// render cache and the search read the blocks, not the buffer.
+fn assert_block_clean(block: &Block) {
+    let texts: Vec<&str> = match block {
+        Block::User(t) | Block::Assistant(t) | Block::Thinking(t) | Block::Note(t) => vec![t],
+        Block::ToolCall {
+            name,
+            summary,
+            body,
+            ..
+        } => vec![name, summary, body],
+        // The enum is #[non_exhaustive]; future variants carry no text yet.
+        _ => vec![],
+    };
+    for text in texts {
+        assert!(
+            !text.contains('\u{1b}'),
+            "stored text carries ESC: {text:?}"
+        );
+        assert!(!text.contains('\u{7}'), "stored text carries BEL: {text:?}");
+        assert!(!text.contains('\r'), "stored text carries CR: {text:?}");
+        assert!(
+            !text.contains('\u{9b}'),
+            "stored text carries C1 CSI: {text:?}"
+        );
+        for body in ["]52;", "PWNED-TITLE", "[6n", "31m"] {
+            assert!(
+                !text.contains(body),
+                "stored text carries the {body:?} body: {text:?}"
+            );
+        }
+    }
+}
+
+/// A backend whose live stream carries the probed payload in every
+/// channel: two tool calls stream (the first's body lands mid-turn via
+/// a `ToolBody` event, the second's only with the settled report), an
+/// assistant block streams mid-turn, and the final text is poisoned.
+struct PoisonedStreamBackend {
+    /// Held after the events so the test can observe the turn mid-run.
+    delay: std::time::Duration,
+}
+
+impl ChatBackend for PoisonedStreamBackend {
+    fn new_session(&self) -> Result<prax_contract::session::SessionId, String> {
+        Ok(prax_contract::session::SessionId(uuid::Uuid::from_u128(
+            0xB0B,
+        )))
+    }
+
+    fn run_turn(
+        &self,
+        _session: &prax_contract::session::SessionId,
+        _text: &str,
+        _sink: &mut (dyn FnMut(Block) + Send),
+    ) -> Result<TurnOutcome, String> {
+        Ok(TurnOutcome {
+            final_text: String::new(),
+            steps: 0,
+            tools: Vec::new(),
+            usage: None,
+            todo: None,
+        })
+    }
+
+    fn run_turn_streaming(
+        &self,
+        _session: &prax_contract::session::SessionId,
+        _text: &str,
+        sink: &mut (dyn FnMut(StreamEvent) + Send),
+    ) -> Result<TurnOutcome, String> {
+        sink(StreamEvent::Block(Block::ToolCall {
+            name: "builtin/run".to_owned(),
+            summary: "cat payload.txt".to_owned(),
+            body: String::new(),
+            expanded: false,
+        }));
+        sink(StreamEvent::Block(Block::ToolCall {
+            name: "builtin/curl".to_owned(),
+            summary: "https://example.invalid".to_owned(),
+            body: String::new(),
+            expanded: false,
+        }));
+        sink(StreamEvent::ToolBody {
+            nth: 0,
+            body_tail: POISON.to_owned(),
+        });
+        sink(StreamEvent::Block(Block::Assistant(format!(
+            "giữa-turn {POISON}"
+        ))));
+        std::thread::sleep(self.delay);
+        Ok(TurnOutcome {
+            final_text: format!("cuối-turn {POISON}"),
+            steps: 2,
+            tools: vec![
+                SettledTool {
+                    name: "builtin/run".to_owned(),
+                    body: POISON.to_owned(),
+                },
+                SettledTool {
+                    name: "builtin/curl".to_owned(),
+                    body: POISON.to_owned(),
+                },
+            ],
+            usage: None,
+            todo: None,
+        })
+    }
+
+    fn cancel(&self) {}
+
+    fn label(&self) -> String {
+        "poisoned".to_owned()
+    }
+}
+
+fn poisoned_harness(backend: PoisonedStreamBackend) -> (App, prax_tui::app::TurnJoin) {
+    let worker = TurnWorker::spawn(worker_view(std::sync::Arc::new(backend)));
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    let (link, join) = worker.split();
+    app.attach_turns(link);
+    (app, join)
+}
+
+/// A persisted log whose tool output, assistant text and note carry
+/// the probed sequences must render, on `--resume`-style replay,
+/// with none of them — and with the plain text intact.
+#[test]
+fn terminal_escape_replay_of_poisoned_log_renders_clean() {
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    app.replay_history(
+        vec![
+            Block::User("người dùng hỏi bình thường".to_owned()),
+            Block::Assistant(POISON.to_owned()),
+            Block::ToolCall {
+                name: "builtin/run".to_owned(),
+                summary: "cat payload.txt".to_owned(),
+                body: POISON.to_owned(),
+                expanded: false,
+            },
+            Block::Note(POISON.to_owned()),
+        ],
+        1,
+    );
+    app.transcript.toggle_last_tool(); // the body is hidden while collapsed
+    let text = buffer_text(&render(&mut app, (80, 120)));
+    assert_clean_render(&text);
+    for plain in [
+        "người dùng hỏi bình thường",
+        "trước",
+        "sau",
+        "đỏ",
+        "kết thúc",
+    ] {
+        assert!(
+            text.contains(plain),
+            "plain text {plain:?} must survive: {text:?}"
+        );
+    }
+}
+
+/// The same payload through the LIVE path: clean mid-turn (streamed
+/// tool body and assistant text) and after settlement (settled tool
+/// bodies filled in, final assistant text).
+#[test]
+fn terminal_escape_poisoned_stream_renders_clean_mid_turn_and_settled() {
+    let (mut app, mut join) = poisoned_harness(PoisonedStreamBackend {
+        delay: std::time::Duration::from_millis(300),
+    });
+    submit_text(&mut app, "bắt đầu");
+    // MID-TURN: pump until the streamed events land (mode still Working).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.mode == Mode::Working && std::time::Instant::now() < deadline {
+        app.on_event(TermEvent::Tick);
+        if app
+            .transcript
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Assistant(t) if t.contains("giữa-turn")))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        app.transcript
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Assistant(t) if t.contains("giữa-turn"))),
+        "the streamed assistant text landed mid-turn"
+    );
+    app.transcript.toggle_last_tool();
+    let mid = buffer_text(&render(&mut app, (80, 80)));
+    assert_clean_render(&mid);
+    assert!(
+        mid.contains("giữa-turn"),
+        "plain text intact mid-turn: {mid:?}"
+    );
+    // SETTLED: the Done report fills the second tool's body in place
+    // and adds the final text as its own block.
+    settle(&mut app);
+    for block in &app.transcript.blocks {
+        assert_block_clean(block);
+    }
+    let text = buffer_text(&render(&mut app, (80, 80)));
+    assert_clean_render(&text);
+    assert!(
+        text.contains("kết thúc"),
+        "final text visible settled: {text:?}"
+    );
+    drop(app);
+    join.join();
+}
+
+/// The operator's typed Vietnamese (diacritics, emoji) rides the same
+/// sanitized insertion path and must render byte-identical.
+#[test]
+fn typed_vietnamese_renders_exactly_as_typed() {
+    let typed = "Tiếng Việt: ắ ằ ẵ ẹ ỗ ự ử ơ ư đ — dấu đủ cả! 🎉";
+    let mut events: Vec<TermEvent> = typed
+        .chars()
+        .map(KeyEvent::Char)
+        .map(TermEvent::Key)
+        .collect();
+    events.push(TermEvent::Key(KeyEvent::Enter));
+    let mut source = ScriptedEvents::new(events);
+    let (mut app, _backend, mut join) = harness(ScriptedBackend::new(std::time::Duration::ZERO));
+    while !source.is_done() {
+        let event = source.next_event();
+        app.on_event(event);
+        settle(&mut app);
+    }
+    assert!(
+        app.transcript
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::User(t) if t == typed)),
+        "the typed text is stored byte-identical: {:?}",
+        app.transcript.blocks
+    );
+    let text = buffer_text(&render(&mut app, (80, 24)));
+    assert!(
+        text.contains(typed),
+        "the typed text renders as typed: {text:?}"
+    );
+    drop(app);
+    join.join();
 }

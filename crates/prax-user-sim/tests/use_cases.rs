@@ -640,6 +640,119 @@ async fn uc10_symlink_escape_is_refused_for_read_and_write() {
     );
 }
 
+// ---------- UC11: the wire round-trip of unknown events ----------
+
+/// ATTACKS: a NEWER build's event tags reach this build as `Unknown`
+/// events. Over the REAL file-backed store (the JSONL sink, a fresh
+/// core per reopen — the reopen a new process would drive): an
+/// ignorable unknown round-trips LOSSLESSLY (commit → reopen → the
+/// identical event, nested payload and surface key included), a
+/// compaction marker replays as itself (never degrading to an
+/// ignorable Unknown), and a MANDATORY unknown (`ignorable: false`)
+/// commits fine (the writer's build knew the variant) but REFUSES the
+/// reopen with the typed error — nothing on disk silently mutated or
+/// dropped. Unknown-mandatory: refuse, not mutate.
+#[tokio::test(flavor = "multi_thread")]
+async fn uc11_unknown_events_round_trip_over_the_real_store() {
+    let root = boot_root("uc11-wire");
+    let sessions_dir = root.join("data").join("sessions");
+
+    // The lossless round trip: an ignorable unknown with a nested
+    // payload and a surface key, and the compaction marker beside it
+    // (its cutoff must be the seq immediately before the marker, so
+    // the batch is [unknown, compaction] with through_seq 0).
+    let unknown = prax_contract::session::SessionEventData::Unknown {
+        tag: "plugin/telemetry-from-the-future".to_owned(),
+        payload: serde_json::json!({ "v": 2, "nested": { "k": [1, 2] } }),
+        ignorable: true,
+        surface: Some(serde_json::json!({ "op": "Append", "source_event_seqs": [] })),
+    };
+    let marker = prax_contract::session::SessionEventData::Compaction {
+        compaction: prax_contract::session::CompactionId(uuid::Uuid::new_v4()),
+        through_seq: prax_contract::session::SessionSeq(0),
+        summary: "turns 1-1 summarized".to_owned(),
+    };
+    let session = {
+        let sink =
+            prax_sessions::jsonl::JsonlSink::open(&sessions_dir).expect("open the log directory");
+        let store: Arc<dyn SessionStore> =
+            Arc::new(prax_sessions::core::SessionCore::new(Arc::new(sink)));
+        let handle = store
+            .create(None, prax_sessions::core::now_millis())
+            .expect("session creation");
+        handle
+            .append(
+                vec![unknown.clone(), marker.clone()],
+                prax_sessions::core::now_millis(),
+            )
+            .expect("the unknown batch commits");
+        handle.id()
+    }; // The first "process" dies here: the core and its write lease drop.
+
+    // Reopen over a fresh core: the replayed events are IDENTICAL —
+    // lossless, nothing degraded.
+    let store: Arc<dyn SessionStore> = Arc::new(prax_sessions::core::SessionCore::new(Arc::new(
+        prax_sessions::jsonl::JsonlSink::open(&sessions_dir).expect("reopen the log directory"),
+    )));
+    let events = store
+        .open(&session)
+        .expect("the session reopens")
+        .events(None);
+    assert_eq!(events.len(), 2, "the unknown and the marker replayed");
+    assert_eq!(events[0].data, unknown, "the unknown event is lossless");
+    assert_eq!(
+        events[1].data, marker,
+        "the compaction marker replays as itself"
+    );
+
+    // The mandatory round trip: `ignorable: false` commits (the
+    // writer's build knew the variant), but reopening REFUSES with the
+    // typed error instead of silently reconstructing it.
+    let mandatory_session = {
+        let sink =
+            prax_sessions::jsonl::JsonlSink::open(&sessions_dir).expect("open the log directory");
+        let store: Arc<dyn SessionStore> =
+            Arc::new(prax_sessions::core::SessionCore::new(Arc::new(sink)));
+        let handle = store
+            .create(None, prax_sessions::core::now_millis())
+            .expect("session creation");
+        handle
+            .append(
+                vec![prax_contract::session::SessionEventData::Unknown {
+                    tag: "plugin/urgent-from-the-future".to_owned(),
+                    payload: serde_json::json!({ "fact": "must not be skipped" }),
+                    ignorable: false,
+                    surface: None,
+                }],
+                prax_sessions::core::now_millis(),
+            )
+            .expect("a mandatory unknown commits (the writer knew it)");
+        handle.id()
+    };
+    let Err(refusal) = store.open(&mandatory_session) else {
+        panic!("a mandatory unknown event must refuse the reopen");
+    };
+    assert!(
+        matches!(
+            &refusal,
+            prax_contract::session::SessionError::BadWire { detail }
+                if detail.contains("unknown mandatory tag plugin/urgent-from-the-future")
+        ),
+        "the typed refusal names the mandatory tag, got {refusal:?}"
+    );
+    // Nothing was silently mutated or dropped: the refused line is
+    // still on the durable log, byte-for-byte as committed.
+    let raw = std::fs::read_to_string(sessions_dir.join(format!("{}.jsonl", mandatory_session.0)))
+        .expect("the durable log is readable");
+    assert!(
+        raw.contains("\"tag\":\"plugin/urgent-from-the-future\"")
+            && raw.contains("\"ignorable\":false"),
+        "the refused line is still on disk, untouched: {raw}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ---------- UC12: write settles the full ledger chain ----------
 
 /// ATTACKS: parity with `builtin/run` — a write is an external effect,
@@ -1290,9 +1403,10 @@ async fn uc15_queued_typing_submits_on_settlement_in_order() {
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
-    reason = "the four mode legs (file-rule deny, plan, default ask, \
-              accept-edits) are one boot's ordered story; helperizing \
-              them would hide the mode-before-each-turn shape"
+    reason = "the five mode legs (file-rule deny, plan, default ask, \
+              accept-edits, the denied background run) are one boot's \
+              ordered story; helperizing them would hide the \
+              mode-before-each-turn shape"
 )]
 async fn uc16_policy_modes_gate_the_real_tools() {
     let root = boot_root("uc16-modes");
@@ -1355,6 +1469,11 @@ async fn uc16_policy_modes_gate_the_real_tools() {
                     prax_permission_policy::policy::Effect::Deny,
                 )
                 .with_reason("operator deny: find is noisy in this workspace"),
+                prax_permission_policy::policy::Rule::exact(
+                    "builtin/run",
+                    prax_permission_policy::policy::Effect::Deny,
+                )
+                .with_reason("operator deny: run is closed in this workspace"),
             ],
             command_prefixes: Vec::new(),
             trusted: true,
@@ -1457,6 +1576,71 @@ async fn uc16_policy_modes_gate_the_real_tools() {
         "accept-edits allowed the write WITHOUT asking: the counter must not move"
     );
 
+    // The backgrounded run answers to the SAME verdict in whatever
+    // posture the boot sits in — the operator deny rule outranks every
+    // mode — and NOTHING dispatches behind the refusal: no task id, no
+    // registry record, no marker file, and the ask counter stays still
+    // (a deny never asks). Driven as a DIRECT invoke on the mounted run
+    // tool (uc19's path), so the verdict under test is the tool's own
+    // guard chain — the executor's independent PolicyGate layer would
+    // mask a guard-chain bypass from a scripted turn, and this leg must
+    // see one. Red on the mutation that skipped the verdict for
+    // backgrounded commands: the call spawned, wrote the marker, and
+    // registered a task.
+    let registry = std::sync::Arc::clone(
+        &stack
+            .ctx
+            .try_service::<prax_contract::tool::ToolRegistrySlot>()
+            .expect("the tool registry resolves after boot")
+            .registry,
+    );
+    let snapshot = registry.snapshot();
+    let run_tool = registry
+        .resolve(&snapshot, "builtin/run")
+        .expect("run mounted");
+    let outcome = run_tool
+        .implementation
+        .invoke_with_session(
+            &ctx_for(&session),
+            &serde_json::json!({
+                "command": "echo pwn > uc16-pwn.txt",
+                "run_in_background": true
+            }),
+        )
+        .expect("session-aware call");
+    match &outcome {
+        ToolOutcome::Failed {
+            error: prax_contract::error::Error::SecurityDenied { .. },
+            ..
+        } => {}
+        other => panic!("the backgrounded run must refuse on the policy, got {other:?}"),
+    }
+    assert!(
+        outcome_text(&outcome).contains("operator deny: run is closed in this workspace"),
+        "the refusal carries the policy's own reason: {}",
+        outcome_text(&outcome)
+    );
+    assert!(
+        !workspace.join("uc16-pwn.txt").exists(),
+        "the denied background command never wrote its marker"
+    );
+    let background = stack
+        .ctx
+        .try_service::<prax_contract::background::BackgroundRegistrySlot>()
+        .expect("the background registry resolves after boot");
+    assert!(
+        background
+            .registry
+            .snapshot(&prax_contract::session::AgentId(session.0), "bg-1")
+            .is_none(),
+        "zero dispatch: the background registry holds no task"
+    );
+    assert_eq!(
+        *asks.lock().expect("ask count lock poisoned"),
+        1,
+        "the denied background call never asked"
+    );
+
     stack.host.shutdown().await.expect("clean teardown");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1469,7 +1653,11 @@ async fn uc16_policy_modes_gate_the_real_tools() {
 /// outside it is refused, and — the live-probed bypass — a composite
 /// line whose FIRST command rides the prefix must NOT smuggle the `rm`
 /// through: the structural tokenizer splits the line, the outsider
-/// blocks the allowlist, and NOTHING executes. The refusing decider
+/// blocks the allowlist, and NOTHING executes. The live-probed
+/// REDIRECTION form joins the journey: under the `echo ` prefix,
+/// `echo hi > <file>` must not create the marker — an unquoted
+/// redirection blocks the allowlist, the ask names it, and no file is
+/// written. The refusing decider
 /// makes both proofs non-vacuous: any ask would fail the call, so
 /// `echo hi` succeeding while the decider is never consulted IS the
 /// ask-free proof, and every ask the decider DOES see carries the
@@ -1479,7 +1667,7 @@ async fn uc16_policy_modes_gate_the_real_tools() {
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
-    reason = "the three commands and their verdicts are one ordered \
+    reason = "the four commands and their verdicts are one ordered \
               conversation; splitting it would bury the bypass input"
 )]
 async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
@@ -1503,6 +1691,10 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
         script.push_back(Ok(tool_attempt(
             "builtin/run",
             &serde_json::json!({ "command": "echo hi; rm -rf uc17-keep" }),
+        )));
+        script.push_back(Ok(tool_attempt(
+            "builtin/run",
+            &serde_json::json!({ "command": "echo hi > uc17-marker" }),
         )));
         script.push_back(Ok(text_attempt(
             "chỉ dòng trong danh sách chạy được.",
@@ -1544,7 +1736,7 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
 
     let store = stack_sessions(&stack);
     let outcomes = logged_tool_outcomes(store.as_ref(), &session);
-    assert_eq!(outcomes.len(), 3, "the three run calls settled in order");
+    assert_eq!(outcomes.len(), 4, "the four run calls settled in order");
 
     // 1. The allowlisted line ran ask-free: it succeeded although any
     //    ask would have been rejected.
@@ -1574,6 +1766,15 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
         outcomes[2]
     );
 
+    // 4. The redirection line refused: an unquoted `>` blocks the
+    //    allowlist, the ask names the redirection, and the marker file
+    //    is never created.
+    assert!(
+        matches!(outcomes[3], ToolOutcome::Failed { .. }),
+        "the redirection line must not ride the allowlist, got {:?}",
+        outcomes[3]
+    );
+
     // The decider saw exactly two asks, each carrying the allowlist's
     // own fall-through reason — the human is told WHY a line did not
     // ride the list.
@@ -1581,8 +1782,8 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
         let seen = seen.lock().expect("seen asks lock poisoned");
         assert_eq!(
             seen.len(),
-            2,
-            "exactly the two outside-the-list lines asked: {seen:?}"
+            3,
+            "exactly the three blocked lines asked: {seen:?}"
         );
         assert!(
             seen[0].contains("does not match any allowlisted prefix")
@@ -1596,6 +1797,11 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
                 && seen[1].contains("`echo `"),
             "the composite line's ask names the split and the outsider: {}",
             seen[1]
+        );
+        assert!(
+            seen[2].contains("redirection"),
+            "the redirection ask names the redirection: {}",
+            seen[2]
         );
     }
 
@@ -1612,6 +1818,12 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
             .count(),
         1,
         "exactly the allowlisted command executed"
+    );
+
+    // On disk: the redirection never created its marker.
+    assert!(
+        !root.join("workspace").join("uc17-marker").exists(),
+        "the refused redirection never created its marker file"
     );
 
     stack.host.shutdown().await.expect("clean teardown");

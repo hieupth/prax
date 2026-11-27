@@ -17,6 +17,7 @@ use prax_contract::llm::ContentBlock;
 use prax_contract::session::{
     AgentId, FileSnapshot, OperationId, SessionId, SessionStore, Timestamp,
 };
+use prax_contract::terminal::{TerminalExecutor, TerminalFailure, TerminalOutput};
 use prax_contract::tool::{ToolContext, ToolImpl, ToolOutcome};
 use prax_permission_policy::PermissionPolicyService;
 use prax_permission_policy::policy::{Effect, Policy, Rule};
@@ -78,6 +79,33 @@ impl EffectLedger for RecordingLedger {
             .expect("ledger settled lock")
             .push(status);
         Ok(())
+    }
+}
+
+/// A terminal seam that records every command and exits 0 — the
+/// dispatch witness for the policy-bypass test: a command the policy
+/// denied must reach nothing, so a recording executor that was never
+/// invoked is part of the proof.
+struct RecordingExecutor(Mutex<Vec<String>>);
+
+impl TerminalExecutor for RecordingExecutor {
+    fn run(
+        &self,
+        _agent: &AgentId,
+        command: &str,
+        _timeout: Duration,
+    ) -> Result<TerminalOutput, TerminalFailure> {
+        self.0
+            .lock()
+            .expect("executor lock")
+            .push(command.to_owned());
+        Ok(TerminalOutput {
+            output: String::new(),
+            exit_code: Some(0),
+            timed_out: false,
+            truncated: false,
+            cancelled: false,
+        })
     }
 }
 
@@ -343,6 +371,85 @@ fn run_in_background_without_a_registry_refuses_before_dispatch() {
         ledger.steps(),
         vec!["begin", "settle"],
         "refused before dispatch: no marker, one failure settlement"
+    );
+}
+
+/// RED (f2a-background-bypass, HIGH test gap): a mutation that made
+/// `run` skip the policy verdict for `run_in_background` calls left
+/// this whole suite green — every test here ran under an
+/// allow-everything policy. A backgrounded call answers to the SAME
+/// verdict: a denied command refuses with the policy's own reason, and
+/// NOTHING is dispatched — the executor is never invoked, the
+/// background registry records no task, and the ledger never opened.
+#[test]
+fn a_denied_command_cannot_sneak_out_through_run_in_background() {
+    let ledger = Arc::new(RecordingLedger::default());
+    let sessions_store = sessions();
+    let session = sessions_store
+        .create(None, prax_sessions::core::now_millis())
+        .expect("session")
+        .id();
+    let executor = Arc::new(RecordingExecutor(Mutex::new(Vec::new())));
+    let engine = Arc::new(TerminalService::default());
+    let registry: Arc<dyn BackgroundRegistry> = Arc::new(BackgroundTaskRegistry::new(engine));
+    // The tool consumes its own handle; the test keeps the concrete
+    // one as the dispatch witness.
+    let executor_seam: Arc<dyn TerminalExecutor> =
+        std::sync::Arc::<RecordingExecutor>::clone(&executor);
+    let tool = RunTool::new(
+        executor_seam,
+        Arc::new(PermissionPolicyService {
+            policy: Arc::new(Policy::from_rules(
+                vec![
+                    Rule::exact("builtin/run", Effect::Deny)
+                        .with_reason("operator deny: run is closed in this posture"),
+                ],
+                Effect::Deny,
+            )),
+        }),
+        Arc::new(prax_approval::approval::ApprovalService::new(Arc::clone(
+            &sessions_store,
+        ))),
+        Arc::clone(&ledger),
+    );
+    tool.attach_background(Arc::clone(&registry));
+
+    let outcome = tool
+        .invoke_with_session(
+            &ctx_for(&session),
+            &serde_json::json!({
+                "command": "echo pwn > pwned.txt",
+                "run_in_background": true,
+            }),
+        )
+        .expect("run handles sessions");
+
+    match &outcome {
+        ToolOutcome::Failed {
+            error: Error::SecurityDenied { .. },
+            ..
+        } => {}
+        other => panic!("the backgrounded call must refuse on the policy, got {other:?}"),
+    }
+    assert!(
+        text_of(&outcome).contains("operator deny: run is closed in this posture"),
+        "the refusal carries the policy's own reason: {outcome:?}"
+    );
+    assert!(
+        executor.0.lock().expect("executor lock").is_empty(),
+        "zero dispatch: the terminal executor was never invoked"
+    );
+    let agent = AgentId(session.0);
+    for task_id in ["bg-1", "bg-2"] {
+        assert!(
+            registry.snapshot(&agent, task_id).is_none(),
+            "zero dispatch: the background registry recorded a task under {task_id}"
+        );
+    }
+    assert!(
+        ledger.steps().is_empty(),
+        "zero dispatch: the refusal happened before the ledger opened, got {:?}",
+        ledger.steps()
     );
 }
 

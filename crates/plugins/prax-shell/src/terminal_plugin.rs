@@ -152,7 +152,13 @@ fn adapt(
             cancelled: outcome.cancelled,
         }),
         Err(error) => Err(match error {
-            TerminalError::Spawn(detail) => TerminalFailure::Spawn(detail),
+            // A state-directory refusal is a cannot-start failure: the
+            // engine refuses to spawn anything rather than run from a
+            // state directory it cannot trust (F1), and the contract
+            // vocabulary has exactly one such kind.
+            TerminalError::Spawn(detail) | TerminalError::StateDir(detail) => {
+                TerminalFailure::Spawn(detail)
+            }
             TerminalError::Wait(detail) => TerminalFailure::Wait(detail),
         }),
     }

@@ -3,6 +3,8 @@
 //! ```text
 //! prax                      serve: full stack + gateway HTTP+SSE on 7481
 //! prax --turn "..."         one headless agent turn (no gateway)
+//! prax --turn "..." --output-format json
+//!                           the same turn as one JSON report object on stdout
 //! prax -p "..."             one-shot turn; stdout carries only the result
 //! prax -p "..." --output-format json
 //!                           the same, as one JSON object over the report
@@ -124,8 +126,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation, String> 
 #[tokio::main(flavor = "multi_thread")]
 async fn prax_run(invocation: Invocation) -> Result<(), String> {
     let headless = invocation.mode != Mode::Serve;
-    let file = load_config();
+    let file = load_config()?;
     let token_configured = file.token.is_some();
+    // The TRUST KEY is the launch directory — where `prax.toml` was
+    // loaded from — canonicalized inside the trust read (symlinked
+    // aliases resolve to the same key). It is NEVER the workspace root
+    // the file names: a value read out of the very file being gated
+    // must not choose the trust decision (fx1).
+    let launch_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let stack_config = StackConfig {
         gateway: !headless,
         permissive: headless,
@@ -137,20 +145,19 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
     };
     // The operator's policy knobs flow from the config load into the
     // boot: the initial permission mode, the `[policy]` rule rows, and
-    // the command-prefix allowlist (the load has warned about and
-    // skipped every invalid entry already), plus the `[mcp.servers]`
-    // stdio servers the boot spawns and registers, the `[hooks]`
-    // templates around every dispatch, and the `[sandbox]` confinement
-    // mode.
+    // the command-prefix allowlist (the load refuses an unknown mode or
+    // an invalid rule row — the security posture never degrades), plus
+    // the `[mcp.servers]` stdio servers the boot spawns and registers,
+    // the `[hooks]` templates around every dispatch, and the
+    // `[sandbox]` confinement mode. An untrusted LAUNCH directory
+    // (absent from the operator-level trust store, `PRAX_TRUST` not
+    // `1`) withholds all of the file-derived knobs and boots restricted.
     let stack = BootStackBuilder::new(stack_config)
         .with_policy_config(PolicyConfig {
             initial_mode: file.mode.clone(),
             file_rules: file.policy_rules.clone(),
             command_prefixes: file.command_prefixes.clone(),
-            // The trust read lives in the config section: a workspace
-            // without the `.prax/trusted` marker (and without
-            // `PRAX_TRUST=1`) boots restricted, whatever the mode says.
-            trusted: workspace_trusted(&file.workspace),
+            trusted: workspace_trusted(&launch_dir),
         })
         .with_mcp_servers(file.mcp_servers)
         .with_hooks(file.hooks)
@@ -202,15 +209,9 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
                 "boot ok: {} plugins, headless turn",
                 stack.host.roster().len()
             ));
-            if invocation.mode == Mode::Turn {
-                // The chatty face prints its own narration and the
-                // framed final text on stdout.
-                run_turn(&stack.ctx, &prompt).await?;
-            } else {
-                // The quiet face narrates on stderr; stdout gets the
-                // rendered report and nothing else.
-                let rendered = print::one_shot(&stack.ctx, &prompt, invocation.format).await?;
-                println!("{rendered}");
+            match run_one_shot(&stack.ctx, &prompt, invocation.mode, invocation.format).await? {
+                OneShotOutput::Printed => {}
+                OneShotOutput::Report(rendered) => println!("{rendered}"),
             }
             stack
                 .host
@@ -221,6 +222,47 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What one one-shot turn left for stdout.
+enum OneShotOutput {
+    /// The text face printed its narration and framed final on stdout
+    /// as the turn ran — nothing left to print.
+    Printed,
+    /// The quiet face: stdout must carry exactly this rendered report
+    /// (narration already went to stderr).
+    Report(String),
+}
+
+/// One one-shot turn (`--turn` or `-p`), driven to settlement. The
+/// format picks the face: plain-text `--turn` keeps today's stdout
+/// narration, while `--print` — and `--turn --output-format json`,
+/// which rides the SAME printer path (one serializer, no second
+/// format; round 5: the flag used to be silently ignored) — keep
+/// stdout report-only, narration on stderr.
+///
+/// # Errors
+///
+/// Unavailable seams, a turn that failed or did not settle within
+/// [`TURN_TIMEOUT`] — human-readable.
+async fn run_one_shot(
+    ctx: &cordis_core::Context,
+    prompt: &str,
+    mode: Mode,
+    format: print::OutputFormat,
+) -> Result<OneShotOutput, String> {
+    if mode == Mode::Turn && format == print::OutputFormat::Text {
+        // The chatty face prints its own narration and the framed
+        // final text on stdout.
+        run_turn(ctx, prompt).await?;
+        Ok(OneShotOutput::Printed)
+    } else {
+        // The quiet face narrates on stderr; stdout gets the rendered
+        // report and nothing else.
+        Ok(OneShotOutput::Report(
+            print::one_shot(ctx, prompt, format).await?,
+        ))
+    }
 }
 
 /// One agent, one session, one user message, driven to settlement —
@@ -259,7 +301,15 @@ async fn run_turn(ctx: &cordis_core::Context, text: &str) -> Result<(), String> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, USAGE, parse_args};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use prax::contract::llm::{
+        AssembledAttempt, ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelClient,
+        TokenUsage,
+    };
+
+    use super::{Mode, OneShotOutput, USAGE, parse_args, run_one_shot};
 
     fn args(values: &[&str]) -> impl Iterator<Item = String> {
         values.iter().map(|value| (*value).to_owned())
@@ -322,5 +372,119 @@ mod tests {
             "usage names --output-format: {USAGE}"
         );
         assert!(USAGE.contains("--turn"), "usage keeps --turn: {USAGE}");
+    }
+
+    // ---------- the one-shot faces (round 5) ----------
+
+    /// A scripted model: every attempt answers the same text and
+    /// reports the same usage — enough seam for a one-shot turn.
+    struct ScriptedReply(&'static str);
+
+    impl ModelClient for ScriptedReply {
+        fn complete<'a>(
+            &'a self,
+            _request: &'a LlmRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                Ok(AssembledAttempt {
+                    content: vec![ContentBlock::Text {
+                        text: self.0.to_owned(),
+                    }],
+                    finish: FinishReason::Stop,
+                    usage: Some(TokenUsage {
+                        input: 10,
+                        output: 5,
+                        ..TokenUsage::default()
+                    }),
+                    chunks: Vec::new(),
+                })
+            })
+        }
+    }
+
+    /// A headless scripted stack — the print.rs rig's shape — so the
+    /// one-shot face tests drive the real boot with no network.
+    async fn scripted_stack(tag: &str) -> prax::BootedStack {
+        let dir = std::env::temp_dir().join(format!("prax-main-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir the boot dir");
+        let workspace: PathBuf = dir.clone();
+        prax::BootStackBuilder::new(prax::StackConfig {
+            gateway: false,
+            permissive: true,
+            selector: false,
+            workspace,
+            data_dir: dir.join("data"),
+            port: 0,
+            token: None,
+        })
+        .model_client(Arc::new(ScriptedReply("scripted reply")))
+        .build()
+        .await
+        .expect("scripted boot")
+    }
+
+    /// RED (round 5): `--turn "…" --output-format json` accepted the
+    /// flag and then IGNORED it — the turn path printed human narration
+    /// on stdout and never emitted JSON. The Turn+Json invocation must
+    /// ride the SAME quiet printer path as `-p` (one serializer, no
+    /// second format): the stdout payload is the parseable report
+    /// document, and the human narration stays on stderr.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turn_with_json_output_rides_the_quiet_printer_path() {
+        let stack = scripted_stack("turn-json").await;
+        let outcome = run_one_shot(
+            &stack.ctx,
+            "ping",
+            Mode::Turn,
+            crate::print::OutputFormat::Json,
+        )
+        .await
+        .expect("the turn settles");
+        let OneShotOutput::Report(rendered) = outcome else {
+            panic!(
+                "--turn --output-format json must render through the quiet \
+                 printer path, not the narrated text face"
+            );
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&rendered)
+            .unwrap_or_else(|error| panic!("stdout must parse as JSON ({error}): {rendered}"));
+        assert_eq!(
+            parsed["final_text"], "scripted reply",
+            "the final text is the model's answer: {rendered}"
+        );
+        assert_eq!(parsed["steps"], 1, "one scripted step: {rendered}");
+        assert_eq!(parsed["turn"], 1, "the first turn: {rendered}");
+        assert_eq!(
+            parsed["usage"]["input"], 10,
+            "the provider usage travels: {rendered}"
+        );
+        assert_eq!(
+            parsed["usage"]["output"], 5,
+            "completion tokens travel: {rendered}"
+        );
+        stack.host.shutdown().await.expect("clean teardown");
+    }
+
+    /// Text `--turn` keeps today's behavior: the printed face — its
+    /// narration and framed final go to stdout as the turn runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turn_with_text_output_keeps_the_printed_face() {
+        let stack = scripted_stack("turn-text").await;
+        let outcome = run_one_shot(
+            &stack.ctx,
+            "ping",
+            Mode::Turn,
+            crate::print::OutputFormat::Text,
+        )
+        .await
+        .expect("the turn settles");
+        assert!(
+            matches!(outcome, OneShotOutput::Printed),
+            "text --turn narrates on stdout"
+        );
+        stack.host.shutdown().await.expect("clean teardown");
     }
 }

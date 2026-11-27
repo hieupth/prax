@@ -34,7 +34,8 @@ pub use boot::{
     BootStackBuilder, BootedStack, PolicyConfig, SandboxConfig, StackConfig, boot_stack,
 };
 pub use config::{
-    FileConfig, load_config, route, route_config, workspace_trusted, write_trust_marker,
+    FileConfig, is_trusted, load_config, load_config_at, route, route_config, trust_store_path,
+    trusted_from, workspace_trusted, write_trust,
 };
 pub use policy::{ModeComposition, switch_mode, trust_session};
 pub use prax_contract as contract;

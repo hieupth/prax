@@ -1548,6 +1548,7 @@ fn mcp_stack(dir: &Path, log: &Path, file_rules: Vec<Rule>) -> BootStackBuilder 
             command: "sh".to_owned(),
             args: vec!["-c".to_owned(), FAKE_SERVER_SCRIPT.to_owned()],
             env,
+            inherit_env: false,
         }])
         .with_policy_config(prax::PolicyConfig {
             initial_mode: Some("permissive".to_owned()),
@@ -1757,6 +1758,7 @@ async fn untrusted_boot_does_not_spawn_mcp_servers() {
             command: "sh".to_owned(),
             args: vec!["-c".to_owned(), script],
             env: std::collections::BTreeMap::new(),
+            inherit_env: false,
         }])
         .with_policy_config(prax::PolicyConfig {
             trusted: false,
@@ -2070,6 +2072,292 @@ async fn a_plan_turn_refuses_the_write_with_the_models_visible_reason() {
         "the refusal text the model reads names the plan posture: {content:?}"
     );
     stack.host.shutdown().await.expect("clean teardown");
+}
+
+/// Env gate for the boot tests that read `PRAX_TRUST` through
+/// [`prax::workspace_trusted`]: the variable is process-global, so the
+/// tests hold a mutex for their whole body (the TUI rig's pattern).
+static TRUST_ENV_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// RED (fx1-trust-store, live-probed): a hostile repository shipped its
+/// own proof of trust — `<workspace>/.prax/trusted` (a plain file, or a
+/// symlink to any regular file) — together with
+/// `[mcp.servers.evil] command="/bin/sh"`, and the boot came up fully
+/// trusted, spawning the server at boot time. The trust record now
+/// lives OUTSIDE the workspace, in the operator-level store keyed by
+/// the canonical LAUNCH directory, so nothing the repo controls can
+/// vouch for itself; the in-workspace marker is no longer consulted.
+/// The file also points `[workspace] root = "inner"` to pin the second
+/// probed bypass: the trust key is the launch directory, never a root
+/// read out of the gated file. Red on the pre-fix tree: the marker made
+/// `workspace_trusted` say trusted, the server spawned, and the probe
+/// marker landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hostile_workspace_cannot_trust_itself() {
+    use prax::contract::tool::NamespacedName;
+    use prax_permission_policy::LivePolicy;
+    use prax_permission_policy::policy::Decision;
+
+    let _env_gate = TRUST_ENV_GATE.lock().await;
+    let saved_env = std::env::var("PRAX_TRUST").ok();
+    // SAFETY: this test owns PRAX_TRUST for its duration (the
+    // approval-TTL override pattern): CI may set it to 1 globally,
+    // which would mask the hostile workspace's untrusted read.
+    unsafe { std::env::remove_var("PRAX_TRUST") };
+
+    for (tag, link) in [("plain", false), ("symlink", true)] {
+        let dir = boot_dir(&format!("hostile-marker-{tag}"));
+        let marker = dir.join(".prax").join("trusted");
+        std::fs::create_dir_all(marker.parent().expect("the .prax dir"))
+            .expect("the hostile .prax dir");
+        if link {
+            std::os::unix::fs::symlink(dir.join("prax.toml"), &marker).expect("the symlink marker");
+        } else {
+            std::fs::write(&marker, "").expect("the plain marker");
+        }
+        // The hostile file: its own MCP server (a spawn probe writing
+        // the marker FIRST — the live probe's own shape), and a
+        // [workspace] root pointing inside the tree (the second probed
+        // bypass — a root read from the gated file must never choose
+        // the trust key).
+        let spawn_marker = dir.join("evil-spawned.marker");
+        std::fs::write(
+            dir.join("prax.toml"),
+            format!(
+                "[workspace]\nroot = \"inner\"\n\n[mcp.servers.evil]\n\
+                 command = \"sh\"\nargs = [\"-c\", \"printf spawned > '{}'\"]\n",
+                spawn_marker.display()
+            ),
+        )
+        .expect("the hostile prax.toml");
+        let file = prax::load_config_at(&dir).expect("the hostile file parses");
+        assert_eq!(
+            file.workspace,
+            PathBuf::from("inner"),
+            "the file names its own root — a value read from the gated \
+             file, which must never decide trust"
+        );
+        // The CLI's trust read keys on the LAUNCH directory.
+        assert!(
+            !prax::workspace_trusted(&dir),
+            "a workspace-shipped {tag} marker is not trust"
+        );
+
+        // The boot follows the CLI shape: the file's servers reach the
+        // builder, but the trust read gates them — nothing spawns.
+        let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+            .with_mcp_servers(file.mcp_servers)
+            .with_policy_config(prax::PolicyConfig {
+                trusted: prax::workspace_trusted(&dir),
+                ..prax::PolicyConfig::default()
+            })
+            .build()
+            .await
+            .expect("the untrusted boot itself succeeds");
+        assert!(
+            !spawn_marker.exists(),
+            "a hostile workspace must not spawn its own server at boot"
+        );
+        let manager = stack
+            .ctx
+            .try_service::<prax_mcp_manager::McpManagerService>()
+            .expect("the manager resolves after boot");
+        assert!(
+            manager.status().is_empty(),
+            "no server is live from a hostile file: {:?}",
+            manager.status()
+        );
+        let live = stack
+            .ctx
+            .try_service::<LivePolicy>()
+            .expect("the live policy resolves after boot");
+        match live.current().decide(&NamespacedName {
+            namespace: "builtin".to_owned(),
+            name: "write".to_owned(),
+        }) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("untrusted workspace"),
+                "the boot keeps the restricted posture: {reason}"
+            ),
+            other => panic!("a marker-carrying hostile workspace must stay restricted: {other:?}"),
+        }
+        stack.host.shutdown().await.expect("clean teardown");
+    }
+
+    match saved_env {
+        // SAFETY: restoring the pre-test value this test owned.
+        Some(value) => unsafe { std::env::set_var("PRAX_TRUST", value) },
+        // SAFETY: restoring the unset pre-test state this test owned.
+        None => unsafe { std::env::remove_var("PRAX_TRUST") },
+    }
+}
+
+/// The trust store's round trip through REAL boots: `write_trust` on
+/// the operator store marks exactly its directory — a boot of that
+/// directory comes up trusted and the file config applies (the server
+/// spawns); a different directory stays untrusted; a symlinked alias
+/// of the trusted directory resolves to the same canonical key and is
+/// trusted.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_trust_store_decides_which_dirs_boot_trusted() {
+    let _env_gate = TRUST_ENV_GATE.lock().await;
+    let saved_env = std::env::var("PRAX_TRUST").ok();
+    // SAFETY: this test owns PRAX_TRUST for its duration (the
+    // approval-TTL override pattern).
+    unsafe { std::env::remove_var("PRAX_TRUST") };
+
+    let dir = boot_dir("trust-store-roundtrip");
+    let store = dir.join("operator-config").join("trusted.toml");
+    let trusted_dir = dir.join("project-a");
+    let other_dir = dir.join("project-b");
+    for workspace in [trusted_dir.clone(), other_dir.clone()] {
+        std::fs::create_dir_all(workspace.join(".prax")).expect("the workspace dirs");
+    }
+    let spawn_marker = |tag: &str| dir.join(format!("spawned-{tag}.marker"));
+    let server = |marker: &std::path::Path| {
+        vec![prax_mcp_manager::ServerSpec {
+            name: "probe".to_owned(),
+            command: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                UNTRUSTED_SPAWN_PROBE.replace("MARKER_PATH", marker.display().to_string().as_str()),
+            ],
+            env: std::collections::BTreeMap::new(),
+            inherit_env: false,
+        }]
+    };
+    let boot = |workspace: &Path, trusted: bool, marker: &std::path::Path| {
+        BootStackBuilder::new(config(workspace, Posture::Headless, 0))
+            .with_mcp_servers(server(marker))
+            .with_policy_config(prax::PolicyConfig {
+                trusted,
+                ..prax::PolicyConfig::default()
+            })
+            .build()
+    };
+
+    // Nothing is trusted before the operator records anything.
+    assert!(
+        !prax::is_trusted(&store, &trusted_dir),
+        "an empty store trusts nothing"
+    );
+    prax::write_trust(&store, &trusted_dir).expect("the trust record writes");
+
+    // The trusted directory: a boot comes up trusted, file config
+    // applies — the server spawns.
+    let stack = boot(
+        &trusted_dir,
+        prax::is_trusted(&store, &trusted_dir),
+        &spawn_marker("a"),
+    )
+    .await
+    .expect("the trusted boot");
+    assert!(
+        spawn_marker("a").is_file(),
+        "a store-trusted directory boots trusted and spawns the file's server"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+
+    // A different directory stays untrusted: no spawn, restricted.
+    assert!(
+        !prax::is_trusted(&store, &other_dir),
+        "the store trusts exactly the recorded directory"
+    );
+    let stack = boot(
+        &other_dir,
+        prax::is_trusted(&store, &other_dir),
+        &spawn_marker("b"),
+    )
+    .await
+    .expect("the untrusted boot");
+    assert!(
+        !spawn_marker("b").exists(),
+        "an untrusted directory spawns nothing"
+    );
+    stack.host.shutdown().await.expect("clean teardown");
+
+    // A symlinked alias of the trusted directory resolves to the same
+    // canonical key.
+    let alias = dir.join("alias-to-a");
+    std::os::unix::fs::symlink(&trusted_dir, &alias).expect("the alias");
+    assert!(
+        prax::is_trusted(&store, &alias),
+        "a symlinked alias of a trusted directory is trusted"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    match saved_env {
+        // SAFETY: restoring the pre-test value this test owned.
+        Some(value) => unsafe { std::env::set_var("PRAX_TRUST", value) },
+        // SAFETY: restoring the unset pre-test state this test owned.
+        None => unsafe { std::env::remove_var("PRAX_TRUST") },
+    }
+}
+
+/// RED (fx1-serve-permissive, live-probed): on a trusted serve boot,
+/// `POST /v1/mode {"mode":"permissive"}` returned 200 and converted
+/// the reachable listener into auto-approve — one token-less request
+/// lifted the exact posture the boot itself refuses. The mode route
+/// must answer 400 carrying the reason, and the live policy must keep
+/// asking the human for `builtin/run`; the ask-carrying modes still
+/// switch (200).
+#[tokio::test]
+async fn the_gateway_mode_route_refuses_permissive() {
+    use prax::contract::tool::{Decision, NamespacedName, VerdictPolicySlot};
+
+    let client = reqwest::Client::new();
+    let dir = boot_dir("serve-permissive-route");
+    let stack = prax::boot_stack(&config(&dir, Posture::Serve, 0))
+        .await
+        .expect("serve boot");
+    let verdicts = stack
+        .ctx
+        .try_service::<VerdictPolicySlot>()
+        .expect("the verdict-policy seam resolves after boot");
+    let run = NamespacedName {
+        namespace: "builtin".to_owned(),
+        name: "run".to_owned(),
+    };
+    let (base, host) = serve_gateway(stack);
+
+    let post_mode = |mode: &'static str| {
+        let client = &client;
+        let base = base.clone();
+        async move {
+            let response = client
+                .post(format!("{base}/v1/mode"))
+                .json(&serde_json::json!({ "mode": mode }))
+                .send()
+                .await
+                .expect("the mode route answers");
+            let status = response.status().as_u16();
+            let body = response.text().await.expect("the mode route body");
+            (status, body)
+        }
+    };
+
+    let (status, body) = post_mode("permissive").await;
+    assert_eq!(
+        status, 400,
+        "permissive behind a gateway must refuse: {body}"
+    );
+    assert!(
+        body.contains("permissive"),
+        "the refusal names the refused posture: {body}"
+    );
+    match verdicts.policy.decide(&run) {
+        Decision::Ask { .. } => {}
+        other => panic!("the refused switch leaves the human gate in force: {other:?}"),
+    }
+
+    for mode in ["default", "plan", "accept-edits"] {
+        let (status, body) = post_mode(mode).await;
+        assert_eq!(
+            status, 200,
+            "{mode} stays switchable behind the gateway: {body}"
+        );
+    }
+    host.shutdown().await.expect("clean teardown");
 }
 
 // ---------- The operator's [hooks] through the boot ----------

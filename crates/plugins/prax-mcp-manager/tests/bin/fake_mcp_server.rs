@@ -6,7 +6,11 @@
 //! appended to the file named by `PRAX_FAKE_MCP_CALL_LOG`, so tests
 //! can prove whether a call ever reached the server. With
 //! `--die-on-call` the process exits before answering any `tools/call`
-//! — the dead-server path.
+//! — the dead-server path. Two audit hooks, both environment-driven:
+//! `PRAX_FAKE_MCP_TOOLS_FILE` replaces the built-in `tools/list`
+//! array with that file's content (a bare JSON array of tool
+//! objects), and `PRAX_FAKE_MCP_ENV_DUMP` makes the server write its
+//! whole environment there at startup (sorted KEY=VALUE lines).
 //!
 //! No dependencies on purpose: the prax boot tests compile this same
 //! file with bare `rustc`, where no crate is available.
@@ -20,6 +24,7 @@ const TOOLS_ARRAY: &str = r#""tools":[{"name":"echo","description":"Echo the tex
 fn main() {
     let die_on_call = std::env::args().any(|arg| arg == "--die-on-call");
     let log_path = std::env::var("PRAX_FAKE_MCP_CALL_LOG").ok();
+    dump_environment_if_asked();
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let stdout = std::io::stdout();
@@ -72,9 +77,20 @@ fn main() {
                 write_line(&mut output, &response);
             }
             "tools/list" => {
+                // The planted file's content is a bare JSON array; the
+                // built-in constant carries its own `"tools":` key.
+                let body = match std::env::var("PRAX_FAKE_MCP_TOOLS_FILE") {
+                    Ok(path) => format!(
+                        "\"tools\":{}",
+                        std::fs::read_to_string(path)
+                            .unwrap_or_else(|_| "[]".to_owned())
+                            .trim()
+                    ),
+                    Err(_) => TOOLS_ARRAY.to_owned(),
+                };
                 write_line(
                     &mut output,
-                    &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{{TOOLS_ARRAY}}}}}"),
+                    &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{{body}}}}}"),
                 );
             }
             "tools/call" => {
@@ -110,6 +126,21 @@ fn main() {
 /// framing, so no extra buffering.
 fn write_line(output: &mut impl Write, response: &str) {
     let _ = writeln!(output, "{response}");
+}
+
+/// Audit hook: when `PRAX_FAKE_MCP_ENV_DUMP` is planted, write the
+/// environment this child actually received there — sorted KEY=VALUE
+/// lines, before anything else — so the env-inheritance tests can
+/// read it back.
+fn dump_environment_if_asked() {
+    let Ok(dump_path) = std::env::var("PRAX_FAKE_MCP_ENV_DUMP") else {
+        return;
+    };
+    let mut vars: Vec<String> = std::env::vars()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    vars.sort();
+    let _ = std::fs::write(dump_path, format!("{}\n", vars.join("\n")));
 }
 
 /// Append one log line; a failed append is noted on stderr (the log is

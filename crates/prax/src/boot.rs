@@ -152,21 +152,25 @@ pub struct PolicyConfig {
     /// command_prefixes`). A deny is never widened.
     pub command_prefixes: Vec<String>,
     /// Whether the workspace is trusted for full-posture effects
-    /// (`<workspace>/.prax/trusted`, or `PRAX_TRUST=1` for CI — the
-    /// caller computes it with [`crate::config::workspace_trusted`]).
+    /// (the launch directory is recorded in the operator-level trust
+    /// store — `${XDG_CONFIG_HOME:-$HOME/.config}/prax/trusted.toml` —
+    /// or `PRAX_TRUST=1` for CI; the caller computes it with
+    /// [`crate::config::workspace_trusted`], keyed on the LAUNCH
+    /// directory, never a root read from the gated file).
     /// `false` boots the RESTRICTED posture (the plan shape with the
     /// trust's own refusal reason) regardless of the initial mode AND
     /// withholds everything else file-derived: no file rules compose,
-    /// no `[mcp.servers]` spawn, no `[hooks]` attach — loudly, with a
-    /// boot note — until the operator trusts. The raw file rules still
-    /// reach the mode composition, so a post-trust switch reloads them.
-    /// `Default` is `true`: every boot that does not opt into the
-    /// trust check behaves exactly as before.
+    /// no `[mcp.servers]` spawn, no `[hooks]` attach, no
+    /// workspace-controlled prompt content — loudly, with a boot
+    /// note — until the operator trusts. The raw file rules still
+    /// reach the mode composition, so a post-trust switch reloads
+    /// them. `Default` is `true`: every boot that does not opt into
+    /// the trust check behaves exactly as before.
     pub trusted: bool,
 }
 
 impl Default for PolicyConfig {
-    /// The trusted default: boots that never heard of the trust marker
+    /// The trusted default: boots that never heard of the trust gate
     /// keep today's behavior bit for bit.
     fn default() -> Self {
         Self {
@@ -823,6 +827,12 @@ fn llm_plugin(routes: Routes, fallback: Option<String>) -> LlmPlugin {
               registers them in the order they arrive, and a wrapper \
               type would obscure that mapping"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the registry build is one linear, ordered wiring sequence \
+              (each plugin resolves its deps from the ones before it); \
+              splitting it would scatter that order across helpers"
+)]
 fn build_registry(
     config: &StackConfig,
     policy: &PolicyConfig,
@@ -853,11 +863,11 @@ fn build_registry(
     );
     // The permission engine boots from the resolved initial mode with
     // the operator's file rules layered first, and carries the
-    // command-prefix allowlist. An UNTRUSTED workspace (no `.prax/
-    // trusted` marker, `PRAX_TRUST` not `1`) boots the restricted
-    // posture instead — `boot_policy` handles both. The plugin keeps
-    // the live handle: the gateway's mode switch below swaps THIS
-    // policy at runtime.
+    // command-prefix allowlist. An UNTRUSTED launch directory (absent
+    // from the operator-level trust store, `PRAX_TRUST` not `1`) boots
+    // the restricted posture instead — `boot_policy` handles both. The
+    // plugin keeps the live handle: the gateway's mode switch below
+    // swaps THIS policy at runtime.
     let initial = boot_policy(
         policy.trust(),
         resolved_initial_mode(config, policy),
@@ -906,8 +916,28 @@ fn build_registry(
     } else {
         registry.register_plugin("llm", llm_plugin(route, fallback_model()));
     }
+    // The compaction plugin publishes `prax/compactor` in EVERY posture:
+    // the gateway's post-turn maintenance resolves it in serve boots,
+    // the TUI's `/compact` resolves it in gateway-less boots (round 5:
+    // it used to register only behind the gateway flag, which left the
+    // TUI's command dead at boot). The summarizer rides the same model
+    // route the agent loop drives, which every boot publishes — the
+    // `llm` entry above, or a caller's model override.
+    let summarizer = LlmSummarizer {
+        ctx: ctx.clone(),
+        route: route_config.model_route(),
+    };
+    registry.register_plugin(
+        "compaction",
+        CompactionPlugin::new(Arc::new(summarizer), CompactionPolicy::default()),
+    );
     // The prompt presents the stack's REAL identity: the principal every
-    // admission runs under and the configured workspace directory.
+    // admission runs under and the configured workspace directory. The
+    // file-derived prompt inputs (workspace instructions, the skill
+    // catalogue) gate on the composition's live trust flag — re-read at
+    // every step, so an untrusted boot injects nothing the workspace
+    // controls and both blocks appear from the first step after /trust.
+    let prompt_trust = composition.trust_source();
     let mut agent_loop = ReactLoopPlugin::new(BackoffPolicy::default())
         .with_identity(
             PrincipalId("operator".to_owned()),
@@ -919,7 +949,10 @@ fn build_registry(
                 skill_catalog.rescan();
                 skill_catalog.summaries()
             })
-        });
+        })
+        .with_prompt_trust(Arc::new(move || {
+            prompt_trust.load(std::sync::atomic::Ordering::SeqCst)
+        }));
     if config.selector {
         agent_loop = agent_loop.with_step_selector(Arc::new(
             prax_tool_selector_cactus::selector::ToolSelectorService::new(Some(Arc::new(
@@ -933,10 +966,8 @@ fn build_registry(
         wire_gateway(
             &mut registry,
             config,
-            ctx,
             &live_policy,
             Arc::clone(&composition),
-            &route_config,
         );
     }
     // Single-plugin swaps apply AFTER the defaults, validated
@@ -955,34 +986,19 @@ fn build_registry(
     Ok(registry)
 }
 
-/// The serve-mode-only wiring: the compaction plugin whose summarizer
-/// rides the model route, and the gateway with the runtime mode switch
+/// The serve-mode-only wiring: the gateway with the runtime mode switch
 /// through the boot's [`ModeComposition`](crate::policy::ModeComposition)
 /// — the operator's file rules first, then the mode posture, with the
 /// trust gate holding in an untrusted workspace (its refusal is the
 /// route's 400). Unknown names are the route's 400 too, never a silent
-/// no-op.
+/// no-op. (The compaction plugin it used to register beside it now
+/// boots in every posture — see `build_registry`.)
 fn wire_gateway(
     registry: &mut PluginRegistry,
     config: &StackConfig,
-    ctx: &Context,
     live_policy: &Arc<LivePolicy>,
     composition: Arc<crate::policy::ModeComposition>,
-    route_config: &prax_llm_openai_provider::routes::RouteConfig,
 ) {
-    // The compaction summarizer rides the same model route the agent
-    // loop uses (the host owns the model route, so it supplies the
-    // summarizer to the plugin by constructor). The plugin publishes
-    // the compactor under `prax/compactor`; the gateway resolves that
-    // slot, so it spawns AFTER this entry.
-    let summarizer = LlmSummarizer {
-        ctx: ctx.clone(),
-        route: route_config.model_route(),
-    };
-    registry.register_plugin(
-        "compaction",
-        CompactionPlugin::new(Arc::new(summarizer), CompactionPolicy::default()),
-    );
     let switch_live = Arc::clone(live_policy);
     let mode_switch = Arc::new(move |mode: &str| {
         composition.switch(&switch_live, mode)?;
@@ -1192,9 +1208,10 @@ impl Plugin for ModelOverrideLlmPlugin {
 
 /// Provider selections in spawn order, keyed by catalogue kind; the
 /// `required` set is the catalogue's posture projection, not a hand
-/// list. The gateway spawns LAST — its apply resolves the driver and the
-/// optional compactor — and publishes both its slots; the compaction
-/// plugin spawns right before it, for the gateway to resolve.
+/// list. The compaction plugin spawns LAST in a gateway-less boot
+/// (publishing the `prax/compactor` slot the TUI's `/compact` resolves)
+/// and right before the gateway otherwise — the gateway spawns LAST in
+/// serve mode, its apply resolving the driver and the compactor slot.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "one private flag selecting the gateway tail of the profile"
@@ -1225,13 +1242,18 @@ fn profile(gateway: bool) -> TrustedProfile {
         selection(ServiceName::AgentDriverFactory, "agent-loop"),
         selection(ServiceName::Sandbox, "sandbox"),
         selection(ServiceName::McpManager, "mcp-manager"),
+        // The compactor resolves in EVERY posture: the gateway's
+        // post-turn maintenance and the TUI's `/compact` both resolve
+        // the slot, so the compaction plugin spawns in gateway-less
+        // boots too (round 5: it used to be serve-only, which left the
+        // TUI's `/compact` dead at boot).
+        selection(ServiceName::Compactor, "compaction"),
     ];
     // The posture flag: legal boots pair `gateway: false` with
     // `permissive: true` (the gateway+permissive pairing is refused
     // before this point), so `!gateway` selects the boot requirement.
     let required = required_for_posture(!gateway).to_vec();
     if gateway {
-        selections.push(selection(ServiceName::Compactor, "compaction"));
         selections.push(selection(ServiceName::FrontendGateway, "gateway"));
         selections.push(selection(ServiceName::ApprovalDeciderBridge, "gateway"));
     }
