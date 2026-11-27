@@ -11,7 +11,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
 use nix::sys::signal::{self, Signal};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{Pid, Uid};
 
 use prax_contract::session::AgentId;
@@ -58,27 +60,59 @@ pub const OUTPUT_BOUND_BYTES: usize = 256 * 1024;
 
 /// The terminal engine (published behind `prax/terminal-executor`): one persistent bash context
 /// per agent — the working directory and environment changes (exports
-/// AND unsets) survive across commands; each command runs in its own
-/// process group so a timeout or a cancellation reaps the whole tree.
+/// AND unsets) survive across commands; each command runs as the leader
+/// of its own SESSION (pid == pgid == sid) so a timeout or a
+/// cancellation reaps the whole tree.
 ///
 /// # Backgrounded jobs do NOT survive their command
 ///
 /// The whole DESCENDANT TREE is reaped on EVERY exit path — timeout,
 /// cancellation, or a clean exit. A group kill alone cannot reach a
-/// `setsid` escapee (its own session, its own group — the live-probed
-/// F2 finding), so every kill path kills the TREE by three
-/// attributions: the ppid-chain descendants of the command's leader,
-/// one straggler pass after a short grace, and — for escapees whose
-/// ancestry died with the leader — prax's session-leader children
-/// (setsid's fingerprint; nothing prax forks itself is ever a session
-/// leader). The engine also makes its process a child subreaper once
-/// (`PR_SET_CHILD_SUBREAPER` — a documented, process-wide side
-/// effect), so double-forked orphans reparent to prax instead of to
-/// init, where they would be unreachable. Approved bound-effect
-/// decision:
-/// a `yes > /dev/null &` behind an exiting leader must not spin CPU
-/// forever with no kill path. A job meant to outlive a command belongs
-/// in a supervisor, not a bare `&` inside this shell.
+/// detached job, so every kill path kills the TREE by three
+/// attributions over one /proc snapshot:
+///
+/// 1. PPID CHAIN — every process whose ancestry reaches the command's
+///    leader (`setsid` changes session and group, never the parent).
+/// 2. SESSION — the leader calls `setsid(2)` before exec, so every
+///    descendant that never calls `setsid` itself stays in the leader's
+///    session for its whole life, WHEREVER it is reparented: `set -m`
+///    job control (new group, same session), `nohup`, `disown`,
+///    `( ... ) &` subshells. Anything carrying the leader's session id
+///    dies with the command.
+/// 3. ADOPTION — prax is a child subreaper (`PR_SET_CHILD_SUBREAPER`,
+///    set once at engine construction: a documented, process-wide side
+///    effect), so a command orphan whose ancestry died reparents to
+///    prax instead of to init, where it would be unreachable. A prax
+///    child whose session is neither prax's own (where every plain fork
+///    of prax lives — MCP servers, hooks) nor the session of a LIVE
+///    command leader (leaders register their pid process-wide for the
+///    command's lifetime; session ids equal leader pids by
+///    construction) is an escapee of some command and dies at the next
+///    kill pass — this is what catches the worker whose `setsid`-ed
+///    parent already exited.
+///
+/// Every individual signal is verified against the target's /proc start
+/// time first, so a pid recycled between the snapshot and the kill
+/// receives nothing; and everything a pass kills it also REAPS (each
+/// recorded pid waited bounded, never a blanket `waitpid(-1)` — that
+/// would steal the exit statuses of prax's legitimate children), so a
+/// killed escapee never lingers as a zombie.
+///
+/// Approved bound-effect decision: a `yes > /dev/null &` behind an
+/// exiting leader must not spin CPU forever with no kill path. A job
+/// meant to outlive a command belongs in a supervisor, not a bare `&`
+/// inside this shell.
+///
+/// # The honest residual
+///
+/// A descendant that calls `setsid` itself, whose entire ancestry above
+/// it is dead before the first snapshot, AND whose reparenting never
+/// lands on prax (its nearest subreaper ancestor is some other process,
+/// or init when `PR_SET_CHILD_SUBREAPER` failed on an ancient kernel)
+/// is unreachable — no /proc attribution can name it. Everything short
+/// of that — a bare `&`, `set -m`, `nohup`, `disown`, a nested `setsid`
+/// with living ancestry, a double-forked daemon reparented to prax —
+/// dies with its command.
 ///
 /// # The state file's threat model (honest boundary)
 ///
@@ -277,9 +311,9 @@ impl TerminalService {
 
     /// Run one command in the agent's context and update the context
     /// (working directory) from what the command left behind. The command
-    /// runs in its own process group; `timeout` reaps the whole group AND
-    /// its `setsid` escapees (the descendant tree — see the service
-    /// docs), and so does the command's own clean exit.
+    /// leads its own session; `timeout` reaps the whole group AND its
+    /// detached escapees (the descendant tree — see the service docs),
+    /// and so does the command's own clean exit.
     ///
     /// # Errors
     ///
@@ -368,8 +402,9 @@ impl TerminalService {
         };
 
         let script = script_for(command, &shell.env, &state_file);
-        let (mut child, recovered_to) = self.spawn_with_recovery(&script, &shell)?;
-        let waited = wait_with_drain(&mut child, timeout, self.output_bound, cancel)?;
+        let (_leader, leader_start, mut child, recovered_to) =
+            self.spawn_booked(&script, &shell)?;
+        let waited = wait_with_drain(&mut child, timeout, self.output_bound, cancel, leader_start)?;
         let (exit_code, collected, timed_out, overflowed, cancelled) = (
             waited.exit_code,
             waited.collected,
@@ -421,37 +456,7 @@ impl TerminalService {
                  be decoded; the previous directory stands"
             );
         }
-
-        {
-            let mut agents = self.agents.lock().expect("terminal lock poisoned");
-            if let Some(shell_state) = agents.get_mut(&agent.0.to_string()) {
-                shell_state.cwd.clone_from(&cwd);
-                // The captured environment is a DELTA over the tracked
-                // state, not a replacement (round-3 fix): merge it, so
-                // exports the command never touched — and the operator
-                // environment inherited at spawn — stand as they were.
-                if let Some(delta) = captured_delta {
-                    // Removals land first: a variable whose VALUE this
-                    // command changed also appears in the removal list
-                    // (its old declare line left the snapshot), and its
-                    // new value must win, not nothing. A removal is
-                    // also REMEMBERED, so an operator-inherited key
-                    // stays gone across spawns (round-4: spawn
-                    // re-inherits the operator env, which would undo a
-                    // bare `env.remove`); a set clears its removal,
-                    // keeping the tracked sets disjoint with `env`
-                    // always the winner.
-                    for key in delta.removes {
-                        shell_state.env.remove(&key);
-                        shell_state.removes.insert(key);
-                    }
-                    for (key, value) in delta.sets {
-                        shell_state.removes.remove(&key);
-                        shell_state.env.insert(key, value);
-                    }
-                }
-            }
-        }
+        self.adopt_context(agent, &cwd, captured_delta);
         Ok(TerminalOutcome {
             output,
             exit_code,
@@ -515,6 +520,76 @@ impl TerminalService {
                 Ok((child, Some(note)))
             }
             Err(error) => Err(TerminalError::Spawn(error.to_string())),
+        }
+    }
+
+    /// Spawn the wrapper and book the leader's session in the live-
+    /// leader book. The returned [`LeaderSession`] must be bound in the
+    /// CALLER's scope — the booking has to outlive every kill path of
+    /// the command. The fork joins the book only after the fork itself,
+    /// so a concurrent kill pass cannot attribute the forked-but-
+    /// unregistered leader as an adopted escapee: the spawn gate is
+    /// held until the registration lands, and both flips move under the
+    /// book's one lock.
+    ///
+    /// # Errors
+    ///
+    /// [`TerminalError::Spawn`] when neither directory can host the
+    /// spawn.
+    fn spawn_booked(
+        self: &Arc<Self>,
+        script: &str,
+        shell: &AgentShell,
+    ) -> Result<
+        (
+            LeaderSession,
+            Option<u64>,
+            std::process::Child,
+            Option<String>,
+        ),
+        TerminalError,
+    > {
+        let _in_flight = SpawnInFlight::begin();
+        let (child, recovered_to) = self.spawn_with_recovery(script, shell)?;
+        let leader_start = process_starttime(child.id());
+        let leader = LeaderSession::register(child.id());
+        Ok((leader, leader_start, child, recovered_to))
+    }
+
+    /// Fold one command's captured state into the agent's tracked
+    /// context: the adopted cwd replaces the old one, and the delta
+    /// MERGES — the captured environment is a delta over the tracked
+    /// state, not a replacement (round-3 fix), so exports the command
+    /// never touched, and the operator environment inherited at spawn,
+    /// stand as they were.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lock is poisoned.
+    fn adopt_context(&self, agent: &AgentId, cwd: &str, delta: Option<EnvDelta>) {
+        let mut agents = self.agents.lock().expect("terminal lock poisoned");
+        let Some(shell_state) = agents.get_mut(&agent.0.to_string()) else {
+            return;
+        };
+        cwd.clone_into(&mut shell_state.cwd);
+        let Some(delta) = delta else {
+            return;
+        };
+        // Removals land first: a variable whose VALUE this command
+        // changed also appears in the removal list (its old declare
+        // line left the snapshot), and its new value must win, not
+        // nothing. A removal is also REMEMBERED, so an
+        // operator-inherited key stays gone across spawns (round-4:
+        // spawn re-inherits the operator env, which would undo a bare
+        // `env.remove`); a set clears its removal, keeping the tracked
+        // sets disjoint with `env` always the winner.
+        for key in delta.removes {
+            shell_state.env.remove(&key);
+            shell_state.removes.insert(key);
+        }
+        for (key, value) in delta.sets {
+            shell_state.removes.remove(&key);
+            shell_state.env.insert(key, value);
         }
     }
 
@@ -590,78 +665,332 @@ pub(crate) fn spawn_shell(
     // cc not found". Inherit the operator env; tracked
     // exports overlay it.
     command.envs(env);
-    // Give the child its own process group *before exec* — a
-    // post-spawn setpgid races the child's exec and loses
-    // (EACCES), which would leave timeouts killing nobody.
+    // Give the child its own SESSION *before exec* — `setsid(2)` makes
+    // the wrapper group AND session leader (pid == pgid == sid), so
+    // every descendant that never calls `setsid` itself stays in the
+    // leader's session for its whole life, wherever it is reparented,
+    // and `killpg(leader)` still reaches the whole group. There is no
+    // controlling terminal to lose (stdin is /dev/null), and the
+    // `setsid(1)` UTILITY still works inside a command: it forks when
+    // its caller already leads a group. A post-spawn change would race
+    // the child's exec and lose (EACCES), which would leave timeouts
+    // killing nobody.
     //
     // SAFETY: the pre_exec closure performs exactly one async-
-    // signal-safe libc call (setpgid) between fork and exec;
-    // nothing here allocates or touches thread state.
+    // signal-safe libc call (setsid) between fork and exec;
+    // nothing here allocates or touches thread state. The fresh fork
+    // cannot already lead a process group — its pgid is inherited from
+    // this process, so its pid differs from its pgid and `setsid`
+    // cannot fail with EPERM here.
     unsafe {
         command.pre_exec(|| {
-            nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0)).map_err(std::io::Error::from)
+            nix::unistd::setsid()
+                .map(|_| ())
+                .map_err(std::io::Error::from)
         });
     }
     command.spawn()
 }
 
-/// SIGKILL the child's whole descendant tree (group included). ESRCH
-/// (nothing left alive in the group) is the normal no-op here, not an
-/// error.
-fn kill_process_tree(child: &std::process::Child) {
-    kill_process_tree_by_pid(child.id());
+/// The book of live command leaders: the pids of every foreground run
+/// and tracked background task from spawn until its kill paths
+/// complete, plus a gate count of spawns in flight (a leader is
+/// registered only after its fork — the gate keeps a concurrent kill
+/// pass from attributing the forked-but-unregistered leader as an
+/// adopted escapee; both flips move under this one lock). Session ids
+/// equal leader pids by construction (the wrapper calls `setsid` in
+/// `pre_exec`), so the live set IS the set of sessions a tree kill must
+/// never attribute to itself — another agent's concurrent command, and
+/// its whole descendant tree, is exempt.
+#[derive(Clone)]
+struct LeaderBook {
+    live: BTreeSet<u32>,
+    spawning: usize,
 }
 
-/// SIGKILL the process tree below `pid` plus the process group `pid`
-/// leads — the kill handle a tracked background task carries instead of
-/// its `Child` (the reaper thread owns that). The caller must hold the
-/// task's state lock flipped away from `Running` first: an unreaped
-/// leader's pid still names its group, so the signals cannot land on a
-/// recycled pid.
-///
-/// The GROUP kill alone cannot reach a `setsid` escapee (live-probed
-/// F2: a new session, a new group, alive through every kill path), so
-/// the whole tree goes, by three attributions on one /proc snapshot:
-/// every process whose ppid chain reaches `pid` (setsid changes
-/// session and group, never the parent — the roots travel as VALUES,
-/// so the walk works even when the leader was already reaped and its
-/// own /proc entry is gone); then, after a short grace (skipped when
-/// nothing was alive to begin with), a straggler pass re-rooted at the
-/// recorded members too; and — for escapees whose ancestry the
-/// subreaper adoption has already erased (the leader died before the
-/// snapshot) — every session-leader child of prax (see
-/// [`adopted_escapees`]). With no /proc at all, this degrades honestly
-/// to the plain group kill.
-pub(crate) fn kill_process_tree_by_pid(pid: u32) {
+static LIVE_LEADERS: Mutex<LeaderBook> = Mutex::new(LeaderBook {
+    live: BTreeSet::new(),
+    spawning: 0,
+});
+
+/// Marks one spawn in flight; held until the leader's pid is registered.
+pub(crate) struct SpawnInFlight;
+
+impl SpawnInFlight {
+    pub(crate) fn begin() -> Self {
+        LIVE_LEADERS
+            .lock()
+            .expect("live-leader book poisoned")
+            .spawning += 1;
+        Self
+    }
+}
+
+impl Drop for SpawnInFlight {
+    fn drop(&mut self) {
+        LIVE_LEADERS
+            .lock()
+            .expect("live-leader book poisoned")
+            .spawning -= 1;
+    }
+}
+
+/// Books a command leader's session — idempotent. The guard form
+/// ([`LeaderSession`]) suits a command whose lifetime is one call; a
+/// background task outlives its spawning call and books explicitly,
+/// releasing with [`unregister_leader_session`].
+pub(crate) fn register_leader_session(pid: u32) {
+    LIVE_LEADERS
+        .lock()
+        .expect("live-leader book poisoned")
+        .live
+        .insert(pid);
+}
+
+/// Keeps one command leader's pid in [`LIVE_LEADERS`] for the command's
+/// whole lifetime; dropping it releases the session. A background task
+/// outlives its spawning call, so it books with
+/// [`register_leader_session`] and releases with
+/// [`unregister_leader_session`] instead.
+struct LeaderSession(u32);
+
+impl LeaderSession {
+    /// Books `pid`, whose session id equals it by construction.
+    fn register(pid: u32) -> Self {
+        register_leader_session(pid);
+        Self(pid)
+    }
+}
+
+impl Drop for LeaderSession {
+    fn drop(&mut self) {
+        unregister_leader_session(self.0);
+    }
+}
+
+/// Releases a command leader's session booking — idempotent.
+pub(crate) fn unregister_leader_session(pid: u32) {
+    LIVE_LEADERS
+        .lock()
+        .expect("live-leader book poisoned")
+        .live
+        .remove(&pid);
+}
+
+/// A snapshot of the live-leader book for one attribution pass.
+fn live_leaders() -> LeaderBook {
+    LIVE_LEADERS
+        .lock()
+        .expect("live-leader book poisoned")
+        .clone()
+}
+
+/// This process's own session id, read once — where every plain fork of
+/// prax lives (MCP servers, hooks), and which the adoption rule must
+/// therefore exempt. `None` when the kernel refuses: the adoption rule
+/// then stands down entirely rather than risk a wrong kill.
+fn prax_session_id() -> Option<u32> {
+    static PRAX_SID: OnceLock<Option<u32>> = OnceLock::new();
+    *PRAX_SID.get_or_init(|| {
+        nix::unistd::getsid(None)
+            .ok()
+            .and_then(|sid| u32::try_from(sid.as_raw()).ok())
+    })
+}
+
+/// SIGKILL the process tree of one recorded command leader — the kill
+/// handle a tracked background task carries instead of its `Child` (the
+/// reaper thread owns that) and the foreground engine's kill path.
+/// `leader_start` is the leader's /proc start time recorded at spawn
+/// (`None` when /proc was unreadable then): the group kill re-verifies
+/// it, and every individual signal re-verifies the target's own, so a
+/// pid recycled since the recording receives nothing.
+pub(crate) fn kill_process_tree_by_pid(pid: u32, leader_start: Option<u64>) {
+    kill_recorded_leaders(&[(pid, leader_start)]);
+}
+
+/// SIGKILL everything attributable to the recorded command leaders and
+/// reap the killed set. Three attributions over one /proc snapshot (see
+/// the service docs): the ppid-chain descendants of each leader
+/// (`setsid` changes session and group, never the parent — the roots
+/// travel as VALUES, so the walk works even when the leader was already
+/// reaped and its own /proc entry is gone), every process still in a
+/// leader's session (the wrapper leads its session by construction, so
+/// `set -m` jobs, `nohup`, `disown` and `( ... ) &` subshells are
+/// attributed wherever they are reparented), and prax's ADOPTED
+/// escapees — the orphans whose `setsid`-ed ancestry died before the
+/// snapshot (see [`adopted_escapees`]). A session is attributed only
+/// while its pid still names the recorded leader (a recycled pid leads
+/// a stranger's session); a leader whose pid still exists with the
+/// recorded start time also loses its whole process group to `killpg`.
+/// A straggler pass — a short grace, then a second snapshot re-rooted
+/// at the recorded members — catches forks started by dying members; it
+/// is SKIPPED when the first snapshot attributed no live process and no
+/// group kill landed, so a clean command pays neither the grace nor the
+/// second scan. With no /proc at all, this degrades honestly to the
+/// plain group kill.
+pub(crate) fn kill_recorded_leaders(leaders: &[(u32, Option<u64>)]) {
     ensure_child_subreaper();
-    let Ok(group) = i32::try_from(pid) else {
-        return;
-    };
-    let group = Pid::from_raw(group);
     let rows = proc_process_map();
-    let mut first = descendants_of(&[pid], &rows);
-    first.extend(adopted_escapees(&rows));
-    let group_was_alive = signal::killpg(group, Signal::SIGKILL).is_ok();
-    for member in &first {
-        if let Ok(member) = i32::try_from(*member) {
-            let _ = signal::kill(Pid::from_raw(member), Signal::SIGKILL);
-        }
-    }
-    if first.is_empty() && !group_was_alive {
-        // Nothing of this command was alive: there is no straggler
-        // window to sweep, and the grace wait would tax every clean
-        // command for nothing.
+    let book = live_leaders();
+    let first = attribute(leaders, &leader_pids(leaders), &rows, &book);
+    let group_killed = kill_groups(leaders);
+    kill_attributed(&first, &rows);
+    // Reap exactly the set recorded, before anything else can observe
+    // the zombies: prax (the child subreaper) adopted them, and nothing
+    // else in prax reaps adopted children.
+    reap_killed(&first, leaders);
+    let attributed_alive = first
+        .iter()
+        .any(|pid| rows.get(pid).is_some_and(|row| row.state != 'Z'));
+    if !attributed_alive && !group_killed {
+        // Nothing of these commands was alive in the snapshot (a clean
+        // exit leaves nothing attributed): no straggler window to
+        // sweep — the grace must not tax every clean command.
         return;
     }
+    #[cfg(test)]
+    STRAGGLER_PASS_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::thread::sleep(TREE_KILL_GRACE);
     let rows = proc_process_map();
-    let mut roots = vec![pid];
-    roots.extend(first.iter().copied());
-    let mut stragglers = descendants_of(&roots, &rows);
-    stragglers.extend(adopted_escapees(&rows));
-    for member in stragglers {
-        if let Ok(member) = i32::try_from(member) {
-            let _ = signal::kill(Pid::from_raw(member), Signal::SIGKILL);
+    let book = live_leaders();
+    let mut walk_roots = leader_pids(leaders);
+    walk_roots.extend(first.iter().copied());
+    let stragglers = attribute(leaders, &walk_roots, &rows, &book);
+    kill_attributed(&stragglers, &rows);
+    reap_killed(&stragglers, leaders);
+}
+
+/// The recorded leaders' pids, as walk roots.
+fn leader_pids(leaders: &[(u32, Option<u64>)]) -> Vec<u32> {
+    leaders.iter().map(|&(pid, _)| pid).collect()
+}
+
+/// One attribution pass: ppid-chain descendants of `walk_roots`, the
+/// session of every leader whose pid still names it, and prax's adopted
+/// escapees.
+fn attribute(
+    leaders: &[(u32, Option<u64>)],
+    walk_roots: &[u32],
+    rows: &BTreeMap<u32, ProcRow>,
+    book: &LeaderBook,
+) -> BTreeSet<u32> {
+    let mut found = descendants_of(walk_roots, rows);
+    for &(pid, start) in leaders {
+        if session_attributable(rows, pid, start) {
+            found.extend(session_members(pid, rows));
+        }
+    }
+    found.extend(adopted_escapees(rows, book));
+    found
+}
+
+/// `killpg` each recorded leader's group — only while /proc still shows
+/// the leader itself with its recorded start time, so an exited (and
+/// reaped or recycled) pid cannot group-kill a stranger's tree. A
+/// leader without a recorded start time (/proc unreadable at spawn)
+/// degrades to the unconditional signal.
+fn kill_groups(leaders: &[(u32, Option<u64>)]) -> bool {
+    let mut killed = false;
+    for &(pid, start) in leaders {
+        let Ok(raw) = i32::try_from(pid) else {
+            continue;
+        };
+        if let Some(recorded) = start
+            && process_starttime(pid) != Some(recorded)
+        {
+            continue; // gone (reaped) or recycled: no group of ours to kill
+        }
+        if signal::killpg(Pid::from_raw(raw), Signal::SIGKILL).is_ok() {
+            killed = true;
+        }
+    }
+    killed
+}
+
+/// SIGKILL each attributed pid — only if it still exists with the start
+/// time the snapshot recorded: a pid recycled between the snapshot and
+/// its kill must never receive the escapee's signal. A snapshot row
+/// without a readable start time degrades to the unconditional signal.
+fn kill_attributed(pids: &BTreeSet<u32>, rows: &BTreeMap<u32, ProcRow>) {
+    for pid in pids {
+        let recorded = rows.get(pid).and_then(|row| row.starttime);
+        if let Some(recorded) = recorded
+            && process_starttime(*pid) != Some(recorded)
+        {
+            continue; // gone or recycled since the snapshot: no signal
+        }
+        if let Ok(raw) = i32::try_from(*pid) {
+            let _ = signal::kill(Pid::from_raw(raw), Signal::SIGKILL);
+        }
+    }
+}
+
+/// Whether the recorded leader's SESSION may still be attributed to its
+/// command: the pid must be absent from the snapshot (the leader was
+/// reaped — its members outlive it, and the pid is not yet recycled as
+/// far as this snapshot shows) or still carry its recorded start time.
+/// An unrecorded start time cannot be checked and trusts the pid.
+fn session_attributable(rows: &BTreeMap<u32, ProcRow>, pid: u32, start: Option<u64>) -> bool {
+    match (rows.get(&pid).and_then(|row| row.starttime), start) {
+        (Some(current), Some(recorded)) => current == recorded,
+        _ => true,
+    }
+}
+
+/// Every process in the session the leader `pid` built (`sid == pid`
+/// for every descendant that never called `setsid` itself), prax
+/// excluded.
+fn session_members(pid: u32, rows: &BTreeMap<u32, ProcRow>) -> Vec<u32> {
+    let prax = std::process::id();
+    rows.iter()
+        .filter(|(row_pid, row)| **row_pid != prax && row.sid == pid)
+        .map(|(row_pid, _)| *row_pid)
+        .collect()
+}
+
+/// How long a tree kill keeps trying to reap the set it signalled.
+/// SIGKILL makes dying immediate; only the reparenting of an orphan
+/// whose parent died mid-pass can lag a little.
+const REAP_BUDGET: Duration = Duration::from_millis(100);
+
+/// How many straggler windows (grace + second scan) the engine actually
+/// ran in this process — test observability for the clean-exit skip,
+/// compiled out of normal builds. The unit-test binary is the only
+/// place the count is trustworthy: the parallel integration suite's
+/// escapee tests make every kill pass legitimately sweep foreign
+/// strays, which would count here too.
+#[cfg(test)]
+static STRAGGLER_PASS_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reap exactly the set this kill recorded — each pid waited with
+/// `WNOHANG` in a bounded loop, stopping at once on `ECHILD` (not
+/// prax's child) or `ESRCH` (gone). NEVER a blanket `waitpid(-1)`: that
+/// would steal the exit statuses of prax's legitimate children (MCP
+/// servers, hooks) owned by other threads. The command leaders
+/// themselves are excluded — their statuses belong to the foreground
+/// `child.wait()` or the background reaper thread.
+fn reap_killed(killed: &BTreeSet<u32>, leaders: &[(u32, Option<u64>)]) {
+    if killed.is_empty() {
+        return;
+    }
+    let leader_pids: BTreeSet<u32> = leaders.iter().map(|&(pid, _)| pid).collect();
+    let mut pending: Vec<u32> = killed.difference(&leader_pids).copied().collect();
+    let deadline = Instant::now() + REAP_BUDGET;
+    while !pending.is_empty() && Instant::now() < deadline {
+        pending.retain(|&pid| {
+            let Ok(raw) = i32::try_from(pid) else {
+                return false;
+            };
+            match waitpid(Pid::from_raw(raw), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => true, // still dying: retry
+                // Reaped, or not ours to wait (ECHILD), or gone (ESRCH):
+                // every one of those ends this pid's reaping.
+                Ok(_) | Err(_) => false,
+            }
+        });
+        if !pending.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -671,8 +1000,8 @@ pub(crate) fn kill_process_tree_by_pid(pid: u32) {
 /// enough not to tax a command's exit.
 const TREE_KILL_GRACE: Duration = Duration::from_millis(50);
 
-/// One /proc snapshot row: what the tree kill needs to attribute and
-/// walk a process.
+/// One /proc snapshot row: what the tree kill needs to attribute, walk,
+/// and re-verify a process.
 struct ProcRow {
     ppid: u32,
     /// Session id — a process that called `setsid()` LEADS its own
@@ -681,6 +1010,39 @@ struct ProcRow {
     /// Process state; zombies ('Z') are already dead, only awaiting
     /// reaping, and must not read as live escapees.
     state: char,
+    /// Field 22 of stat — start time in clock ticks since boot, the
+    /// identity a kill re-verifies right before signaling. `None` when
+    /// the field exists but does not parse (no Linux kernel ships such
+    /// a stat): that process's kill degrades to unconditional, the
+    /// pre-verification behavior.
+    starttime: Option<u64>,
+}
+
+/// The fixed-order fields one /proc/<pid>/stat body carries after the
+/// comm (which may contain spaces and ')' characters, so everything
+/// after the LAST ')' is fixed-order): state, ppid, pgrp, sid, …, and
+/// field 22, the start time. A body shorter than field 22 parses to
+/// [`Option::None`] and its row is skipped — with a stat that
+/// incomplete, attribution cannot be trusted.
+fn parse_stat(stat: &str) -> Option<(char, u32, u32, Option<u64>)> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    let mut fields = after_comm.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    fields.next()?; // pgrp — not needed (the group kill is keyed on the leader pid)
+    let sid = fields.next()?.parse().ok()?;
+    // starttime is field 22: fifteen fixed-order fields after sid.
+    let starttime = fields.nth(15)?.parse().ok();
+    Some((state, ppid, sid, starttime))
+}
+
+/// Field 22 of `/proc/<pid>/stat` — the process's start time in clock
+/// ticks since boot, the identity a kill re-verifies immediately before
+/// signaling (a recycled pid carries a different one). `None` when the
+/// entry is gone or unreadable.
+pub(crate) fn process_starttime(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat(&stat).and_then(|(_, _, _, starttime)| starttime)
 }
 
 /// One /proc snapshot: pid → row for every process with a readable
@@ -702,21 +1064,19 @@ fn proc_process_map() -> BTreeMap<u32, ProcRow> {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue; // exited between the listing and the read
         };
-        // The comm field may contain spaces and ')' characters;
-        // everything after the LAST ')' is fixed-order: state, ppid,
-        // pgrp, sid, ...
-        let Some((_, after_comm)) = stat.rsplit_once(')') else {
+        let Some((state, ppid, sid, starttime)) = parse_stat(&stat) else {
             continue;
         };
-        let mut fields = after_comm.split_whitespace();
-        let state = fields.next().and_then(|state| state.chars().next());
-        let ppid = fields.next().and_then(|ppid| ppid.parse().ok());
-        fields.next(); // pgrp — not needed
-        let sid = fields.next().and_then(|sid| sid.parse().ok());
-        if let (Some(state), Some(ppid), Some(sid)) = (state, ppid, sid)
-            && let Ok(pid) = name.parse()
-        {
-            rows.insert(pid, ProcRow { ppid, sid, state });
+        if let Ok(pid) = name.parse() {
+            rows.insert(
+                pid,
+                ProcRow {
+                    ppid,
+                    sid,
+                    state,
+                    starttime,
+                },
+            );
         }
     }
     rows
@@ -747,23 +1107,37 @@ fn descendants_of(roots: &[u32], rows: &BTreeMap<u32, ProcRow>) -> BTreeSet<u32>
     found
 }
 
-/// Reparented setsid escapees: with prax as a child subreaper, a
-/// command descendant that outlived its whole ancestry shows up as a
-/// DIRECT child of prax, its ppid chain erased — but setsid leaves a
-/// fingerprint: it leads its own session (sid == pid). Nothing prax
-/// forks itself — MCP servers, hooks, command wrappers are plain forks
-/// and stay members of prax's own session — is ever a session leader,
-/// so a session-leader child of prax is, by construction, a detached
-/// escapee of one of prax's commands. Zombies are excluded (already
-/// dead, only awaiting reaping). Residual, honestly: a descendant that
-/// escaped with a bare setpgid (new group, SAME session) is
-/// indistinguishable from prax's legitimate children once reparented,
-/// and is not killed here.
-fn adopted_escapees(rows: &BTreeMap<u32, ProcRow>) -> BTreeSet<u32> {
+/// Reparented escapees attributed by ADOPTION: with prax as a child
+/// subreaper, a command descendant that outlived its whole ancestry is
+/// a DIRECT child of prax, its ppid chain erased. It is an escapee when
+/// its session is neither prax's own (where every plain fork of prax —
+/// MCP servers, hooks — lives) nor the session of a LIVE command leader
+/// (see [`LIVE_LEADERS`]). This is what catches the worker whose
+/// `setsid`-ed parent already exited — the reparented foreign-session
+/// orphan invisible to both the ppid walk and the session rule: a
+/// `set -m` job, a `nohup`/`disown`ed worker, a double-forked daemon —
+/// everything short of a nested `setsid` whose reparenting never lands
+/// on prax. Zombies are excluded (already dead, only awaiting reaping;
+/// the ones a kill created are reaped by [`reap_killed`]). While a
+/// spawn is in flight the rule stands down: a forked-but-unregistered
+/// leader (own session already, not yet in the book) would look
+/// adopted. A live leader's WHOLE session is exempt, so another agent's
+/// concurrent command — leader and descendants — is never touched.
+fn adopted_escapees(rows: &BTreeMap<u32, ProcRow>, book: &LeaderBook) -> BTreeSet<u32> {
+    let Some(prax_sid) = prax_session_id() else {
+        return BTreeSet::new();
+    };
+    if book.spawning > 0 {
+        return BTreeSet::new();
+    }
     let prax = std::process::id();
     rows.iter()
         .filter(|(pid, row)| {
-            **pid != prax && row.ppid == prax && row.sid == **pid && row.state != 'Z'
+            **pid != prax
+                && row.ppid == prax
+                && row.state != 'Z'
+                && row.sid != prax_sid
+                && !book.live.contains(&row.sid)
         })
         .map(|(pid, _)| *pid)
         .collect()
@@ -824,6 +1198,7 @@ fn wait_with_drain(
     timeout: Duration,
     bound: usize,
     cancel: Option<&CancellationToken>,
+    leader_start: Option<u64>,
 ) -> Result<Waited, TerminalError> {
     // The pipe must never block the wait loop: O_NONBLOCK makes drain
     // reads stop at WouldBlock instead of sleeping for more data.
@@ -843,7 +1218,7 @@ fn wait_with_drain(
         if started.elapsed() >= timeout {
             timed_out = true;
             // Reap the whole process tree.
-            kill_process_tree(child);
+            kill_process_tree_by_pid(child.id(), leader_start);
             let _ = child.wait();
             break None;
         }
@@ -854,7 +1229,7 @@ fn wait_with_drain(
         // same tick still wins the race.
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             cancelled = true;
-            kill_process_tree(child);
+            kill_process_tree_by_pid(child.id(), leader_start);
             let _ = child.wait();
             break None;
         }
@@ -862,10 +1237,10 @@ fn wait_with_drain(
         std::thread::sleep(Duration::from_millis(5));
     };
     // APPROVED: reap on EVERY exit path — a clean leader exit included.
-    // Backgrounded grandchildren (and their setsid escapees) do not
-    // survive their command; ESRCH (group already empty) is the normal
-    // no-op.
-    kill_process_tree(child);
+    // Backgrounded grandchildren (and their detached escapees) do not
+    // survive their command; the verified kills no-op on a tree that is
+    // already gone.
+    kill_process_tree_by_pid(child.id(), leader_start);
     drain_available(child, &mut collected, bound, &mut overflowed);
     let _ = child.wait();
     Ok(Waited {
@@ -1387,6 +1762,124 @@ fn single_quoted(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The start time (field 22) must survive the parse alongside
+    /// state, ppid and sid — even when the comm carries spaces and a
+    /// ')' (the reason parsing starts after the LAST ')'). This is the
+    /// identity every kill re-verifies before signaling, so a recycled
+    /// pid can never receive another process's signal.
+    #[test]
+    fn stat_parsing_carries_the_starttime_identity() {
+        // After the last ')' the tokens are: state, ppid, pgrp, sid,
+        // then fields 7–19 (fifteen of them), then starttime (field 22).
+        // The comm carries a nested paren, so only a parse anchored at
+        // the LAST ')' can land on the real fields.
+        let filler = ["0"; 15].join(" ");
+        let stat = format!("123 (bad (name)) R 77 5 6 {filler} 424242");
+        let (state, ppid, sid, starttime) = parse_stat(&stat).expect("a well-formed stat parses");
+        assert_eq!(state, 'R');
+        assert_eq!(ppid, 77);
+        assert_eq!(sid, 6);
+        assert_eq!(
+            starttime,
+            Some(424_242),
+            "field 22 is the re-verified identity"
+        );
+        // A body cut short before field 22 refuses the row entirely.
+        let truncated = "5 (x) R 1 2 3 0 0 0";
+        assert!(
+            parse_stat(truncated).is_none(),
+            "a stat without the start-time field must not parse (attribution cannot trust it)"
+        );
+    }
+
+    /// The identity helper: a live process's start time reads stable
+    /// across calls, and a reaped pid's entry is gone (or, should the
+    /// pid be recycled instantly, carries a DIFFERENT identity — never
+    /// the dead process's).
+    #[test]
+    fn the_starttime_identity_is_stable_and_dies_with_the_process() {
+        let mine = process_starttime(std::process::id()).expect("our own stat reads");
+        assert_eq!(
+            process_starttime(std::process::id()),
+            Some(mine),
+            "a live process's start time is stable across reads"
+        );
+        let mut throwaway = Command::new("bash")
+            .arg("-c")
+            .arg("true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn the throwaway");
+        let pid = throwaway.id();
+        let before = process_starttime(pid).expect("the child's stat reads");
+        throwaway.wait().expect("reap the throwaway");
+        let after = process_starttime(pid);
+        assert!(
+            after.is_none() || after != Some(before),
+            "a reaped pid must not read with the dead process's identity"
+        );
+    }
+
+    /// RED (every clean command pays the straggler pass): the skip
+    /// decision must come from the SNAPSHOT — the straggler window (a
+    /// 50 ms grace plus a second full /proc scan) runs only when the
+    /// first pass attributed a LIVE (non-zombie) process or landed a
+    /// group kill. A SETTLED command's tree — leader reaped, nothing
+    /// left alive, exactly what a clean command's kill pass sees — must
+    /// skip the window entirely; a live escaper in the leader's own
+    /// session must pay it. Observed live pre-fix: a clean `true` paid
+    /// 118-132 ms through `run` (grace + second scan included), and the
+    /// pass ran for every command.
+    #[test]
+    fn a_clean_command_runs_no_straggler_pass() {
+        let _subreaper = TerminalService::default();
+        // A settled tree: the leader was spawned, exited, and was
+        // reaped — its pid survives only as a recorded (pid, start
+        // time) pair, with nothing alive behind it.
+        let mut settled = Command::new("bash")
+            .arg("-c")
+            .arg("true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn the settled leader");
+        let pid = settled.id();
+        let start = process_starttime(pid).expect("the leader's identity reads");
+        settled.wait().expect("reap the settled leader");
+        let before = STRAGGLER_PASS_RUNS.load(std::sync::atomic::Ordering::Relaxed);
+        kill_process_tree_by_pid(pid, Some(start));
+        let after = STRAGGLER_PASS_RUNS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            after - before,
+            0,
+            "a settled tree's kill must skip the straggler window (grace + second scan)"
+        );
+        // The window still runs where it belongs: a LIVE escaper in the
+        // leader's own session is a live attribution.
+        let mut escaper = Command::new("setsid")
+            .arg("bash")
+            .arg("-c")
+            .arg("sleep 0.5; sleep 0.5")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn the live escaper");
+        let escaper_pid = escaper.id();
+        let escaper_start = process_starttime(escaper_pid).expect("the escaper's identity reads");
+        let before_paying = STRAGGLER_PASS_RUNS.load(std::sync::atomic::Ordering::Relaxed);
+        kill_process_tree_by_pid(escaper_pid, Some(escaper_start));
+        let _ = escaper.wait();
+        let after_paying = STRAGGLER_PASS_RUNS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after_paying > before_paying,
+            "a live session escaper must run the straggler window"
+        );
+    }
 
     /// Round 3 (i): the state file must carry ONLY what the command
     /// changed. The old wrapper dumped the whole `printenv` — the

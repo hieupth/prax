@@ -371,6 +371,39 @@ fn golden_slash_menu_and_help() {
     );
 }
 
+/// The menu renders ONLY the rows the typed filter matches: `/cl`
+/// offers `/clear` and hides the rest; a filter nothing matches shows
+/// the "không có lệnh phù hợp" note instead of rows. Red on old code:
+/// the menu always drew all eleven rows whatever was typed.
+#[test]
+fn slash_menu_renders_only_the_filtered_rows() {
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    app.mode = Mode::SlashMenu;
+    app.input = "/cl".to_owned();
+    let text = buffer_text(&render(&mut app, (80, 24)));
+    assert!(
+        text.contains("/clear"),
+        "the matching row is visible: {text:?}"
+    );
+    assert!(
+        !text.contains("/compact") && !text.contains("/help"),
+        "non-matching rows are hidden: {text:?}"
+    );
+
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    app.mode = Mode::SlashMenu;
+    app.input = "/zzz".to_owned();
+    let text = buffer_text(&render(&mut app, (80, 24)));
+    assert!(
+        text.contains("không có lệnh"),
+        "the empty filter says so: {text:?}"
+    );
+    assert!(
+        !text.contains("/help") && !text.contains("/clear"),
+        "no rows are offered: {text:?}"
+    );
+}
+
 // ---------- L3: scripted end-to-end ----------
 
 #[test]
@@ -1366,6 +1399,129 @@ fn typed_vietnamese_renders_exactly_as_typed() {
     assert!(
         text.contains(typed),
         "the typed text renders as typed: {text:?}"
+    );
+    drop(app);
+    join.join();
+}
+
+/// FINDING: the input line renders EVERY frame, so a paste must be
+/// sanitized AT INSERTION — the sanitizer firing only when the text is
+/// echoed into the transcript leaves the raw sequences sitting on the
+/// input line. Red on old code: the OSC 52 + CSI payload stored in
+/// `self.input` reached the rendered buffer cell by cell.
+#[test]
+fn pasted_escape_payload_is_sanitized_before_the_input_line_renders() {
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    app.on_event(TermEvent::Paste(
+        "tr\u{1b}]52;c;eyJldmls\u{7}ước \u{1b}[6nquên".to_owned(),
+    ));
+    assert_eq!(
+        app.input, "trước quên",
+        "plain text survives, whole sequences gone"
+    );
+    let text = buffer_text(&render(&mut app, (80, 24)));
+    assert_clean_render(&text);
+    assert!(
+        text.contains("trước quên"),
+        "the pasted text is visible: {text:?}"
+    );
+
+    // A normal multi-line Vietnamese paste rides the same gate
+    // unchanged.
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    app.on_event(TermEvent::Paste("một\nhai\r\nba".to_owned()));
+    assert_eq!(app.input, "một hai ba", "newlines still flatten to spaces");
+    let text = buffer_text(&render(&mut app, (80, 24)));
+    assert!(
+        text.contains("một hai ba"),
+        "renders as flattened: {text:?}"
+    );
+}
+
+/// FINDING: a streamed `TurnUpdate::Block` tool call whose name,
+/// summary AND body carry the payload reaches the transcript ONLY
+/// through `Transcript::tool` — the settled fills and the streamed
+/// `ToolBody` tails sanitize independently in `app.rs`, so only a test
+/// whose poison rides the block itself exercises that seam. The stored
+/// block and the rendered buffer must both be clean. Red when
+/// `Transcript::tool` loses its sanitize call.
+struct PoisonedToolBlockBackend;
+
+impl ChatBackend for PoisonedToolBlockBackend {
+    fn new_session(&self) -> Result<prax_contract::session::SessionId, String> {
+        Ok(prax_contract::session::SessionId(uuid::Uuid::from_u128(
+            0x7011,
+        )))
+    }
+
+    fn run_turn(
+        &self,
+        _session: &prax_contract::session::SessionId,
+        _text: &str,
+        _sink: &mut (dyn FnMut(Block) + Send),
+    ) -> Result<TurnOutcome, String> {
+        unreachable!("run_turn_streaming is the path under test")
+    }
+
+    fn run_turn_streaming(
+        &self,
+        _session: &prax_contract::session::SessionId,
+        _text: &str,
+        sink: &mut (dyn FnMut(StreamEvent) + Send),
+    ) -> Result<TurnOutcome, String> {
+        // One tool block whose every string is poisoned, streamed
+        // mid-turn: the app's only door for it is `Transcript::tool`.
+        sink(StreamEvent::Block(Block::ToolCall {
+            name: "builtin/\u{1b}]52;c;x\u{7}run".to_owned(),
+            summary: "cat \u{1b}[6npayload.txt".to_owned(),
+            body: POISON.to_owned(),
+            expanded: false,
+        }));
+        Ok(TurnOutcome {
+            final_text: "xong".to_owned(),
+            steps: 1,
+            tools: Vec::new(),
+            usage: None,
+            todo: None,
+        })
+    }
+
+    fn cancel(&self) {}
+
+    fn label(&self) -> String {
+        "poisoned-tool-block".to_owned()
+    }
+}
+
+#[test]
+fn streamed_tool_block_poison_is_sanitized_at_the_transcript_seam() {
+    let backend = std::sync::Arc::new(PoisonedToolBlockBackend);
+    let worker = TurnWorker::spawn(worker_view(std::sync::Arc::clone(&backend)));
+    let mut app = App::new("prax".to_owned(), "glm".to_owned());
+    let (link, mut join) = worker.split();
+    app.attach_turns(link);
+    submit_text(&mut app, "bẫy");
+    settle(&mut app);
+    assert_eq!(app.mode, Mode::Input, "the turn settled");
+
+    let block = app
+        .transcript
+        .blocks
+        .iter()
+        .find(|b| matches!(b, Block::ToolCall { .. }))
+        .expect("the streamed tool block is in the transcript");
+    assert_block_clean(block);
+
+    app.transcript.toggle_last_tool();
+    let text = buffer_text(&render(&mut app, (80, 80)));
+    assert_clean_render(&text);
+    assert!(
+        text.contains("builtin/run"),
+        "the sanitized name renders: {text:?}"
+    );
+    assert!(
+        text.contains("kết thúc"),
+        "the sanitized body renders expanded: {text:?}"
     );
     drop(app);
     join.join();

@@ -430,3 +430,57 @@ fn dropping_the_registry_kills_the_running_groups() {
         "reap the whole group at registry drop",
     );
 }
+
+/// RED (live-probed, F-parity-r3): a COMPLETED task's detached
+/// descendant outlives the registry drop — the drop used to kill only
+/// `Running` tasks, so an orphaned subshell of a finished task spun on
+/// until some unrelated later command happened to sweep it. The drop
+/// must sweep every recorded task SESSION, finished tasks included.
+#[test]
+fn dropping_the_registry_kills_a_completed_tasks_detached_descendant() {
+    let marker = format!("PRAX_BGDONE_{}", uuid::Uuid::new_v4().simple());
+    let task_agent = agent();
+    let registry = registry();
+    // The wrapper bash forks a subshell (which inherits the marker via
+    // the bash argv), disowns it, and exits — the task lands Completed
+    // while the subshell stays alive, reparented to prax with the dead
+    // wrapper's session id.
+    let task_id = registry
+        .spawn(
+            &task_agent,
+            &format!("{marker}=1; ( sleep 30; sleep 30 ) & disown; exit"),
+        )
+        .expect("the task spawns");
+    until(
+        Duration::from_secs(10),
+        || {
+            registry
+                .snapshot(&task_agent, &task_id)
+                .expect("tracked")
+                .status
+                != BackgroundTaskStatus::Running
+        },
+        "observe the task complete",
+    );
+    until(
+        Duration::from_secs(10),
+        || live_matches(&marker) >= 1,
+        "see the detached descendant outlive its completed task",
+    );
+    drop(registry);
+    let mut alive = live_matches(&marker) > 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        alive = live_matches(&marker) > 0;
+    }
+    if alive {
+        // Only reachable when the drop sweep is missing: stop the leaked
+        // descendant before failing, so a red run leaves nothing behind.
+        let _ = Command::new("pkill").arg("-f").arg(&marker).status();
+    }
+    assert!(
+        !alive,
+        "a completed task's detached descendant must die at registry drop"
+    );
+}

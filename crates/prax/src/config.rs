@@ -155,18 +155,44 @@ pub fn workspace_trusted(launch_dir: &Path) -> bool {
 /// Record `launch_dir` as trusted in the operator-level store at
 /// `store`: the directory's canonical path is added to the sorted,
 /// deduplicated `trusted` list and the file is rewritten through a
-/// sibling tmp file + rename. The on-disk act of trusting, so the
-/// NEXT boot reads the directory as trusted. The TUI's `/trust` is
-/// the consumer.
+/// pid-unique sibling staging file + rename, with the whole
+/// read-modify-write serialized against concurrent prax processes by an
+/// exclusive `flock` on the store file (kernel-released if a writer
+/// dies). Without the lock, two processes trusting two different
+/// directories could interleave so one was silently never persisted
+/// although its `/trust` returned Ok — the next boot there fails
+/// closed. The on-disk act of trusting, so the NEXT boot reads the
+/// directory as trusted. The TUI's `/trust` is the consumer.
 ///
 /// # Errors
 ///
 /// The filesystem refused — the launch directory does not resolve
-/// (canonicalize), the store's parent cannot be created, or the
-/// write/rename failed (a read-only config home cannot record trust).
-/// The caller surfaces it and the session stays restricted.
+/// (canonicalize), the store's parent cannot be created, the store lock
+/// is unavailable, or the write/rename failed (a read-only config home
+/// cannot record trust). The caller surfaces it and the session stays
+/// restricted.
 pub fn write_trust(store: &Path, launch_dir: &Path) -> std::io::Result<()> {
     let key = std::fs::canonicalize(launch_dir)?.display().to_string();
+    if let Some(parent) = store.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // The locked critical section covers the read, the merge, and the
+    // rename: a concurrent writer either waits for this flock or is
+    // waited on by it, so its entries are never overwritten away. The
+    // lock lives on the file at the store PATH — a writer that races a
+    // rename re-opens whatever path the previous rename landed, so the
+    // chain of files, not one inode, carries the exclusion.
+    let store_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        // The descriptor exists to carry the flock — the content write
+        // goes through the staging file, so opening the existing store
+        // must never truncate it.
+        .truncate(false)
+        .open(store)?;
+    let _lock = nix::fcntl::Flock::lock(store_file, nix::fcntl::FlockArg::LockExclusive)
+        .map_err(|(_, error)| std::io::Error::from(error))?;
     let mut entries = read_trust_store(store).unwrap_or_default();
     if !entries.contains(&key) {
         entries.push(key);
@@ -175,11 +201,14 @@ pub fn write_trust(store: &Path, launch_dir: &Path) -> std::io::Result<()> {
     entries.dedup();
     let text = toml::to_string(&TrustStore { trusted: entries })
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    if let Some(parent) = store.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut tmp = store.to_path_buf();
-    tmp.set_extension("toml.tmp");
+    // The staging name is pid-unique: a fixed `trusted.toml.tmp` let two
+    // processes' staging writes share one name, and the second rename
+    // failed outright once the first had consumed the file.
+    let tmp = store.with_extension(format!(
+        "toml.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, store)
 }
@@ -1379,6 +1408,103 @@ mod tests {
             trusted_from(&store, &pointed, None),
             "the trusted dir itself is trusted"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The trust key matches the EXACT directory, never a prefix:
+    /// trusting `<root>/proj` must not bless `<root>/project-evil` or
+    /// `<root>/proje` (siblings that merely share the name's head), and
+    /// a SUBDIRECTORY is not the trusted dir either — a regression to a
+    /// raw string or path prefix match fails on the first two (and the
+    /// last, for the path-prefix shape). The recorded directory's own
+    /// other spellings (`/./`, a trailing slash) stay trusted:
+    /// `is_trusted` canonicalizes the launch dir before comparing, so
+    /// they resolve to the same key.
+    #[test]
+    fn the_trust_key_matches_the_exact_directory_never_a_prefix() {
+        let root = std::env::temp_dir().join(format!("prax-trust-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("config").join("prax").join("trusted.toml");
+        let proj = root.join("proj");
+        let evil = root.join("project-evil");
+        let near = root.join("proje");
+        let inner = proj.join("inner");
+        for dir in [&proj, &evil, &near, &inner] {
+            std::fs::create_dir_all(dir).expect("workspace dirs");
+        }
+        write_trust(&store, &proj).expect("the trust record writes");
+        assert!(is_trusted(&store, &proj), "the recorded dir is trusted");
+        assert!(
+            !is_trusted(&store, &evil),
+            "a sibling sharing the name's head is NOT trusted"
+        );
+        assert!(
+            !is_trusted(&store, &near),
+            "a shorter-prefix sibling is NOT trusted"
+        );
+        assert!(
+            !is_trusted(&store, &inner),
+            "a subdirectory is not the trusted dir"
+        );
+        // The same directory's other spellings resolve to the same key.
+        assert!(
+            is_trusted(&store, &proj.join(".")),
+            "`/./` is the same directory"
+        );
+        let trailing = PathBuf::from(format!("{}/", proj.display()));
+        assert!(
+            is_trusted(&store, &trailing),
+            "a trailing slash is the same directory"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// RED (lost update): the read-modify-write had a FIXED sibling
+    /// staging name and no lock, so two prax processes trusting two
+    /// DIFFERENT directories at once could interleave so one directory
+    /// was silently never persisted although its `/trust` returned Ok —
+    /// the next boot there fails closed. Both must always end up in the
+    /// store. The interleaving is raced from a start barrier over
+    /// several rounds so the pre-fix window (both read before either
+    /// renames) is hit.
+    #[test]
+    fn concurrent_trusts_of_different_dirs_both_persist() {
+        const ROUNDS: usize = 200;
+        let root = std::env::temp_dir().join(format!("prax-trust-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("config").join("prax").join("trusted.toml");
+        let dirs: Vec<PathBuf> = (0..2)
+            .map(|index| {
+                let dir = root.join(format!("proj-{index}"));
+                std::fs::create_dir_all(&dir).expect("workspace dirs");
+                dir
+            })
+            .collect();
+        for _ in 0..ROUNDS {
+            let _ = std::fs::remove_file(&store);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(dirs.len()));
+            let writers: Vec<_> = dirs
+                .iter()
+                .map(|dir| {
+                    let store = store.clone();
+                    let dir = dir.clone();
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        write_trust(&store, &dir).expect("the trust write succeeds");
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().expect("the writer thread finishes");
+            }
+            let recorded = read_trust_store(&store).unwrap_or_default();
+            assert_eq!(
+                recorded.len(),
+                2,
+                "both concurrent trusts must persist: {recorded:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

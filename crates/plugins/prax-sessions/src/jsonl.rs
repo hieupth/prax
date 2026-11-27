@@ -431,6 +431,18 @@ impl EventSink for JsonlSink {
         self.write_batch(&session, None, lines)
     }
 
+    /// Evict every held lease: each flock drops with its entry, so the
+    /// lock files stop being flocked even though this sink (or the
+    /// session store pinning it) stays alive. A later write simply
+    /// re-acquires the lease — the tail check re-reads the durable line
+    /// count at acquisition, so nothing written meanwhile is corrupted.
+    fn release(&self) {
+        self.leases
+            .lock()
+            .expect("jsonl lease lock poisoned")
+            .clear();
+    }
+
     fn append_lines_on_tail(
         &self,
         session: SessionId,
@@ -721,6 +733,53 @@ mod tests {
             log.bytes, b"header\nfresh\n",
             "the torn tail is truncated away first, never glued under the new line"
         );
+    }
+
+    /// RED (lease): the sink held every acquired lease until its own
+    /// drop — and the sink outlives stack teardown (pinned by consumers
+    /// of the session store), so the flock outlived `Host::shutdown`
+    /// forever and a second boot over the same data dir in the same
+    /// process was locked out. `release` evicts the leases: an outside
+    /// non-blocking flock wins afterwards, and the sink stays usable —
+    /// a further append re-acquires the lease and lands.
+    #[test]
+    fn release_lets_the_lease_go_and_the_sink_stays_usable() {
+        use nix::fcntl::{Flock, FlockArg};
+
+        let dir = std::env::temp_dir().join(format!("prax-jsonl-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = JsonlSink::open(&dir).expect("opens");
+        let session_id = uuid::Uuid::new_v4();
+        sink.create_session_log(SessionId(session_id), "{}")
+            .expect("creates the log (and takes the lease)");
+        let lock_path = dir.join(format!("{session_id}.jsonl.lock"));
+
+        // While held: an outside non-blocking flock is refused.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("the lock file exists");
+        assert!(
+            Flock::lock(held, FlockArg::LockExclusiveNonblock).is_err(),
+            "the lease is held before the release"
+        );
+
+        sink.release();
+        let released = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("the lock file still exists");
+        assert!(
+            Flock::lock(released, FlockArg::LockExclusiveNonblock).is_ok(),
+            "after the release the outside flock wins"
+        );
+
+        // The sink stays usable: the next append re-acquires and lands.
+        sink.append_lines_on_tail(SessionId(session_id), 0, &[r#"{"seq":0}"#.to_owned()])
+            .expect("the released sink re-acquires and appends");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A freshly created log file's directory entry is fsync'd once (a

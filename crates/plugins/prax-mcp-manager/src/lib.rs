@@ -18,10 +18,11 @@
 //! call settles as an honest failure (no reconnect).
 //!
 //! Two hard lines guard what a server can influence. Names: a server
-//! or tool name must match `^[A-Za-z0-9_.-]{1,64}$` (a tool name is
-//! additionally never `.` or `..`) — a violating server is not
-//! started, a violating tool is skipped, and the warning repr-escapes
-//! the offending name so control characters cannot forge log lines.
+//! or tool name must match `^[A-Za-z0-9_.-]{1,64}$` and is never the
+//! reserved path component `.` or `..` (a registry name `mcp/./x`
+//! would be ambiguous) — a violating server is not started, a
+//! violating tool is skipped, and the warning repr-escapes the
+//! offending name so control characters cannot forge log lines.
 //! Environment: a server process receives a curated allowlist of
 //! environment-setup variables by default ([`INHERITED_ENV_ALLOWLIST`]
 //! plus the `LC_*` family, then its configured `env` on top) — the
@@ -89,7 +90,8 @@ const MAX_REGISTERED_TOOLS: usize = 128;
 const MAX_TOOL_SCHEMA_BYTES: usize = 32 * 1024;
 
 /// The longest allowed server or tool name; with the character rule
-/// the full pattern is `^[A-Za-z0-9_.-]{1,64}$` (see
+/// and the reserved-component exclusion the effective pattern is
+/// `^[A-Za-z0-9_.-]{1,64}$` minus `.` and `..` (see
 /// [`is_valid_component_name`]).
 const MAX_NAME_LEN: usize = 64;
 
@@ -134,23 +136,21 @@ const INHERITED_ENV_ALLOWLIST: &[&str] = &[
     "NODE_EXTRA_CA_CERTS",
 ];
 
-/// Whether `name` is a valid server or tool name: 1–64 characters of
-/// ASCII letters, digits, `_`, `.`, `-` — the pattern
-/// `^[A-Za-z0-9_.-]{1,64}$`. Anything else (empty, `/` or other path
-/// tricks, `*`, control characters, non-ASCII, overlong) is refused
-/// before it can reach the model-facing registry.
+/// Whether `name` is a valid component of an `mcp/<server>/<tool>`
+/// registry name: 1–64 characters of ASCII letters, digits, `_`, `.`,
+/// `-` — the pattern `^[A-Za-z0-9_.-]{1,64}$` — and never one of the
+/// reserved path components `.` or `..`, which would make the
+/// model-facing registry name ambiguous (`mcp/./x`, `mcp/../x`).
+/// Anything else (empty, `/` or other path tricks, `*`, control
+/// characters, non-ASCII, overlong) is refused before it can reach the
+/// registry — for SERVER names and TOOL names alike.
 fn is_valid_component_name(name: &str) -> bool {
     (1..=MAX_NAME_LEN).contains(&name.len())
         && name.chars().all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-')
         })
-}
-
-/// A tool name additionally never carries the reserved path
-/// components `.` or `..`: the `mcp/<server>/<tool>` registry name
-/// must stay unambiguous.
-fn is_valid_tool_name(name: &str) -> bool {
-    is_valid_component_name(name) && name != "." && name != ".."
+        && name != "."
+        && name != ".."
 }
 
 /// The operator-environment slice a default server passes: every
@@ -350,8 +350,8 @@ impl ServerConnection {
     /// registration caps: at most `budget` tools are kept, a tool whose
     /// serialized schema exceeds [`MAX_TOOL_SCHEMA_BYTES`] is skipped
     /// (counted; the first skipped name is kept for the warning), a
-    /// tool whose name violates [`is_valid_tool_name`] is skipped the
-    /// same way, and paging stops — with `more_tools` set — once the
+    /// tool whose name violates [`is_valid_component_name`] is skipped
+    /// the same way, and paging stops — with `more_tools` set — once the
     /// budget is exhausted.
     async fn list_tools(&self, budget: usize) -> Result<ToolListing, McpFailure> {
         let mut listing = ToolListing::default();
@@ -381,7 +381,7 @@ impl ServerConnection {
                         "a listed tool carries no name".to_owned(),
                     ));
                 };
-                if !is_valid_tool_name(name) {
+                if !is_valid_component_name(name) {
                     // A name outside the rule (or the reserved `.` and
                     // `..`) never reaches the registry: counted, and
                     // the first offender kept repr-escaped so control
@@ -588,11 +588,11 @@ impl McpManagerService {
     /// recorded as a warning (see [`warnings`](Self::warnings)) — one
     /// broken server never fails the configuration, and never fails
     /// silently. A server whose name violates the name rule
-    /// ([`is_valid_component_name`]) is skipped the same way, the
-    /// offending name repr-escaped, as is every tool whose name
-    /// violates [`is_valid_tool_name`]. The registration caps are
-    /// visible too: a tool over the schema cap and a server past the
-    /// tool cap each warn naming themselves.
+    /// ([`is_valid_component_name`], the reserved `.` and `..`
+    /// included) is skipped the same way, the offending name
+    /// repr-escaped, as is every tool whose name violates it. The
+    /// registration caps are visible too: a tool over the schema cap
+    /// and a server past the tool cap each warn naming themselves.
     ///
     /// # Panics
     ///
@@ -607,7 +607,8 @@ impl McpManagerService {
             if !is_valid_component_name(&spec.name) {
                 warnings.push(format!(
                     "mcp server name {:?} is not allowed — the server is not started \
-                     (allowed: 1-{MAX_NAME_LEN} characters of [A-Za-z0-9_.-])",
+                     (allowed: 1-{MAX_NAME_LEN} characters of [A-Za-z0-9_.-], \
+                     and never the path components `.` or `..`)",
                     spec.name
                 ));
                 continue;
@@ -617,8 +618,8 @@ impl McpManagerService {
                     if listing.invalid_names > 0 {
                         warnings.push(format!(
                             "mcp server `{}`: {} tool(s) skipped — name not allowed \
-                             (allowed: 1-{MAX_NAME_LEN} characters of [A-Za-z0-9_.-]; \
-                             first: {})",
+                             (allowed: 1-{MAX_NAME_LEN} characters of [A-Za-z0-9_.-], \
+                             never `.` or `..`; first: {})",
                             spec.name,
                             listing.invalid_names,
                             listing.invalid_name_example.as_deref().unwrap_or("?"),
@@ -1024,6 +1025,51 @@ mod tests {
             })
             .expect("nothing to register");
         assert_eq!(registered, 0, "a dropped server registers no tools");
+    }
+
+    /// RED (reserved names): a server named `.` or `..` passed the name
+    /// rule (only TOOL names excluded the reserved path components), so
+    /// the registry could carry `mcp/./x` and `mcp/../x` — ambiguous
+    /// path components in a model-facing name. The reserved-component
+    /// exclusion must apply to server names too: skipped with the SAME
+    /// warning path as any other name-rule violation, never started.
+    /// Red on the pre-fix tree: the name rule did not fire, so the
+    /// servers went to the spawn path and warned "failed to start".
+    #[tokio::test]
+    async fn reserved_component_server_names_are_skipped_with_a_warning() {
+        for name in [".", ".."] {
+            let manager = McpManagerService::new();
+            manager
+                .configure(vec![ServerSpec {
+                    name: name.to_owned(),
+                    command: "/no-such-binary-prax-mcp-test".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    inherit_env: false,
+                }])
+                .await;
+            assert!(
+                manager.status().is_empty(),
+                "the reserved name {name:?} is never live: {:?}",
+                manager.status()
+            );
+            let warnings = manager.warnings();
+            assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+            let warning = warnings.first().map(String::as_str).unwrap_or_default();
+            assert!(
+                warning.contains("not allowed") && warning.contains(name),
+                "the warning is the name-rule refusal naming {name:?}: {warning}"
+            );
+            let registered = manager
+                .register_tools(&CountingRegistry {
+                    definitions: Mutex::new(Vec::new()),
+                })
+                .expect("nothing to register");
+            assert_eq!(
+                registered, 0,
+                "a skipped server registers no tools (name {name:?})"
+            );
+        }
     }
 
     /// A stdio server that answers the handshake and replies to

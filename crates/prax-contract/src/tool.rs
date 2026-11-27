@@ -433,6 +433,18 @@ pub trait VerdictPolicy: Send + Sync {
         self.decide(tool)
     }
 
+    /// The simple commands of one command line, split the way THIS
+    /// policy splits the line when it audits it (top-level `;`, `|`,
+    /// `&`, newline; quotes and escapes honored). Presentation seam: a
+    /// self-gated tool rates a compound ask at its WORST simple command
+    /// instead of its first head. The default is empty — the caller then
+    /// falls back to rating the whole line — so implementors without an
+    /// argument-aware split compile unchanged. Never consulted for
+    /// authorization; the verdicts above decide alone.
+    fn simple_commands(&self, _line: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Seal a decision for later revalidation.
     fn seal(&self, decision: Decision) -> SealedDecision;
 

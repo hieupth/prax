@@ -2631,3 +2631,118 @@ async fn provider_plugins_publish_only_the_seam_slots() {
 
     stack.host.shutdown().await.expect("the stack shuts down");
 }
+
+// ---------- the jsonl write lease dies with the stack ----------
+
+/// RED (lease): a shut-down, dropped stack held the `<session>.jsonl`
+/// write lease FOREVER in-process — `JsonlSink` keeps every acquired
+/// flock in a map that nothing evicts, and the sink outlives
+/// `Host::shutdown`'s fiber disposal (the post-boot mounting publishes
+/// through the root context, whose registrations cordis keeps for the
+/// runtime's lifetime, so the session store — and the sink behind it —
+/// is pinned past every drop). A second boot over the same data dir in
+/// the SAME process then failed its first append with `session log <id>
+/// is locked by pid <this process>` (cross-process restarts worked only
+/// because the kernel releases flock at exit). The documented embedder
+/// shape must hold: after an explicit `shutdown()`, the lock file is no
+/// longer flocked and boot B appends to the SAME session. Red on the
+/// pre-fix tree: the lock file stayed flocked and boot B's turn failed
+/// with the lease error.
+#[tokio::test]
+async fn a_shut_down_stack_releases_the_session_write_lease() {
+    let dir = boot_dir("lease-release");
+    let make_config = || StackConfig {
+        gateway: false,
+        permissive: true,
+        selector: false,
+        workspace: dir.clone(),
+        data_dir: dir.join("data"),
+        port: 0,
+        token: None,
+    };
+
+    // Boot A over the data dir: one scripted turn settles (the sink
+    // takes the session's write lease on its first append). The stack
+    // (what `shutdown` did not move out of it) drops at block end.
+    let agent = {
+        let stack = BootStackBuilder::new(make_config())
+            .model_client(Arc::new(ScriptedAttempts::with(Vec::new())))
+            .build()
+            .await
+            .expect("boot A");
+        let agents = stack
+            .ctx
+            .try_service::<AgentRegistrySlot>()
+            .expect("agent registry resolves after boot A");
+        let driver = stack
+            .ctx
+            .try_service::<TurnDriverSlot>()
+            .expect("driver resolves after boot A");
+        let agent = agents
+            .registry
+            .create(PrincipalId("operator".to_owned()), now_millis())
+            .expect("agent creation");
+        let agent_id = agent.id.clone();
+        driver
+            .driver
+            .run_turn(agent_id, &agent.session, "hello")
+            .await
+            .expect("boot A's scripted turn settles");
+        stack.host.shutdown().await.expect("clean teardown");
+        agent
+    };
+
+    {
+        let lock_path = dir
+            .join("data")
+            .join("sessions")
+            .join(format!("{}.jsonl.lock", agent.session.0));
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("boot A took the lock file (it exists)");
+        let flock = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock);
+        assert!(
+            flock.is_ok(),
+            "the write lease must be released by the stack's shutdown, \
+             not held by the pinned sink forever: {flock:?}"
+        );
+    }
+
+    // Boot B in the SAME process over the SAME data dir: a turn
+    // appending to the SAME session must succeed.
+    let stack_b = BootStackBuilder::new(make_config())
+        .model_client(Arc::new(ScriptedAttempts::with(Vec::new())))
+        .build()
+        .await
+        .expect("boot B over the same data dir");
+    let agents_b = stack_b
+        .ctx
+        .try_service::<AgentRegistrySlot>()
+        .expect("agent registry resolves after boot B");
+    let driver_b = stack_b
+        .ctx
+        .try_service::<TurnDriverSlot>()
+        .expect("driver resolves after boot B");
+    let operator_b = agents_b
+        .registry
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation in boot B");
+    let agent_b_id = operator_b.id.clone();
+    driver_b
+        .driver
+        .run_turn(agent_b_id, &agent.session, "again")
+        .await
+        .expect("boot B appends to the SAME session in the same process");
+    let events = ledger(&stack_b, &agent.session);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEventData::UserMessage { .. })),
+        "boot B's turn landed in the same session log: {} events",
+        events.len()
+    );
+    stack_b.host.shutdown().await.expect("clean teardown");
+    let _ = std::fs::remove_dir_all(&dir);
+}

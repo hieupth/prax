@@ -582,6 +582,22 @@ async fn assemble(
     .await
     .map_err(|error| format!("boot failed: {error:?}"))?;
 
+    // Composition-root teardown: the session sink's cross-process write
+    // leases. The sink outlives `shutdown()`'s fiber disposal — the
+    // post-boot mounting publishes through the ROOT context, and cordis
+    // keeps root-context registrations for the runtime's lifetime, so
+    // the session store (and the sink behind it) is pinned past every
+    // drop — and with it every flock it holds. Release the leases at
+    // the one point every stack teardown passes through, so a second
+    // boot over the same data dir in the same process can take them.
+    let persistence = ctx
+        .try_service::<SessionPersistenceService>()
+        .map_err(|error| format!("session persistence unavailable: {error}"))?;
+    let host = host.with_teardown({
+        let sink = Arc::clone(&persistence.sink);
+        Arc::new(move || sink.release())
+    });
+
     // Everything past `Host::boot` stays inside the fail-closed boot
     // transaction: any failure here tears the host down in reverse
     // spawn order before the error escapes — a half-booted stack never

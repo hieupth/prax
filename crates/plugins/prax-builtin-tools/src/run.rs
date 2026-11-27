@@ -318,6 +318,22 @@ impl RunTool {
         //    stripped) and rates it with the shipped prefix heuristic.
         let head = command.split_whitespace().next().unwrap_or("");
         let scope = head.rsplit(['/', '\\']).next().unwrap_or(head);
+        // FE-A5 risk tier: the MAXIMUM over the line's simple commands —
+        // `echo hi; rm -rf target-dir` presents as High even though its
+        // head is `echo` (a compound line must not understate its worst
+        // part to the deciding human). The split rides the same
+        // verdict-policy seam the guard chain already resolves; a policy
+        // that does not implement the split keeps the whole-line tier.
+        // Presentation only: the ask fires either way and the digest
+        // stays the binding.
+        let risk = self
+            .guard
+            .simple_commands(command)
+            .iter()
+            .map(String::as_str)
+            .map(Risk::for_command)
+            .max()
+            .unwrap_or_else(|| Risk::for_command(command));
         let approval = match self.guard.authorize_call(
             &ctx.session,
             &Self::tool_name(),
@@ -326,7 +342,7 @@ impl RunTool {
                 operation_hash: arguments_hash(command),
                 payload_summary: format!("`{}`", redactor.redact(Some(&ctx.session), command)),
                 scope: scope.to_owned(),
-                risk: Risk::for_command(command),
+                risk,
                 ttl_ms: self.approval_ttl_ms,
             },
         ) {

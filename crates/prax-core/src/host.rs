@@ -76,6 +76,14 @@ impl std::fmt::Debug for ReadinessProbe {
     }
 }
 
+/// One composition-root teardown step: a synchronous closure
+/// [`Host::shutdown`] runs BEFORE the fibers are disposed. It exists for
+/// resources that fiber disposal cannot free — a service pinned past
+/// disposal by a runtime-lifetime registration can still release its
+/// OS resources (a cross-process write lease, a spawned child) here, at
+/// the one point every stack teardown is guaranteed to pass through.
+pub type TeardownStep = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// A booted host: the live context plus the delivered fiber handles, in
 /// spawn order. Dropping a `Host` does not tear it down — call
 /// [`shutdown`](Host::shutdown) for deterministic reverse-order disposal.
@@ -83,12 +91,16 @@ impl std::fmt::Debug for ReadinessProbe {
 pub struct Host {
     ctx: Context,
     roster: Vec<(String, FiberHandle)>,
+    /// Composition-root teardown steps (see [`TeardownStep`]); attached
+    /// by the boot after `Host::boot` returns.
+    teardown: Option<TeardownStep>,
 }
 
 impl std::fmt::Debug for Host {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Host")
             .field("roster", &self.roster)
+            .field("teardown", &self.teardown.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -201,12 +213,21 @@ impl Host {
         Ok(Self {
             ctx: ctx.clone(),
             roster,
+            teardown: None,
         })
     }
 
     /// The live boot context.
     pub fn context(&self) -> &Context {
         &self.ctx
+    }
+
+    /// Attach one composition-root teardown step (see [`TeardownStep`]).
+    /// `shutdown()` runs it before disposing the fibers.
+    #[must_use]
+    pub fn with_teardown(mut self, step: TeardownStep) -> Self {
+        self.teardown = Some(step);
+        self
     }
 
     /// Resolve-key/handle pairs in spawn order.
@@ -223,6 +244,12 @@ impl Host {
     /// Returns [`HostError::Teardown`] naming the first entry whose disposal
     /// failed.
     pub async fn shutdown(self) -> Result<(), HostError> {
+        // Composition-root teardown runs FIRST: a step releases OS
+        // resources the fiber disposal below cannot reach (services
+        // pinned past disposal by runtime-lifetime registrations).
+        if let Some(step) = &self.teardown {
+            step();
+        }
         rollback(&self.roster).await
     }
 }

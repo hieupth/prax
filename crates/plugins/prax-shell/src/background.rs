@@ -5,11 +5,13 @@
 //! gets its id immediately, `builtin/task_output` reads the bounded
 //! output tail and stops the group on demand. A task spawns through the
 //! SAME engine path as a foreground command — the agent's shell context,
-//! one process group per task, bounded output — but its lifetime is the
-//! registry's, not its spawning call's: no timeout applies, the task
-//! survives every call, and the whole task process tree (a `setsid`
-//! escapee included) dies only at [`kill`](BackgroundTaskRegistry::kill)
-//! or when the registry itself is dropped (prax exit).
+//! one session per task (the leader is group and session leader),
+//! bounded output — but its lifetime is the registry's, not its
+//! spawning call's: no timeout applies, the task survives every call,
+//! and the whole task process tree (a detached escapee included) dies
+//! at [`kill`](BackgroundTaskRegistry::kill) or when the registry
+//! itself is dropped (prax exit) — every recorded task session swept
+//! then, finished tasks included.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -21,8 +23,9 @@ use prax_contract::background::{
 use prax_contract::session::AgentId;
 
 use crate::terminal::{
-    OUTPUT_BOUND_BYTES, TerminalService, drain_available, kill_process_tree_by_pid,
-    set_stdout_nonblocking, spawn_shell, wrapper_preamble,
+    OUTPUT_BOUND_BYTES, SpawnInFlight, TerminalService, drain_available, kill_process_tree_by_pid,
+    kill_recorded_leaders, process_starttime, register_leader_session, set_stdout_nonblocking,
+    spawn_shell, unregister_leader_session, wrapper_preamble,
 };
 
 /// How many tasks (running or finished) the registry holds at once.
@@ -36,11 +39,15 @@ pub const TASK_CAP: usize = 32;
 const REAP_POLL: Duration = Duration::from_millis(5);
 
 /// One registered task: who owns it, the group-leader pid (the kill
-/// handle; the reaper thread owns the `Child` itself), and the shared
-/// state the reaper updates.
+/// handle; the reaper thread owns the `Child` itself), the leader's
+/// /proc start time recorded at spawn (the identity every kill
+/// re-verifies — a leader reaped by the reaper thread mid-race, or a
+/// recycled pid, can neither take the group kill nor poison a session
+/// attribution), and the shared state the reaper updates.
 struct TaskEntry {
     owner: String,
     pid: u32,
+    start_time: Option<u64>,
     state: Mutex<TaskState>,
 }
 
@@ -115,22 +122,30 @@ impl BackgroundTaskRegistry {
 
 impl Drop for BackgroundTaskRegistry {
     fn drop(&mut self) {
-        // prax exit kills the group (the approved bound-effect decision,
-        // reused from the foreground engine): no task outlives its
-        // registry with no kill path. Best-effort — a poisoned lock at
-        // teardown means the reaper threads are the last writers; drop
-        // never panics.
+        // prax exit sweeps EVERY task's tree — the approved bound-effect
+        // decision (no task outlives its registry with no kill path),
+        // now regardless of status: a COMPLETED task's detached
+        // descendant must not outlive prax just because its leader
+        // exited first, while an unrelated later command would kill it.
+        // One batched pass over /proc for the whole registry; the
+        // recorded start times make a reaped or recycled leader's pid
+        // harmless. Best-effort — a poisoned lock at teardown means the
+        // reaper threads are the last writers; drop never panics.
         let Ok(state) = self.tasks.lock() else {
             return;
         };
+        let mut leaders = Vec::new();
         for entry in state.tasks.values() {
-            let Ok(mut task) = entry.state.lock() else {
-                continue;
-            };
-            if task.status == BackgroundTaskStatus::Running {
+            if let Ok(mut task) = entry.state.lock()
+                && task.status == BackgroundTaskStatus::Running
+            {
                 task.status = BackgroundTaskStatus::Killed;
-                kill_process_tree_by_pid(entry.pid);
             }
+            leaders.push((entry.pid, entry.start_time));
+        }
+        kill_recorded_leaders(&leaders);
+        for entry in state.tasks.values() {
+            unregister_leader_session(entry.pid);
         }
     }
 }
@@ -176,6 +191,11 @@ fn reap(entry: &TaskEntry, mut child: std::process::Child) {
                         exit_code: status.code(),
                     };
                 }
+                drop(state);
+                // The leader's session leaves the live book with the
+                // task's Running life; its session is no longer exempt
+                // from a kill pass's adoption rule.
+                unregister_leader_session(entry.pid);
                 return;
             }
             Ok(None) => {}
@@ -187,6 +207,8 @@ fn reap(entry: &TaskEntry, mut child: std::process::Child) {
                 if state.status == BackgroundTaskStatus::Running {
                     state.status = BackgroundTaskStatus::Completed { exit_code: None };
                 }
+                drop(state);
+                unregister_leader_session(entry.pid);
                 return;
             }
         }
@@ -244,11 +266,23 @@ impl BackgroundRegistry for BackgroundTaskRegistry {
         // A trailing newline keeps an `&`-terminated command syntactically
         // valid (the same attack the foreground wrapper closes).
         script.push('\n');
-        let child = spawn_shell(&script, &cwd, &env, &removes)
-            .map_err(|error| BackgroundSpawnFailure::Spawn(error.to_string()))?;
+        // The spawn gate is held until the leader's registration lands —
+        // the same fork-before-book race the foreground run closes.
+        let (child, start_time) = {
+            let _in_flight = SpawnInFlight::begin();
+            let child = spawn_shell(&script, &cwd, &env, &removes)
+                .map_err(|error| BackgroundSpawnFailure::Spawn(error.to_string()))?;
+            let start_time = process_starttime(child.id());
+            // The booking (unlike the gate) must outlive this call: the
+            // task's session stays exempt from other kills' adoption
+            // rule until the task leaves Running or the registry drops.
+            register_leader_session(child.id());
+            (child, start_time)
+        };
         let entry = Arc::new(TaskEntry {
             owner: agent.0.to_string(),
             pid: child.id(),
+            start_time,
             state: Mutex::new(TaskState::running()),
         });
         self.tasks
@@ -279,14 +313,17 @@ impl BackgroundRegistry for BackgroundTaskRegistry {
         let entry = self.lookup(agent, task_id)?;
         let mut state = entry.state.lock().expect("task state lock poisoned");
         // The kill decision and the status flip happen under ONE lock:
-        // if the state says Running, the reaper has not reaped the
-        // leader yet (it flips the status under the same lock), so the
-        // pid still names this group and the killpg cannot hit a
-        // recycled pid. A task that finished first keeps its finished
+        // if the state says Running, the reaper has not flipped the
+        // status yet. The recorded start time covers the residual race
+        // (the reaper reaps before it flips): the group kill
+        // re-verifies the leader's identity and skips when its pid is
+        // already gone or recycled, so the signal can never hit a
+        // stranger. A task that finished first keeps its finished
         // snapshot — the kill is a no-op, never a lie.
         if state.status == BackgroundTaskStatus::Running {
             state.status = BackgroundTaskStatus::Killed;
-            kill_process_tree_by_pid(entry.pid);
+            kill_process_tree_by_pid(entry.pid, entry.start_time);
+            unregister_leader_session(entry.pid);
         }
         Some(BackgroundTaskSnapshot {
             task_id: task_id.to_owned(),

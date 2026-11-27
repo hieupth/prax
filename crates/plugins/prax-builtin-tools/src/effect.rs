@@ -345,6 +345,14 @@ impl GuardChain {
         &self.approval
     }
 
+    /// The policy's own split of a command line into simple commands
+    /// ([`VerdictPolicy::simple_commands`]); empty when the policy does
+    /// not implement the split. Presentation input for an ask's risk
+    /// tier, never for authorization.
+    pub(crate) fn simple_commands(&self, line: &str) -> Vec<String> {
+        self.policy.simple_commands(line)
+    }
+
     /// Open the approval request and round it to the attached decider
     /// (the chain in [`round_ask_to_decider`]). `Some` is the ledgered
     /// approval dispatch rechecks; `None` means the approver rejected

@@ -1068,6 +1068,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "cordis-core",
+ "nix",
  "prax-agent-registry",
  "prax-approval",
  "prax-builtin-tools",

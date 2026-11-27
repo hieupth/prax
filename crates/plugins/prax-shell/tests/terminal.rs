@@ -1,5 +1,6 @@
 //! Terminal behavior: context persistence, isolation, timeouts, bounds.
 
+use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -369,6 +370,52 @@ fn process_with_marker_alive(marker: &str) -> bool {
     false
 }
 
+/// The state char of `/proc/<pid>/stat`, or `None` when the entry is
+/// gone (reaped, or the pid was never there).
+fn stat_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.split_whitespace().next()?.chars().next()
+}
+
+/// Whether `/proc/<pid>/cmdline` carries `marker` (a zombie's cmdline is
+/// empty, so this doubles as an identity check after a state sighting).
+fn cmdline_contains(pid: u32, marker: &str) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(marker))
+}
+
+/// The pid of the LAST-forked live (non-zombie) process whose cmdline
+/// carries `marker` — captured BEFORE a kill pass can reap the entry
+/// away. The LAST match matters: the engine's wrapper bash carries the
+/// marker in its own argv too, and it is forked first, so the escaper
+/// under test always has the higher pid.
+fn live_pid_with_marker(marker: &str) -> Option<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return None;
+    };
+    let mut found = None;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if stat_state(pid) == Some('Z') {
+            continue;
+        }
+        if cmdline_contains(pid, marker) {
+            found = Some(found.map_or(pid, |previous: u32| previous.max(pid)));
+        }
+    }
+    found
+}
+
 /// Round 3 (i): the old 128-ENTRY capture cap counted the WHOLE
 /// environment — ambient operator variables ate the budget, silently
 /// dropping model exports while the drop-note fired on ambient noise.
@@ -678,4 +725,259 @@ fn a_working_directory_containing_a_newline_adopts_whole() {
     terminal
         .run(&agent, "rm -rf \"$PRAX_NL_BASE\"", Duration::from_secs(5))
         .expect("cleanup runs");
+}
+
+/// RED (live-probed, F-parity-r3): `set -m` (job control) moves a
+/// background job into its OWN process group in the SAME session, so a
+/// group kill misses it — and once the leader exits, the job is
+/// reparented to prax (the child subreaper) with its ancestry erased,
+/// invisible to both the ppid walk and the session-leader rule. It must
+/// still not outlive its leader's NORMAL exit.
+#[test]
+fn a_job_control_job_does_not_survive_a_normal_exit() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent_id = agent();
+    let marker = format!("PRAX_SETM_{}", uuid::Uuid::new_v4().simple());
+    // The job is its own bash (two sleeps, so no tail-exec strips the
+    // marker from its argv).
+    let command = format!("set -m; bash -c 'sleep 30; sleep 30' {marker}X & true");
+    let outcome = terminal
+        .run(&agent_id, &command, Duration::from_secs(10))
+        .expect("the leader runs");
+    assert_eq!(outcome.exit_code, Some(0), "the leader exits cleanly");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut alive = process_with_marker_alive(&marker);
+    while alive && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        alive = process_with_marker_alive(&marker);
+    }
+    if alive {
+        // Only reachable when the escape is missed: stop the leaked job
+        // before failing, so a red run leaves nothing behind.
+        let _ = Command::new("pkill").arg("-f").arg(&marker).status();
+    }
+    assert!(
+        !alive,
+        "a `set -m` background job must not outlive its leader's normal exit"
+    );
+}
+
+/// RED (live-probed, F-parity-r3): a `setsid`-ed session leader that
+/// exits BEFORE the kill snapshot leaves its worker reparented to prax
+/// with a FOREIGN session id (the worker never called setsid, so its
+/// sid is its dead parent's pid) — invisible to the ppid walk (the
+/// ancestor is gone) and to the old session-leader rule (sid != pid).
+/// The adoption rule must catch it: a prax child whose session is
+/// neither prax's own nor a live command leader's is an escapee.
+#[test]
+fn a_disowned_setsid_worker_does_not_survive_a_normal_exit() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent_id = agent();
+    let marker = format!("PRAX_ORPH_{}", uuid::Uuid::new_v4().simple());
+    // The setsid'd bash forks a subshell (which inherits the marker via
+    // the bash argv), then exits at once — the subshell is the
+    // reparented foreign-session orphan this test hunts. The leader
+    // sleeps 100 ms so the orphan exists before the kill snapshot.
+    let command = format!(
+        "setsid bash -c '{marker}=1; ( sleep 30; sleep 30 ) & disown; exit' {marker}X & sleep 0.1"
+    );
+    let outcome = terminal
+        .run(&agent_id, &command, Duration::from_secs(10))
+        .expect("the leader runs");
+    assert_eq!(outcome.exit_code, Some(0), "the leader exits cleanly");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut alive = process_with_marker_alive(&marker);
+    while alive && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        alive = process_with_marker_alive(&marker);
+    }
+    if alive {
+        let _ = Command::new("pkill").arg("-f").arg(&marker).status();
+    }
+    assert!(
+        !alive,
+        "a foreign-session orphan of an exited setsid leader must not outlive its command"
+    );
+}
+
+/// RED (live-probed, F-parity-r3): the double-fork daemonization — the
+/// setsid'd middle process forks the daemon and exits at once, so the
+/// daemon reparents to prax carrying its dead parent's session — must
+/// not survive a TIMEOUT either.
+#[test]
+fn a_double_fork_setsid_daemon_does_not_survive_a_timeout() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent_id = agent();
+    let marker = format!("PRAX_DAEMON_{}", uuid::Uuid::new_v4().simple());
+    let command = format!(
+        "setsid bash -c '{marker}=1; ( sleep 30; sleep 30 ) & disown; exit' {marker}X & sleep 30"
+    );
+    let outcome = terminal
+        .run(&agent_id, &command, Duration::from_millis(300))
+        .expect("spawn works");
+    assert!(outcome.timed_out, "must report the timeout");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut alive = process_with_marker_alive(&marker);
+    while alive && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        alive = process_with_marker_alive(&marker);
+    }
+    if alive {
+        let _ = Command::new("pkill").arg("-f").arg(&marker).status();
+    }
+    assert!(
+        !alive,
+        "a double-fork setsid daemon must not survive the timeout kill"
+    );
+}
+
+/// The safety property of the new attribution: a command's tree kill
+/// must never touch legitimate siblings — a hook-like child of this
+/// process (own process GROUP, same SESSION), a plain child (the
+/// MCP-server shape), or another agent's in-flight command leader (a
+/// live leader whose session is in the live set).
+#[test]
+fn a_commands_tree_kill_never_touches_sibling_processes() {
+    let terminal = Arc::new(TerminalService::default());
+    let runner_agent = agent();
+    let concurrent_agent = agent();
+    let hook_marker = format!("PRAX_SIB_HOOK_{}", uuid::Uuid::new_v4().simple());
+    let plain_marker = format!("PRAX_SIB_PLAIN_{}", uuid::Uuid::new_v4().simple());
+    let leader_marker = format!("PRAX_SIB_LEADER_{}", uuid::Uuid::new_v4().simple());
+
+    // Hook-like: own process group via setpgid, still THIS process's
+    // session — what a hook process looks like to /proc.
+    let mut hook_command = Command::new("bash");
+    hook_command
+        .arg("-c")
+        .arg(format!("sleep 30; sleep 30 # {hook_marker}"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null());
+    // SAFETY: one async-signal-safe libc call (setpgid) between fork and
+    // exec — exactly the pre-session hardening the engine itself used.
+    unsafe {
+        hook_command.pre_exec(|| {
+            nix::unistd::setpgid(nix::unistd::Pid::from_raw(0), nix::unistd::Pid::from_raw(0))
+                .map_err(std::io::Error::from)
+        });
+    }
+    let mut hook = hook_command.spawn().expect("spawn the hook-like sibling");
+    // Plain: no group, no session change — the MCP-server shape.
+    let mut plain = Command::new("bash")
+        .arg("-c")
+        .arg(format!("sleep 30; sleep 30 # {plain_marker}"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the plain sibling");
+    // Another agent's command, in flight across the sibling's kill.
+    let concurrent = Arc::clone(&terminal);
+    let command = format!("sleep 2 # {leader_marker}");
+    std::thread::scope(|scope| {
+        let runner = scope
+            .spawn(move || concurrent.run(&concurrent_agent, &command, Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(300)); // let its leader spawn
+        let outcome = terminal
+            .run(&runner_agent, "true", Duration::from_secs(5))
+            .expect("the clean command runs");
+        assert_eq!(outcome.exit_code, Some(0), "the clean command finished");
+        assert!(
+            process_with_marker_alive(&hook_marker),
+            "a hook-like sibling (own group, this session) must survive another command's tree kill"
+        );
+        assert!(
+            process_with_marker_alive(&plain_marker),
+            "a plain sibling (MCP-server shape) must survive another command's tree kill"
+        );
+        assert!(
+            process_with_marker_alive(&leader_marker),
+            "another agent's in-flight command leader must survive another command's tree kill"
+        );
+        let concurrent_outcome = runner
+            .join()
+            .expect("the concurrent run thread")
+            .expect("the concurrent command runs");
+        assert_eq!(
+            concurrent_outcome.exit_code,
+            Some(0),
+            "the concurrent command completes with its own rc, not a kill"
+        );
+    });
+    let _ = hook.kill();
+    let _ = hook.wait();
+    let _ = plain.kill();
+    let _ = plain.wait();
+}
+
+/// RED (orphans adopted by prax are never reaped): prax is a child
+/// subreaper, so a tree-killed escapee becomes a zombie whose parent is
+/// prax — and nothing in prax reaps adopted children (the test process
+/// deliberately does not either). After the kill, /proc/<pid> must
+/// disappear entirely within the bounded wait, never linger in state Z.
+/// The setsid escaper here is the shape the OLD rule already killed (a
+/// session-leader child of prax), so the RED delta is the zombie, not
+/// the kill.
+#[test]
+fn a_tree_killed_escapee_is_reaped_not_left_a_lingering_zombie() {
+    let terminal = Arc::new(TerminalService::default());
+    let agent_id = agent();
+    let marker = format!("PRAX_ZOMB_{}", uuid::Uuid::new_v4().simple());
+    // The leader sleeps 100 ms before its clean exit, so the escaper is
+    // up and its pid observable before the kill pass runs.
+    let command = format!("setsid bash -c '{marker}=1; sleep 30; sleep 30' {marker}X & sleep 0.1");
+    let observed: Arc<std::sync::Mutex<Option<u32>>> = Arc::default();
+    std::thread::scope(|scope| {
+        let observed = Arc::clone(&observed);
+        let runner = scope.spawn(move || {
+            let _ = terminal.run(&agent_id, &command, Duration::from_secs(10));
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never observed the escaper alive before the kill"
+            );
+            if let Some(pid) = live_pid_with_marker(&marker) {
+                *observed.lock().expect("observed lock poisoned") = Some(pid);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        runner.join().expect("the run thread");
+    });
+    let pid = observed
+        .lock()
+        .expect("observed lock poisoned")
+        .take()
+        .expect("the escaper pid was observed");
+    // The killed escapee must be reaped: /proc/<pid> disappears, never
+    // lingering in state Z (pre-fix: killed by the session-leader rule,
+    // then adopted by prax as a zombie nobody reaps).
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut lingering = false;
+    loop {
+        match stat_state(pid) {
+            None => break,                 // reaped (or the pid recycled away): no lingering entry
+            Some('Z') => lingering = true, // keep polling: the reaper may lag briefly
+            Some(_) if !cmdline_contains(pid, &marker) => {
+                // The pid was recycled to a stranger; ours is gone.
+                break;
+            }
+            Some(_) => {
+                lingering = true; // alive with our marker: never killed at all
+                break;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = Command::new("pkill").arg("-f").arg(&marker).status();
+    assert!(
+        !lingering,
+        "a tree-killed escapee must be reaped by the engine, not left as a lingering zombie (pid {pid})"
+    );
 }

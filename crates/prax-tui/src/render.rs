@@ -828,37 +828,49 @@ fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(vec![Line::from(spans)]), area);
 }
 
-/// The slash menu: a floating list above the input box.
+/// The slash menu: a floating list above the input box, showing only
+/// the rows the typed filter matches (`/c` → the c-commands); a filter
+/// nothing matches shows one dim note instead of rows.
 fn draw_slash_menu(f: &mut Frame<'_>, app: &App, anchor: Rect) {
     let theme = app.theme;
+    let rows = crate::app::filtered_slash_rows(app.input.strip_prefix('/').unwrap_or(""));
+    let visible = usize::max(rows.len(), 1); // the empty list still shows its note
     let area = Rect {
         x: anchor.x + 1,
         y: anchor
             .y
-            .saturating_sub(u16::try_from(SLASH_COMMANDS.len()).unwrap_or(0) + 2),
+            .saturating_sub(u16::try_from(visible).unwrap_or(0) + 2),
         width: anchor.width.saturating_sub(2),
-        height: u16::try_from(SLASH_COMMANDS.len()).unwrap_or(0) + 2,
+        height: u16::try_from(visible).unwrap_or(0) + 2,
     };
-    let items: Vec<ListItem<'_>> = SLASH_COMMANDS
-        .iter()
-        .enumerate()
-        .map(|(i, (name, desc, _))| {
-            let style = if i == app.slash_selected {
-                Style::default()
-                    .fg(theme.selected)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text)
-            };
-            let label = std::format!("/{name:<8}");
-            ListItem::new(Line::from(vec![
-                Span::styled(label, style),
-                Span::styled(*desc, Style::default().fg(theme.dim)),
-            ]))
-        })
-        .collect();
+    let selected = app.slash_selected.min(rows.len().saturating_sub(1));
+    let items: Vec<ListItem<'_>> = if rows.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "không có lệnh phù hợp",
+            Style::default().fg(theme.dim),
+        )))]
+    } else {
+        rows.iter()
+            .enumerate()
+            .map(|(i, &row)| {
+                let (name, desc, _) = SLASH_COMMANDS[row];
+                let style = if i == selected {
+                    Style::default()
+                        .fg(theme.selected)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                let label = std::format!("/{name:<8}");
+                ListItem::new(Line::from(vec![
+                    Span::styled(label, style),
+                    Span::styled(desc, Style::default().fg(theme.dim)),
+                ]))
+            })
+            .collect()
+    };
     let mut state = ListState::default();
-    state.select(Some(app.slash_selected));
+    state.select((!rows.is_empty()).then_some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(
         List::new(items).block(

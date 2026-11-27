@@ -164,8 +164,21 @@ pub trait ApprovalLedger: Send + Sync {
 /// How risky the asked operation is, as the asking tool honestly rates
 /// it for the human who decides. Presentation, never authorization: the
 /// decision still binds to the operation digest, and `Low` says nothing
-/// more than "the tool found no reason to warn".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+/// more than "the tool found no reason to warn". The order is severity
+/// (`Low` < `Medium` < `High`), so a compound command line can rate
+/// itself at its worst simple command.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Risk {
@@ -179,12 +192,15 @@ pub enum Risk {
 }
 
 impl Risk {
-    /// The shipped prefix heuristic for a shell command: `rm` and
+    /// The shipped prefix heuristic for ONE simple command: `rm` and
     /// `git push` (the program head, any directory component stripped)
     /// rate [`Risk::High`], everything else [`Risk::Low`]. A prefix
     /// heuristic on purpose — `git -C x push` reads Low, and the
     /// operator's policy, not this rating, is what gates dispatch.
-    /// File effects rate themselves [`Risk::Medium`] at their own ask.
+    /// A compound line rates itself at its worst part: the caller takes
+    /// the maximum of this over the simple commands ([`crate::tool::VerdictPolicy::simple_commands`]),
+    /// never the head alone. File effects rate themselves [`Risk::Medium`]
+    /// at their own ask.
     #[must_use]
     pub fn for_command(command: &str) -> Self {
         let mut words = command.split_whitespace();

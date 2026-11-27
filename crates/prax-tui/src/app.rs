@@ -63,6 +63,20 @@ pub const SLASH_COMMANDS: [(&str, &str, SlashAction); 11] = [
     ),
 ];
 
+/// The rows of [`SLASH_COMMANDS`] whose name starts with `filter`
+/// (case-insensitive), in table order — the slash menu's visible rows
+/// for the text typed so far. One source for the key handling and the
+/// renderer, so the menu cannot drift from what Enter runs.
+pub(crate) fn filtered_slash_rows(filter: &str) -> Vec<usize> {
+    let prefix = filter.to_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _, _))| name.to_lowercase().starts_with(&prefix))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// The permission modes `/mode` cycles, in cycle order. `permissive`
 /// stays out of the cycle — it is the headless boot posture, never a
 /// stop; a boot in `permissive` enters the cycle at `default`. While
@@ -566,7 +580,8 @@ pub struct App {
     pub cursor: usize,
     /// Current mode.
     pub mode: Mode,
-    /// The selected slash command (in `SlashMenu`).
+    /// The selected row of the slash menu's filtered list (in
+    /// `SlashMenu`; an index into the filtered rows, not the table).
     pub slash_selected: usize,
     /// Spinner state while Working.
     pub spinner: Spinner,
@@ -873,6 +888,12 @@ impl App {
         if self.mode == Mode::Transcript {
             return self.on_key_transcript(&key);
         }
+        // THE SLASH MENU: its keys live in `on_key_slash_menu` (moved
+        // out of the match below to keep it within clippy's line
+        // budget); Ctrl+C/O stay with the globals there.
+        if self.mode == Mode::SlashMenu && !matches!(key, K::Ctrl('c' | 'o')) {
+            return self.on_key_slash_menu(&key);
+        }
         match (&self.mode, key) {
             (_, K::Ctrl('c')) => self.quit = true,
             (_, K::Ctrl('o')) => self.transcript.toggle_last_tool(),
@@ -919,22 +940,6 @@ impl App {
             (Mode::Input, K::Named("home")) => self.cursor = 0,
             (Mode::Input, K::Named("end")) => {
                 self.cursor = self.input.chars().count();
-            }
-            (Mode::SlashMenu, K::Named("up")) => {
-                self.slash_selected = self.slash_selected.saturating_sub(1);
-            }
-            (Mode::SlashMenu, K::Named("down")) => {
-                self.slash_selected = (self.slash_selected + 1).min(SLASH_COMMANDS.len() - 1);
-            }
-            (Mode::SlashMenu, K::Enter) => {
-                let (name, _, _) = SLASH_COMMANDS[self.slash_selected];
-                self.input = format!("/{name}");
-                self.mode = Mode::Input;
-                self.submit();
-            }
-            (Mode::SlashMenu, K::Esc) => {
-                self.mode = Mode::Input;
-                self.input.clear();
             }
             (Mode::Input, K::Char('/')) if self.input.is_empty() => {
                 self.input.push('/');
@@ -997,6 +1002,85 @@ impl App {
         self.input = chars.into_iter().collect();
         self.cursor += 1;
         self.history_pos = None; // editing leaves history browsing
+    }
+
+    /// The slash menu's filter: the input text after its leading `/`.
+    fn slash_filter(&self) -> &str {
+        self.input.strip_prefix('/').unwrap_or(&self.input)
+    }
+
+    /// Clamp the selected row into the filtered menu — a narrowed
+    /// filter can strand the selection past the list's new end.
+    fn clamp_slash_selection(&mut self) {
+        let last = filtered_slash_rows(self.slash_filter())
+            .len()
+            .saturating_sub(1);
+        self.slash_selected = self.slash_selected.min(last);
+    }
+
+    /// The slash menu's keys: characters and Backspace edit the filter
+    /// shown in the input box, Up/Down move within the filtered rows,
+    /// Enter runs the chosen row, Esc leaves the menu.
+    fn on_key_slash_menu(&mut self, key: &crate::events::KeyEvent) {
+        use crate::events::KeyEvent as K;
+        match key {
+            K::Named("up") => {
+                let last = filtered_slash_rows(self.slash_filter())
+                    .len()
+                    .saturating_sub(1);
+                self.slash_selected = self.slash_selected.min(last).saturating_sub(1);
+            }
+            K::Named("down") => {
+                let last = filtered_slash_rows(self.slash_filter())
+                    .len()
+                    .saturating_sub(1);
+                self.slash_selected = self.slash_selected.min(last).saturating_add(1).min(last);
+            }
+            // TYPE-TO-FILTER: Enter runs the row the filter names
+            // exactly, else the selected row of the filtered list — a
+            // list nothing matches runs nothing.
+            K::Enter => {
+                let chosen = {
+                    let filter = self.slash_filter();
+                    SLASH_COMMANDS
+                        .iter()
+                        .position(|(name, _, _)| name.to_lowercase() == filter)
+                        .or_else(|| {
+                            let rows = filtered_slash_rows(filter);
+                            let last = rows.len().saturating_sub(1);
+                            rows.get(self.slash_selected.min(last)).copied()
+                        })
+                };
+                if let Some(row) = chosen {
+                    let (name, _, _) = SLASH_COMMANDS[row];
+                    self.input = format!("/{name}");
+                    self.mode = Mode::Input;
+                    self.submit();
+                }
+            }
+            K::Esc => {
+                self.mode = Mode::Input;
+                self.input.clear();
+                self.cursor = 0;
+            }
+            K::Char(c) => {
+                self.input.push(*c);
+                self.cursor = self.input.chars().count();
+                self.clamp_slash_selection();
+            }
+            K::Backspace => {
+                self.input.pop();
+                if self.input.is_empty() {
+                    // The `/` itself is gone: leave the menu, `/` removed.
+                    self.mode = Mode::Input;
+                    self.cursor = 0;
+                } else {
+                    self.cursor = self.cursor.saturating_sub(1);
+                    self.clamp_slash_selection();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// `/pattern` + Enter in the scroll mode: jump to the next block
@@ -1085,7 +1169,12 @@ impl App {
                 self.search_hit = None;
             }
             K::Char(c) => {
-                if let Some(pattern) = &mut self.search {
+                // The pattern renders into the input box every frame:
+                // no control character may enter it (keystroke-typed
+                // chars are single events and cannot carry ESC).
+                if let Some(pattern) = &mut self.search
+                    && !c.is_control()
+                {
                     pattern.push(*c);
                 }
             }
@@ -1171,7 +1260,14 @@ impl App {
         let flat = if is_image {
             IMAGE_PASTE_PLACEHOLDER.to_owned()
         } else {
-            text.lines().collect::<Vec<_>>().join(" ")
+            // SANITIZE AT INSERTION: the input line renders every
+            // frame, so the gate fires here, not only when the text is
+            // later echoed into the transcript. Whole sequences go
+            // before the newline flattening, so nothing can split one.
+            crate::sanitize::sanitize_terminal_text(text)
+                .lines()
+                .collect::<Vec<_>>()
+                .join(" ")
         };
         if flat.is_empty() {
             return;
@@ -1478,6 +1574,122 @@ mod tests {
         assert_eq!(app.input, "xy", "Down on an edited draft keeps the draft");
         app.on_event(TermEvent::Key(K::Named("up")));
         assert_eq!(app.input, "x", "Up recalls again from the newest");
+    }
+
+    /// The slash menu takes typed characters as a prefix filter shown
+    /// in the input box, and Enter runs the filtered selection —
+    /// Claude-Code muscle memory types `/compact` + Enter. Red on old
+    /// code: the characters fell through (`_ => {}`) and Enter ran the
+    /// FIRST row (/help) whatever was typed.
+    #[test]
+    fn slash_menu_typing_filters_and_enter_runs_the_filtered_command() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.transcript.note("sẽ bị xoá");
+        app.on_event(TermEvent::Key(K::Char('/')));
+        for c in "clear".chars() {
+            app.on_event(TermEvent::Key(K::Char(c)));
+        }
+        assert_eq!(app.mode, Mode::SlashMenu, "still in the menu while typing");
+        assert_eq!(app.input, "/clear", "the typed characters are the filter");
+        app.on_event(TermEvent::Key(K::Enter));
+        assert_eq!(app.mode, Mode::Input, "the command ran");
+        assert!(
+            app.transcript.blocks.is_empty(),
+            "/clear ran, not /help: {:?}",
+            app.transcript.blocks
+        );
+
+        // The filter is case-insensitive: /CO runs /compact, whose
+        // no-session note lands.
+        app.transcript.note("đánh dấu");
+        app.on_event(TermEvent::Key(K::Char('/')));
+        for c in "CO".chars() {
+            app.on_event(TermEvent::Key(K::Char(c)));
+        }
+        app.on_event(TermEvent::Key(K::Enter));
+        assert!(
+            app.transcript.blocks.iter().any(|b| matches!(
+                b,
+                crate::blocks::Block::Note(t) if t.contains("chưa có phiên để nén")
+            )),
+            "/CO ran /compact: {:?}",
+            app.transcript.blocks
+        );
+    }
+
+    /// Enter runs the SELECTED row of the filtered list — not always
+    /// the first — and narrowing the filter clamps the selection into
+    /// the shrunken list. Red on old code: Enter ran row 0 regardless.
+    #[test]
+    fn slash_menu_enter_runs_the_selected_row_of_the_filter() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.on_event(TermEvent::Key(K::Char('/')));
+        app.on_event(TermEvent::Key(K::Char('t')));
+        assert_eq!(app.input, "/t");
+        // `/t` filters to /theme and /trust; Down moves to the second
+        // filtered row, and Enter runs it (the no-worker note).
+        app.on_event(TermEvent::Key(K::Named("down")));
+        app.on_event(TermEvent::Key(K::Enter));
+        assert_eq!(app.mode, Mode::Input);
+        assert!(
+            app.transcript.blocks.iter().any(|b| matches!(
+                b,
+                crate::blocks::Block::Note(t) if t.contains("turn worker")
+            )),
+            "the second filtered row (/trust) ran: {:?}",
+            app.transcript.blocks
+        );
+
+        // Narrowing to a single row: /the runs /theme (the theme
+        // toggles dark → warm).
+        app.on_event(TermEvent::Key(K::Char('/')));
+        for c in "the".chars() {
+            app.on_event(TermEvent::Key(K::Char(c)));
+        }
+        app.on_event(TermEvent::Key(K::Enter));
+        assert_eq!(app.theme_name, "warm", "the only /the row (/theme) ran");
+    }
+
+    /// A filter nothing matches offers no rows and Enter is inert;
+    /// Backspace edits the filter, and popping the `/` returns to
+    /// Input; Esc leaves the menu and clears the filter. Red on old
+    /// code: Enter always ran /help and characters never accumulated.
+    #[test]
+    fn slash_menu_unknown_filter_backspace_and_esc_exit() {
+        let mut app = App::new("prax".to_owned(), "glm".to_owned());
+        app.on_event(TermEvent::Key(K::Char('/')));
+        for c in "zzz".chars() {
+            app.on_event(TermEvent::Key(K::Char(c)));
+        }
+        assert_eq!(app.input, "/zzz");
+        app.on_event(TermEvent::Key(K::Enter));
+        assert_eq!(
+            app.mode,
+            Mode::SlashMenu,
+            "an empty filtered list runs nothing"
+        );
+        assert!(app.transcript.blocks.is_empty(), "no command, no note");
+
+        // Backspace edits the filter char by char.
+        app.on_event(TermEvent::Key(K::Backspace));
+        assert_eq!(app.input, "/zz", "backspace erased one filter char");
+        assert_eq!(app.mode, Mode::SlashMenu);
+        for _ in 0..2 {
+            app.on_event(TermEvent::Key(K::Backspace));
+        }
+        assert_eq!(app.input, "/");
+        assert_eq!(app.mode, Mode::SlashMenu);
+        // Popping the `/` itself returns to Input, `/` removed.
+        app.on_event(TermEvent::Key(K::Backspace));
+        assert_eq!(app.mode, Mode::Input, "popping the `/` leaves the menu");
+        assert!(app.input.is_empty(), "the `/` is gone");
+
+        // Esc leaves the menu and clears the filter.
+        app.on_event(TermEvent::Key(K::Char('/')));
+        app.on_event(TermEvent::Key(K::Char('c')));
+        app.on_event(TermEvent::Key(K::Esc));
+        assert_eq!(app.mode, Mode::Input);
+        assert!(app.input.is_empty(), "Esc cleared the filter");
     }
 
     /// Bracketed paste lands in the input with newlines flattened to

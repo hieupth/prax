@@ -108,6 +108,17 @@ pub trait EventSink: Send + Sync {
         }
         self.append_lines(SessionId(session.0), lines)
     }
+
+    /// Release every resource the backend holds ACROSS calls (a JSONL
+    /// sink's cross-process write leases, its cached descriptors). The
+    /// composition root calls this when the owning stack shuts down:
+    /// the sink can outlive the stack — pinned by consumers of the
+    /// session store — and with it every lease it holds, which would
+    /// otherwise keep `<session>.jsonl.lock` flocked forever in-process.
+    /// The sink stays usable after the release: a later write simply
+    /// re-acquires what it needs. The default is a no-op — a backend
+    /// that holds nothing across calls has nothing to release.
+    fn release(&self) {}
 }
 
 /// The refusal for a handle whose in-memory tail is behind the durable

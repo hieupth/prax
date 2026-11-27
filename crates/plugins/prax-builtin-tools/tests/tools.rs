@@ -11,14 +11,14 @@ use prax_builtin_tools::{
     Always, FindTool, RunTool, SearchTool, ViewTool, WorkspaceRoot, WriteTool,
 };
 use prax_contract::approval::Decision as ApprovalDecision;
-use prax_contract::approval::{ApprovalAsk, ApprovalDecider};
+use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Risk};
 use prax_contract::error::Error;
 use prax_contract::sandbox::{EnforcementReport, SandboxError, SandboxMode, SandboxPreflight};
 use prax_contract::session::{SessionId, SessionStore};
 use prax_contract::terminal::{TerminalExecutor, TerminalFailure, TerminalOutput};
 use prax_contract::tool::{ToolImpl, ToolOutcome};
-use prax_permission_policy::PermissionPolicyService;
 use prax_permission_policy::policy::{Effect, Policy, Rule};
+use prax_permission_policy::{LivePolicy, PermissionPolicyService};
 use prax_sessions::checkpoint::CheckpointPolicyService;
 use prax_sessions::core::{EventSink, InMemorySink, SessionCore};
 
@@ -546,6 +546,65 @@ fn run_operation_hash_is_a_stable_published_digest() {
         seen,
         fnv1a64_hex("cargo build"),
         "the digest is FNV-1a of the exact command"
+    );
+}
+
+// ---------- run: the ask's risk tier is the max over the simple commands ----------
+
+/// A decider that records the risk tier of the ask it saw.
+struct CaptureRisk(Arc<Mutex<Option<Risk>>>);
+
+impl ApprovalDecider for CaptureRisk {
+    fn decide(&self, ask: &ApprovalAsk) -> ApprovalDecision {
+        self.0
+            .lock()
+            .expect("capture lock poisoned")
+            .replace(ask.risk);
+        ApprovalDecision::Reject
+    }
+}
+
+/// RED (risk-tier, LOW): the ask's tier rated only the FIRST command
+/// head — `echo hi; rm -rf target-dir` was presented as `low` while
+/// `rm -rf target-dir` alone presents `high`. The tier must be the
+/// MAXIMUM over the line's simple commands, split through the
+/// verdict-policy seam the guard chain already resolves; a policy
+/// that does not implement the split keeps the whole-line tier.
+/// Presentation only — the ask still fires either way.
+#[test]
+fn run_ask_risk_tier_is_the_maximum_over_the_simple_commands() {
+    let rig = rig();
+    let tool = RunTool::new(
+        stub(0, ""),
+        Arc::new(LivePolicy::new(Policy::from_rules(
+            vec![Rule::exact("builtin/run", Effect::Ask)],
+            Effect::Deny,
+        ))),
+        Arc::clone(&rig.approval),
+        Arc::clone(&rig.checkpoint),
+    );
+    let observed: Arc<Mutex<Option<Risk>>> = Arc::new(Mutex::new(None));
+    tool.attach_decider(Arc::new(CaptureRisk(Arc::clone(&observed))));
+    let _ = tool.invoke_with_session(
+        &run_ctx(&rig.session),
+        &serde_json::json!({ "command": "echo hi; rm -rf target-dir" }),
+    );
+    let seen = (*observed.lock().expect("capture lock poisoned")).expect("the compound line asked");
+    assert_eq!(
+        seen,
+        Risk::High,
+        "a compound line presents its worst part, not its head: {seen:?}"
+    );
+
+    let _ = tool.invoke_with_session(
+        &run_ctx(&rig.session),
+        &serde_json::json!({ "command": "echo hi; echo bye" }),
+    );
+    let seen = (*observed.lock().expect("capture lock poisoned")).expect("the control asked too");
+    assert_eq!(
+        seen,
+        Risk::Low,
+        "an innocent compound line stays Low: {seen:?}"
     );
 }
 
