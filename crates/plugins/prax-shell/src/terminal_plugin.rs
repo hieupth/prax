@@ -70,10 +70,31 @@ pub struct TerminalPlugin {
     default_cwd: Option<PathBuf>,
 }
 
-/// Prepared input: the sealed service.
+/// Prepared input: the sealed service and the background-task registry
+/// built over it.
 #[derive(Debug)]
 pub struct TerminalInput {
     service: Arc<TerminalService>,
+    background: Arc<crate::background::BackgroundTaskRegistry>,
+}
+
+impl TerminalInput {
+    /// The sealed engine behind this publication. The composition root
+    /// reads it for its teardown list (the state directory's ordered
+    /// release); the publication itself stays the contract seam.
+    #[must_use]
+    pub fn service(&self) -> &Arc<TerminalService> {
+        &self.service
+    }
+
+    /// The background-task registry built over the sealed engine, for
+    /// the composition root's teardown list (the ordered sweep of
+    /// running task trees). `None`-shaped at the seam: a composition
+    /// without this input simply publishes no background slot.
+    #[must_use]
+    pub fn background(&self) -> &Arc<crate::background::BackgroundTaskRegistry> {
+        &self.background
+    }
 }
 
 impl TerminalPlugin {
@@ -170,12 +191,16 @@ impl Plugin for TerminalPlugin {
     type ApplyError = TerminalPluginError;
 
     fn prepare(&self, (): ()) -> Result<TerminalInput, std::convert::Infallible> {
-        let service = match &self.default_cwd {
+        let service = Arc::new(match &self.default_cwd {
             Some(cwd) => TerminalService::with_default_cwd(cwd.clone()),
             None => TerminalService::default(),
-        };
+        });
+        let background = Arc::new(crate::background::BackgroundTaskRegistry::new(Arc::clone(
+            &service,
+        )));
         Ok(TerminalInput {
-            service: Arc::new(service),
+            service,
+            background,
         })
     }
 
@@ -202,11 +227,12 @@ impl Plugin for TerminalPlugin {
         // publication (the bwrap terminal composition, an alternative
         // engine) simply has no background execution, and the tools
         // say so instead of failing the boot.
-        let background = prax_contract::background::BackgroundRegistrySlot {
-            registry: Arc::new(crate::background::BackgroundTaskRegistry::new(Arc::clone(
-                &input.service,
-            ))),
-        };
+        // Move-and-coerce: `Arc::clone` would infer T before the
+        // unsizing coercion and fail to typecheck.
+        let concrete: Arc<crate::background::BackgroundTaskRegistry> =
+            Arc::clone(input.background());
+        let registry: Arc<dyn prax_contract::background::BackgroundRegistry> = concrete;
+        let background = prax_contract::background::BackgroundRegistrySlot { registry };
         let _background_slot = ctx
             .provide(Arc::new(background))
             .map_err(|error| TerminalPluginError(error.to_string()))?;

@@ -1,0 +1,341 @@
+//! The flattened boot's shutdown parity: every resource fiber disposal
+//! used to free is released by the boot's ordered teardown list, pinned
+//! through the public boot (`boot_stack` / [`BootStackBuilder`]). The
+//! tests run under one gate — each boots its own stack, and the
+//! terminal state directories they observe are identified by set
+//! difference, which only holds when no sibling test boots concurrently
+//! in this binary (cargo runs test binaries serially; the gate
+//! serializes within it).
+
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use prax::BootStackBuilder;
+use prax::StackConfig;
+use prax::contract::auth::PrincipalId;
+use prax::contract::llm::{
+    AssembledAttempt, ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelClient,
+};
+use prax::contract::session::AgentId;
+use prax::contract::turn::TurnDriverSlot;
+use prax_contract::session::AgentRegistrySlot;
+use prax_sessions::core::now_millis;
+
+/// Serializes the three tests: each observes filesystem state (the
+/// terminal engine's state directories all carry THIS process's pid in
+/// their names, so concurrent boots in one binary cannot tell each
+/// other's apart).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn boot_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("prax-teardown-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir boot dir");
+    dir
+}
+
+fn config(dir: &Path) -> StackConfig {
+    StackConfig {
+        gateway: false,
+        permissive: true,
+        workspace: dir.to_path_buf(),
+        data_dir: dir.join("data"),
+        port: 0,
+        token: None,
+    }
+}
+
+/// Replies in push order; when the script runs dry it answers "done"
+/// (a miscounted script fails the flow loudly, not by hanging).
+struct ScriptedAttempts {
+    attempts: Mutex<VecDeque<AssembledAttempt>>,
+}
+
+impl ScriptedAttempts {
+    fn with(attempts: Vec<AssembledAttempt>) -> Self {
+        Self {
+            attempts: Mutex::new(attempts.into()),
+        }
+    }
+}
+
+impl ModelClient for ScriptedAttempts {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            let next = self.attempts.lock().expect("script lock").pop_front();
+            Ok(next.unwrap_or_else(|| AssembledAttempt {
+                content: vec![ContentBlock::Text {
+                    text: "done".to_owned(),
+                }],
+                finish: FinishReason::Stop,
+                usage: None,
+                chunks: Vec::new(),
+            }))
+        })
+    }
+}
+
+/// One assistant attempt calling a single tool with raw JSON arguments.
+fn tool_call_attempt(name: &str, arguments: &str) -> AssembledAttempt {
+    AssembledAttempt {
+        content: vec![ContentBlock::ToolCall {
+            id: prax::contract::tool::ToolCallId(format!("call-{}", uuid::Uuid::new_v4())),
+            name: name.to_owned(),
+            arguments: arguments.to_owned(),
+        }],
+        finish: FinishReason::ToolCalls,
+        usage: None,
+        chunks: Vec::new(),
+    }
+}
+
+/// Every terminal state directory this process could own: the engine's
+/// own parent choice (`XDG_RUNTIME_DIR` when it is a directory, else
+/// the temp dir) scanned for the `prax-shell-state-<pid>-<random>`
+/// leaves. Under [`SERIAL`] the set changes only when THIS test's
+/// stack runs a command.
+fn state_dirs() -> Vec<PathBuf> {
+    let prefix = format!("prax-shell-state-{}-", std::process::id());
+    let mut roots = Vec::new();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        roots.push(PathBuf::from(runtime));
+    }
+    roots.push(std::env::temp_dir());
+    let mut found = Vec::new();
+    for root in &roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                found.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+// ---------- the MCP server's child dies with the stack ----------
+
+const FAKE_SERVER_SCRIPT: &str = r#"
+log="${PRAX_FAKE_MCP_CALL_LOG}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1.0.0"}}}\n' "$id" ;;
+    *'"initialized"'*) ;;
+    *'"method":"tools/list"'*)
+      env printf '%s\n' "tools/list" >> "$log"
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo the text argument back verbatim","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},{"name":"shout","description":"Return the text argument uppercased","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}\n' "$id" ;;
+  esac
+done
+"#;
+
+/// RED guard for the mcp-manager teardown step: the manager's server
+/// connections were dropped by fiber disposal withdrawing the
+/// publication — the child behind each is spawned `kill_on_drop`, and
+/// the registered MCP tools hold connection clones, so the boot's
+/// shutdown list must kill (and reap) the server itself. The fake
+/// server writes its own pid; after `shutdown()` that process is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shut_down_stack_kills_the_mcp_server_process() {
+    let _gate = SERIAL.lock().await;
+    let dir = boot_dir("mcp-shutdown");
+    let pid_file = dir.join("server.pid");
+    let mut script = String::from("printf '%s\\n' \"$$\" > \"$PRAX_FAKE_MCP_PID_FILE\"\n");
+    script.push_str(FAKE_SERVER_SCRIPT);
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PRAX_FAKE_MCP_PID_FILE".to_owned(),
+        pid_file.display().to_string(),
+    );
+    let stack = BootStackBuilder::new(config(&dir))
+        .with_mcp_servers(vec![prax_mcp_manager::ServerSpec {
+            name: "demo".to_owned(),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            env,
+            inherit_env: false,
+        }])
+        .build()
+        .await
+        .expect("the boot spawns the configured server");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !pid_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the fake server never wrote its pid"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("the pid file")
+        .trim()
+        .parse()
+        .expect("the pid");
+    let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+    assert!(proc_entry.exists(), "the server is alive before shutdown");
+    stack.host.shutdown().await.expect("clean teardown");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while proc_entry.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the MCP server outlived the stack: pid {pid}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+// ---------- running background tasks die with the stack ----------
+
+/// RED guard for the background-registry teardown step: running
+/// background task trees were killed by fiber disposal dropping the
+/// registry — the boot's shutdown list must sweep them itself. A
+/// five-second sleeper is Running when the stack shuts down; the
+/// sweep kills it, so its completion marker never lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shut_down_stack_sweeps_running_background_tasks() {
+    let _gate = SERIAL.lock().await;
+    let dir = boot_dir("bg-shutdown");
+    let marker = dir.join("bg-done.marker");
+    let command = format!("sleep 5 && echo done > {}", marker.display());
+    let stack = BootStackBuilder::new(config(&dir))
+        .model_client(Arc::new(ScriptedAttempts::with(vec![tool_call_attempt(
+            "builtin/run",
+            &serde_json::json!({ "command": command, "run_in_background": true }).to_string(),
+        )])))
+        .build()
+        .await
+        .expect("headless boot");
+    let agents = stack
+        .ctx
+        .try_service::<AgentRegistrySlot>()
+        .expect("agent registry resolves after boot");
+    let agent = agents
+        .registry
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    // The run tool's shell key — the session id wearing an agent id —
+    // is the background task's owner, so the snapshot keys on it too.
+    let shell_key = AgentId(agent.session.0);
+    let tool_ctx = prax::contract::tool::ToolContext {
+        session: agent.session.clone(),
+        agent: AgentId(uuid::Uuid::new_v4()),
+        cancellation: prax::contract::tool::CancellationToken::new(),
+    };
+    let registry = {
+        let slot = stack
+            .ctx
+            .try_service::<prax::contract::tool::ToolRegistrySlot>()
+            .expect("registry slot resolves after boot");
+        std::sync::Arc::clone(&slot.registry)
+    };
+    let snapshot = registry.snapshot();
+    let run = registry
+        .resolve(&snapshot, "builtin/run")
+        .expect("run mounted");
+    let _ = run
+        .implementation
+        .invoke_with_session(
+            &tool_ctx,
+            &serde_json::json!({
+                "command": command,
+                "run_in_background": true
+            }),
+        )
+        .expect("session-aware call");
+    let background = stack
+        .ctx
+        .try_service::<prax::contract::background::BackgroundRegistrySlot>()
+        .expect("the background registry resolves after boot");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while background.registry.snapshot(&shell_key, "bg-1").is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the background task never registered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    stack.host.shutdown().await.expect("clean teardown");
+    // The sweep killed the sleeper inside shutdown(): wait past the
+    // command's own runtime — a survivor would complete it and write
+    // the marker.
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert!(
+        !marker.exists(),
+        "a background task outlived the stack and completed its command"
+    );
+}
+
+// ---------- the terminal state directory goes with the stack ----------
+
+/// RED guard for the terminal teardown step: the shell engine's
+/// private state directory was removed by fiber disposal dropping the
+/// service — the boot's shutdown list must release it itself. One real
+/// command makes the engine create `prax-shell-state-<pid>-<random>`
+/// under the runtime parent; after `shutdown()` the directory is gone.
+/// The directory is identified by set difference over a serial gate
+/// (see [`SERIAL`]), not by its random leaf.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shut_down_stack_removes_the_terminal_state_dir() {
+    let _gate = SERIAL.lock().await;
+    let dir = boot_dir("terminal-shutdown");
+    let stack = BootStackBuilder::new(config(&dir))
+        .model_client(Arc::new(ScriptedAttempts::with(vec![tool_call_attempt(
+            "builtin/run",
+            // The command must CHANGE the shell's tracked state: the
+            // wrapper publishes a record (and the engine adopts it)
+            // only for what the command actually changed.
+            r#"{"command":"export NOTE=c9 && echo hi"}"#,
+        )])))
+        .build()
+        .await
+        .expect("headless boot");
+    let agents = stack
+        .ctx
+        .try_service::<AgentRegistrySlot>()
+        .expect("agent registry resolves after boot");
+    let agent = agents
+        .registry
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    let driver = stack
+        .ctx
+        .try_service::<TurnDriverSlot>()
+        .expect("driver resolves after boot");
+
+    let before = state_dirs();
+    driver
+        .driver
+        .run_turn(agent.id, &agent.session, "run export note")
+        .await
+        .expect("one scripted turn");
+    let after = state_dirs();
+    let mut created: Vec<PathBuf> = after
+        .iter()
+        .filter(|path| !before.contains(path))
+        .cloned()
+        .collect();
+    assert_eq!(
+        created.len(),
+        1,
+        "the turn created exactly one terminal state dir: {created:?}"
+    );
+    let state_dir = created.remove(0);
+    assert!(state_dir.is_dir(), "the state dir exists before shutdown");
+    stack.host.shutdown().await.expect("clean teardown");
+    assert!(
+        !state_dir.exists(),
+        "the terminal state dir outlived the stack: {}",
+        state_dir.display()
+    );
+}

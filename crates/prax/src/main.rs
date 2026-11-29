@@ -293,8 +293,7 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
             let listener = stack.listener.expect("serve mode has a listener");
             let app = stack.app.expect("serve mode assembles a router");
             println!(
-                "boot ok: {} plugins; gateway on http://{addr} (token auth: {})",
-                stack.host.roster().len(),
+                "boot ok; gateway on http://{addr} (token auth: {})",
                 if token_configured { "on" } else { "off" }
             );
             println!("Ctrl-C to stop");
@@ -305,16 +304,13 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
                 .host
                 .shutdown()
                 .await
-                .map_err(|error| format!("shutdown failed: {error:?}"))?;
+                .map_err(|error| format!("shutdown failed: {error}"))?;
             println!("teardown ok");
         }
         Mode::Tui => run_tui_stack(stack, tui_token, invocation.resume).await?,
         Mode::Turn | Mode::Print => {
             let prompt = invocation.prompt.expect("one-shot modes carry a prompt");
-            note(&format!(
-                "boot ok: {} plugins, headless turn",
-                stack.host.roster().len()
-            ));
+            note("boot ok, headless turn");
             match run_one_shot(&stack.ctx, &prompt, invocation.mode, invocation.format).await? {
                 OneShotOutput::Printed => {}
                 OneShotOutput::Report(rendered) => println!("{rendered}"),
@@ -323,7 +319,7 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
                 .host
                 .shutdown()
                 .await
-                .map_err(|error| format!("shutdown failed: {error:?}"))?;
+                .map_err(|error| format!("shutdown failed: {error}"))?;
             note("teardown ok");
         }
     }
@@ -394,7 +390,7 @@ async fn run_tui_stack(
         .host
         .shutdown()
         .await
-        .map_err(|error| format!("shutdown failed: {error:?}"))?;
+        .map_err(|error| format!("shutdown failed: {error}"))?;
     outcome?;
     Ok(())
 }

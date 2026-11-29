@@ -31,7 +31,8 @@ mod policy;
 mod summarizer;
 
 pub use boot::{
-    BootStackBuilder, BootedStack, PolicyConfig, SandboxConfig, StackConfig, TrustSeam, boot_stack,
+    BootStackBuilder, BootedStack, PolicyConfig, SandboxConfig, StackConfig, Teardown, TrustSeam,
+    boot_stack,
 };
 pub use config::{
     FileConfig, is_trusted, load_config, load_config_at, route, route_config, trust_store_path,

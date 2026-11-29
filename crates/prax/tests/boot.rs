@@ -258,7 +258,7 @@ async fn builder_with_custom_model_client_boots_and_serves_a_turn() {
 #[tokio::test]
 async fn boot_stack_wrapper_behaves_identically() {
     // `boot_stack` is a thin wrapper over the builder's defaults: the
-    // same plugins in the same spawn order, the same seam resolvable.
+    // same mounted tool set, the same seam resolvable.
     // (The wrapper-path tests above stay unchanged and green.)
     let stack_dir = boot_dir("wrapper-stack");
     let built_dir = boot_dir("wrapper-builder");
@@ -269,19 +269,22 @@ async fn boot_stack_wrapper_behaves_identically() {
         .build()
         .await
         .expect("builder boot");
-    let wrapper_keys: Vec<&str> = stack
-        .host
-        .roster()
-        .iter()
-        .map(|(key, _)| key.as_str())
-        .collect();
-    let builder_keys: Vec<&str> = built
-        .host
-        .roster()
-        .iter()
-        .map(|(key, _)| key.as_str())
-        .collect();
-    assert_eq!(wrapper_keys, builder_keys, "identical plugins, same order");
+    let mounted = |stack: &BootedStack| -> Vec<String> {
+        let slot = stack
+            .ctx
+            .try_service::<prax::contract::tool::ToolRegistrySlot>()
+            .expect("the registry slot resolves after boot");
+        let mut names: Vec<String> = slot
+            .registry
+            .snapshot()
+            .schemas
+            .iter()
+            .map(|schema| schema.name.to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(mounted(&stack), mounted(&built), "identical mounted tools");
     assert!(
         stack.ctx.try_service::<ModelClientService>().is_ok(),
         "the wrapper path still publishes the model seam"
@@ -543,8 +546,8 @@ async fn permissive_boot_still_allows_builtin_tools() {
 // ---------- the gateway token travels as data through the boot ----------
 
 /// Serve the booted gateway in the background; returns its base URL and
-/// the host for teardown.
-fn serve_gateway(stack: BootedStack) -> (String, prax::core::host::Host) {
+/// the teardown handle.
+fn serve_gateway(stack: BootedStack) -> (String, prax::Teardown) {
     let BootedStack {
         ctx: _,
         host,
@@ -1049,17 +1052,24 @@ async fn zero_servers_boots_identically() {
         .build()
         .await
         .expect("the empty-list boot");
-    let roster = |stack: &BootedStack| -> Vec<String> {
-        stack
-            .host
-            .roster()
+    let mounted = |stack: &BootedStack| -> Vec<String> {
+        let slot = stack
+            .ctx
+            .try_service::<prax::contract::tool::ToolRegistrySlot>()
+            .expect("the registry slot resolves after boot");
+        let mut names: Vec<String> = slot
+            .registry
+            .snapshot()
+            .schemas
             .iter()
-            .map(|(key, _)| key.clone())
-            .collect()
+            .map(|schema| schema.name.to_string())
+            .collect();
+        names.sort();
+        names
     };
     assert_eq!(
-        roster(&absent),
-        roster(&empty),
+        mounted(&absent),
+        mounted(&empty),
         "an empty server list changes nothing about the boot"
     );
     for (stack, label) in [(&absent, "absent"), (&empty, "empty")] {

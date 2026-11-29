@@ -272,12 +272,30 @@ struct ServerConnection {
 struct ConnectionIo {
     stdin: tokio::process::ChildStdin,
     stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
-    /// Kept for the `kill_on_drop` teardown: dropping the connection
-    /// (and so the child) kills the server process.
-    _child: tokio::process::Child,
+    /// Kept for the teardown: the boot's shutdown list kills this child
+    /// outright (the registered MCP tools hold connection clones past
+    /// the manager's own release, so only a bare drop could not reach
+    /// it), and `kill_on_drop` is the backstop when the connection's
+    /// last clone goes.
+    child: tokio::process::Child,
 }
 
 impl ServerConnection {
+    /// Kill the child behind this connection — `start_kill` is
+    /// synchronous and does not wait for the exit. The boot's shutdown
+    /// list runs this for every live server, because the registered
+    /// MCP tools hold this connection (and its `kill_on_drop` child)
+    /// in the tool registry past the manager's own release: dropping
+    /// alone cannot reap the server while a registered tool exists.
+    /// Best-effort: a connection whose io lock is held by an in-flight
+    /// request skips its kill (the request's own completion drops the
+    /// guard, and the process exits with the stack either way).
+    fn kill_child(&self) {
+        if let Ok(mut io) = self.io.try_lock() {
+            let _ = io.child.start_kill();
+        }
+    }
+
     /// One JSON-RPC request/response round-trip: send, then read
     /// lines until the response with this id arrives (notifications
     /// and stale answers are skipped).
@@ -519,7 +537,7 @@ async fn start_server(
         io: tokio::sync::Mutex::new(ConnectionIo {
             stdin,
             stdout: tokio::io::BufReader::new(stdout).lines(),
-            _child: child,
+            child,
         }),
         runtime: tokio::runtime::Handle::current(),
         next_id: AtomicU64::new(1),
@@ -678,6 +696,35 @@ impl McpManagerService {
             .expect("mcp manager state lock")
             .warnings
             .clone()
+    }
+
+    /// Release every live server connection: each connection's child is
+    /// killed outright (the registered MCP tools hold connection clones
+    /// in the tool registry, so a bare drop cannot reap the server
+    /// while any tool is mounted), and the servers leave the manager.
+    /// The boot's shutdown list runs this at the ordered teardown
+    /// point, where fiber disposal (which used to withdraw the
+    /// publication) no longer exists.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the manager state lock is poisoned.
+    pub fn release(&self) {
+        let mut state = self.state.lock().expect("mcp manager state lock");
+        for server in state.servers.drain(..) {
+            let connection = server.connection;
+            connection.kill_child();
+            // The SIGKILLed child is reaped by the wait below: the
+            // connection (and its `Child`) can outlive this release
+            // inside the tool registry's clones, and tokio only reaps
+            // children it waits on or drops — without the wait the
+            // server lingers a zombie for the process's lifetime.
+            let runtime = connection.runtime.clone();
+            runtime.spawn(async move {
+                let mut io = connection.io.lock().await;
+                let _ = io.child.wait().await;
+            });
+        }
     }
 
     /// The live servers and their declared tools.

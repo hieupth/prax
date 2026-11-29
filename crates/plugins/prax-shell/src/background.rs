@@ -120,17 +120,20 @@ impl BackgroundTaskRegistry {
     }
 }
 
-impl Drop for BackgroundTaskRegistry {
-    fn drop(&mut self) {
-        // prax exit sweeps EVERY task's tree — the approved bound-effect
-        // decision (no task outlives its registry with no kill path),
-        // now regardless of status: a COMPLETED task's detached
-        // descendant must not outlive prax just because its leader
-        // exited first, while an unrelated later command would kill it.
-        // One batched pass over /proc for the whole registry; the
-        // recorded start times make a reaped or recycled leader's pid
-        // harmless. Best-effort — a poisoned lock at teardown means the
-        // reaper threads are the last writers; drop never panics.
+impl BackgroundTaskRegistry {
+    /// The drop sweep, callable early: prax sweeps EVERY task's tree —
+    /// the approved bound-effect decision (no task outlives its
+    /// registry with no kill path), regardless of status: a COMPLETED
+    /// task's detached descendant must not outlive prax just because
+    /// its leader exited first, while an unrelated later command would
+    /// kill it. One batched pass over /proc for the whole registry; the
+    /// recorded start times make a reaped or recycled leader's pid
+    /// harmless. Best-effort — a poisoned lock at teardown means the
+    /// reaper threads are the last writers; release never panics.
+    ///
+    /// The boot's shutdown list runs this at the ordered teardown
+    /// point; the `Drop` then finds an empty registry and does nothing.
+    pub fn release(&self) {
         let Ok(state) = self.tasks.lock() else {
             return;
         };
@@ -147,6 +150,12 @@ impl Drop for BackgroundTaskRegistry {
         for entry in state.tasks.values() {
             unregister_leader_session(entry.pid);
         }
+    }
+}
+
+impl Drop for BackgroundTaskRegistry {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

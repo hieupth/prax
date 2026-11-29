@@ -8,35 +8,24 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cordis_core::{Context, Plugin, Service};
+use cordis_core::{Context, Plugin};
 use prax_agent_registry::AgentRegistryPlugin;
 use prax_approval::ApprovalPlugin;
 use prax_compaction::CompactionPlugin;
 use prax_compaction::compact::CompactionPolicy;
-use prax_contract::approval::{ApprovalDeciderService, ApprovalLedgerSlot};
 use prax_contract::auth::{PrincipalId, WorkspaceId};
-use prax_contract::ledger::EffectLedgerSlot;
-use prax_contract::llm::{ModelClient, ModelClientService, ModelRoute};
-use prax_contract::prompt::SystemPromptSlot;
-use prax_contract::sandbox::SandboxPreflightSlot;
-use prax_contract::service::{ServiceName, required_for_posture};
-use prax_contract::session::{AgentRegistrySlot, SessionStoreSlot};
+use prax_contract::llm::{ModelClient, ModelClientService};
 use prax_contract::terminal::{TerminalExecutor, TerminalExecutorService};
-use prax_contract::tool::{
-    ChildCeilingSlot, ToolExecutorSlot, ToolRegistrySlot, VerdictPolicySlot,
-};
+use prax_contract::tool::{ChildCeilingSlot, ToolRegistrySlot};
 use prax_contract::turn::TurnDriverSlot;
-use prax_core::host::{Host, ReadinessProbe};
-use prax_core::profile::{ProviderSelection, TrustedProfile};
-use prax_core::resolver::PluginRegistry;
 use prax_durable_react_agent_loop::ReactLoopPlugin;
 use prax_durable_react_agent_loop::driver::BackoffPolicy;
 use prax_frontend_gateway::http::router;
 use prax_frontend_gateway::state::{ModeStatus, ModeStatusRead, ModeSwitch};
 use prax_frontend_gateway::{GatewayPlugin, GatewayService};
+use prax_llm_openai_provider::LlmPlugin;
 use prax_llm_openai_provider::routes::Routes;
 use prax_llm_openai_provider::service::LlmService;
-use prax_llm_openai_provider::{LlmPlugin, LlmPluginError};
 use prax_mcp_manager::McpManagerPlugin;
 use prax_mcp_manager::McpManagerService;
 use prax_mcp_manager::ServerSpec;
@@ -46,7 +35,7 @@ use prax_permission_policy::policy::Rule;
 use prax_sessions::core::SessionPersistenceService;
 use prax_sessions::{CheckpointPolicyPlugin, PersistencePlugin, SessionPlugin};
 use prax_shell::terminal::TerminalService;
-use prax_shell::terminal_plugin::{TerminalPlugin, TerminalPluginError};
+use prax_shell::terminal_plugin::TerminalPlugin;
 use prax_skill::SkillPlugin;
 use prax_system_prompt::SystemPromptPlugin;
 use prax_tools::Hooks;
@@ -99,17 +88,76 @@ impl std::fmt::Debug for StackConfig {
     }
 }
 
+/// One recorded release step: a name for the failure report plus the
+/// closure that frees the resource.
+type TeardownStep = (&'static str, Arc<dyn Fn() + Send + Sync>);
+
+/// The boot's ordered teardown list. Every constructed resource that
+/// needs an explicit release — the session sink's write leases, the
+/// MCP server children, the background task trees, the terminal state
+/// directory — is pushed here as a named closure in construction
+/// order; [`Teardown::shutdown`] runs them in reverse. A failed boot
+/// releases what it built before the error escapes; a lived-in stack
+/// releases in the order its construction established.
+#[derive(Clone, Default)]
+pub struct Teardown {
+    steps: Vec<TeardownStep>,
+}
+
+impl Teardown {
+    /// Record one release step, named for the failure report.
+    fn push(&mut self, name: &'static str, step: impl Fn() + Send + Sync + 'static) {
+        self.steps.push((name, Arc::new(step)));
+    }
+
+    /// Tear down deterministically: run every step in reverse insertion
+    /// order — the last thing built releases first. The steps are
+    /// best-effort releases (a missing directory, an already-dead
+    /// child), so a clean teardown reports nothing.
+    ///
+    /// # Errors
+    ///
+    /// Never today: the release steps cannot fail loudly. The `Result`
+    /// keeps every `shutdown()` call site's handling unchanged.
+    // The release steps are synchronous closures; the async signature
+    // keeps every `shutdown()` call site unchanged.
+    #[expect(
+        clippy::unused_async,
+        reason = "see the next attribute: the async signature is the \
+                  call-site contract"
+    )]
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the release steps are synchronous closures; the async \
+                  signature keeps every shutdown call site unchanged"
+    )]
+    pub async fn shutdown(self) -> Result<(), String> {
+        for (_, step) in self.steps.iter().rev() {
+            step();
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for Teardown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Teardown")
+            .field("steps", &self.steps.len())
+            .finish()
+    }
+}
+
 /// A fully booted stack. `shutdown()` the host when done; when
 /// [`StackConfig::gateway`] was set, serve `app` on `listener`.
 #[expect(
     missing_debug_implementations,
-    reason = "Host/Router are finish_non_exhaustive by design; this is an assembly handle"
+    reason = "Router is finish_non_exhaustive by design; this is an assembly handle"
 )]
 pub struct BootedStack {
     /// The live boot context — resolve services from it.
     pub ctx: Context,
-    /// The booted host; `shutdown()` disposes everything in reverse.
-    pub host: Host,
+    /// The ordered teardown list; `shutdown()` releases in reverse.
+    pub host: Teardown,
     /// Where the gateway answers (serve mode only).
     pub addr: Option<std::net::SocketAddr>,
     /// The assembled gateway router (serve mode only).
@@ -506,20 +554,29 @@ fn refused_posture(config: &StackConfig, policy: &PolicyConfig) -> Result<(), St
     Ok(())
 }
 
-/// The boot transaction, parameterized by the builder's policy config,
-/// MCP servers, hooks, and model override.
-/// `boot_stack` runs it with all defaults.
+/// The flattened boot: one ordered constructor. The steps run in
+/// today's spawn order — persistence, session, prompt, tools,
+/// permission policy, tool executor, approval, effect ledger, agent
+/// registry, terminal, llm, agent loop, sandbox, MCP manager,
+/// compaction, then the gateway in the serve posture — each one
+/// constructed and published directly (`prepare(())` + `apply`), each
+/// fallible step `?`, and every release recorded on the teardown list
+/// as the resource is built. After the plugins: the post-boot mounts
+/// (builtin tools, skill, the MCP tools, orchestration over the live
+/// driver, the control tools) and, in the serve posture, the gateway
+/// bind — any failure releases the half-built stack in reverse before
+/// the error escapes.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each parameter is one resolved builder knob passed through \
-              to `build_registry`; grouping them would trade a flat, \
-              documented list for a wrapper type with one construction site"
+    reason = "each parameter is one resolved builder knob; grouping them \
+              would trade a flat, documented list for a wrapper type \
+              with one construction site"
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "the fail-closed boot transaction must read as one ordered \
-              sequence — split it and the reverse-order teardown story \
-              loses its single home"
+    reason = "the fail-closed boot must read as one ordered sequence — \
+              split it and the reverse-order teardown story loses its \
+              single home"
 )]
 async fn assemble(
     config: &StackConfig,
@@ -532,50 +589,301 @@ async fn assemble(
     skill_catalog: &Arc<prax_skill::SkillCatalog>,
 ) -> Result<BootedStack, String> {
     refused_posture(config, policy)?;
+    // The sandbox mode is selected BEFORE anything is constructed, so
+    // the refusals (a `bwrap` boot whose binary is absent, an unknown
+    // mode name) keep firing before the first publication — exactly
+    // where the registry build refused them. `Some(engine)` seals the
+    // ONE confined-executor argv the terminal step publishes.
+    let bwrap = sandbox_preflight(config, sandbox)?;
     let ctx = Context::new();
-    let registry = build_registry(
-        config,
-        policy,
-        mcp_servers,
-        hooks,
-        sandbox,
-        &ctx,
-        model,
-        trust_seam,
-        skill_catalog,
-    )?;
-    let profile = profile(config.gateway);
-    let host = Host::boot(
-        &ctx,
-        &profile,
-        &registry,
-        prax_contract::service::KNOWN_SERVICES,
-        readiness(config.gateway),
-    )
-    .await
-    .map_err(|error| format!("boot failed: {error:?}"))?;
+    let mut down = Teardown::default();
 
-    // Composition-root teardown: the session sink's cross-process write
-    // leases. The sink outlives `shutdown()`'s fiber disposal — the
-    // post-boot mounting publishes through the ROOT context, and cordis
-    // keeps root-context registrations for the runtime's lifetime, so
-    // the session store (and the sink behind it) is pinned past every
-    // drop — and with it every flock it holds. Release the leases at
-    // the one point every stack teardown passes through, so a second
-    // boot over the same data dir in the same process can take them.
-    let persistence = ctx
-        .try_service::<SessionPersistenceService>()
-        .map_err(|error| format!("session persistence unavailable: {error}"))?;
-    let host = host.with_teardown({
-        let sink = Arc::clone(&persistence.sink);
-        Arc::new(move || sink.release())
-    });
-
-    // Everything past `Host::boot` stays inside the fail-closed boot
-    // transaction: any failure here tears the host down in reverse
-    // spawn order before the error escapes — a half-booted stack never
-    // leaks live fibers (dropping a `Host` does not tear it down).
+    // The fail-closed core: any `?` below releases what was built so
+    // far before the error escapes — a half-booted stack never leaks.
     let wired = async {
+        // persistence — and with it, the session sink's cross-process
+        // write leases on the teardown list: the sink outlives every
+        // publication (root-context registrations are pinned for the
+        // runtime's lifetime), so the release runs at the one point
+        // every stack teardown passes through and a second boot over
+        // the same data dir in the same process can take the leases.
+        apply_plugin(
+            &ctx,
+            PersistencePlugin::new(config.data_dir.join("sessions")),
+            "persistence",
+        )
+        .await?;
+        if let Ok(persistence) = ctx.try_service::<SessionPersistenceService>() {
+            let sink = Arc::clone(&persistence.sink);
+            down.push("persistence", move || sink.release());
+        }
+
+        // session, prompt, tools.
+        apply_plugin(&ctx, SessionPlugin::new(), "session").await?;
+        apply_plugin(&ctx, SystemPromptPlugin::default(), "system-prompt").await?;
+        apply_plugin(&ctx, ToolsPlugin, "tools").await?;
+
+        // permission-policy: the engine boots from the resolved initial
+        // mode with the operator's file rules layered first, and
+        // carries the command-prefix allowlist. An UNTRUSTED launch
+        // directory (absent from the operator-level trust store,
+        // `PRAX_TRUST` not `1`) boots the restricted posture instead —
+        // `boot_policy` handles both. The plugin keeps the live handle:
+        // the gateway's mode switch swaps THIS policy at runtime.
+        let initial = boot_policy(
+            policy.trust(),
+            resolved_initial_mode(config, policy),
+            &policy.file_rules,
+        );
+        let permission =
+            PermissionPlugin::new_with_command_prefixes(initial, policy.command_prefixes.clone());
+        let live_policy: Arc<LivePolicy> = permission.live_policy();
+        apply_plugin(&ctx, permission, "permission-policy").await?;
+        // The composition every mode/trust seam shares: the operator's
+        // RAW file rules (kept even when an untrusted boot withheld
+        // them — the post-trust switches reload them), the boot's
+        // gateway posture, and the trust read. Published in the context
+        // so the gateway closures and `switch_mode`/`trust_session`
+        // resolve the SAME instance — a switch can never land on a bare
+        // mode posture nor lift the gate.
+        let composition = Arc::new(crate::policy::ModeComposition::new(
+            policy.file_rules.clone(),
+            config.gateway,
+            policy.trusted,
+        ));
+        let _composition_publication = ctx
+            .provide(Arc::clone(&composition))
+            .map_err(|error| format!("mode composition unavailable: {error}"))?;
+
+        // tool-executor: the operator's hooks ride the executor
+        // publication (empty = the hook-less executor the boot always
+        // shipped).
+        apply_plugin(
+            &ctx,
+            ToolExecutorPlugin::new(4).with_hooks(hooks.clone()),
+            "tool-executor",
+        )
+        .await?;
+
+        // approval, effect ledger, agent registry.
+        apply_plugin(&ctx, ApprovalPlugin, "approval").await?;
+        apply_plugin(&ctx, CheckpointPolicyPlugin, "checkpoint-policy").await?;
+        apply_plugin(&ctx, AgentRegistryPlugin, "agent-registry").await?;
+
+        // terminal: the contract seam the command tools resolve — and,
+        // in `bwrap` mode, the confined executor wrapping the shell
+        // engine, so the SAME argv the sandbox evidence records
+        // confines the execution (receipt and enforcement cannot
+        // drift).
+        let (terminal_service, background) = match &bwrap {
+            None => {
+                let terminal = TerminalPlugin::with_default_cwd(&config.workspace);
+                let input = terminal
+                    .prepare(())
+                    .map_err(|error| format!("boot failed: terminal prepare: {error:?}"))?;
+                let shell = Arc::clone(input.service());
+                let background = Arc::clone(input.background());
+                terminal
+                    .apply(ctx.clone(), &input)
+                    .await
+                    .map_err(|error| format!("boot failed: terminal: {error:?}"))?;
+                (shell, Some(background))
+            }
+            Some(engine) => {
+                let service = prax_sandbox_linux::BwrapSandboxService::select(engine.clone())
+                    .map_err(|error| format!("boot failed: terminal: {error:?}"))?;
+                let shell = Arc::new(TerminalService::with_default_cwd(engine.workspace.clone()));
+                // Move-and-coerce: `Arc::clone` would infer T before the
+                // unsizing coercion and fail to typecheck.
+                let inner: Arc<dyn TerminalExecutor> =
+                    Arc::new(prax_shell::terminal_plugin::ConcreteTerminalExecutor {
+                        engine: Arc::clone(&shell),
+                    });
+                let executor: Arc<dyn TerminalExecutor> = Arc::new(
+                    prax_sandbox_linux::BwrapExecutor::new(inner, service.argv().to_vec()),
+                );
+                let _publication = ctx
+                    .provide(Arc::new(TerminalExecutorService { executor }))
+                    .map_err(|error| format!("terminal publication failed: {error}"))?;
+                (shell, None)
+            }
+        };
+        down.push("terminal", {
+            let shell = Arc::clone(&terminal_service);
+            move || shell.release()
+        });
+        // The background-task trees: the concrete registry the terminal
+        // composition published — its sweep (the Drop body) kills every
+        // running task tree at the ordered teardown point. The bwrap
+        // composition publishes no background slot, so nothing to sweep.
+        if let Some(registry) = background {
+            down.push("background", move || registry.release());
+        }
+
+        // llm: the provider publishes `prax/llm` AND `prax/model-client`
+        // in one apply. With a caller-supplied model seam, the same pair
+        // over the same routes carries the caller's client in the seam
+        // (the provider resolves routes by name inside each request;
+        // the caller cannot invent one).
+        let route_config = route_config();
+        let route = Routes::new(vec![route_config.clone()]);
+        let model_route = route_config.model_route();
+        match model {
+            None => apply_plugin(&ctx, llm_plugin(route, fallback_model()), "llm").await?,
+            Some(model) => {
+                let service = LlmService::new(route)
+                    .map_err(|failure| format!("boot failed: llm prepare: {}", failure.message))?;
+                let _llm_publication = ctx
+                    .provide(Arc::new(service))
+                    .map_err(|error| format!("llm publication failed: {error}"))?;
+                let _model_publication = ctx
+                    .provide(Arc::new(ModelClientService {
+                        model: Arc::clone(model),
+                        route: model_route.clone(),
+                    }))
+                    .map_err(|error| format!("model publication failed: {error}"))?;
+            }
+        }
+
+        // agent-loop: the stack's REAL identity — the principal every
+        // admission runs under and the configured workspace directory.
+        // The file-derived prompt inputs (workspace instructions, the
+        // skill catalogue) gate on the composition's live trust flag —
+        // re-read at every step, so an untrusted boot injects nothing
+        // the workspace controls and both blocks appear from the first
+        // step after /trust.
+        let prompt_trust = composition.trust_source();
+        let agent_loop = ReactLoopPlugin::new(BackoffPolicy::default())
+            .with_identity(
+                PrincipalId("operator".to_owned()),
+                WorkspaceId(config.workspace.display().to_string()),
+            )
+            .with_available_skills({
+                let skill_catalog = Arc::clone(skill_catalog);
+                Arc::new(move || {
+                    skill_catalog.rescan();
+                    skill_catalog.summaries()
+                })
+            })
+            .with_prompt_trust(Arc::new(move || {
+                prompt_trust.load(std::sync::atomic::Ordering::SeqCst)
+            }));
+        apply_plugin(&ctx, agent_loop, "agent-loop").await?;
+
+        // sandbox: `unconfined` publishes the honest-unconfined engine;
+        // `bwrap` publishes the bubblewrap engine — preflight evidence
+        // PROVES confinement (the argv sealed in the pre-flight is the
+        // one the terminal composition confines with).
+        match &bwrap {
+            None => {
+                apply_plugin(
+                    &ctx,
+                    prax_sandbox_linux::SandboxPlugin::unconfined_by_operator(),
+                    "sandbox",
+                )
+                .await?;
+            }
+            Some(engine) => {
+                apply_plugin(
+                    &ctx,
+                    prax_sandbox_linux::BwrapSandboxPlugin::new(engine.clone()),
+                    "sandbox",
+                )
+                .await?;
+            }
+        }
+
+        // mcp-manager: each configured server spawns and handshakes in
+        // this apply; one that fails to start is dropped with a printed
+        // warning (mount_mcp surfaces the warnings post-mount).
+        apply_plugin(
+            &ctx,
+            McpManagerPlugin::new(mcp_servers.to_vec()),
+            "mcp-manager",
+        )
+        .await?;
+        if let Ok(manager) = ctx.try_service::<McpManagerService>() {
+            down.push("mcp-manager", move || manager.release());
+        }
+
+        // compaction: publishes the compactor in EVERY posture — the
+        // loop's turn-boundary maintenance resolves it in every boot,
+        // the TUI's `/compact` and the gateway's manual route too. The
+        // summarizer rides the same model route the agent loop drives,
+        // which every boot publishes — the `llm` step above, or a
+        // caller's model override.
+        let summarizer = LlmSummarizer {
+            ctx: ctx.clone(),
+            route: model_route,
+        };
+        apply_plugin(
+            &ctx,
+            CompactionPlugin::new(Arc::new(summarizer), CompactionPolicy::default()),
+            "compaction",
+        )
+        .await?;
+
+        // gateway (serve posture only): the runtime mode switch, the
+        // live-posture read, and — when the boot carries the seam — the
+        // trust lift, all over the boot's composition, sharing ONE
+        // tracked mode-name cell so `GET /v1/mode` can never disagree
+        // with what the routes installed. The gateway runs LAST: its
+        // apply resolves the driver and the compactor slot.
+        if config.gateway {
+            let boot_mode = if policy.trusted {
+                resolved_initial_mode(config, policy).to_owned()
+            } else {
+                RESTRICTED_MODE_LABEL.to_owned()
+            };
+            let tracked = Arc::new(std::sync::Mutex::new(boot_mode));
+            let switch_live = Arc::clone(&live_policy);
+            let mode_switch: Arc<ModeSwitch> = {
+                let composition = Arc::clone(&composition);
+                let tracked = Arc::clone(&tracked);
+                Arc::new(move |mode: &str| {
+                    composition.switch(&switch_live, mode)?;
+                    mode.clone_into(&mut tracked.lock().expect("tracked mode cell poisoned"));
+                    Ok(())
+                })
+            };
+            let mode_status: Arc<ModeStatusRead> = {
+                let composition = Arc::clone(&composition);
+                let tracked = Arc::clone(&tracked);
+                let route = route_config.name.clone();
+                Arc::new(move || ModeStatus {
+                    mode: tracked.lock().expect("tracked mode cell poisoned").clone(),
+                    trusted: composition.is_trusted(),
+                    model: route.clone(),
+                })
+            };
+            let plugin = GatewayPlugin::new(config.token.clone())
+                .with_mode_switch(mode_switch)
+                .with_mode_status(mode_status);
+            // The trust lift exists only when the boot carries its seam
+            // — the store path and the launch directory are boot facts,
+            // so a boot without them keeps the route's honest 400.
+            let plugin = match trust_seam {
+                Some(seam) => {
+                    let ctx = ctx.clone();
+                    let store = seam.store.clone();
+                    let launch_dir = seam.launch_dir.clone();
+                    let tracked = Arc::clone(&tracked);
+                    plugin.with_trust_switch(Arc::new(move || {
+                        // `trust_session` is the ONE /trust flow: persist
+                        // the operator-level record FIRST (a failed write
+                        // refuses and the session stays restricted), then
+                        // lift the live policy through the composition.
+                        let posture = crate::policy::trust_session(&ctx, &store, &launch_dir)?;
+                        posture
+                            .clone_into(&mut tracked.lock().expect("tracked mode cell poisoned"));
+                        Ok(posture)
+                    }))
+                }
+                None => plugin,
+            };
+            apply_plugin(&ctx, plugin, "gateway").await?;
+        }
+
         // Post-boot mounting, in order: the builtin tools (after the
         // gateway, when present, so the decider bridge resolves), then
         // skill, then the MCP tools, then the orchestration plugin
@@ -654,19 +962,87 @@ async fn assemble(
     let (addr, app, listener) = match wired {
         Ok(bound) => bound,
         Err(error) => {
-            if let Err(teardown) = host.shutdown().await {
-                return Err(format!("{error}; boot rollback also failed: {teardown:?}"));
+            if let Err(teardown) = down.shutdown().await {
+                return Err(format!("{error}; boot rollback also failed: {teardown}"));
             }
             return Err(error);
         }
     };
     Ok(BootedStack {
         ctx,
-        host,
+        host: down,
         addr,
         app,
         listener,
     })
+}
+
+/// The tracked mode label for a boot whose workspace nobody trusted:
+/// the RESTRICTED posture, until `/trust` swaps the live policy to the
+/// trust posture. Deliberately not in [`KNOWN_MODES`] — it names the
+/// boot's trust posture, not a switchable mode.
+const RESTRICTED_MODE_LABEL: &str = "restricted";
+
+/// Run one plugin's lifecycle directly — `prepare(())`, then `apply` —
+/// the constructor the loader used to drive through the registry.
+/// `step` names the plugin in the operator-facing failure.
+///
+/// # Errors
+///
+/// The step's prepare or apply failure, as `boot failed: <step>: …`.
+async fn apply_plugin<P>(ctx: &Context, plugin: P, step: &'static str) -> Result<(), String>
+where
+    P: cordis_core::Plugin<Config = ()>,
+    P::PrepareError: std::fmt::Debug,
+    P::ApplyError: std::fmt::Debug,
+{
+    let input = plugin
+        .prepare(())
+        .map_err(|error| format!("boot failed: {step} prepare: {error:?}"))?;
+    plugin
+        .apply(ctx.clone(), &input)
+        .await
+        .map_err(|error| format!("boot failed: {step}: {error:?}"))
+}
+
+/// The sandbox mode selection, taken before anything is constructed:
+/// `unconfined` is the default boot; `bwrap` refuses loudly when the
+/// bubblewrap binary is absent and otherwise seals the engine config —
+/// the ONE argv the terminal composition confines with; an unknown
+/// mode name refuses. The refusal strings are the registry build's.
+///
+/// # Errors
+///
+/// The refused selections: a `bwrap` boot whose bubblewrap binary is
+/// absent, and an unknown mode name.
+fn sandbox_preflight(
+    config: &StackConfig,
+    sandbox: &SandboxConfig,
+) -> Result<Option<prax_sandbox_linux::BwrapConfig>, String> {
+    match sandbox.mode.as_str() {
+        // The default: exactly the boot that always was.
+        "unconfined" => Ok(None),
+        "bwrap" => {
+            if !sandbox.bwrap_path.exists() {
+                return Err(format!(
+                    "refused boot: [sandbox] mode = \"bwrap\" needs the \
+                     bubblewrap binary `{}`, which is absent — install \
+                     bubblewrap or keep [sandbox] mode = \"unconfined\"",
+                    sandbox.bwrap_path.display()
+                ));
+            }
+            Ok(Some(prax_sandbox_linux::BwrapConfig {
+                workspace: config.workspace.clone(),
+                data_dir: config.data_dir.clone(),
+                share_net: sandbox.share_net,
+                bwrap_path: sandbox.bwrap_path.clone(),
+            }))
+        }
+        other => Err(format!(
+            "refused boot: [sandbox] mode = \"{other}\" is not a known \
+             mode (known: unconfined, bwrap)"
+        )),
+    }
 }
 
 /// The MCP mount: the manager's boot warnings reach the operator (a
@@ -702,96 +1078,6 @@ fn emit_boot_warnings(warnings: &[String]) {
     }
 }
 
-/// One readiness probe: the catalogue row names it, the published type
-/// proves the selected provider delivered what its consumers resolve —
-/// the contract SEAM where one exists, the concrete service only where
-/// the thing probed is the deliverable itself (the per-probe comments
-/// in [`readiness`] state which and why).
-fn probe<S: Service>(kind: ServiceName) -> ReadinessProbe {
-    ReadinessProbe::published::<S>(kind.name())
-}
-
-/// One provider selection: the catalogue kind names the service, the
-/// registry key names the plugin that publishes it.
-fn selection(kind: ServiceName, plugin: &'static str) -> ProviderSelection {
-    ProviderSelection::new(kind.name(), plugin)
-}
-
-/// Readiness probes covering every service the profile selects: a
-/// missing or misnamed selection fails the boot here — loudly, at
-/// startup — instead of surfacing later as a tool-mount failure. The
-/// probe names come from the contract catalogue (kind → name); the
-/// drift test pins the probed set to the catalogue's boot requirement.
-/// Each probe demands the CONSUMED SEAM — the contract type the
-/// consumer resolves — never the publishing plugin's concrete engine
-/// type, so an alternative engine publishing only the seam is a valid
-/// provider.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "one private flag selecting the gateway probes"
-)]
-fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
-    let mut probes = vec![
-        // prax/session-persistence keeps the concrete probe: its only
-        // consumer is the sibling `session` plugin of the same crate
-        // (durable mode resolves exactly this type) and no contract seam
-        // exists yet — a probe of anything else would demand evidence of
-        // a publication no consumer needs.
-        probe::<SessionPersistenceService>(ServiceName::SessionPersistence),
-        probe::<SessionStoreSlot>(ServiceName::SessionStore),
-        probe::<SystemPromptSlot>(ServiceName::SystemPrompt),
-        probe::<ToolRegistrySlot>(ServiceName::ToolRegistry),
-        probe::<ToolExecutorSlot>(ServiceName::ToolExecutor),
-        // The approval SEAM, never the approval engine's concrete type:
-        // the asking tool resolves the slot under the legacy rendezvous
-        // `prax/approval`; any approval engine that publishes it is a
-        // valid provider.
-        probe::<ApprovalLedgerSlot>(ServiceName::Approval),
-        // The effect-ledger SEAM, never the checkpoint engine's concrete
-        // type: the effectful tools resolve the slot under the legacy
-        // rendezvous `prax/checkpoint-policy`.
-        probe::<EffectLedgerSlot>(ServiceName::CheckpointPolicy),
-        // The verdict-policy SEAM, never the policy engine's concrete
-        // type: self-gated tools resolve `prax/verdict-policy`.
-        probe::<VerdictPolicySlot>(ServiceName::PermissionPolicy),
-        // The child-ceiling SEAM the wiring below resolves to bound
-        // delegation: any engine implementing the contract traits is a
-        // valid ceiling, not just the shipped policy.
-        probe::<ChildCeilingSlot>(ServiceName::ChildCeiling),
-        probe::<AgentRegistrySlot>(ServiceName::AgentRegistry),
-        // The terminal SEAM, never the shell engine's private type: any
-        // engine that publishes `prax/terminal-executor` is a valid
-        // provider.
-        probe::<TerminalExecutorService>(ServiceName::TerminalExecutorBridge),
-        // `prax/llm` rides beside the model seam but nothing resolves
-        // it yet — informational, so the catalogue does not require it
-        // and no probe watches it. A probe here would demand evidence
-        // of a publication no consumer needs.
-        probe::<ModelClientService>(ServiceName::ModelClient),
-        probe::<TurnDriverSlot>(ServiceName::AgentDriverFactory),
-        // The sandbox-preflight SEAM, never the sandbox engine's
-        // concrete type: the command tool preflights through the slot
-        // under the legacy rendezvous `prax/sandbox`, so an alternative
-        // confinement engine publishing only it is a valid provider.
-        probe::<SandboxPreflightSlot>(ServiceName::Sandbox),
-        // prax/mcp-manager keeps the concrete probe: the boot itself
-        // resolves this exact type to emit its warnings and mount its
-        // tools (like the gateway below, it is a deliverable the
-        // wiring consumes, not a seam behind a consumer).
-        probe::<McpManagerService>(ServiceName::McpManager),
-    ];
-    if gateway {
-        // prax/frontend-gateway keeps the concrete probe: the gateway IS
-        // the shipped frontend, not a seam behind a consumer — the
-        // wiring below resolves this exact type to assemble the router.
-        probes.push(probe::<GatewayService>(ServiceName::FrontendGateway));
-        probes.push(probe::<ApprovalDeciderService>(
-            ServiceName::ApprovalDeciderBridge,
-        ));
-    }
-    probes
-}
-
 /// The `llm` plugin over the resolved route table, with the operator's
 /// configured `[llm] fallback_model` behind the model seam when one is
 /// set: the published `prax/model-client` becomes the retrying
@@ -803,490 +1089,6 @@ fn llm_plugin(routes: Routes, fallback: Option<String>) -> LlmPlugin {
     match fallback {
         Some(model) => LlmPlugin::new(routes).with_fallback_model(model),
         None => LlmPlugin::new(routes),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one parameter per resolved builder knob; the registry \
-              registers them in the order they arrive, and a wrapper \
-              type would obscure that mapping"
-)]
-fn build_registry(
-    config: &StackConfig,
-    policy: &PolicyConfig,
-    mcp_servers: &[ServerSpec],
-    hooks: &Hooks,
-    sandbox: &SandboxConfig,
-    ctx: &Context,
-    model: Option<&Arc<dyn ModelClient>>,
-    trust_seam: Option<&TrustSeam>,
-    skill_catalog: &Arc<prax_skill::SkillCatalog>,
-) -> Result<PluginRegistry, String> {
-    let route_config = route_config();
-    let route = Routes::new(vec![route_config.clone()]);
-    let mut registry = PluginRegistry::new();
-    registry.register_plugin(
-        "persistence",
-        PersistencePlugin::new(config.data_dir.join("sessions")),
-    );
-    registry.register_plugin("session", SessionPlugin::new());
-    registry.register_plugin("system-prompt", SystemPromptPlugin::default());
-    registry.register_plugin("tools", ToolsPlugin);
-    registry.register_plugin("approval", ApprovalPlugin);
-    registry.register_plugin("checkpoint-policy", CheckpointPolicyPlugin);
-    registry.register_plugin("agent-registry", AgentRegistryPlugin);
-    registry.register_plugin(
-        "terminal",
-        TerminalPlugin::with_default_cwd(&config.workspace),
-    );
-    // The permission engine boots from the resolved initial mode with
-    // the operator's file rules layered first, and carries the
-    // command-prefix allowlist. An UNTRUSTED launch directory (absent
-    // from the operator-level trust store, `PRAX_TRUST` not `1`) boots
-    // the restricted posture instead — `boot_policy` handles both. The
-    // plugin keeps the live handle: the gateway's mode switch below
-    // swaps THIS policy at runtime.
-    let initial = boot_policy(
-        policy.trust(),
-        resolved_initial_mode(config, policy),
-        &policy.file_rules,
-    );
-    let permission =
-        PermissionPlugin::new_with_command_prefixes(initial, policy.command_prefixes.clone());
-    let live_policy: Arc<LivePolicy> = permission.live_policy();
-    registry.register_plugin("permission-policy", permission);
-    // The composition every mode/trust seam shares: the operator's RAW
-    // file rules (kept even when an untrusted boot withheld them — the
-    // post-trust switches reload them), the boot's gateway posture
-    // (which /trust posture a gateway-less boot lifts to), and the
-    // trust read. Published in the context so the gateway closure and
-    // `switch_mode`/`trust_session` resolve the SAME instance — a
-    // switch can never land on a bare mode posture nor lift the gate.
-    let composition = Arc::new(crate::policy::ModeComposition::new(
-        policy.file_rules.clone(),
-        config.gateway,
-        policy.trusted,
-    ));
-    let _composition_publication = ctx
-        .provide(Arc::clone(&composition))
-        .map_err(|error| format!("mode composition unavailable: {error}"))?;
-    registry.register_plugin(
-        "tool-executor",
-        // The operator's hooks ride the executor publication (empty =
-        // the hook-less executor the boot always shipped).
-        ToolExecutorPlugin::new(4).with_hooks(hooks.clone()),
-    );
-    wire_sandbox(&mut registry, config, sandbox)?;
-    // The `llm` key publishes `prax/llm` AND `prax/model-client` in one
-    // apply. With a caller-supplied model seam, a composition-root
-    // plugin publishes the same pair over the same routes with the
-    // caller's client in the seam (see `ModelOverrideLlmPlugin`); the
-    // profile selections and readiness probes are untouched.
-    if let Some(model) = model {
-        registry.register_plugin(
-            "llm",
-            ModelOverrideLlmPlugin {
-                routes: route,
-                model_route: route_config.model_route(),
-                model: Arc::clone(model),
-            },
-        );
-    } else {
-        registry.register_plugin("llm", llm_plugin(route, fallback_model()));
-    }
-    // The compaction plugin publishes `prax/compactor` in EVERY posture:
-    // the agent loop's turn-boundary maintenance resolves it in every
-    // boot (auto-compaction), the TUI's `/compact` resolves it too
-    // (round 5). The summarizer
-    // rides the same model route the agent loop drives, which every
-    // boot publishes — the `llm` entry above, or a caller's model
-    // override.
-    let summarizer = LlmSummarizer {
-        ctx: ctx.clone(),
-        route: route_config.model_route(),
-    };
-    registry.register_plugin(
-        "compaction",
-        CompactionPlugin::new(Arc::new(summarizer), CompactionPolicy::default()),
-    );
-    // The prompt presents the stack's REAL identity: the principal every
-    // admission runs under and the configured workspace directory. The
-    // file-derived prompt inputs (workspace instructions, the skill
-    // catalogue) gate on the composition's live trust flag — re-read at
-    // every step, so an untrusted boot injects nothing the workspace
-    // controls and both blocks appear from the first step after /trust.
-    let prompt_trust = composition.trust_source();
-    let agent_loop = ReactLoopPlugin::new(BackoffPolicy::default())
-        .with_identity(
-            PrincipalId("operator".to_owned()),
-            WorkspaceId(config.workspace.display().to_string()),
-        )
-        .with_available_skills({
-            let skill_catalog = Arc::clone(skill_catalog);
-            Arc::new(move || {
-                skill_catalog.rescan();
-                skill_catalog.summaries()
-            })
-        })
-        .with_prompt_trust(Arc::new(move || {
-            prompt_trust.load(std::sync::atomic::Ordering::SeqCst)
-        }));
-    registry.register_plugin("agent-loop", agent_loop);
-    registry.register_plugin("mcp-manager", McpManagerPlugin::new(mcp_servers.to_vec()));
-    if config.gateway {
-        wire_gateway(
-            &mut registry,
-            ctx,
-            config,
-            policy,
-            &live_policy,
-            &composition,
-            trust_seam,
-            &route_config.name,
-        );
-    }
-    Ok(registry)
-}
-
-/// The tracked mode label for a boot whose workspace nobody trusted:
-/// the RESTRICTED posture, until `/trust` swaps the live policy to the
-/// trust posture. Deliberately not in [`KNOWN_MODES`] — it names the
-/// boot's trust posture, not a switchable mode.
-const RESTRICTED_MODE_LABEL: &str = "restricted";
-
-/// The serve-mode-only wiring: the gateway with the runtime mode
-/// switch, the live-posture read, and (when the boot carries the seam)
-/// the trust lift, all over the boot's
-/// [`ModeComposition`](crate::policy::ModeComposition) — the operator's
-/// file rules first, then the mode posture, with the trust gate holding
-/// in an untrusted workspace (its refusal is the route's 400). Unknown
-/// names are the route's 400 too, never a silent no-op. The three seams
-/// share ONE tracked mode-name cell, so `GET /v1/mode` can never
-/// disagree with what the routes installed; it starts at the boot's
-/// honest posture — the resolved initial mode, or the restricted
-/// posture in an untrusted workspace. (Compaction is not wired here:
-/// it boots in every posture — see `build_registry`.)
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each parameter is one boot fact a gateway seam consumes; \
-              grouping them would hide which fact feeds which seam"
-)]
-fn wire_gateway(
-    registry: &mut PluginRegistry,
-    ctx: &Context,
-    config: &StackConfig,
-    policy: &PolicyConfig,
-    live_policy: &Arc<LivePolicy>,
-    composition: &Arc<crate::policy::ModeComposition>,
-    trust_seam: Option<&TrustSeam>,
-    route_name: &str,
-) {
-    let boot_mode = if policy.trusted {
-        resolved_initial_mode(config, policy).to_owned()
-    } else {
-        RESTRICTED_MODE_LABEL.to_owned()
-    };
-    // The tracked mode name: the one cell the mode switch writes, the
-    // trust lift writes, and the status read reads (the same
-    // single-cell shape the TUI's status line tracks).
-    let tracked = Arc::new(std::sync::Mutex::new(boot_mode));
-    let switch_live = Arc::clone(live_policy);
-    let mode_switch: Arc<ModeSwitch> = {
-        let composition = Arc::clone(composition);
-        let tracked = Arc::clone(&tracked);
-        Arc::new(move |mode: &str| {
-            composition.switch(&switch_live, mode)?;
-            mode.clone_into(&mut tracked.lock().expect("tracked mode cell poisoned"));
-            Ok(())
-        })
-    };
-    let mode_status: Arc<ModeStatusRead> = {
-        let composition = Arc::clone(composition);
-        let tracked = Arc::clone(&tracked);
-        let route = route_name.to_owned();
-        Arc::new(move || ModeStatus {
-            mode: tracked.lock().expect("tracked mode cell poisoned").clone(),
-            trusted: composition.is_trusted(),
-            model: route.clone(),
-        })
-    };
-    let plugin = GatewayPlugin::new(config.token.clone())
-        .with_mode_switch(mode_switch)
-        .with_mode_status(mode_status);
-    // The trust lift exists only when the boot carries its seam — the
-    // store path and the launch directory are boot facts, so a boot
-    // without them keeps the route's honest 400.
-    let plugin = match trust_seam {
-        Some(seam) => {
-            let ctx = ctx.clone();
-            let store = seam.store.clone();
-            let launch_dir = seam.launch_dir.clone();
-            let tracked = Arc::clone(&tracked);
-            plugin.with_trust_switch(Arc::new(move || {
-                // `trust_session` is the ONE /trust flow: persist the
-                // operator-level record FIRST (a failed write refuses
-                // and the session stays restricted), then lift the live
-                // policy through the boot's composition.
-                let posture = crate::policy::trust_session(&ctx, &store, &launch_dir)?;
-                posture.clone_into(&mut tracked.lock().expect("tracked mode cell poisoned"));
-                Ok(posture)
-            }))
-        }
-        None => plugin,
-    };
-    registry.register_plugin("gateway", plugin);
-}
-
-/// The boot's sandbox wiring, by the operator's selected mode
-/// (`prax.toml [sandbox] mode`, carried in [`SandboxConfig`]):
-/// `unconfined` publishes today's honest-unconfined engine unchanged;
-/// `bwrap` publishes the bubblewrap engine — preflight evidence PROVES
-/// confinement — and re-registers `terminal` with the boot's
-/// composition-root wrapper, so the SAME argv the evidence records
-/// confines the execution (receipt and enforcement cannot drift).
-/// Refusals are loud and pre-spawn: a `bwrap` boot without the binary,
-/// and an unknown mode name, fail the boot before anything spawns.
-///
-/// # Errors
-///
-/// The refused selections: a `bwrap` boot whose bubblewrap binary is
-/// absent, and an unknown mode name.
-fn wire_sandbox(
-    registry: &mut PluginRegistry,
-    config: &StackConfig,
-    sandbox: &SandboxConfig,
-) -> Result<(), String> {
-    match sandbox.mode.as_str() {
-        // The default: exactly the boot that always was.
-        "unconfined" => {
-            registry.register_plugin(
-                "sandbox",
-                prax_sandbox_linux::SandboxPlugin::unconfined_by_operator(),
-            );
-        }
-        "bwrap" => {
-            if !sandbox.bwrap_path.exists() {
-                return Err(format!(
-                    "refused boot: [sandbox] mode = \"bwrap\" needs the \
-                     bubblewrap binary `{}`, which is absent — install \
-                     bubblewrap or keep [sandbox] mode = \"unconfined\"",
-                    sandbox.bwrap_path.display()
-                ));
-            }
-            let engine = prax_sandbox_linux::BwrapConfig {
-                workspace: config.workspace.clone(),
-                data_dir: config.data_dir.clone(),
-                share_net: sandbox.share_net,
-                bwrap_path: sandbox.bwrap_path.clone(),
-            };
-            registry.register_plugin(
-                "sandbox",
-                prax_sandbox_linux::BwrapSandboxPlugin::new(engine.clone()),
-            );
-            // The terminal composition root: plugins never depend on
-            // plugins, so the wrap lives HERE — the confined executor
-            // replaces the shell engine's publication under the same
-            // registry key, and the readiness probes are unchanged.
-            registry.register_plugin("terminal", BwrapTerminalPlugin { engine });
-        }
-        other => {
-            return Err(format!(
-                "refused boot: [sandbox] mode = \"{other}\" is not a known \
-                 mode (known: unconfined, bwrap)"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The terminal composition for bwrap mode: the shell engine in its
-/// contract-seam adapter, wrapped in the bubblewrap executor, so every
-/// command it is asked to run executes inside the namespace the
-/// sandbox engine records as preflight evidence. A composition-root
-/// plugin (the [`ModelOverrideLlmPlugin`] pattern): `select` runs in
-/// prepare exactly as the sandbox plugin's does, so the argv this
-/// plugin confines with is THE ONE argv the evidence carries. A
-/// consequence stated rather than hidden: each confined command runs
-/// in a FRESH namespace, so the shell engine's persistent cwd/exports
-/// reset to the workspace baseline between commands — chain state in
-/// one command instead (that freshness is the point).
-#[derive(Clone)]
-struct BwrapTerminalPlugin {
-    /// The engine posture: bind roots, binary, network choice.
-    engine: prax_sandbox_linux::BwrapConfig,
-}
-
-/// Prepared input: the sealed confined executor.
-struct BwrapTerminalInput {
-    executor: Arc<prax_sandbox_linux::BwrapExecutor>,
-}
-
-impl std::fmt::Debug for BwrapTerminalInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BwrapTerminalInput").finish_non_exhaustive()
-    }
-}
-
-impl Plugin for BwrapTerminalPlugin {
-    type Config = ();
-    type Input = BwrapTerminalInput;
-    type PrepareError = prax_sandbox_linux::BwrapSandboxPluginError;
-    type ApplyError = TerminalPluginError;
-
-    fn prepare(&self, (): ()) -> Result<BwrapTerminalInput, Self::PrepareError> {
-        // The same fail-closed selection the sandbox plugin runs:
-        // canonical bind roots and the ONE argv, shared with the
-        // evidence.
-        let service = prax_sandbox_linux::BwrapSandboxService::select(self.engine.clone())
-            .map_err(prax_sandbox_linux::BwrapSandboxPluginError)?;
-        let shell = Arc::new(TerminalService::with_default_cwd(
-            self.engine.workspace.clone(),
-        ));
-        let inner: Arc<dyn TerminalExecutor> =
-            Arc::new(prax_shell::terminal_plugin::ConcreteTerminalExecutor { engine: shell });
-        Ok(BwrapTerminalInput {
-            executor: Arc::new(prax_sandbox_linux::BwrapExecutor::new(
-                inner,
-                service.argv().to_vec(),
-            )),
-        })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
-    )]
-    async fn apply(
-        &self,
-        ctx: Context,
-        input: &BwrapTerminalInput,
-    ) -> Result<(), Self::ApplyError> {
-        // The contract SEAM the command tools resolve, carrying the
-        // confined executor (move-and-coerce: `Arc::clone` would infer
-        // T before the unsizing coercion and fail to typecheck).
-        let executor = Arc::clone(&input.executor);
-        let executor: Arc<dyn TerminalExecutor> = executor;
-        let _publication = ctx
-            .provide(Arc::new(TerminalExecutorService { executor }))
-            .map_err(|error| TerminalPluginError(error.to_string()))?;
-        Ok(())
-    }
-}
-
-/// The default llm plugin with one difference: the `prax/model-client`
-/// slot carries the caller-supplied [`ModelClient`] instead of the
-/// provider's streaming adapter. `prax/llm` still publishes the real
-/// provider service over the same routes — informational: no core
-/// consumer resolves it, and the boot does not require it — and the
-/// route in the seam slot is the same first route the default wiring
-/// would carry.
-#[derive(Clone)]
-struct ModelOverrideLlmPlugin {
-    /// The route table backing the `prax/llm` publication.
-    routes: Routes,
-    /// The default route the seam slot carries.
-    model_route: ModelRoute,
-    /// The caller's model seam.
-    model: Arc<dyn ModelClient>,
-}
-
-/// Prepared input: the provider service, sealed before admission.
-struct ModelOverrideInput {
-    service: Arc<LlmService>,
-}
-
-impl std::fmt::Debug for ModelOverrideInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ModelOverrideInput").finish_non_exhaustive()
-    }
-}
-
-impl Plugin for ModelOverrideLlmPlugin {
-    type Config = ();
-    type Input = ModelOverrideInput;
-    type PrepareError = LlmPluginError;
-    type ApplyError = LlmPluginError;
-
-    fn prepare(&self, (): ()) -> Result<ModelOverrideInput, Self::PrepareError> {
-        let service = LlmService::new(self.routes.clone())
-            .map_err(|failure| LlmPluginError(failure.message))?;
-        Ok(ModelOverrideInput {
-            service: Arc::new(service),
-        })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
-    )]
-    async fn apply(&self, ctx: Context, input: &Self::Input) -> Result<(), Self::ApplyError> {
-        let _publication = ctx
-            .provide(Arc::clone(&input.service))
-            .map_err(|error| LlmPluginError(error.to_string()))?;
-        let _model_publication = ctx
-            .provide(Arc::new(ModelClientService {
-                model: Arc::clone(&self.model),
-                route: self.model_route.clone(),
-            }))
-            .map_err(|error| LlmPluginError(error.to_string()))?;
-        Ok(())
-    }
-}
-
-/// Provider selections in spawn order, keyed by catalogue kind; the
-/// `required` set is the catalogue's posture projection, not a hand
-/// list. The compaction plugin spawns LAST in a gateway-less boot
-/// (publishing the `prax/compactor` slot the TUI's `/compact` resolves)
-/// and right before the gateway otherwise — the gateway spawns LAST in
-/// serve mode, its apply resolving the driver and the compactor slot.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "one private flag selecting the gateway tail of the profile"
-)]
-fn profile(gateway: bool) -> TrustedProfile {
-    let mut selections = vec![
-        selection(ServiceName::SessionPersistence, "persistence"),
-        selection(ServiceName::SessionStore, "session"),
-        selection(ServiceName::SystemPrompt, "system-prompt"),
-        selection(ServiceName::ToolRegistry, "tools"),
-        // The permission policy spawns BEFORE the tool executor (the
-        // gate is mounted when the executor's service is published).
-        // Defense in depth only: the executor resolves the gate at
-        // EXECUTE time from the live runtime, so the gate binds even
-        // when this order is wrong.
-        selection(ServiceName::PermissionPolicy, "permission-policy"),
-        // The delegation ceiling rides the same plugin: one apply
-        // publishes both, so this selection only names the second
-        // service the entry above spawns.
-        selection(ServiceName::ChildCeiling, "permission-policy"),
-        selection(ServiceName::ToolExecutor, "tool-executor"),
-        selection(ServiceName::Approval, "approval"),
-        selection(ServiceName::CheckpointPolicy, "checkpoint-policy"),
-        selection(ServiceName::AgentRegistry, "agent-registry"),
-        selection(ServiceName::TerminalExecutorBridge, "terminal"),
-        selection(ServiceName::Llm, "llm"),
-        selection(ServiceName::ModelClient, "llm"),
-        selection(ServiceName::AgentDriverFactory, "agent-loop"),
-        selection(ServiceName::Sandbox, "sandbox"),
-        selection(ServiceName::McpManager, "mcp-manager"),
-        // The compactor resolves in EVERY posture: the gateway's
-        // post-turn maintenance and the TUI's `/compact` both resolve
-        // the slot, so the compaction plugin spawns in gateway-less
-        // boots too (round 5).
-        selection(ServiceName::Compactor, "compaction"),
-    ];
-    // The posture flag: legal boots pair `gateway: false` with
-    // `permissive: true` (the gateway+permissive pairing is refused
-    // before this point), so `!gateway` selects the boot requirement.
-    let required = required_for_posture(!gateway).to_vec();
-    if gateway {
-        selections.push(selection(ServiceName::FrontendGateway, "gateway"));
-        selections.push(selection(ServiceName::ApprovalDeciderBridge, "gateway"));
-    }
-    TrustedProfile {
-        required,
-        selections,
     }
 }
 
@@ -1321,48 +1123,6 @@ mod tests {
             format!("{plain:?}").contains("fallback_model: None"),
             "no configured fallback is the normal single-route boot: {plain:?}"
         );
-    }
-
-    #[test]
-    fn readiness_probes_cover_every_required_service() {
-        // Regression: the probe list omitted services the profile
-        // selects (prax/permission-policy among them), so a missing or
-        // misnamed selection booted green and only surfaced later as a
-        // tool-mount failure. Every required service must be probed,
-        // and every probe must map to a required service.
-        for (gateway, label) in [(false, "headless"), (true, "serve")] {
-            let probes = readiness(gateway);
-            let required = profile(gateway).required;
-            for service in &required {
-                assert!(
-                    probes.iter().any(|probe| probe.service == *service),
-                    "{label}: no readiness probe for required service {service}"
-                );
-            }
-            assert_eq!(
-                probes.len(),
-                required.len(),
-                "{label}: every probe maps to a required service"
-            );
-        }
-    }
-
-    #[test]
-    fn every_readiness_probe_name_is_a_catalogue_row() {
-        // Drift proof (single source): the contract catalogue owns the
-        // service names. A probe whose name has no catalogue row is
-        // exactly the hand-list drift that once let a misnamed selection
-        // boot green and only surface later as a tool-mount failure.
-        for (gateway, label) in [(false, "headless"), (true, "serve")] {
-            for probe_service in readiness(gateway).iter().map(|p| p.service) {
-                assert!(
-                    prax_contract::service::CATALOGUE
-                        .iter()
-                        .any(|entry| entry.name == probe_service),
-                    "{label}: probe name `{probe_service}` is not a catalogue row"
-                );
-            }
-        }
     }
 
     /// The posture invariant extends to the mode knob: a serve boot

@@ -205,13 +205,22 @@ impl Default for TerminalService {
     }
 }
 
-impl Drop for TerminalService {
-    fn drop(&mut self) {
-        // Best effort: this service's own private directory goes with
-        // it. A cached Err created nothing, so nothing to remove there.
+impl TerminalService {
+    /// Release this service's own private state directory — best
+    /// effort, and the `Drop` body, callable early: the boot's shutdown
+    /// list runs it at the ordered teardown point instead of waiting
+    /// for an unpredictable drop. A cached `Err` created nothing, so
+    /// there is nothing to remove there.
+    pub fn release(&self) {
         if let Some(Ok(dir)) = self.state_dir.get() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+impl Drop for TerminalService {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
