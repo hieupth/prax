@@ -9,9 +9,7 @@ publish.workspace = true
 [dependencies]
 tokio = { workspace = true }
 # The frontend gateway is the ONLY door to the agent: HTTP for the
-# commands, SSE for the event stream. The engine crates (prax,
-# prax-core, prax-sessions, cordis-core) are gone from this crate —
-# the wire is the whole surface.
+# commands, SSE for the event stream — the wire is the whole surface.
 prax-gateway-client = { workspace = true }
 prax-contract = { workspace = true }
 futures-util = { workspace = true }
