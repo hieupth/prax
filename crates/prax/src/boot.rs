@@ -381,12 +381,16 @@ impl BootStackBuilder {
         self
     }
 
-    /// Swap ONE registered plugin before boot. `name` is the plugin's
+    /// Swap ONE registered plugin before boot. Test-facing: this hook
+    /// exists for test rigs and embedded builds — a fake gateway in a
+    /// test, a variant plugin in a scenario harness — and no shipped
+    /// boot path calls it (the shipped `boot_stack` boots the defaults
+    /// unchanged). `name` is the plugin's
     /// registry key (as used by the profile selections — `"llm"`,
     /// `"system-prompt"`, `"gateway"`, …); `plugin` is the replacement,
     /// which must publish the same services the default published (the
     /// profile selections and readiness probes are unchanged and still
-    /// enforced). Typical test use: a fake gateway or a variant plugin.
+    /// enforced).
     ///
     /// The boot is REFUSED (before anything spawns) when `name` is not
     /// a registered key — overrides replace one default plugin, they

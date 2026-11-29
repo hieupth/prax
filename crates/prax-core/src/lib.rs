@@ -2,7 +2,10 @@
 //!
 //! # What this crate is
 //!
-//! The composition root of the agent harness. The Host does not think: it
+//! The generic boot transaction machine — validate, plan, execute, probe,
+//! deliver, or roll back — holding nothing prax-specific; the real
+//! composition root is the `prax` crate, which wires the shipped plugins.
+//! The Host does not think: it
 //! takes a **trusted profile** (which plugin provides which service), proves
 //! the profile is sound, asks the Cordis loader to start every plugin,
 //! verifies each required service actually became available, and — on any
