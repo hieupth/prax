@@ -26,6 +26,34 @@ members = [
     "crates/prax-scenarios",
     "crates/prax-user-sim",
 ]
+# The product crates. `prax-user-sim` and `prax-scenarios` are test
+# tooling and stay workspace members without being part of the default
+# build: `cargo build` / `cargo test` at the root no longer touch them,
+# they run only when named (`cargo test -p prax-user-sim`).
+default-members = [
+    "crates/prax",
+    "crates/prax-core",
+    "crates/prax-contract",
+    "crates/plugins/prax-sessions",
+    "crates/plugins/prax-system-prompt",
+    "crates/plugins/prax-tools",
+    "crates/plugins/prax-approval",
+    "crates/plugins/prax-permission-policy",
+    "crates/plugins/prax-shell",
+    "crates/plugins/prax-llm-openai-provider",
+    "crates/plugins/prax-durable-react-agent-loop",
+    "crates/plugins/prax-agent-registry",
+    "crates/plugins/prax-builtin-tools",
+    "crates/plugins/prax-tool-subagent-control",
+    "crates/plugins/prax-orchestration",
+    "crates/plugins/prax-skill",
+    "crates/plugins/prax-compaction",
+    "crates/plugins/prax-tool-selector-cactus",
+    "crates/plugins/prax-mcp-manager",
+    "crates/plugins/prax-sandbox-linux",
+    "crates/plugins/prax-frontend-gateway",
+    "crates/prax-tui",
+]
 
 [workspace.package]
 version = "0.1.0"
