@@ -32,8 +32,6 @@ use prax_shell::terminal::TerminalService;
 use prax_skill::SkillPlugin;
 use prax_system_prompt::SystemPromptPlugin;
 use prax_tools::Hooks;
-use prax_tools::ToolExecutorPlugin;
-use prax_tools::registry_plugin::ToolsPlugin;
 
 use crate::config::{fallback_model, route_config};
 use crate::policy::boot_policy;
@@ -668,13 +666,51 @@ async fn assemble(
     let agents: Arc<dyn prax_contract::session::AgentRegistry> = Arc::new(
         prax_agent_registry::AgentRegistryService::new(Arc::clone(&sessions)),
     );
+    // The tool runtime: the registry every provider mounts into, and
+    // the executor over it — gated at construction by the boot's own
+    // live policy (the gate cannot silently miss), with the operator's
+    // hooks (empty normalized to none, exactly the hook-less executor).
+    let registry: Arc<dyn prax_contract::tool::ToolRegistry> =
+        Arc::new(prax_tools::registry::ToolRegistryService::new());
+    let operator_hooks = if hooks.is_empty() {
+        None
+    } else {
+        Some(hooks.clone())
+    };
+    let executor: Arc<dyn prax_contract::tool::ToolExecutor> = {
+        let gate = Arc::clone(&live_policy);
+        let gate: Arc<dyn prax_contract::tool::PolicyGate> = gate;
+        let service = prax_tools::ToolExecutorService::with_gate(Arc::clone(&registry), 4, gate);
+        let service = match operator_hooks {
+            Some(ref hooks) => service.with_hooks(hooks.clone()),
+            None => service,
+        };
+        Arc::new(service)
+    };
 
     // The fail-closed core: any `?` below releases what was built so
     // far before the error escapes — a half-booted stack never leaks.
     let wired = async {
-        // prompt, tools.
+        // prompt. The tools are built above; their seats follow.
         apply_plugin(&ctx, SystemPromptPlugin::default(), "system-prompt").await?;
-        apply_plugin(&ctx, ToolsPlugin, "tools").await?;
+        // MIGRATION(S10): the builtin tools' apply resolves the
+        // registry (it registers into it); S10 takes the trait.
+        // MIGRATION(S9a/S9b): the mcp mount, the skill plugin, the
+        // gateway's rewind pair, the orchestration plugin, and the
+        // control tools resolve the same seat until their stages.
+        let _registry_publication = ctx
+            .provide(Arc::new(prax_contract::tool::ToolRegistrySlot {
+                registry: Arc::clone(&registry),
+            }))
+            .map_err(|error| format!("boot failed: tools: {error}"))?;
+        // MIGRATION(S9a): the loop's dispatch (S8) and the gateway's
+        // rewind route (S9a) resolve the executor seat; the seat dies
+        // with the later of the two.
+        let _executor_publication = ctx
+            .provide(Arc::new(prax_contract::tool::ToolExecutorSlot {
+                executor: Arc::clone(&executor),
+            }))
+            .map_err(|error| format!("boot failed: tool-executor: {error}"))?;
 
         // The session log's seats: the consumers that have not
         // converted still resolve their seams here.
@@ -730,16 +766,6 @@ async fn assemble(
                 policy: verdicts,
             }))
             .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
-
-        // tool-executor: the operator's hooks ride the executor
-        // publication (empty = the hook-less executor the boot always
-        // shipped).
-        apply_plugin(
-            &ctx,
-            ToolExecutorPlugin::new(4).with_hooks(hooks.clone()),
-            "tool-executor",
-        )
-        .await?;
 
         // terminal: the contract seam the command tools resolve — and,
         // in `bwrap` mode, the confined executor wrapping the shell
@@ -1084,16 +1110,6 @@ async fn assemble(
     let driver = ctx
         .try_service::<prax_contract::turn::TurnDriverSlot>()
         .map_err(|error| format!("boot failed: agent-loop: {error}"))?;
-    // MIGRATION(S6): the tools plugin dies and the registry is
-    // constructed directly.
-    let registry = ctx
-        .try_service::<prax_contract::tool::ToolRegistrySlot>()
-        .map_err(|error| format!("boot failed: tools: {error}"))?;
-    // MIGRATION(S6): the tool-executor plugin dies and the executor is
-    // constructed directly.
-    let executor = ctx
-        .try_service::<prax_contract::tool::ToolExecutorSlot>()
-        .map_err(|error| format!("boot failed: tool-executor: {error}"))?;
     // MIGRATION(S10): the builtin tools are the slot's last reader;
     // S10 hands them the trait and the stack reads the live policy
     // directly.
@@ -1146,8 +1162,8 @@ async fn assemble(
         sessions,
         agents,
         driver: Arc::clone(&driver.driver),
-        registry: Arc::clone(&registry.registry),
-        executor: Arc::clone(&executor.executor),
+        registry,
+        executor,
         verdicts: Arc::clone(&verdicts.policy),
         approvals,
         ledger,

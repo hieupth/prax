@@ -2,13 +2,12 @@
 
 use std::sync::Arc;
 
-use cordis_core::Context;
 use prax_contract::error::{CancelCause, Error, PolicyRef};
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId, Timestamp};
 use prax_contract::tool::{
-    GateVerdict, PolicyGate, PolicyGateService, ResolvedTool, Scheduling, ToolBatch, ToolCallId,
-    ToolContext, ToolExecutor, ToolOutcome, ToolRegistry,
+    GateVerdict, PolicyGate, ResolvedTool, Scheduling, ToolBatch, ToolCallId, ToolContext,
+    ToolExecutor, ToolOutcome, ToolRegistry,
 };
 
 use crate::hooks::{HookFacts, Hooks};
@@ -23,38 +22,6 @@ pub use prax_contract::tool::SettledCall;
 /// answer, the raw arguments.
 type ResolvedCall = (ToolCallId, Result<ResolvedTool, Error>, serde_json::Value);
 
-/// The fail-closed refusal when no policy gate is mounted: the plugin
-/// path cannot distinguish "no policy yet" from "no policy ever", so
-/// absence refuses.
-const NO_POLICY_GATE_MOUNTED: &str =
-    "no policy gate is mounted in this stack; every tool call is refused";
-
-/// Where the executor-level policy gate comes from. The distinction is
-/// load-bearing: an executor the PLUGIN publishes must never run
-/// ungated, while bare test rigs construct the service directly with
-/// no policy in the picture.
-#[derive(Clone)]
-enum GateSource {
-    /// Explicit construction without a gate ([`new`]): bare test rigs
-    /// that mount no policy at all dispatch ungated. The plugin path
-    /// never selects this.
-    ///
-    /// [`new`]: ToolExecutorService::new
-    Ungated,
-    /// A gate resolved once at construction ([`with_gate`]).
-    ///
-    /// [`with_gate`]: ToolExecutorService::with_gate
-    Fixed(Arc<dyn PolicyGate>),
-    /// Resolved from the live runtime at EVERY execute
-    /// ([`with_context_gate`]): the plugin publishes with this, so a
-    /// gate mounted after the executor plugin applies still binds (the
-    /// shipped boot's real ordering), and a boot that mounts no policy
-    /// refuses every call CLOSED.
-    ///
-    /// [`with_context_gate`]: ToolExecutorService::with_context_gate
-    FromContext(Context),
-}
-
 /// The executor service (`prax/tool-executor`): validates every call
 /// through the frozen snapshot, runs parallel-safe calls in a bounded
 /// pool, runs exclusive calls as barriers, and returns results in **model
@@ -68,9 +35,11 @@ pub struct ToolExecutorService {
     /// The pre-dispatch policy boundary: EVERY resolved call passes it
     /// here, before any dispatch — a policy Deny must bind every
     /// registered tool (e.g. an mcp one), not only one tool's own guard
-    /// chain. Where it resolves from, and what happens when it cannot,
-    /// is the [`GateSource`] story.
-    gate_source: GateSource,
+    /// chain. `None` is the bare-test-rig construction ([`new`]): the
+    /// dispatch runs ungated, and no shipped boot ever builds that.
+    ///
+    /// [`new`]: ToolExecutorService::new
+    gate: Option<Arc<dyn PolicyGate>>,
     /// The operator's hooks (`prax.toml [hooks]`), shared by every
     /// dispatch. `None` — the bare-test-rig and hook-less boot — leaves
     /// `run_one` byte-identical to the hook-less executor.
@@ -86,27 +55,25 @@ impl std::fmt::Debug for ToolExecutorService {
     }
 }
 
-impl cordis_core::Service for ToolExecutorService {
-    const NAME: &'static str = <prax_contract::service::ToolExecutor as cordis_core::Service>::NAME;
-}
-
 impl ToolExecutorService {
     /// Build over the registry seam and parallelism bound, UNGATED.
     /// Bare test rigs only: this is the explicit-construction path for
-    /// code that mounts no policy at all. The plugin never uses it —
-    /// see [`with_context_gate`](Self::with_context_gate).
+    /// code that mounts no policy at all — the dispatch runs ungated.
+    /// Every shipped boot uses [`with_gate`](Self::with_gate).
     #[must_use]
     pub fn new(registry: Arc<dyn ToolRegistry>, max_parallel: usize) -> Self {
         Self {
             registry,
             max_parallel: max_parallel.max(1),
-            gate_source: GateSource::Ungated,
+            gate: None,
             hooks: None,
         }
     }
 
     /// Like [`new`](Self::new) with the executor-level policy gate set:
     /// every resolved call is checked against it BEFORE its tool runs.
+    /// The shipped boot's constructor — the gate is wired when the
+    /// executor is built, so it cannot silently miss.
     #[must_use]
     pub fn with_gate(
         registry: Arc<dyn ToolRegistry>,
@@ -116,32 +83,7 @@ impl ToolExecutorService {
         Self {
             registry,
             max_parallel: max_parallel.max(1),
-            gate_source: GateSource::Fixed(gate),
-            hooks: None,
-        }
-    }
-
-    /// The plugin-path constructor: the gate resolves from `ctx` at
-    /// EVERY execute, not once at publication. Two properties this
-    /// buys (both red-team findings):
-    ///
-    /// - a gate mounted AFTER the executor plugin applies still binds —
-    ///   the shipped boot spawns the executor before the permission
-    ///   plugin, so an apply-time lookup missed it and every shipped
-    ///   boot ran ungated;
-    /// - a boot that mounts no policy refuses every call CLOSED: the
-    ///   executor is the policy boundary, so its absence is a refusal,
-    ///   never an ungated mode.
-    #[must_use]
-    pub fn with_context_gate(
-        registry: Arc<dyn ToolRegistry>,
-        max_parallel: usize,
-        ctx: Context,
-    ) -> Self {
-        Self {
-            registry,
-            max_parallel: max_parallel.max(1),
-            gate_source: GateSource::FromContext(ctx),
+            gate: Some(gate),
             hooks: None,
         }
     }
@@ -188,21 +130,11 @@ impl ToolExecutorService {
         // Executor-level policy gate: EVERY resolved call passes this
         // boundary before any dispatch — a Deny verdict enforced only
         // inside one tool's private guard chain would be decoration
-        // for every other registered tool. Through the plugin path the
-        // gate resolves HERE, per execute, from the live runtime: a
-        // gate mounted after the executor applies still binds, and a
-        // boot with no policy at all refuses closed.
-        match &self.gate_source {
-            GateSource::Ungated => {}
-            GateSource::Fixed(gate) => Self::gate_resolved(gate, &mut resolved, &mut results),
-            GateSource::FromContext(ctx) => match ctx.try_service::<PolicyGateService>() {
-                Ok(slot) => Self::gate_resolved(&slot.gate, &mut resolved, &mut results),
-                Err(_) => {
-                    for (call, _, _) in resolved.drain(..) {
-                        results.push((call, policy_refused(NO_POLICY_GATE_MOUNTED)));
-                    }
-                }
-            },
+        // for every other registered tool. The gate is a constructor
+        // argument (wired by the composition root), so it can never
+        // silently miss.
+        if let Some(gate) = &self.gate {
+            Self::gate_resolved(gate, &mut resolved, &mut results);
         }
 
         // ATTACK (hunt, high): the mode is not the first call's alone
@@ -437,7 +369,7 @@ impl ToolExecutorService {
 
 /// The concrete executor AS the contract seam: the driver dispatches
 /// through `prax_contract::tool::ToolExecutor`, so it never names this
-/// type (the plugin publishes the `ToolExecutorSlot` wrapper instead).
+/// type (the composition root hands out the trait object instead).
 impl ToolExecutor for ToolExecutorService {
     fn execute(&self, batch: &ToolBatch, now: Timestamp) -> Vec<SettledCall> {
         ToolExecutorService::execute(self, batch, now)

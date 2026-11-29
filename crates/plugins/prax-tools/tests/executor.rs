@@ -8,6 +8,7 @@ use prax_contract::session::SessionId;
 use prax_contract::tool::{
     NamespacedName, Scheduling, ToolBatch, ToolCallId, ToolContext, ToolOutcome, ToolRegistry,
 };
+use prax_tools::Hooks;
 use prax_tools::executor::ToolExecutorService;
 use prax_tools::registry::{ToolDefinition, ToolImpl, ToolRegistryService};
 
@@ -668,4 +669,52 @@ fn a_cancelled_batch_stops_dispatching_the_remaining_calls() {
             call.outcome
         );
     }
+}
+
+/// The operator's hook boundary sits ON TOP of an allowed dispatch: a
+/// `pre_tool` veto refuses the call with the hook's own expanded output
+/// and the tool never dispatches. (Formerly pinned through the deleted
+/// plugin path; identical assertions over the direct construction.)
+#[test]
+fn the_operators_pre_hook_veto_refuses_the_dispatch() {
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
+    let counter = Arc::new(SlowCounter(AtomicUsize::new(0)));
+    let concrete: Arc<SlowCounter> = Arc::clone(&counter);
+    let tool: Arc<dyn ToolImpl> = concrete;
+    registry.register(tool).expect("registers");
+    let executor = ToolExecutorService::with_gate(
+        Arc::clone(&registry),
+        2,
+        Arc::new(ScriptedGate(GateVerdict::Allow)),
+    )
+    .with_hooks(Hooks {
+        pre_tool: vec!["echo operator-veto >&2; exit 7".to_owned()],
+        post_tool: Vec::new(),
+    });
+    let mut batch = batch_with(&[("count", 0)]);
+    batch.snapshot = registry.snapshot();
+    let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
+    assert_eq!(settled.len(), 1, "the refusal settles in the batch");
+    match &settled[0].outcome {
+        ToolOutcome::Failed { error, content } => {
+            assert!(
+                matches!(error, Error::SecurityDenied { .. }),
+                "the hook refusal is a security denial: {error:?}"
+            );
+            assert!(
+                content.iter().any(|block| matches!(
+                    block,
+                    prax_contract::llm::ContentBlock::Text { text }
+                        if text.contains("operator-veto")
+                )),
+                "the hook's own output is the refusal reason: {content:?}"
+            );
+        }
+        other => panic!("the pre-hook veto must refuse the call, got {other:?}"),
+    }
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        0,
+        "the vetoed tool never dispatched"
+    );
 }

@@ -12,7 +12,7 @@ use prax_contract::tool::{Generation, Provenance, ToolSnapshot};
 /// The tool seam — definition, implementation trait, retire token,
 /// resolved tool, contract registry seam — lives in the CONTRACT layer
 /// (`prax_contract::tool`) so tool crates implement ONE interface and
-/// never depend on the tools plugin. Re-exported here so
+/// never depend on this crate. Re-exported here so
 /// every existing import path keeps working.
 pub use prax_contract::tool::{Registration, ResolvedTool, ToolDefinition, ToolImpl};
 
@@ -44,10 +44,6 @@ impl std::fmt::Debug for ToolRegistryService {
             .field("generation", &self.inner.generation.load(Ordering::SeqCst))
             .finish()
     }
-}
-
-impl cordis_core::Service for ToolRegistryService {
-    const NAME: &'static str = <prax_contract::service::ToolRegistry as cordis_core::Service>::NAME;
 }
 
 impl Default for ToolRegistryService {
@@ -193,8 +189,8 @@ impl ToolRegistryService {
 
 /// The concrete registry AS the contract seam: consumers register,
 /// snapshot, and resolve through `prax_contract::tool::ToolRegistry`,
-/// so they never name this type (the plugin publishes the
-/// `ToolRegistrySlot` wrapper instead). The inherent methods stay —
+/// so they never name this type (the composition root hands out the
+/// trait object instead). The inherent methods stay —
 /// same-crate tests and the executor build on them directly.
 impl prax_contract::tool::ToolRegistry for ToolRegistryService {
     fn register(&self, tool: Arc<dyn ToolImpl>) -> Result<Registration, Error> {

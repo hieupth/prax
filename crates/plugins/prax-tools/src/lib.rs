@@ -8,8 +8,6 @@
 //!   generation-frozen resolution
 //! - `executor`: the bounded native executor with model-order settle
 //! - `hooks`: the operator's pre/post dispatch shell hooks
-//! - [`registry_plugin`] / [`executor_plugin`]: the Cordis plugin
-//!   wrappers for the host profile
 //!
 //! The built-in tools (files/view/run/find/search) live in
 //! `prax-builtin-tools`, the tool collection the assembler mounts on top
@@ -23,14 +21,10 @@
 //! ```
 
 pub mod executor;
-pub mod executor_plugin;
 pub mod hooks;
 pub mod registry;
-pub mod registry_plugin;
 
 pub use executor::SettledCall;
 pub use executor::ToolExecutorService;
-pub use executor_plugin::ToolExecutorPlugin;
 pub use hooks::Hooks;
 pub use registry::{Registration, ResolvedTool, ToolDefinition, ToolImpl, ToolRegistryService};
-pub use registry_plugin::ToolsPlugin;
