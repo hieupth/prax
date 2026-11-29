@@ -1234,6 +1234,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "prax-gateway-client"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "prax-contract",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "prax-llm-openai-provider"
 version = "0.1.0"
 dependencies = [

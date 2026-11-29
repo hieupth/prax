@@ -21,6 +21,7 @@ members = [
     "crates/plugins/prax-mcp-manager",
     "crates/plugins/prax-sandbox-linux",
     "crates/plugins/prax-frontend-gateway",
+    "crates/prax-gateway-client",
     "crates/prax-tui",
     "crates/prax-scenarios",
     "crates/prax-user-sim",
@@ -53,6 +54,7 @@ default-members = [
     "crates/plugins/prax-mcp-manager",
     "crates/plugins/prax-sandbox-linux",
     "crates/plugins/prax-frontend-gateway",
+    "crates/prax-gateway-client",
     "crates/prax-tui",
 ]
 
@@ -95,6 +97,7 @@ prax-skill = { path = "crates/plugins/prax-skill" }
 prax-orchestration = { path = "crates/plugins/prax-orchestration" }
 prax-tool-subagent-control = { path = "crates/plugins/prax-tool-subagent-control" }
 prax-frontend-gateway = { path = "crates/plugins/prax-frontend-gateway" }
+prax-gateway-client = { path = "crates/prax-gateway-client" }
 prax = { path = "crates/prax" }
 ratatui = "0.29"
 crossterm = "0.28"
