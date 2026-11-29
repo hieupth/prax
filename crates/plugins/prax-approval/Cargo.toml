@@ -13,7 +13,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 # The concrete store is a test fixture only — production resolves the
-# contract `SessionStoreSlot`.
+# the contract `SessionStore` trait.
 prax-sessions = { workspace = true }
 
 [lints]

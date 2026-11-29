@@ -8,29 +8,23 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cordis_core::Plugin;
-use prax_builtin_tools::{Always, BuiltinToolsPlugin, RunTool, WorkspaceRoot, WriteTool};
+use prax_builtin_tools::{
+    Always, BuiltinToolDeps, RunTool, WorkspaceRoot, WriteTool, mount_builtin_tools,
+};
 use prax_contract::approval::{
-    ApprovalId, ApprovalLedger, ApprovalLedgerSlot, ApprovalRequest, DecisionOutcome,
-    PendingApproval, Recheck, Verdict,
+    ApprovalId, ApprovalLedger, ApprovalRequest, DecisionOutcome, PendingApproval, Recheck, Verdict,
 };
 use prax_contract::auth::PrincipalId;
 use prax_contract::background::{
-    BackgroundRegistry, BackgroundRegistrySlot, BackgroundSpawnFailure, BackgroundTaskSnapshot,
-    BackgroundTaskStatus,
+    BackgroundRegistry, BackgroundSpawnFailure, BackgroundTaskSnapshot, BackgroundTaskStatus,
 };
 use prax_contract::error::{EffectStatus, Error, PolicyRef};
-use prax_contract::ledger::{EffectLedger, EffectLedgerSlot, EffectPermit};
-use prax_contract::sandbox::{
-    EnforcementReport, SandboxError, SandboxMode, SandboxPreflight, SandboxPreflightSlot,
-};
+use prax_contract::ledger::{EffectLedger, EffectPermit};
+use prax_contract::sandbox::{EnforcementReport, SandboxError, SandboxMode, SandboxPreflight};
 use prax_contract::session::{AgentId, FileSnapshot, OperationId, SessionId, Timestamp};
-use prax_contract::terminal::{
-    TerminalExecutor, TerminalExecutorService, TerminalFailure, TerminalOutput,
-};
+use prax_contract::terminal::{TerminalExecutor, TerminalFailure, TerminalOutput};
 use prax_contract::tool::{
-    Decision, NamespacedName, SealedDecision, ToolContext, ToolImpl, ToolOutcome, ToolRegistrySlot,
-    VerdictPolicy, VerdictPolicySlot,
+    Decision, NamespacedName, SealedDecision, ToolContext, ToolImpl, ToolOutcome, VerdictPolicy,
 };
 use prax_tools::registry::ToolRegistryService;
 
@@ -360,15 +354,15 @@ struct Mounted {
     executor: Arc<RecordingExecutor>,
 }
 
-async fn mount_over_fakes(root: std::path::PathBuf) -> Mounted {
-    mount_over_fakes_with(root, None).await
+fn mount_over_fakes(root: &std::path::Path) -> Mounted {
+    mount_over_fakes_with(root, None)
 }
 
 /// The same stack with an OPTIONAL `prax/background-registry` slot: the
 /// background seam is mounted only where an engine publishes it, and
 /// the tests below pin what the tool surface looks like in both cases.
-async fn mount_over_fakes_with(
-    root: std::path::PathBuf,
+fn mount_over_fakes_with(
+    root: &std::path::Path,
     background: Option<Arc<dyn BackgroundRegistry>>,
 ) -> Mounted {
     let ledger = Arc::new(RecordingLedger::default());
@@ -380,72 +374,35 @@ async fn mount_over_fakes_with(
     let executor = executor();
     let registry = Arc::new(ToolRegistryService::new());
 
-    // The publication slots, each carrying a fake — what the provider
-    // plugins would publish. Move-and-coerce for every seam, exactly
-    // like the provider plugins do.
-    let ctx = cordis_core::Context::new();
-    let registry_seam = Arc::clone(&registry);
-    let registry_seam: Arc<dyn prax_contract::tool::ToolRegistry> = registry_seam;
-    let _seat_registry = ctx
-        .provide(Arc::new(ToolRegistrySlot {
-            registry: registry_seam,
-        }))
-        .expect("provide registry");
-    let executor_seam = Arc::clone(&executor);
-    let executor_seam: Arc<dyn TerminalExecutor> = executor_seam;
-    let _seat_executor = ctx
-        .provide(Arc::new(TerminalExecutorService {
-            executor: executor_seam,
-        }))
-        .expect("provide executor");
-    let policy_seam = Arc::clone(&policy);
-    let policy_seam: Arc<dyn VerdictPolicy> = policy_seam;
-    let _seat_policy = ctx
-        .provide(Arc::new(VerdictPolicySlot {
-            policy: policy_seam,
-        }))
-        .expect("provide verdict policy");
-    let approval_seam = Arc::clone(&approval);
-    let approval_seam: Arc<dyn ApprovalLedger> = approval_seam;
-    let _seat_approval = ctx
-        .provide(Arc::new(ApprovalLedgerSlot {
-            ledger: approval_seam,
-        }))
-        .expect("provide approval ledger");
-    let ledger_seam = Arc::clone(&ledger);
-    let ledger_seam: Arc<dyn EffectLedger> = ledger_seam;
-    let _seat_ledger = ctx
-        .provide(Arc::new(EffectLedgerSlot {
-            ledger: ledger_seam,
-        }))
-        .expect("provide effect ledger");
-    let sandbox_seam = Arc::clone(&sandbox);
-    let sandbox_seam: Arc<dyn SandboxPreflight> = sandbox_seam;
-    let _seat_sandbox = ctx
-        .provide(Arc::new(SandboxPreflightSlot {
-            preflight: sandbox_seam,
-        }))
-        .expect("provide sandbox");
-    // The session store the todo/rewind tools persist through — the
-    // concrete in-memory store is a fixture, mounted under the contract
-    // slot exactly like the provider plugin would.
-    let store_seam: Arc<dyn prax_contract::session::SessionStore> = Arc::new(
+    // The fakes travel as constructor arguments — the provider
+    // plugins are gone; this IS what the boot hands the tools.
+    let sessions: Arc<dyn prax_contract::session::SessionStore> = Arc::new(
         prax_sessions::core::SessionCore::new(Arc::new(prax_sessions::core::InMemorySink::new())),
     );
-    let _seat_store = ctx
-        .provide(Arc::new(prax_contract::session::SessionStoreSlot {
-            store: store_seam,
-        }))
-        .expect("provide session store");
-
-    let _seat_background = background.map(|registry| {
-        ctx.provide(Arc::new(BackgroundRegistrySlot { registry }))
-            .expect("provide background registry")
-    });
-
-    let plugin = BuiltinToolsPlugin::new(root);
-    let input = plugin.prepare(()).expect("infallible prepare");
-    plugin.apply(ctx, &input).await.expect("the tools mount");
+    let policy_seam = Arc::clone(&policy);
+    let policy_seam: Arc<dyn VerdictPolicy> = policy_seam;
+    let approval_seam = Arc::clone(&approval);
+    let approval_seam: Arc<dyn ApprovalLedger> = approval_seam;
+    let ledger_seam = Arc::clone(&ledger);
+    let ledger_seam: Arc<dyn EffectLedger> = ledger_seam;
+    let sandbox_seam = Arc::clone(&sandbox);
+    let sandbox_seam: Arc<dyn SandboxPreflight> = sandbox_seam;
+    let executor_seam = Arc::clone(&executor);
+    let executor_seam: Arc<dyn TerminalExecutor> = executor_seam;
+    let registry_seam = Arc::clone(&registry);
+    let registry_seam: Arc<dyn prax_contract::tool::ToolRegistry> = registry_seam;
+    let deps = BuiltinToolDeps {
+        registry: registry_seam,
+        terminal: executor_seam,
+        verdicts: policy_seam,
+        approvals: approval_seam,
+        ledger: ledger_seam,
+        sessions,
+        decider: None,
+        sandbox: Some(sandbox_seam),
+        background,
+    };
+    mount_builtin_tools(&deps, root).expect("the tools mount");
     Mounted {
         registry,
         ledger,
@@ -466,7 +423,7 @@ impl Mounted {
 
 #[tokio::test]
 async fn the_plugin_wires_fakes_from_every_slot_into_run() {
-    let mounted = mount_over_fakes(workspace("apply-run")).await;
+    let mounted = mount_over_fakes(&workspace("apply-run"));
     // `run` preflights through the sandbox slot, executes through the
     // executor slot, and settles through the effect-ledger slot — the
     // sandbox's evidence lands in the receipt the fake ledger recorded.
@@ -505,7 +462,7 @@ async fn the_plugin_wires_fakes_from_every_slot_into_run() {
 #[tokio::test]
 async fn the_plugin_wires_fakes_from_every_slot_into_write() {
     let root = workspace("apply-write");
-    let mounted = mount_over_fakes(root.clone()).await;
+    let mounted = mount_over_fakes(&root);
     // `write` settles through the same effect-ledger slot.
     let outcome = mounted
         .tool("builtin/write")
@@ -695,10 +652,9 @@ fn an_approval_ledger_fake_that_no_longer_allows_refuses_the_dispatch() {
 #[tokio::test]
 async fn the_background_slot_mounts_run_in_background_and_task_output() {
     let mounted = mount_over_fakes_with(
-        workspace("apply-background"),
+        &workspace("apply-background"),
         Some(Arc::new(RecordingBackground)),
-    )
-    .await;
+    );
     // task_output is advertised exactly when the registry is.
     let snapshot = mounted.registry.snapshot();
     assert!(
@@ -741,7 +697,7 @@ async fn the_background_slot_mounts_run_in_background_and_task_output() {
 /// foreground.
 #[tokio::test]
 async fn without_the_background_slot_there_is_no_task_surface() {
-    let mounted = mount_over_fakes_with(workspace("apply-no-background"), None).await;
+    let mounted = mount_over_fakes_with(&workspace("apply-no-background"), None);
     let snapshot = mounted.registry.snapshot();
     assert!(
         mounted

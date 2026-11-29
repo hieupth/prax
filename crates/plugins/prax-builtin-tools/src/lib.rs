@@ -63,18 +63,18 @@
 //! cargo clippy -p prax-builtin-tools --all-targets -- -D warnings
 //! ```
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
-use cordis_core::{Context, Plugin};
-use prax_contract::approval::ApprovalLedgerSlot;
+use prax_contract::approval::ApprovalLedger;
 use prax_contract::error::Error;
-use prax_contract::ledger::EffectLedgerSlot;
+use prax_contract::ledger::EffectLedger;
 use prax_contract::llm::ContentBlock;
-use prax_contract::sandbox::SandboxPreflightSlot;
-use prax_contract::terminal::TerminalExecutorService;
+use prax_contract::sandbox::SandboxPreflight;
+use prax_contract::session::SessionStore;
+use prax_contract::terminal::TerminalExecutor;
 use prax_contract::tool::{
-    NamespacedName, ToolDefinition, ToolImpl, ToolOutcome, ToolRegistrySlot, VerdictPolicySlot,
+    NamespacedName, ToolDefinition, ToolImpl, ToolOutcome, ToolRegistry, VerdictPolicy,
 };
 
 mod effect;
@@ -98,187 +98,133 @@ pub use task_output::TaskOutputTool;
 pub use todo::TodoTool;
 pub use view::ViewTool;
 
-/// Failure while applying the plugin.
+/// Failure while registering the built-in tools (a name conflict in
+/// the registry).
 #[derive(Debug, thiserror::Error)]
-#[error("builtin-tools plugin failed: {0}")]
-pub struct BuiltinToolsPluginError(pub String);
+#[error("builtin-tools mount failed: {0}")]
+pub struct BuiltinToolsError(pub String);
 
-/// Cordis plugin registering the built-in tools. Apply post-boot: it
-/// publishes no service of its own (it only registers INTO the tool
-/// registry), so it cannot be profile-selected — the composition root
-/// applies it after `tools`, `terminal`, `permission-policy`,
-/// `approval`, `checkpoint-policy`, and (when present) the gateway's
-/// approval-decider bridge.
-#[derive(Clone)]
-pub struct BuiltinToolsPlugin {
-    workspace_root: PathBuf,
+/// Everything the built-in tools mount against — the boot's handles,
+/// handed over as constructor arguments. Required seams are fields;
+/// optional ones are `None` where the posture has no engine.
+pub struct BuiltinToolDeps {
+    /// The registry every tool registers into.
+    pub registry: Arc<dyn ToolRegistry>,
+    /// The terminal engine `builtin/run` dispatches through.
+    pub terminal: Arc<dyn TerminalExecutor>,
+    /// The self-gated tools' verdict seam over the live policy.
+    pub verdicts: Arc<dyn VerdictPolicy>,
+    /// The exact-operation approval ledger the guard chains settle
+    /// through.
+    pub approvals: Arc<dyn ApprovalLedger>,
+    /// The external-effect ledger every effectful tool settles
+    /// through.
+    pub ledger: Arc<dyn EffectLedger>,
+    /// The session store behind `builtin/todo` and `builtin/rewind`.
+    pub sessions: Arc<dyn SessionStore>,
+    /// The human decider behind `ask` verdicts (the serve posture's
+    /// gateway bridge). `None` in a headless boot: with nobody to ask,
+    /// `ask` denies by default — the safe direction.
+    pub decider: Option<Arc<dyn prax_contract::approval::ApprovalDecider>>,
+    /// The sandbox preflight `builtin/run` consults. `None`: the run
+    /// states that absence in its output instead of silently enforcing
+    /// nothing.
+    pub sandbox: Option<Arc<dyn SandboxPreflight>>,
+    /// The tracked background-task registry behind
+    /// `run_in_background` and `task_output`. `None` (the bwrap
+    /// terminal composition): `run` refuses backgrounding honestly and
+    /// `task_output` is not advertised — there are no tasks to read or
+    /// kill, and a confined foreground engine must never grow an
+    /// unconfined background door as a side effect.
+    pub background: Option<Arc<dyn prax_contract::background::BackgroundRegistry>>,
 }
 
-/// Prepared input: the sealed root.
-pub struct BuiltinToolsInput {
-    workspace_root: PathBuf,
-}
-
-impl std::fmt::Debug for BuiltinToolsPlugin {
+impl std::fmt::Debug for BuiltinToolDeps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BuiltinToolsPlugin").finish_non_exhaustive()
+        // The trait objects are opaque; presence is diagnosable.
+        f.debug_struct("BuiltinToolDeps")
+            .field("decider", &self.decider.is_some())
+            .field("sandbox", &self.sandbox.is_some())
+            .field("background", &self.background.is_some())
+            .finish_non_exhaustive()
     }
 }
 
-impl std::fmt::Debug for BuiltinToolsInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BuiltinToolsInput").finish_non_exhaustive()
+/// Register the built-in tools into `deps.registry`, confined to
+/// `workspace_root`. The secret redactor captures the operator
+/// environment's secret-shaped values once, at mount time.
+///
+/// # Errors
+///
+/// The registry's registration refusal, verbatim.
+pub fn mount_builtin_tools(
+    deps: &BuiltinToolDeps,
+    workspace_root: &Path,
+) -> Result<(), BuiltinToolsError> {
+    let root = WorkspaceRoot::new(workspace_root);
+    // The secret redactor: the operator environment's secret-shaped
+    // values, captured once at mount time (pattern-based heuristic —
+    // see `redact`).
+    let redactor = Arc::new(redact::Redactor::from_operator_env());
+    // Write and edit guard their mutations through the SAME seams
+    // run carries: in the serve posture their `ask` verdicts round
+    // to the decider, and with none attached they refuse closed.
+    files::register_seams(
+        deps.registry.as_ref(),
+        root.clone(),
+        Arc::clone(&deps.verdicts),
+        Arc::clone(&deps.approvals),
+        Arc::clone(&deps.ledger),
+        deps.decider.clone(),
+        Some(Arc::clone(&redactor)),
+    )
+    .map_err(|error| BuiltinToolsError(error.to_string()))?;
+    let run = RunTool::from_seams(
+        Arc::clone(&deps.terminal),
+        Arc::clone(&deps.verdicts),
+        Arc::clone(&deps.approvals),
+        Arc::clone(&deps.ledger),
+    );
+    if let Some(decider) = &deps.decider {
+        run.attach_decider(Arc::clone(decider));
     }
-}
-
-impl BuiltinToolsPlugin {
-    /// Register the built-in tools confined to `workspace_root`.
-    #[must_use]
-    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
-        Self {
-            workspace_root: workspace_root.into(),
-        }
+    if let Some(sandbox) = &deps.sandbox {
+        run.attach_sandbox(Arc::clone(sandbox));
     }
-}
-
-impl Plugin for BuiltinToolsPlugin {
-    type Config = ();
-    type Input = BuiltinToolsInput;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = BuiltinToolsPluginError;
-
-    fn prepare(&self, (): ()) -> Result<BuiltinToolsInput, std::convert::Infallible> {
-        Ok(BuiltinToolsInput {
-            workspace_root: self.workspace_root.clone(),
-        })
+    if let Some(background) = &deps.background {
+        run.attach_background(Arc::clone(background));
     }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; registration is synchronous"
-    )]
-    async fn apply(&self, ctx: Context, input: &BuiltinToolsInput) -> Result<(), Self::ApplyError> {
-        let missing = |what: &str| {
-            BuiltinToolsPluginError(format!(
-                "builtin-tools needs {what}; spawn its plugin first"
-            ))
-        };
-        let registry = ctx
-            .try_service::<ToolRegistrySlot>()
-            .map_err(|_| missing("a tool registry"))?;
-        // The registry seam is the CONTRACT trait: whatever implementation
-        // the host mounted under `prax/tool-registry` receives the tools.
-        let registry = Arc::clone(&registry.registry);
-        let executor = ctx
-            .try_service::<TerminalExecutorService>()
-            .map_err(|_| missing("the terminal-executor seam (spawn `terminal` first)"))?;
-        // Every guard and ledger below is a CONTRACT slot too: whatever
-        // implementation the host mounted under each name receives the
-        // calls — this crate never names the plugin behind a seam.
-        let policy = ctx
-            .try_service::<VerdictPolicySlot>()
-            .map_err(|_| missing("a verdict policy (`prax/verdict-policy`)"))?;
-        let approval = ctx
-            .try_service::<ApprovalLedgerSlot>()
-            .map_err(|_| missing("an approval ledger (`prax/approval`)"))?;
-        let ledger = ctx
-            .try_service::<EffectLedgerSlot>()
-            .map_err(|_| missing("an effect ledger (`prax/checkpoint-policy`)"))?;
-        // Optional on purpose: without a gateway there is nobody to ask,
-        // and `ask` verdicts deny by default — the safe direction.
-        // MIGRATION(S9a): the gateway state moves into the composition
-        // root and hands this decider in as a constructor argument.
-        let decider = ctx
-            .try_service::<prax_contract::approval::ApprovalDeciderService>()
-            .ok()
-            .map(|service| Arc::clone(&service.decider));
-        // Optional the same way: a posture without the sandbox slot
-        // mounted cannot preflight — `run` states that absence in its
-        // output instead of silently enforcing nothing.
-        let sandbox = ctx.try_service::<SandboxPreflightSlot>().ok();
-        // Optional the same way again: the background-task registry
-        // beside the terminal engine. Without it `run` refuses
-        // `run_in_background` honestly and `task_output` is not
-        // advertised — there are no tasks to read or kill. (The bwrap
-        // terminal composition publishes no registry: a confined
-        // foreground engine must never grow an unconfined background
-        // door as a side effect.)
-        let background = ctx
-            .try_service::<prax_contract::background::BackgroundRegistrySlot>()
-            .ok();
-        // The session store: the todo tool's durable state and the
-        // rewind tool's ledger to read and mark. Required — the
-        // checkpoint ledger below already lives in the session log, so
-        // any stack that booted the other seams has one.
-        let sessions = ctx
-            .try_service::<prax_contract::session::SessionStoreSlot>()
-            .map_err(|_| missing("a session store (`prax/session-store`)"))?;
-
-        let root = WorkspaceRoot::new(input.workspace_root.clone());
-        // The secret redactor: the operator environment's secret-shaped
-        // values, captured once at apply time (pattern-based heuristic —
-        // see `redact`).
-        let redactor = Arc::new(redact::Redactor::from_operator_env());
-        // Write and edit guard their mutations through the SAME seams
-        // run carries: in the serve posture their `ask` verdicts round
-        // to the decider, and with none attached they refuse closed.
-        files::register_seams(
-            registry.as_ref(),
-            root.clone(),
-            Arc::clone(&policy.policy),
-            Arc::clone(&approval.ledger),
-            Arc::clone(&ledger.ledger),
-            decider.clone(),
-            Some(Arc::clone(&redactor)),
-        )
-        .map_err(|error| BuiltinToolsPluginError(error.to_string()))?;
-        let run = RunTool::from_seams(
-            Arc::clone(&executor.executor),
-            Arc::clone(&policy.policy),
-            Arc::clone(&approval.ledger),
-            Arc::clone(&ledger.ledger),
-        );
-        if let Some(decider) = decider {
-            run.attach_decider(decider);
-        }
-        if let Some(sandbox) = sandbox {
-            run.attach_sandbox(Arc::clone(&sandbox.preflight));
-        }
-        if let Some(background) = &background {
-            run.attach_background(Arc::clone(&background.registry));
-        }
-        run.attach_redactor(Arc::clone(&redactor));
-        let mut tools: Vec<Arc<dyn ToolImpl>> = vec![
-            Arc::new(ViewTool::new(input.workspace_root.clone())),
-            Arc::new(FindTool::new(root.clone())),
-            Arc::new(SearchTool::new(root.clone())),
-            Arc::new(run),
-            Arc::new(todo::TodoTool::new(Arc::clone(&sessions.store))),
-            Arc::new(rewind::RewindTool::new(
-                Arc::clone(&sessions.store),
-                root,
-                Arc::clone(&ledger.ledger),
-            )),
-        ];
-        // The task door exists only where tasks can: advertising
-        // `task_output` beside no registry would bait the model into a
-        // tool that can never answer.
-        if let Some(background) = &background {
-            // The task tail passes through the SAME redactor as every
-            // other built output: a background task echoing a captured
-            // secret must not leak it verbatim into the transcript.
-            tools.push(Arc::new(
-                task_output::TaskOutputTool::new(Arc::clone(&background.registry))
-                    .with_redactor(Arc::clone(&redactor)),
-            ));
-        }
-        for tool in tools {
-            registry
-                .register(tool)
-                .map_err(|error| BuiltinToolsPluginError(error.to_string()))?;
-        }
-        Ok(())
+    run.attach_redactor(Arc::clone(&redactor));
+    let mut tools: Vec<Arc<dyn ToolImpl>> = vec![
+        Arc::new(ViewTool::new(workspace_root)),
+        Arc::new(FindTool::new(root.clone())),
+        Arc::new(SearchTool::new(root.clone())),
+        Arc::new(run),
+        Arc::new(todo::TodoTool::new(Arc::clone(&deps.sessions))),
+        Arc::new(rewind::RewindTool::new(
+            Arc::clone(&deps.sessions),
+            root,
+            Arc::clone(&deps.ledger),
+        )),
+    ];
+    // The task door exists only where tasks can: advertising
+    // `task_output` beside no registry would bait the model into a
+    // tool that can never answer.
+    if let Some(background) = &deps.background {
+        // The task tail passes through the SAME redactor as every
+        // other built output: a background task echoing a captured
+        // secret must not leak it verbatim into the transcript.
+        tools.push(Arc::new(
+            task_output::TaskOutputTool::new(Arc::clone(background))
+                .with_redactor(Arc::clone(&redactor)),
+        ));
     }
+    for tool in tools {
+        deps.registry
+            .register(tool)
+            .map_err(|error| BuiltinToolsError(error.to_string()))?;
+    }
+    Ok(())
 }
 
 /// `builtin/view`: a windowed file view.

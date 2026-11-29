@@ -15,7 +15,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 # The concrete store is a test fixture only — production resolves the
-# contract `SessionStoreSlot`.
+# contract `SessionStore` trait.
 prax-sessions = { workspace = true }
 # The real compaction engine, for the auto-compaction tests: the loop
 # resolves the compactor through the CONTRACT slot, and the tests mount

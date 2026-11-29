@@ -20,7 +20,7 @@
 //!   carries its control tools.
 //!
 //! The manager is resolved at apply time through the contract
-//! `SubagentManagerSlot` (`prax/subagent-manager`), published by the
+//! `SubagentInterrupt` seam of the manager, handed over by
 //! orchestration plugin — no plugin imports another plugin here.
 //!
 //! # How to check this crate

@@ -26,7 +26,7 @@ impl std::fmt::Debug for SystemPromptService {
 
 /// The concrete assembler AS the contract seam: the loop assembles
 /// prompts through `prax_contract::prompt::SystemPrompt`, so it never
-/// names this type (the plugin publishes the `SystemPromptSlot` wrapper
+/// names this type (the composition root hands out the trait object
 /// instead).
 impl prax_contract::prompt::SystemPrompt for SystemPromptService {
     fn assemble(&self, request: &PromptRequest, snapshot: &ToolSnapshot) -> Prompt {

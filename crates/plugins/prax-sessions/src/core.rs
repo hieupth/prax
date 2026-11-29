@@ -534,7 +534,7 @@ impl Drop for ReentrancyGuard {
 
 /// The registry of live sessions: the concrete store behind the
 /// `prax/session-store` slot (published as
-/// [`SessionStoreSlot`](prax_contract::session::SessionStoreSlot), never
+/// [`SessionStore`](prax_contract::session::SessionStore) trait, never
 /// under its own type).
 pub struct SessionCore {
     sessions: Mutex<BTreeMap<String, SessionHandle>>,

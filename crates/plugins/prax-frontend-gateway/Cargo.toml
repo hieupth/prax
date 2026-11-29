@@ -7,7 +7,6 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
-cordis-core = { workspace = true }
 prax-contract = { workspace = true }
 axum = { workspace = true }
 futures-util = { workspace = true }
@@ -21,8 +20,8 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 # The concrete store, registry, approval ledger, and compactor are test
-# fixtures only — production resolves the contract slots (`SessionStoreSlot`,
-# `AgentRegistrySlot`, `ApprovalLedgerSlot`, `CompactorSlot`).
+# fixtures only — production hands the contract traits (`SessionStore`,
+# `AgentRegistry`, `ApprovalLedger`, `Compactor`) in directly.
 prax-sessions = { workspace = true }
 prax-agent-registry = { workspace = true }
 prax-approval = { workspace = true }
