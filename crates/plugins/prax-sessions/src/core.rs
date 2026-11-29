@@ -119,6 +119,14 @@ pub trait EventSink: Send + Sync {
     /// re-acquires what it needs. The default is a no-op — a backend
     /// that holds nothing across calls has nothing to release.
     fn release(&self) {}
+
+    /// Every durable session this backend stores, most recently written
+    /// first: `(id, last durable write)` pairs. The default lists
+    /// nothing — a backend without a durable listing (memory-only)
+    /// keeps the honest empty answer.
+    fn list_recent(&self) -> Vec<(SessionId, std::time::SystemTime)> {
+        Vec::new()
+    }
 }
 
 /// The refusal for a handle whose in-memory tail is behind the durable
@@ -760,6 +768,24 @@ impl SessionStore for SessionCore {
     fn open(&self, id: &SessionId) -> Result<prax_contract::session::SessionHandle, SessionError> {
         SessionCore::open(self, id)
             .map(|handle| prax_contract::session::SessionHandle::new(Arc::new(handle)))
+    }
+
+    fn list_recent(&self) -> Vec<(SessionId, Timestamp)> {
+        // The sink's last-write times are wall-clock: fold them into the
+        // contract's epoch-millis vocabulary (a pre-epoch clock reads
+        // as 0, the same fallback `now_millis` takes).
+        self.sink
+            .list_recent()
+            .into_iter()
+            .map(|(id, modified)| {
+                let millis = modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0_u64, |since| {
+                        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                    });
+                (id, Timestamp(millis))
+            })
+            .collect()
     }
 }
 

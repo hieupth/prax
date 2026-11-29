@@ -432,6 +432,14 @@ impl EventSink for JsonlSink {
         self.write_batch(&session, None, lines)
     }
 
+    /// The mtime walk over this sink's own directory (see
+    /// [`list_recent_sessions`]): this backend writes one log file per
+    /// session and fsyncs every batch, so file mtime order IS last
+    /// durable-write order.
+    fn list_recent(&self) -> Vec<(SessionId, std::time::SystemTime)> {
+        list_recent_sessions(&self.dir)
+    }
+
     /// Evict every held lease: each flock drops with its entry, so the
     /// lock files stop being flocked even though this sink (or the
     /// session store pinning it) stays alive. A later write simply
@@ -895,6 +903,44 @@ mod tests {
             list_recent_sessions(&dir.join("absent")).is_empty(),
             "a directory that does not exist lists as empty"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The store seam the gateway's listing serves (`--continue` over
+    /// HTTP): two sessions created through a real sink list newest
+    /// first — the sink's own directory walk behind
+    /// `EventSink::list_recent`.
+    #[test]
+    fn the_sink_lists_its_own_sessions_newest_first() {
+        use crate::core::EventSink;
+
+        let dir = std::env::temp_dir().join(format!("prax-sink-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = JsonlSink::open(&dir).expect("the sink opens");
+        let older = SessionId(
+            "33333333-3333-3333-3333-333333333333"
+                .parse()
+                .expect("uuid"),
+        );
+        let newer = SessionId(
+            "44444444-4444-4444-4444-444444444444"
+                .parse()
+                .expect("uuid"),
+        );
+        sink.create_session_log(older.clone(), "{\"header\":{}}\n")
+            .expect("the older log is created");
+        // Distinct mtimes even on coarse-granularity filesystems.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sink.create_session_log(newer.clone(), "{\"header\":{}}\n")
+            .expect("the newer log is created");
+
+        let listed = sink.list_recent();
+        assert_eq!(listed.len(), 2, "both durable logs list: {listed:?}");
+        assert_eq!(
+            listed[0].0, newer,
+            "the later-created log lists first: {listed:?}"
+        );
+        assert_eq!(listed[1].0, older, "the older log lists second");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

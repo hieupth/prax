@@ -7,9 +7,13 @@ use std::time::Duration;
 use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Risk, Verdict};
 use prax_contract::auth::{CommandId, PrincipalId};
 use prax_contract::session::{Admission, AdmittedCommand, AgentRegistry, RegistryError};
-use prax_contract::session::{AgentId, SessionId};
+use prax_contract::session::{AgentId, CompactionError, CompactionId, Compactor, SessionId};
 use prax_contract::session::{DerivedSurface, SessionEventData, SurfaceOp};
 use prax_contract::session::{SessionError, SessionStore, now_millis};
+use prax_contract::tool::{
+    CancellationToken, NamespacedName, ToolBatch, ToolCall, ToolCallId, ToolExecutor, ToolOutcome,
+    ToolRegistry,
+};
 use prax_contract::turn::{TurnDriver, TurnError};
 
 /// How long a human may answer before the bridge denies. Declared
@@ -78,6 +82,13 @@ pub enum GatewayError {
     /// anything wrong.
     #[error("session store: {0}")]
     Session(#[from] SessionError),
+    /// A live operation this gateway cannot fulfill: the seam is not
+    /// wired (no compactor, no tool executor, no trust switch), or the
+    /// operation itself refused — nothing to rewind, an already-rewound
+    /// operation, a refused compaction. The reason is client-safe text
+    /// (the wire maps it to 400 with the reason; a frontend shows it).
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// The registry's errors map faithfully: an unknown-agent refusal is
@@ -105,6 +116,37 @@ impl From<RegistryError> for GatewayError {
 /// the switch refuses in this posture) — the wire maps it to 400.
 pub type ModeSwitch = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 
+/// Who applies the workspace-trust lift (the `/trust` flow): the
+/// composition root hands the gateway this seam AS DATA, the same way
+/// it hands the mode switch. The closure persists the operator-level
+/// trust record FIRST (the fail-closed order — a failed write refuses
+/// and the session stays restricted) and lifts the live policy through
+/// the boot's composition; `Ok` carries the posture name the policy now
+/// carries, `Err` the honest refusal — the wire maps it to 400.
+pub type TrustSwitch = dyn Fn() -> Result<String, String> + Send + Sync;
+
+/// What the composition root reports about the live posture: the
+/// tracked mode name, the trust fact from the composition's own cell,
+/// and the resolved model route. The source of every status-line fact a
+/// frontend renders — it reads this instead of guessing a boot posture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeStatus {
+    /// The active permission mode name (the boot posture, then whatever
+    /// the last accepted switch installed).
+    pub mode: String,
+    /// Whether the workspace is trusted in this session — `false` is the
+    /// untrusted posture a frontend must render as restricted.
+    pub trusted: bool,
+    /// The resolved model route name (what requests actually name).
+    pub model: String,
+}
+
+/// Who reads the live posture back: the composition root hands the
+/// gateway this seam AS DATA alongside the switches, so `GET /v1/mode`
+/// reports the same cells the switches mutate and can never disagree
+/// with them.
+pub type ModeStatusRead = dyn Fn() -> ModeStatus + Send + Sync;
+
 /// Everything the handlers share.
 pub struct GatewayState {
     /// Session store (create + event reads).
@@ -126,6 +168,19 @@ pub struct GatewayState {
     /// The runtime permission-mode switch (None until attached): the
     /// `POST /v1/mode` route forwards mode names to it.
     mode_switch: Option<Arc<ModeSwitch>>,
+    /// The workspace-trust lift (None until attached): the
+    /// `POST /v1/trust` route calls it.
+    trust_switch: Option<Arc<TrustSwitch>>,
+    /// The live-posture read (None until attached): the `GET /v1/mode`
+    /// route reports what it returns.
+    mode_status: Option<Arc<ModeStatusRead>>,
+    /// The compactor (None until attached): the
+    /// `POST /v1/sessions/{id}/compact` route compacts through it.
+    compactor: Option<Arc<dyn Compactor>>,
+    /// The tool executor and its registry (None until attached): the
+    /// `POST /v1/sessions/{id}/rewind` route runs the rewind tool's
+    /// invoke path through them.
+    tools: Option<(Arc<dyn ToolExecutor>, Arc<dyn ToolRegistry>)>,
 }
 
 impl std::fmt::Debug for PendingBridge {
@@ -171,6 +226,10 @@ impl GatewayState {
             pending: Mutex::new(BTreeMap::new()),
             notices,
             mode_switch: None,
+            trust_switch: None,
+            mode_status: None,
+            compactor: None,
+            tools: None,
         }
     }
 
@@ -533,6 +592,46 @@ impl GatewayState {
         self
     }
 
+    /// Attach the workspace-trust lift the composition root composed
+    /// (see [`TrustSwitch`]). Without one, `POST /v1/trust` honestly
+    /// refuses: this gateway cannot lift the trust gate.
+    #[must_use]
+    pub fn with_trust_switch(mut self, switch: Arc<TrustSwitch>) -> Self {
+        self.trust_switch = Some(switch);
+        self
+    }
+
+    /// Attach the live-posture read the composition root composed (see
+    /// [`ModeStatusRead`]). Without one, `GET /v1/mode` honestly
+    /// refuses: this gateway cannot report a posture it cannot read.
+    #[must_use]
+    pub fn with_mode_status(mut self, read: Arc<ModeStatusRead>) -> Self {
+        self.mode_status = Some(read);
+        self
+    }
+
+    /// Attach the compactor the composition root resolved. Without one,
+    /// `POST /v1/sessions/{id}/compact` honestly refuses: this gateway
+    /// cannot compact.
+    #[must_use]
+    pub fn with_compactor(mut self, compactor: Arc<dyn Compactor>) -> Self {
+        self.compactor = Some(compactor);
+        self
+    }
+
+    /// Attach the tool executor and registry the composition root
+    /// resolved. Without them, `POST /v1/sessions/{id}/rewind` honestly
+    /// refuses: this gateway cannot run the rewind tool's invoke path.
+    #[must_use]
+    pub fn with_tools(
+        mut self,
+        executor: Arc<dyn ToolExecutor>,
+        registry: Arc<dyn ToolRegistry>,
+    ) -> Self {
+        self.tools = Some((executor, registry));
+        self
+    }
+
     /// Switch the permission mode at runtime (the `POST /v1/mode`
     /// route). `Err` when no switch is wired or the switch refuses the
     /// name — the wire maps both to 400 with this reason.
@@ -545,6 +644,176 @@ impl GatewayState {
         match &self.mode_switch {
             Some(switch) => switch(mode),
             None => Err("no mode switch is wired into this gateway".to_owned()),
+        }
+    }
+
+    /// The live posture a frontend renders its status line from (the
+    /// `GET /v1/mode` route): mode name, trust fact, model route.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::Refused`] when no posture read is wired into
+    /// this gateway; the message is the client-safe reason.
+    pub fn mode_status(&self) -> Result<ModeStatus, GatewayError> {
+        match &self.mode_status {
+            Some(read) => Ok(read()),
+            None => Err(GatewayError::Refused(
+                "no mode status is wired into this gateway".to_owned(),
+            )),
+        }
+    }
+
+    /// Trust the workspace (the `POST /v1/trust` route) through the
+    /// wired lift; returns the posture name the policy now carries.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::Refused`] when no trust switch is wired, or the
+    /// wired lift refuses (the trust-record write failed, so the
+    /// session stays restricted); the message is the client-safe
+    /// reason.
+    pub fn trust(&self) -> Result<String, GatewayError> {
+        match &self.trust_switch {
+            Some(switch) => switch().map_err(GatewayError::Refused),
+            None => Err(GatewayError::Refused(
+                "no trust switch is wired into this gateway".to_owned(),
+            )),
+        }
+    }
+
+    /// Compact one session now (the `POST /v1/sessions/{id}/compact`
+    /// route) through the wired compactor; returns the compaction
+    /// identity (the marker event, never a log rewrite).
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::Refused`] when no compactor is wired or the
+    /// compaction refused (nothing to compact, an unsafe boundary, a
+    /// failed summary) — the wire maps it to 400 with the reason;
+    /// [`GatewayError::Session`] when the store refuses (404 unknown
+    /// session, 503 otherwise).
+    pub async fn compact_session(&self, session: &SessionId) -> Result<CompactionId, GatewayError> {
+        let Some(compactor) = &self.compactor else {
+            return Err(GatewayError::Refused(
+                "no compactor is wired into this gateway".to_owned(),
+            ));
+        };
+        let handle = self.sessions.open(session)?;
+        compactor
+            .compact(&handle)
+            .await
+            .map_err(|error| match error {
+                CompactionError::Session(session) => GatewayError::Session(session),
+                other => GatewayError::Refused(other.to_string()),
+            })
+    }
+
+    /// Undo the session's MOST RECENT rewritable file mutation (the
+    /// `POST /v1/sessions/{id}/rewind` route): the same list-then-
+    /// restore invoke path the `builtin/rewind` tool serves to the
+    /// model, with the owning agent resolved through the registry so
+    /// the restore's effect ledger names the real caller. Returns the
+    /// tool's note.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::Refused`] when no tool executor is wired, the
+    /// listing or restore refused, or the session has nothing
+    /// rewritable; [`GatewayError::UnknownAgent`] when no registered
+    /// agent owns the session; [`GatewayError::Session`] when the store
+    /// refuses.
+    pub fn rewind_latest(&self, session: &SessionId) -> Result<String, GatewayError> {
+        let Some((executor, registry)) = &self.tools else {
+            return Err(GatewayError::Refused(
+                "no tool executor is wired into this gateway".to_owned(),
+            ));
+        };
+        // The REAL owning agent: the restore's effect transaction names
+        // it in the audit trail, so a fabricated id would lie durably.
+        let agent = self.agents.agent_for(session)?;
+        let snapshot = registry.snapshot();
+        // One rewind call through the model's exact invoke path —
+        // resolve, gate, dispatch, settle. Step (0, 0) is the frontend
+        // operator's own: the executor does not ledger results, so
+        // nothing fake reaches the log.
+        let call = |operation: Option<String>| ToolCall {
+            call_id: ToolCallId("rewind-http".to_owned()),
+            name: NamespacedName {
+                namespace: "builtin".to_owned(),
+                name: "rewind".to_owned(),
+            },
+            arguments: match operation {
+                Some(operation) => serde_json::json!({ "operation": operation }),
+                None => serde_json::json!({}),
+            },
+        };
+        let run = |calls: Vec<ToolCall>| -> Result<ToolOutcome, GatewayError> {
+            let batch = ToolBatch {
+                agent: agent.clone(),
+                session: session.clone(),
+                step: (
+                    prax_contract::session::TurnId(0),
+                    prax_contract::session::StepId(0),
+                ),
+                snapshot: snapshot.clone(),
+                calls,
+                cancellation: CancellationToken::new(),
+            };
+            executor
+                .execute(&batch, now_millis())
+                .into_iter()
+                .next()
+                .map(|settled| settled.outcome)
+                .ok_or_else(|| {
+                    GatewayError::Refused("the executor returned no settlement".to_owned())
+                })
+        };
+        let body = |outcome: &ToolOutcome| match outcome {
+            ToolOutcome::Succeeded { content, .. } | ToolOutcome::Failed { content, .. } => content
+                .iter()
+                .filter_map(|block| match block {
+                    prax_contract::llm::ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        // 1. List: the tool names its rewritable operations, most
+        //    recent first, and mirrors them in the structured value.
+        let listed = run(vec![call(None)])?;
+        if !matches!(listed, ToolOutcome::Succeeded { .. }) {
+            return Err(GatewayError::Refused(format!(
+                "rewind refused: {}",
+                body(&listed)
+            )));
+        }
+        let ToolOutcome::Succeeded { value, .. } = &listed else {
+            return Err(GatewayError::Refused(
+                "the rewind listing was not a success".to_owned(),
+            ));
+        };
+        let Some(latest) = value
+            .get("entries")
+            .and_then(|entries| entries.get(0))
+            .and_then(|entry| entry.get("operation"))
+            .and_then(|operation| operation.as_str().map(str::to_owned))
+        else {
+            return Err(GatewayError::Refused(
+                "nothing to rewind: the session has not mutated any file".to_owned(),
+            ));
+        };
+        // 2. Restore the latest operation (one command, no picker).
+        let restored = run(vec![call(Some(latest))])?;
+        let text = body(&restored);
+        match restored {
+            ToolOutcome::Succeeded { .. } => Ok(text),
+            ToolOutcome::Failed { .. } => {
+                Err(GatewayError::Refused(format!("rewind failed: {text}")))
+            }
+            other => Err(GatewayError::Refused(format!(
+                "rewind settled unsettled: {other:?}"
+            ))),
         }
     }
 }

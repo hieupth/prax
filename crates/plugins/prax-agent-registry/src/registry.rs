@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use prax_contract::auth::PrincipalId;
-use prax_contract::session::{AgentId, SessionHandle, SessionStore};
+use prax_contract::session::{AgentId, SessionHandle, SessionId, SessionStore};
 
 /// The registry vocabulary is contract-owned (the agent-registry seam
 /// carries the entry, the command, the admission verdict, and the
@@ -152,6 +152,27 @@ impl prax_contract::session::AgentRegistry for AgentRegistryService {
 
     fn get(&self, agent: &AgentId) -> Result<AgentEntry, RegistryError> {
         self.get(agent)
+    }
+
+    /// The one registered agent whose session is `session` (the registry
+    /// mints one session per agent, so at most one exists).
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownAgent`] when no registered agent owns
+    /// the session.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registry lock is poisoned.
+    fn agent_for(&self, session: &SessionId) -> Result<AgentId, RegistryError> {
+        let inner = self.agents.lock().expect("registry lock poisoned");
+        inner
+            .agents
+            .values()
+            .find(|entry| &entry.session == session)
+            .map(|entry| entry.id.clone())
+            .ok_or(RegistryError::UnknownAgent)
     }
 
     fn submit(&self, command: AdmittedCommand) -> Result<Admission, RegistryError> {

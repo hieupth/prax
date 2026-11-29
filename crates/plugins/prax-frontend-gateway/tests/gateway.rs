@@ -9,10 +9,11 @@ use axum::serve;
 use futures_util::StreamExt;
 use prax_agent_registry::registry::AgentRegistryService;
 use prax_approval::approval::ApprovalService;
-use prax_builtin_tools::RunTool;
+use prax_builtin_tools::{RewindTool, RunTool, WorkspaceRoot, WriteTool};
 use prax_contract::llm::{ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelRoute};
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::SessionStore;
+use prax_contract::tool::ToolImpl as _;
 use prax_contract::tool::{ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
 use prax_frontend_gateway::http::router;
@@ -123,7 +124,53 @@ async fn spawn_gateway_with_token(
     token: Option<String>,
     mode_switch: Option<Arc<ModeSwitch>>,
 ) -> (String, Arc<GatewayState>) {
-    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    spawn_gateway_with(
+        model,
+        policy_mode,
+        GatewayFixtures {
+            token,
+            mode_switch,
+            ..GatewayFixtures::default()
+        },
+    )
+    .await
+}
+
+/// Optional seams for [`spawn_gateway_with`]: everything a route rig
+/// attaches beyond the base harness. The default is the plain rig —
+/// in-memory store, no optional seam, so every live-operation route
+/// refuses honestly.
+#[derive(Default)]
+struct GatewayFixtures {
+    /// The session store under everything (default: in-memory).
+    store: Option<Arc<dyn SessionStore>>,
+    /// Static bearer token (`None` = auth off).
+    token: Option<String>,
+    /// The runtime mode switch (`None` = the mode route refuses).
+    mode_switch: Option<Arc<ModeSwitch>>,
+    /// The workspace-trust lift (`None` = the trust route refuses).
+    trust_switch: Option<Arc<prax_frontend_gateway::state::TrustSwitch>>,
+    /// The live-posture read (`None` = the mode status route refuses).
+    mode_status: Option<Arc<prax_frontend_gateway::state::ModeStatusRead>>,
+    /// The compactor (`None` = the compact route refuses).
+    compactor: Option<Arc<dyn prax_contract::session::Compactor>>,
+    /// The gateway-side tool executor + registry (`None` = the rewind
+    /// route refuses). The driver keeps its own registry either way.
+    tools: Option<(Arc<dyn ToolExecutor>, Arc<dyn ToolRegistry>)>,
+}
+
+/// The full harness: the base assembly with `fixtures` attached. The
+/// driver's tool registry stays the harness's own (bash only) — the
+/// fixtures' executor/registry are the GATEWAY's tool seam, for routes
+/// that run tools on the operator's behalf.
+async fn spawn_gateway_with(
+    model: Arc<dyn ModelClient>,
+    policy_mode: PolicyMode,
+    fixtures: GatewayFixtures,
+) -> (String, Arc<GatewayState>) {
+    let sessions: Arc<dyn SessionStore> = fixtures
+        .store
+        .unwrap_or_else(|| Arc::new(SessionCore::new(Arc::new(InMemorySink::new()))));
     let agents = Arc::new(AgentRegistryService::new(Arc::clone(&sessions)));
     let approvals = Arc::new(ApprovalService::new(Arc::clone(&sessions)));
 
@@ -165,9 +212,25 @@ async fn spawn_gateway_with_token(
         BackoffPolicy::default(),
     ));
 
-    let state = GatewayState::new(sessions, agents, driver, token);
-    let state = match mode_switch {
+    let state = GatewayState::new(sessions, agents, driver, fixtures.token);
+    let state = match fixtures.mode_switch {
         Some(switch) => state.with_mode_switch(switch),
+        None => state,
+    };
+    let state = match fixtures.trust_switch {
+        Some(switch) => state.with_trust_switch(switch),
+        None => state,
+    };
+    let state = match fixtures.mode_status {
+        Some(read) => state.with_mode_status(read),
+        None => state,
+    };
+    let state = match fixtures.compactor {
+        Some(compactor) => state.with_compactor(compactor),
+        None => state,
+    };
+    let state = match fixtures.tools {
+        Some((executor, registry)) => state.with_tools(executor, registry),
         None => state,
     };
     let state = Arc::new(state);
@@ -1682,5 +1745,702 @@ async fn the_mode_route_switches_known_modes_and_refuses_the_rest() {
             .unwrap_or_default()
             .contains("no mode switch"),
         "the refusal says what is missing: {body}"
+    );
+}
+
+// ---------- the TUI-over-gateway routes (gw part 1) ----------
+
+/// The `(status, body)` of a GET whose answer must be JSON (an empty or
+/// non-JSON body degrades to the text, like [`post_json`]).
+async fn get_json(client: &reqwest::Client, url: &str) -> (u16, serde_json::Value) {
+    let response = client.get(url).send().await.expect("gets");
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+    (status, json)
+}
+
+/// RED (gw part 1, sessions): the durable listing over HTTP — the fact
+/// `--continue` needs (newest durable log first) without the frontend
+/// ever touching the store's directory. Every entry carries the last
+/// durable write.
+#[tokio::test]
+async fn sessions_list_orders_most_recent_first() {
+    let dir = std::env::temp_dir().join(format!("prax-gw-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sink = prax_sessions::jsonl::JsonlSink::open(dir.join("sessions")).expect("sink opens");
+    let store: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(sink)));
+    let (base, state) = spawn_gateway_with(
+        Arc::new(EchoModel),
+        PolicyMode::AllowBash,
+        GatewayFixtures {
+            store: Some(store),
+            ..GatewayFixtures::default()
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let (status, first) = post_json(
+        &client,
+        &format!("{base}/v1/sessions"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let first_id = first["session_id"].as_str().expect("id").to_owned();
+    let (_, second) = post_json(
+        &client,
+        &format!("{base}/v1/sessions"),
+        serde_json::json!({}),
+    )
+    .await;
+    let second_id = second["session_id"].as_str().expect("id").to_owned();
+
+    // Write to the FIRST session again: its mtime becomes the newest —
+    // exactly the ordering fact `--continue` consumes. The wait keeps
+    // the two writes on different sides of the filesystem's timestamp
+    // granularity (a tie would order by readdir chance).
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let first_uuid = uuid::Uuid::parse_str(&first_id).expect("uuid");
+    state
+        .sessions
+        .open(&prax_contract::session::SessionId(first_uuid))
+        .expect("opens")
+        .append(
+            vec![prax_contract::session::SessionEventData::TurnStart {
+                turn: prax_contract::session::TurnId(1),
+            }],
+            prax_sessions::core::now_millis(),
+        )
+        .expect("appends");
+
+    let (status, listed) = get_json(&client, &format!("{base}/v1/sessions")).await;
+    assert_eq!(status, 200, "the listing answers: {listed}");
+    let ids: Vec<&str> = listed["sessions"]
+        .as_array()
+        .expect("a sessions array")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("an id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![first_id.as_str(), second_id.as_str()],
+        "the newest durable write lists first: {listed}"
+    );
+    assert!(
+        listed["sessions"][0]["modified"].is_u64(),
+        "each entry carries its last durable write: {listed}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A compactor stub with a fixed outcome — the manual-compaction route
+/// drives it through the CONTRACT seam, exactly as the loop does.
+struct StubCompactor {
+    outcome: Result<prax_contract::session::CompactionId, prax_contract::session::CompactionError>,
+}
+
+impl std::fmt::Debug for StubCompactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StubCompactor").finish_non_exhaustive()
+    }
+}
+
+impl prax_contract::session::Compactor for StubCompactor {
+    fn should_compact(&self, _session: &prax_contract::session::SessionHandle) -> bool {
+        false
+    }
+    fn compact<'a>(
+        &'a self,
+        _session: &'a prax_contract::session::SessionHandle,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        prax_contract::session::CompactionId,
+                        prax_contract::session::CompactionError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { self.outcome.clone() })
+    }
+}
+
+/// RED (gw part 1, compact): `POST /v1/sessions/{id}/compact` compacts
+/// through the wired compactor and returns the compaction id; a refused
+/// compaction is 400 with the honest reason; an unknown session is 404;
+/// a gateway with no compactor wired refuses instead of pretending.
+#[tokio::test]
+async fn compact_route_compacts_and_names_refusals() {
+    let client = reqwest::Client::new();
+    let marker = prax_contract::session::CompactionId(uuid::Uuid::new_v4());
+    let compactor: Arc<dyn prax_contract::session::Compactor> = Arc::new(StubCompactor {
+        outcome: Ok(marker.clone()),
+    });
+    let (base, _state) = spawn_gateway_with(
+        Arc::new(EchoModel),
+        PolicyMode::AllowBash,
+        GatewayFixtures {
+            compactor: Some(compactor),
+            ..GatewayFixtures::default()
+        },
+    )
+    .await;
+    let (_, created) = post_json(
+        &client,
+        &format!("{base}/v1/sessions"),
+        serde_json::json!({}),
+    )
+    .await;
+    let sid = created["session_id"].as_str().expect("id").to_owned();
+    let (status, body) = post_json(
+        &client,
+        &format!("{base}/v1/sessions/{sid}/compact"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "the compaction is acknowledged: {body}");
+    assert_eq!(
+        body["compaction"].as_str(),
+        Some(marker.0.to_string()).as_deref(),
+        "the compaction id comes back: {body}"
+    );
+
+    // A refused compaction (the failing stub) is 400 with the reason.
+    let failing: Arc<dyn prax_contract::session::Compactor> = Arc::new(AlwaysFailingCompactor);
+    let (refusing, _state) = spawn_gateway_with(
+        Arc::new(EchoModel),
+        PolicyMode::AllowBash,
+        GatewayFixtures {
+            compactor: Some(failing),
+            ..GatewayFixtures::default()
+        },
+    )
+    .await;
+    let (_, created) = post_json(
+        &client,
+        &format!("{refusing}/v1/sessions"),
+        serde_json::json!({}),
+    )
+    .await;
+    let sid = created["session_id"].as_str().expect("id").to_owned();
+    let (status, body) = post_json(
+        &client,
+        &format!("{refusing}/v1/sessions/{sid}/compact"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "a refused compaction is the client's ask: {body}"
+    );
+    assert!(
+        !body["error"].as_str().unwrap_or_default().is_empty(),
+        "the refusal carries the compaction error: {body}"
+    );
+
+    // An unknown session is the client's missing resource: 404.
+    let unknown = uuid::Uuid::new_v4();
+    let (status, body) = post_json(
+        &client,
+        &format!("{refusing}/v1/sessions/{unknown}/compact"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 404, "an unknown session is not found: {body}");
+
+    // No compactor wired: the honest refusal, never a pretend success.
+    let (unwired, _state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let (status, body) = post_json(
+        &client,
+        &format!("{unwired}/v1/sessions/{unknown}/compact"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 400, "no compactor wired: the route refuses: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no compactor"),
+        "the refusal says what is missing: {body}"
+    );
+}
+
+/// The composition-root stand-ins for the trust + posture routes: a
+/// shared trust cell — the lift flips it, the read reports it — so the
+/// two seams cannot disagree, exactly the one-source-of-the-fact shape
+/// the boot's composition keeps.
+fn trust_standins() -> (
+    Arc<prax_frontend_gateway::state::TrustSwitch>,
+    Arc<prax_frontend_gateway::state::ModeStatusRead>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let trusted = Arc::new(AtomicBool::new(false));
+    let lift_cell = Arc::clone(&trusted);
+    let trust_switch: Arc<prax_frontend_gateway::state::TrustSwitch> = Arc::new(move || {
+        lift_cell.store(true, Ordering::SeqCst);
+        Ok("default".to_owned())
+    });
+    let read_cell = Arc::clone(&trusted);
+    let mode_status: Arc<prax_frontend_gateway::state::ModeStatusRead> = Arc::new(move || {
+        let trusted = read_cell.load(Ordering::SeqCst);
+        prax_frontend_gateway::state::ModeStatus {
+            mode: if trusted {
+                "default".to_owned()
+            } else {
+                "restricted".to_owned()
+            },
+            trusted,
+            model: "route-x".to_owned(),
+        }
+    });
+    (trust_switch, mode_status)
+}
+
+/// RED (gw part 1, trust + mode status): `POST /v1/trust` lifts through
+/// the wired composition seam (the fail-closed lift — a refused write
+/// stays restricted) and `GET /v1/mode` reports the SAME cells the
+/// switches mutate, untrusted posture included. Unwired seams refuse.
+#[tokio::test]
+async fn the_trust_route_lifts_and_the_mode_route_reports_the_live_posture() {
+    let client = reqwest::Client::new();
+    let (trust_switch, mode_status) = trust_standins();
+    let (base, _state) = spawn_gateway_with(
+        Arc::new(EchoModel),
+        PolicyMode::AllowBash,
+        GatewayFixtures {
+            trust_switch: Some(trust_switch),
+            mode_status: Some(mode_status),
+            ..GatewayFixtures::default()
+        },
+    )
+    .await;
+
+    let (status, body) = get_json(&client, &format!("{base}/v1/mode")).await;
+    assert_eq!(status, 200, "the posture reads: {body}");
+    assert_eq!(
+        body,
+        serde_json::json!({ "mode": "restricted", "trusted": false, "model": "route-x" }),
+        "the untrusted posture reads honestly: {body}"
+    );
+
+    let (status, body) =
+        post_json(&client, &format!("{base}/v1/trust"), serde_json::json!({})).await;
+    assert_eq!(status, 200, "the lift is acknowledged: {body}");
+    assert_eq!(
+        body,
+        serde_json::json!({ "trusted": true, "posture": "default" }),
+        "the answer carries the posture the policy now carries: {body}"
+    );
+    let (_, body) = get_json(&client, &format!("{base}/v1/mode")).await;
+    assert_eq!(
+        body["trusted"],
+        serde_json::json!(true),
+        "the read follows the lift: {body}"
+    );
+    assert_eq!(
+        body["mode"],
+        serde_json::json!("default"),
+        "the mode line follows the lift: {body}"
+    );
+
+    // A refused lift (the trust-record write failed) is 400 with the
+    // honest reason, and nothing lifted.
+    let refusing: Arc<prax_frontend_gateway::state::TrustSwitch> =
+        Arc::new(|| Err("could not write the trust record".to_owned()));
+    let (broken, _state) = spawn_gateway_with(
+        Arc::new(EchoModel),
+        PolicyMode::AllowBash,
+        GatewayFixtures {
+            trust_switch: Some(refusing),
+            ..GatewayFixtures::default()
+        },
+    )
+    .await;
+    let (status, body) = post_json(
+        &client,
+        &format!("{broken}/v1/trust"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 400, "a refused lift is the client's ask: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("could not write the trust record"),
+        "the refusal carries the write failure: {body}"
+    );
+
+    // Unwired seams refuse honestly — never a pretend posture.
+    let (unwired, _state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let (status, body) = post_json(
+        &client,
+        &format!("{unwired}/v1/trust"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "no trust switch wired: the route refuses: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no trust switch"),
+        "the refusal says what is missing: {body}"
+    );
+    let (status, body) = get_json(&client, &format!("{unwired}/v1/mode")).await;
+    assert_eq!(
+        status, 400,
+        "no posture read wired: the route refuses: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no mode status"),
+        "the refusal says what is missing: {body}"
+    );
+}
+
+/// The rewind rig: a real session store, checkpoint ledger, and a tool
+/// registry carrying write + rewind (Allow policy on write), wired as
+/// the gateway's tool seam. The write tool is held out for seeding
+/// mutations through its own invoke path.
+struct RewindRig {
+    /// The fixtures for [`spawn_gateway_with`] (store + tools attached).
+    fixtures: GatewayFixtures,
+    /// The workspace root the tools are confined to.
+    root: WorkspaceRoot,
+    /// The write tool, for seeding a rewritable mutation.
+    write: Arc<WriteTool>,
+}
+
+fn rewind_rig() -> RewindRig {
+    let root_dir = std::env::temp_dir().join(format!("prax-gw-rewind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root_dir);
+    std::fs::create_dir_all(&root_dir).expect("workspace dir");
+    let root = WorkspaceRoot::new(root_dir);
+    let sink: Arc<dyn prax_sessions::core::EventSink> = Arc::new(InMemorySink::new());
+    let store: Arc<dyn SessionStore> = Arc::new(SessionCore::new(sink));
+    let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&store)));
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
+    let write = Arc::new(WriteTool::new(
+        root.clone(),
+        Arc::new(PermissionPolicyService {
+            policy: Arc::new(Policy::from_rules(
+                vec![Rule::exact("builtin/write", Effect::Allow)],
+                Effect::Deny,
+            )),
+        }),
+        Arc::new(ApprovalService::new(Arc::clone(&store))),
+        Arc::clone(&checkpoint),
+    ));
+    let write_impl = Arc::<WriteTool>::clone(&write);
+    registry
+        .register(write_impl)
+        .expect("the write tool registers");
+    let ledger: Arc<dyn prax_contract::ledger::EffectLedger> = checkpoint;
+    let rewind_tool = Arc::new(RewindTool::new(Arc::clone(&store), root.clone(), ledger));
+    registry
+        .register(rewind_tool)
+        .expect("the rewind tool registers");
+    let executor: Arc<dyn ToolExecutor> =
+        Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+    RewindRig {
+        fixtures: GatewayFixtures {
+            store: Some(store),
+            tools: Some((executor, registry)),
+            ..GatewayFixtures::default()
+        },
+        root,
+        write,
+    }
+}
+
+/// RED (gw part 1, rewind): `POST /v1/sessions/{id}/rewind` runs the
+/// `builtin/rewind` tool's exact invoke path — list, pick the latest,
+/// restore — and returns its note. An empty session refuses; a restored
+/// file holds its BEFORE bytes; the second rewind refuses (the first
+/// already undid the only rewritable operation); an unwired gateway
+/// refuses.
+#[tokio::test]
+async fn rewind_route_restores_the_latest_mutation_and_names_refusals() {
+    let rig = rewind_rig();
+    let root = rig.root.clone();
+    let (base, state) =
+        spawn_gateway_with(Arc::new(EchoModel), PolicyMode::AllowBash, rig.fixtures).await;
+    let client = reqwest::Client::new();
+    let (_, agent) = post_json(&client, &format!("{base}/v1/agents"), serde_json::json!({})).await;
+    let agent_uuid = uuid::Uuid::parse_str(agent["agent_id"].as_str().expect("id")).expect("uuid");
+    let agent = prax_contract::session::AgentId(agent_uuid);
+    let session = state.agent_session(&agent).expect("agent session");
+
+    // Nothing rewritable yet: the route refuses with the honest reason.
+    let (status, body) = post_json(
+        &client,
+        &format!("{base}/v1/sessions/{}/rewind", session.0),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 400, "an unmutated session refuses: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("nothing to rewind"),
+        "the refusal says the session has nothing rewritable: {body}"
+    );
+
+    // Seed the session's latest file mutation through the write tool's
+    // own invoke path (the same settle shape a model-driven write takes).
+    std::fs::write(root.as_path().join("notes.txt"), "the original").expect("seed file");
+    let ctx = prax_contract::tool::ToolContext {
+        session: session.clone(),
+        agent,
+        cancellation: prax_contract::tool::CancellationToken::new(),
+    };
+    let outcome = rig
+        .write
+        .invoke_with_session(
+            &ctx,
+            &serde_json::json!({ "path": "notes.txt", "content": "overwritten" }),
+        )
+        .expect("the write settles session-aware");
+    assert!(
+        matches!(outcome, prax_contract::tool::ToolOutcome::Succeeded { .. }),
+        "the write landed: {outcome:?}"
+    );
+
+    // The route: list, pick the latest, restore — the note comes back.
+    let (status, body) = post_json(
+        &client,
+        &format!("{base}/v1/sessions/{}/rewind", session.0),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "the restore is acknowledged: {body}");
+    assert!(
+        body["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("restored to its prior 12 bytes"),
+        "the note names what was restored: {body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.as_path().join("notes.txt")).expect("read back"),
+        "the original",
+        "the file holds its BEFORE content"
+    );
+
+    // The second rewind refuses: the only rewritable operation is
+    // already undone (durably, per the tool's own marker).
+    let (status, body) = post_json(
+        &client,
+        &format!("{base}/v1/sessions/{}/rewind", session.0),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "a session with nothing left rewritable refuses: {body}"
+    );
+
+    // No tools wired: the honest refusal.
+    let (unwired, unwired_state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let unwired_session = unwired_state.create_session().expect("session");
+    let (status, body) = post_json(
+        &client,
+        &format!("{unwired}/v1/sessions/{}/rewind", unwired_session.0),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 400, "no tools wired: the route refuses: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no tool executor"),
+        "the refusal says what is missing: {body}"
+    );
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+/// One of every committed event kind the TUI's backend consumes, as one
+/// appendable batch (seqs 0..=7): the turn bracket, the user message,
+/// the assistant message with usage, the tool call AND its settled
+/// result body, a compaction marker, a system note, and the interrupted
+/// turn end (the cancellation vocabulary).
+fn tui_consumed_event_batch() -> Vec<prax_contract::session::SessionEventData> {
+    use prax_contract::llm::TokenUsage;
+    use prax_contract::session::{
+        AssistantSurface, AttemptId, CompactionId, DerivedSurface, StepId, SurfaceOp,
+        TurnEndReason, TurnId,
+    };
+    use prax_contract::tool::{Provenance, ToolCallId, ToolOutcome};
+
+    vec![
+        prax_contract::session::SessionEventData::TurnStart { turn: TurnId(1) },
+        prax_contract::session::SessionEventData::UserMessage {
+            message: prax_contract::llm::RequestMessage::User {
+                content: vec![prax_contract::llm::ContentBlock::Text {
+                    text: "hi".to_owned(),
+                }],
+            },
+            surface: DerivedSurface {
+                op: SurfaceOp::Append,
+            },
+        },
+        prax_contract::session::SessionEventData::AssistantMessage {
+            turn: TurnId(1),
+            step: StepId(1),
+            attempt: AttemptId(1),
+            content: vec![prax_contract::llm::ContentBlock::Text {
+                text: "hello".to_owned(),
+            }],
+            usage: Some(TokenUsage {
+                input: 10,
+                output: 5,
+                ..TokenUsage::default()
+            }),
+            surface: AssistantSurface {
+                op: SurfaceOp::Append,
+            },
+        },
+        prax_contract::session::SessionEventData::ToolCall {
+            turn: TurnId(1),
+            step: StepId(1),
+            call: ToolCallId("call-1".to_owned()),
+            name: "builtin/run".to_owned(),
+            arguments: "{\"command\":\"echo hi\"}".to_owned(),
+        },
+        prax_contract::session::SessionEventData::ToolResult {
+            turn: TurnId(1),
+            step: StepId(1),
+            call: ToolCallId("call-1".to_owned()),
+            outcome: ToolOutcome::Succeeded {
+                value: serde_json::json!({}),
+                content: vec![prax_contract::llm::ContentBlock::Text {
+                    text: "ran".to_owned(),
+                }],
+                provenance: Provenance {
+                    provider: "test".to_owned(),
+                    operation: None,
+                    policy: None,
+                },
+            },
+            surface: DerivedSurface {
+                op: SurfaceOp::Append,
+            },
+        },
+        prax_contract::session::SessionEventData::Compaction {
+            compaction: CompactionId(uuid::Uuid::new_v4()),
+            // The store refuses a marker whose cutoff is not the seq
+            // immediately before it: this batch's marker lands at seq 5,
+            // after tool/result (seq 4).
+            through_seq: prax_contract::session::SessionSeq(4),
+            summary: "the summary".to_owned(),
+        },
+        prax_contract::session::SessionEventData::SystemMessage {
+            message: "a note".to_owned(),
+            surface: DerivedSurface {
+                op: SurfaceOp::Append,
+            },
+        },
+        prax_contract::session::SessionEventData::TurnEnd {
+            turn: TurnId(1),
+            reason: TurnEndReason::Interrupted,
+        },
+    ]
+}
+
+/// The SSE surface audit (gw part 1, events): every committed event
+/// kind the TUI's backend consumes — user/assistant/system messages,
+/// tool call AND result bodies, usage, compaction, the interrupted turn
+/// end — rides the replay from seq 0. This pins the carried set against
+/// drift; a future event kind the TUI grows must join this test.
+#[tokio::test]
+async fn sse_replays_every_event_kind_the_tui_consumes() {
+    use prax_contract::session::now_millis;
+
+    let (base, state) = spawn_gateway(Arc::new(EchoModel), PolicyMode::AllowBash).await;
+    let session = state.create_session().expect("session");
+    let handle = state.sessions.open(&session).expect("opens");
+    handle
+        .append(tui_consumed_event_batch(), now_millis())
+        .expect("appends");
+
+    // The replay from seq 0: every line the TUI consumes crosses.
+    let mut stream = reqwest::Client::new()
+        .get(format!("{base}/v1/sessions/{}/events", session.0))
+        .send()
+        .await
+        .expect("opens SSE")
+        .bytes_stream();
+    let mut seen = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !seen.contains("turn/end") {
+        match tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
+            Ok(Some(chunk)) => seen.push_str(&String::from_utf8_lossy(&chunk.expect("chunk"))),
+            _ => break,
+        }
+    }
+    let lines: Vec<serde_json::Value> = seen
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect();
+    let has_tag = |tag: &str| {
+        lines
+            .iter()
+            .any(|line| line["event"] == serde_json::json!(tag))
+    };
+    for tag in [
+        "turn/start",
+        "user/message",
+        "assistant/message",
+        "tool/call",
+        "tool/result",
+        "compaction",
+        "system/message",
+        "turn/end",
+    ] {
+        assert!(has_tag(tag), "the replay carries {tag}: {seen}");
+    }
+    let assistant = lines
+        .iter()
+        .find(|line| line["event"] == serde_json::json!("assistant/message"))
+        .expect("the assistant line");
+    assert_eq!(
+        assistant["data"]["usage"]["input"],
+        serde_json::json!(10),
+        "usage rides the assistant line: {assistant}"
+    );
+    let result = lines
+        .iter()
+        .find(|line| line["event"] == serde_json::json!("tool/result"))
+        .expect("the tool-result line");
+    assert!(
+        result["data"]["outcome"].is_object(),
+        "the settled outcome body rides the line: {result}"
+    );
+    assert!(
+        seen.contains("ran"),
+        "the result's text is in the body: {seen}"
+    );
+    let end = lines
+        .iter()
+        .find(|line| line["event"] == serde_json::json!("turn/end"))
+        .expect("the turn-end line");
+    assert_eq!(
+        end["data"]["reason"],
+        serde_json::json!("Interrupted"),
+        "cancellation settles as the interrupted reason: {end}"
     );
 }

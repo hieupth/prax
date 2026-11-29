@@ -35,17 +35,20 @@ pub struct GatewayRouter {
 pub fn router(state: Arc<GatewayState>) -> GatewayRouter {
     let auth_token = state.token.clone();
     let protected = Router::new()
-        .route("/v1/sessions", post(create_session))
+        .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/agents", post(create_agent))
         .route("/v1/agents/{id}/status", get(agent_status))
         .route("/v1/agents/{id}/messages", post(submit_message))
         .route("/v1/agents/{id}/cancel", post(cancel_agent_turn))
         .route("/v1/sessions/{id}/events", get(session_events))
         .route("/v1/sessions/{id}/events.json", get(session_events_json))
+        .route("/v1/sessions/{id}/compact", post(compact_session))
+        .route("/v1/sessions/{id}/rewind", post(rewind_session))
         .route("/v1/approvals", get(approval_stream))
         .route("/v1/approvals/pending", get(pending_approvals))
         .route("/v1/approvals/{id}/respond", post(respond_approval))
-        .route("/v1/mode", post(set_mode))
+        .route("/v1/trust", post(trust_workspace))
+        .route("/v1/mode", get(current_mode).post(set_mode))
         .layer(axum::middleware::from_fn(move |req, next| {
             let expected = auth_token.clone();
             async move { authorize(req, next, expected).await }
@@ -148,6 +151,21 @@ async fn create_session(
 ) -> Result<Json<serde_json::Value>, GatewayApiError> {
     let session = state.create_session()?;
     Ok(Json(json!({ "session_id": session.0 })))
+}
+
+/// The durable session listing (the `--continue` fact): every session
+/// with a durable log, newest durable write first, the last write in
+/// epoch millis. A frontend picks `[0]` and never touches the store's
+/// directory. An empty listing (`{"sessions":[]}`) is the honest answer
+/// of a store with no durable sessions.
+async fn list_sessions(State(state): State<Arc<GatewayState>>) -> Json<serde_json::Value> {
+    let listed = state.sessions.list_recent();
+    Json(json!({
+        "sessions": listed
+            .iter()
+            .map(|(id, modified)| json!({ "id": id.0, "modified": modified.0 }))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 async fn create_agent(
@@ -438,6 +456,38 @@ async fn session_events_json(
     Ok(Json(json!({ "events": lines, "has_more": has_more })))
 }
 
+/// Compact one session now (`POST /v1/sessions/{id}/compact`): the
+/// operator's manual compaction through the contract compactor seam —
+/// the same `CompactorSlot` the agent loop's turn boundary resolves.
+/// `200` carries the compaction id (the marker event — the log is never
+/// rewritten); `400` names the refusal (no compactor wired, nothing to
+/// compact, an unsafe boundary, a failed summary); the store's own
+/// statuses follow the shared error map (404 unknown, 503 refused).
+async fn compact_session(
+    State(state): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, GatewayApiError> {
+    let session = parse_session(&id)?;
+    let compaction = state.compact_session(&session).await?;
+    Ok(Json(json!({ "compaction": compaction.0 })))
+}
+
+/// Undo the session's most recent rewritable file mutation
+/// (`POST /v1/sessions/{id}/rewind`): the `builtin/rewind` tool's exact
+/// invoke path — list, pick the latest, restore — with the owning agent
+/// resolved through the registry so the restore's effect ledger names
+/// the real caller. `200` carries the tool's note; `400` the refusal
+/// (no tools wired, nothing rewritable, the restore itself failed);
+/// `404` when no agent owns the session.
+async fn rewind_session(
+    State(state): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, GatewayApiError> {
+    let session = parse_session(&id)?;
+    let note = state.rewind_latest(&session)?;
+    Ok(Json(json!({ "note": note })))
+}
+
 /// Map one approval-feed item to a frame: a notice, a lag gap, or the
 /// end. The feed has no cursor — the reliable resume is the snapshot
 /// route — so `resume` is `None`.
@@ -551,6 +601,35 @@ async fn set_mode(
     }
 }
 
+/// The live posture (`GET /v1/mode`) — the status-line facts a frontend
+/// renders honestly: the tracked mode name, the trust fact (the
+/// untrusted posture included), and the resolved model route. `400`
+/// when no posture read is wired into this gateway: it cannot report a
+/// posture it cannot read.
+async fn current_mode(
+    State(state): State<Arc<GatewayState>>,
+) -> Result<Json<serde_json::Value>, GatewayApiError> {
+    let status = state.mode_status()?;
+    Ok(Json(json!({
+        "mode": status.mode,
+        "trusted": status.trusted,
+        "model": status.model,
+    })))
+}
+
+/// Trust the workspace (`POST /v1/trust`): the boot's trust lift — the
+/// wired seam persists the operator-level trust record FIRST (a failed
+/// write refuses and the session stays restricted) and lifts the live
+/// policy through the boot's composition. `200` carries the posture
+/// name the policy now carries; `400` the honest refusal (no lift
+/// wired, or the record write failed).
+async fn trust_workspace(
+    State(state): State<Arc<GatewayState>>,
+) -> Result<Json<serde_json::Value>, GatewayApiError> {
+    let posture = state.trust()?;
+    Ok(Json(json!({ "trusted": true, "posture": posture })))
+}
+
 fn parse_agent(id: &str) -> Result<AgentId, GatewayApiError> {
     uuid::Uuid::parse_str(id)
         .map(AgentId)
@@ -588,6 +667,10 @@ impl axum::response::IntoResponse for GatewayApiError {
             // A store refusal is not the client's missing resource and
             // not (necessarily) a bug: name it as the store failing.
             GatewayError::Session(_) => StatusCode::SERVICE_UNAVAILABLE,
+            // A live operation this gateway cannot fulfill (a seam not
+            // wired, or the operation itself refused): the client asked
+            // well but the answer is no — 400 with the honest reason.
+            GatewayError::Refused(_) => StatusCode::BAD_REQUEST,
         };
         (status, Json(json!({ "error": self.0.to_string() }))).into_response()
     }

@@ -87,6 +87,14 @@ pub struct GatewayPlugin {
     /// composition root (see [`state::ModeSwitch`]); `None` means
     /// `POST /v1/mode` honestly refuses.
     mode_switch: Option<Arc<state::ModeSwitch>>,
+    /// The workspace-trust lift, handed in as data by the composition
+    /// root (see [`state::TrustSwitch`]); `None` means `POST /v1/trust`
+    /// honestly refuses.
+    trust_switch: Option<Arc<state::TrustSwitch>>,
+    /// The live-posture read, handed in as data by the composition root
+    /// (see [`state::ModeStatusRead`]); `None` means `GET /v1/mode`
+    /// honestly refuses.
+    mode_status: Option<Arc<state::ModeStatusRead>>,
 }
 
 impl std::fmt::Debug for GatewayPlugin {
@@ -96,6 +104,8 @@ impl std::fmt::Debug for GatewayPlugin {
         f.debug_struct("GatewayPlugin")
             .field("token", &self.token.is_some())
             .field("mode_switch", &self.mode_switch.is_some())
+            .field("trust_switch", &self.trust_switch.is_some())
+            .field("mode_status", &self.mode_status.is_some())
             .finish()
     }
 }
@@ -108,6 +118,8 @@ impl GatewayPlugin {
         Self {
             token,
             mode_switch: None,
+            trust_switch: None,
+            mode_status: None,
         }
     }
 
@@ -118,6 +130,25 @@ impl GatewayPlugin {
     #[must_use]
     pub fn with_mode_switch(mut self, switch: Arc<state::ModeSwitch>) -> Self {
         self.mode_switch = Some(switch);
+        self
+    }
+
+    /// Attach the workspace-trust lift the composition root composed
+    /// (persist record first, then lift the live policy): `POST
+    /// /v1/trust` calls it, so a frontend trusts the workspace over
+    /// HTTP with the same fail-closed order as the TUI's `/trust`.
+    #[must_use]
+    pub fn with_trust_switch(mut self, switch: Arc<state::TrustSwitch>) -> Self {
+        self.trust_switch = Some(switch);
+        self
+    }
+
+    /// Attach the live-posture read the composition root composed:
+    /// `GET /v1/mode` reports what it returns, so a frontend renders
+    /// its status line from the same cells the switches mutate.
+    #[must_use]
+    pub fn with_mode_status(mut self, read: Arc<state::ModeStatusRead>) -> Self {
+        self.mode_status = Some(read);
         self
     }
 }
@@ -168,15 +199,38 @@ impl Plugin for GatewayPlugin {
             Arc::clone(&driver_slot.driver),
             self.token.clone(),
         );
-        // Post-turn compaction rides the AGENT LOOP's turn boundary:
-        // the driver resolves the compactor (`prax/compactor`) itself
-        // and names a failure durably — this gateway carries no second
-        // trigger, or every served turn would compact twice.
-        // The mode switch is the composition root's data: attach it when
-        // the boot wired one, so `POST /v1/mode` reaches the live policy
-        // without this plugin ever naming the policy engine.
+        // Post-turn compaction still rides the AGENT LOOP's turn
+        // boundary alone — a second trigger there would compact every
+        // served turn twice. What this gateway mounts is the OPERATOR's
+        // manual compact (`POST /v1/sessions/{id}/compact`) over the
+        // same CONTRACT compactor slot the loop resolves; a posture
+        // without the compaction plugin leaves the route refusing
+        // honestly.
+        if let Ok(slot) = ctx.try_service::<prax_contract::session::CompactorSlot>() {
+            state = state.with_compactor(Arc::clone(&slot.compactor));
+        }
+        // The rewind route runs the rewind tool's invoke path through
+        // the CONTRACT tool slots; a posture without them refuses.
+        if let Ok(executor_slot) = ctx.try_service::<prax_contract::tool::ToolExecutorSlot>()
+            && let Ok(registry_slot) = ctx.try_service::<prax_contract::tool::ToolRegistrySlot>()
+        {
+            state = state.with_tools(
+                Arc::clone(&executor_slot.executor),
+                Arc::clone(&registry_slot.registry),
+            );
+        }
+        // The switches and the posture read are the composition root's
+        // data: attach them when the boot wired them, so the mode/trust
+        // routes reach the live policy without this plugin ever naming
+        // the policy engine.
         if let Some(switch) = &self.mode_switch {
             state = state.with_mode_switch(Arc::clone(switch));
+        }
+        if let Some(switch) = &self.trust_switch {
+            state = state.with_trust_switch(Arc::clone(switch));
+        }
+        if let Some(read) = &self.mode_status {
+            state = state.with_mode_status(Arc::clone(read));
         }
         let state = Arc::new(state);
         // Route `ask` verdicts from the booted bash tool to humans.

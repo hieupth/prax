@@ -986,6 +986,16 @@ pub trait SessionStore: Send + Sync {
     /// id; [`SessionError::Persistence`] when the stored log cannot be
     /// replayed.
     fn open(&self, id: &SessionId) -> Result<SessionHandle, SessionError>;
+
+    /// Every durable session, most recently written first: `(id, last
+    /// durable write)` pairs. The ordering fact is the backend's own
+    /// last-write time, so a frontend picks the newest session without
+    /// ever touching the store's directory. The default lists nothing:
+    /// backends without a durable listing (memory-only) keep the
+    /// honest empty answer.
+    fn list_recent(&self) -> Vec<(SessionId, Timestamp)> {
+        Vec::new()
+    }
 }
 
 /// A live session handle: the consumer's view of one session log.
@@ -1164,6 +1174,19 @@ pub trait AgentRegistry: Send + Sync {
     ///
     /// [`RegistryError::UnknownAgent`] when the id is not registered.
     fn get(&self, agent: &AgentId) -> Result<AgentEntry, RegistryError>;
+
+    /// The agent that owns `session` — the reverse of [`AgentEntry`]'s
+    /// `session` field, for callers that hold a session id and need the
+    /// real owning agent (effect audit trails). The default refuses:
+    /// registries without a reverse index name no agent.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownAgent`] when no registered agent owns
+    /// the session.
+    fn agent_for(&self, _session: &SessionId) -> Result<AgentId, RegistryError> {
+        Err(RegistryError::UnknownAgent)
+    }
 
     /// Admit a command, at most once per
     /// `(principal, agent, command_id)`. A replay returns
