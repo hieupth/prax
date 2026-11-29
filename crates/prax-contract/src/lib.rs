@@ -83,7 +83,6 @@
 //!
 //! Every public item is documented; every example in the docs is a test.
 //!
-//! [`Service`]: cordis_core::Service
 
 pub mod approval;
 pub mod auth;
@@ -94,7 +93,6 @@ pub mod llm;
 pub mod orchestration;
 pub mod prompt;
 pub mod sandbox;
-pub mod service;
 pub mod session;
 pub mod terminal;
 pub mod text;

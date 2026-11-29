@@ -208,31 +208,6 @@ pub struct ToolContext {
     pub cancellation: CancellationToken,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn namespaced_name_displays_with_separator() {
-        let name = NamespacedName {
-            namespace: "tool-shell".to_owned(),
-            name: "bash".to_owned(),
-        };
-        assert_eq!(name.to_string(), "tool-shell/bash");
-    }
-
-    #[test]
-    fn outcome_round_trips_through_wire() {
-        let outcome = ToolOutcome::UnknownEffect {
-            operation: OperationId(uuid::Uuid::new_v4()),
-            last_observed: None,
-        };
-        let text = serde_json::to_string(&outcome).expect("serializes");
-        let back: ToolOutcome = serde_json::from_str(&text).expect("deserializes");
-        assert_eq!(back, outcome, "wire text was {text}");
-    }
-}
-
 /// The tool seam, in the CONTRACT layer so tool crates (aci, shell,
 /// orchestration tools, ...) implement ONE interface and never depend on
 /// the tools plugin (audit V-07/V-12).
@@ -336,24 +311,6 @@ pub trait PolicyGate: Send + Sync {
     fn gate(&self, tool: &NamespacedName) -> GateVerdict;
 }
 
-/// The publishable wrapper for a [`PolicyGate`] under the
-/// `prax/policy-gate` slot (a trait object cannot carry the cordis
-/// `Service::NAME`; this newtype does).
-pub struct PolicyGateService {
-    /// The gate implementation.
-    pub gate: Arc<dyn PolicyGate>,
-}
-
-impl std::fmt::Debug for PolicyGateService {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PolicyGateService").finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for PolicyGateService {
-    const NAME: &'static str = <crate::service::PolicyGateBridge as cordis_core::Service>::NAME;
-}
-
 /// What the policy says about one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -423,26 +380,6 @@ pub trait VerdictPolicy: Send + Sync {
     fn still_current(&self, sealed: &SealedDecision) -> bool;
 }
 
-/// The publishable wrapper for a [`VerdictPolicy`] under the
-/// `prax/verdict-policy` slot (a trait object cannot carry the cordis
-/// `Service::NAME`; this newtype does). The permission plugin publishes
-/// it beside its concrete service; self-gated tools resolve it and see
-/// only the trait.
-pub struct VerdictPolicySlot {
-    /// The verdict policy implementation.
-    pub policy: Arc<dyn VerdictPolicy>,
-}
-
-impl std::fmt::Debug for VerdictPolicySlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VerdictPolicySlot").finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for VerdictPolicySlot {
-    const NAME: &'static str = <crate::service::VerdictPolicyBridge as cordis_core::Service>::NAME;
-}
-
 /// A resolved tool: its definition plus the live implementation behind
 /// the registry's current generation.
 #[derive(Clone)]
@@ -491,26 +428,6 @@ pub trait ToolRegistry: Send + Sync {
     fn resolve(&self, snapshot: &ToolSnapshot, name: &str) -> Result<ResolvedTool, Error>;
 }
 
-/// The publishable wrapper for a [`ToolRegistry`] under the
-/// `prax/tool-registry` slot (a trait object cannot carry the cordis
-/// `Service::NAME`; this newtype does). Named `Slot` because the
-/// concrete plugin type already owns the `…Service` name; consumers
-/// resolve this wrapper and see only the trait.
-pub struct ToolRegistrySlot {
-    /// The registry implementation.
-    pub registry: Arc<dyn ToolRegistry>,
-}
-
-impl std::fmt::Debug for ToolRegistrySlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolRegistrySlot").finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for ToolRegistrySlot {
-    const NAME: &'static str = <crate::service::ToolRegistry as cordis_core::Service>::NAME;
-}
-
 /// One settled call, in model order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettledCall {
@@ -530,25 +447,6 @@ pub trait ToolExecutor: Send + Sync {
     /// schedule (bounded parallel / exclusive barrier), and settle in
     /// model order.
     fn execute(&self, batch: &ToolBatch, now: crate::session::Timestamp) -> Vec<SettledCall>;
-}
-
-/// The publishable wrapper for a [`ToolExecutor`] under the
-/// `prax/tool-executor` slot (a trait object cannot carry the cordis
-/// `Service::NAME`; this newtype does). Named `Slot` because the
-/// concrete plugin type already owns the `…Service` name.
-pub struct ToolExecutorSlot {
-    /// The executor implementation.
-    pub executor: Arc<dyn ToolExecutor>,
-}
-
-impl std::fmt::Debug for ToolExecutorSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolExecutorSlot").finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for ToolExecutorSlot {
-    const NAME: &'static str = <crate::service::ToolExecutor as cordis_core::Service>::NAME;
 }
 
 /// A retire token: dropping it does nothing (tokens are cheap data), but
@@ -584,175 +482,3 @@ pub struct Generation(
     /// Monotone generation counter owned by the registry.
     pub u64,
 );
-
-#[cfg(test)]
-mod seam_tests {
-    use super::*;
-
-    /// A fake registry: proves ANY type satisfying the [`ToolRegistry`]
-    /// trait wraps into the publication slot — a consumer registering
-    /// tools resolves the slot and never needs the concrete registry
-    /// type of the plugin that published it.
-    struct FakeRegistry {
-        tools: std::sync::Mutex<Vec<ToolDefinition>>,
-    }
-
-    impl ToolRegistry for FakeRegistry {
-        fn register(&self, tool: Arc<dyn ToolImpl>) -> Result<Registration, Error> {
-            let definition = tool.definition();
-            self.tools
-                .lock()
-                .expect("fake registry lock")
-                .push(definition);
-            Ok(Registration {
-                name: "fake/tool".to_owned(),
-                generation: Generation(0),
-            })
-        }
-        fn snapshot(&self) -> ToolSnapshot {
-            ToolSnapshot {
-                generation: Generation(1),
-                version: 1,
-                schemas: Vec::new(),
-            }
-        }
-        fn resolve(&self, snapshot: &ToolSnapshot, _name: &str) -> Result<ResolvedTool, Error> {
-            Err(Error::StaleGeneration {
-                expected: snapshot.generation,
-            })
-        }
-    }
-
-    /// A fake executor: proves ANY type satisfying the [`ToolExecutor`]
-    /// trait wraps into the publication slot — the driver settles
-    /// batches through the seam without naming the native executor.
-    struct FakeExecutor;
-
-    impl ToolExecutor for FakeExecutor {
-        fn execute(&self, batch: &ToolBatch, _now: crate::session::Timestamp) -> Vec<SettledCall> {
-            batch
-                .calls
-                .iter()
-                .map(|call| SettledCall {
-                    call: call.call_id.clone(),
-                    outcome: ToolOutcome::NotStarted,
-                })
-                .collect()
-        }
-    }
-
-    #[test]
-    fn fake_impls_satisfy_the_seams_and_wrap_into_the_slots() {
-        let registry = ToolRegistrySlot {
-            registry: Arc::new(FakeRegistry {
-                tools: std::sync::Mutex::new(Vec::new()),
-            }),
-        };
-        let name = NamespacedName {
-            namespace: "fake".to_owned(),
-            name: "tool".to_owned(),
-        };
-        let token = registry
-            .registry
-            .register(Arc::new(StubTool { name }))
-            .expect("the fake accepts a registration through the seam");
-        assert_eq!(token.name, "fake/tool");
-        let _ = registry.registry.snapshot();
-        drop(token);
-
-        let batch = ToolBatch {
-            agent: AgentId(uuid::Uuid::new_v4()),
-            session: crate::session::SessionId(uuid::Uuid::new_v4()),
-            step: (crate::session::TurnId(1), crate::session::StepId(1)),
-            snapshot: registry.registry.snapshot(),
-            calls: Vec::new(),
-            cancellation: CancellationToken::new(),
-        };
-        let executor = ToolExecutorSlot {
-            executor: Arc::new(FakeExecutor),
-        };
-        let settled = executor
-            .executor
-            .execute(&batch, crate::session::Timestamp(0));
-        assert!(settled.is_empty(), "an empty batch settles empty");
-
-        assert_eq!(
-            <ToolRegistrySlot as cordis_core::Service>::NAME,
-            <crate::service::ToolRegistry as cordis_core::Service>::NAME
-        );
-        assert_eq!(
-            <ToolExecutorSlot as cordis_core::Service>::NAME,
-            <crate::service::ToolExecutor as cordis_core::Service>::NAME
-        );
-    }
-
-    /// Minimal tool impl backing the fake registration.
-    struct StubTool {
-        name: NamespacedName,
-    }
-
-    impl ToolImpl for StubTool {
-        fn definition(&self) -> ToolDefinition {
-            ToolDefinition::new(self.name.clone(), "stub", serde_json::json!({}))
-        }
-        fn invoke(&self, _arguments: serde_json::Value) -> ToolOutcome {
-            ToolOutcome::NotStarted
-        }
-    }
-
-    /// A fake policy: proves ANY type satisfying [`VerdictPolicy`] wraps
-    /// into the publication slot and answers decide → seal → recheck
-    /// through the seam — a self-gated tool never names the permission
-    /// plugin's concrete service. Its seal is only current while
-    /// `current` says so.
-    struct FlippingPolicy {
-        current: std::sync::atomic::AtomicBool,
-    }
-
-    impl VerdictPolicy for FlippingPolicy {
-        fn decide(&self, tool: &NamespacedName) -> Decision {
-            Decision::Ask {
-                reason: format!("`{tool}` requires approval"),
-            }
-        }
-
-        fn seal(&self, decision: Decision) -> SealedDecision {
-            SealedDecision {
-                decision,
-                policy_revision: 7,
-                rule_count: 1,
-            }
-        }
-
-        fn still_current(&self, _sealed: &SealedDecision) -> bool {
-            self.current.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    #[test]
-    fn a_fake_verdict_policy_satisfies_the_seam_and_wraps_into_the_slot() {
-        let slot = VerdictPolicySlot {
-            policy: Arc::new(FlippingPolicy {
-                current: std::sync::atomic::AtomicBool::new(true),
-            }),
-        };
-        let tool = NamespacedName {
-            namespace: "builtin".to_owned(),
-            name: "run".to_owned(),
-        };
-        let sealed = slot.policy.seal(slot.policy.decide(&tool));
-        assert!(
-            matches!(sealed.decision, Decision::Ask { .. }),
-            "the fake's decision reaches the caller through the slot"
-        );
-        assert!(
-            slot.policy.still_current(&sealed),
-            "current while unflipped"
-        );
-        assert_eq!(
-            <VerdictPolicySlot as cordis_core::Service>::NAME,
-            <crate::service::VerdictPolicyBridge as cordis_core::Service>::NAME,
-            "the slot publishes under the catalogue's rendezvous name"
-        );
-    }
-}

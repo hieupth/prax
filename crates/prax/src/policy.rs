@@ -87,10 +87,6 @@ pub struct ModeComposition {
     trusted: std::sync::Arc<AtomicBool>,
 }
 
-impl cordis_core::Service for ModeComposition {
-    const NAME: &'static str = "prax/mode-composition";
-}
-
 impl std::fmt::Debug for ModeComposition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ModeComposition")

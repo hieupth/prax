@@ -3,21 +3,19 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use cordis_core::Plugin as _;
 use prax_approval::approval::ApprovalService;
-use prax_builtin_tools::BuiltinToolsPlugin;
-use prax_contract::approval::{ApprovalLedger, ApprovalLedgerSlot};
-use prax_contract::ledger::{EffectLedger, EffectLedgerSlot};
+use prax_builtin_tools::{BuiltinToolDeps, mount_builtin_tools};
+use prax_contract::approval::ApprovalLedger;
+use prax_contract::ledger::EffectLedger;
 use prax_contract::llm::{
     ContentBlock, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelClient, ModelRoute,
 };
 use prax_contract::orchestration::ChildTurnRunner;
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::SessionId;
-use prax_contract::session::{SessionStore, SessionStoreSlot};
-use prax_contract::tool::{
-    ToolExecutor, ToolRegistry, ToolRegistrySlot, VerdictPolicy, VerdictPolicySlot,
-};
+use prax_contract::session::SessionStore;
+use prax_contract::terminal::TerminalExecutor;
+use prax_contract::tool::{ToolExecutor, ToolRegistry, VerdictPolicy};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ReactDriver};
 use prax_llm_openai_provider::client::AssembledAttempt;
 use prax_permission_policy::PermissionPolicyService;
@@ -135,7 +133,7 @@ impl Sim {
     /// # Panics
     ///
     /// Panics on filesystem failures creating the workspace.
-    pub async fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let workspace =
             std::env::temp_dir().join(format!("prax-user-sim-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&workspace);
@@ -162,32 +160,11 @@ impl Sim {
             engine: Arc::clone(&engine),
         });
 
-        // Mount the builtin tools through the plugin's real apply: the
-        // plugin resolves its seams (registry, executor seam, verdict
-        // policy, approval ledger, effect ledger) from a live context —
-        // exactly what the assembler does after boot. Every seam rides
-        // its CONTRACT slot over the concrete service, wired with the
-        // provider plugins' own move-and-coerce discipline.
-        let ctx = cordis_core::Context::new();
-        let registry_seam = Arc::clone(&registry);
-        let registry_seam: Arc<dyn ToolRegistry> = registry_seam;
-        let _seat_registry = ctx
-            .provide(Arc::new(ToolRegistrySlot {
-                registry: registry_seam,
-            }))
-            .expect("provide registry");
-        let _seat_executor = ctx
-            .provide(Arc::new(prax_contract::terminal::TerminalExecutorService {
-                executor,
-            }))
-            .expect("provide executor");
-        let _seat_background = ctx
-            .provide(Arc::new(
-                prax_contract::background::BackgroundRegistrySlot {
-                    registry: Arc::new(prax_shell::background::BackgroundTaskRegistry::new(engine)),
-                },
-            ))
-            .expect("provide background registry");
+        // Mount the builtin tools over the sim's own handles — exactly
+        // what the assembler does after boot. The executor and the
+        // tracked background-task registry share the ONE engine (so
+        // `builtin/run` can background and `task_output` can read),
+        // and the sim's posture policy allows only `builtin/*`.
         let verdicts = Arc::new(PermissionPolicyService {
             policy: Arc::new(Policy::from_rules(
                 vec![Rule::exact("builtin/*", Effect::Allow)],
@@ -196,40 +173,30 @@ impl Sim {
         });
         let verdict_seam = Arc::clone(&verdicts);
         let verdict_seam: Arc<dyn VerdictPolicy> = verdict_seam;
-        let _seat_policy = ctx
-            .provide(Arc::new(VerdictPolicySlot {
-                policy: verdict_seam,
-            }))
-            .expect("provide policy");
         let approval_seam = Arc::clone(&approval);
         let approval_seam: Arc<dyn ApprovalLedger> = approval_seam;
-        let _seat_approval = ctx
-            .provide(Arc::new(ApprovalLedgerSlot {
-                ledger: approval_seam,
-            }))
-            .expect("provide approval");
         let ledger_seam = Arc::clone(&checkpoint);
         let ledger_seam: Arc<dyn EffectLedger> = ledger_seam;
-        let _seat_checkpoint = ctx
-            .provide(Arc::new(EffectLedgerSlot {
-                ledger: ledger_seam,
-            }))
-            .expect("provide checkpoint");
-        // The session store the todo/rewind tools persist through —
-        // builtin-tools requires it at apply time (the same log the
-        // checkpoint ledger above already writes).
-        let _seat_sessions = ctx
-            .provide(Arc::new(SessionStoreSlot {
-                store: Arc::clone(&sessions),
-            }))
-            .expect("provide session store");
-
-        let builtin = BuiltinToolsPlugin::new(workspace.clone());
-        let builtin_input = builtin.prepare(()).expect("infallible prepare");
-        builtin
-            .apply(ctx, &builtin_input)
-            .await
-            .expect("builtin tools mount");
+        let registry_seam = Arc::clone(&registry);
+        let registry_seam: Arc<dyn ToolRegistry> = registry_seam;
+        let executor_seam = Arc::clone(&executor);
+        let executor_seam: Arc<dyn TerminalExecutor> = executor_seam;
+        let background = Arc::new(prax_shell::background::BackgroundTaskRegistry::new(engine));
+        let background_seam = Arc::clone(&background);
+        let background_seam: Arc<dyn prax_contract::background::BackgroundRegistry> =
+            background_seam;
+        let deps = BuiltinToolDeps {
+            registry: registry_seam,
+            terminal: executor_seam,
+            verdicts: verdict_seam,
+            approvals: approval_seam,
+            ledger: ledger_seam,
+            sessions: Arc::clone(&sessions),
+            decider: None,
+            sandbox: None,
+            background: Some(background_seam),
+        };
+        mount_builtin_tools(&deps, &workspace).expect("builtin tools mount");
 
         let model = Arc::new(ScriptedModel {
             responses: Mutex::new(std::collections::VecDeque::new()),

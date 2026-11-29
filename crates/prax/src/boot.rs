@@ -8,11 +8,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cordis_core::{Context, Plugin};
 use prax_compaction::compact::{CompactionPolicy, CompactionService};
 use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::llm::ModelClient;
-use prax_contract::terminal::{TerminalExecutor, TerminalExecutorService};
+use prax_contract::terminal::TerminalExecutor;
 use prax_contract::tool::ToolRegistry;
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ReactDriver};
 use prax_frontend_gateway::http::router;
@@ -162,10 +161,6 @@ pub struct BootedStack {
     pub manager: Arc<prax_mcp_manager::McpManagerService>,
     /// The gateway state, when the boot serves.
     pub gateway: Option<Arc<prax_frontend_gateway::state::GatewayState>>,
-    /// The live boot context — resolve services from it.
-    /// MIGRATION(S10): the locator dies with the last consumer; every
-    /// reader below already takes the constructed fields instead.
-    pub ctx: Context,
     /// The ordered teardown list; `shutdown()` releases in reverse.
     pub teardown: Teardown,
     /// Where the gateway answers (serve mode only).
@@ -630,7 +625,8 @@ async fn assemble(
         config.gateway,
         policy.trusted,
     ));
-    let ctx = Context::new();
+    let verdicts = Arc::clone(&live_policy);
+    let verdicts: Arc<dyn prax_contract::tool::VerdictPolicy> = verdicts;
     let mut down = Teardown::default();
 
     // The session log and everything that lives in it: the durable
@@ -762,98 +758,22 @@ async fn assemble(
     // The fail-closed core: any `?` below releases what was built so
     // far before the error escapes — a half-booted stack never leaks.
     let wired = async {
-        // The seats the unconverted consumers resolve; the built
-        // handles follow right after.
-        // MIGRATION(S10): the builtin tools' apply resolves the
-        // registry (it registers into it); S10 takes the trait.
-        // MIGRATION(S9b): the orchestration plugin and the control
-        // tools resolve the same seat until their stage.
-        let _registry_publication = ctx
-            .provide(Arc::new(prax_contract::tool::ToolRegistrySlot {
-                registry: Arc::clone(&registry),
-            }))
-            .map_err(|error| format!("boot failed: tools: {error}"))?;
-
-        // The session log's seats: the consumers that have not
-        // converted still resolve their seams here.
-        // MIGRATION(S10): the builtin tools resolve the session store
-        // (todo, rewind), the approval ledger, and the effect ledger —
-        // S10 hands them the traits. The session store also serves the
-        // loop (MIGRATION(S8)), the gateway (MIGRATION(S9a)), and
-        // orchestration + control (MIGRATION(S9b)); the approval
-        // ledger also serves the gateway's pending-ask bridge
-        // (MIGRATION(S9a)). The seats die with their last reader.
-        // MIGRATION(S10): builtin (todo, rewind); MIGRATION(S9b):
-        // orchestration and control. The seat dies with its last
-        // reader.
-        let _sessions_publication = ctx
-            .provide(Arc::new(prax_contract::session::SessionStoreSlot {
-                store: Arc::clone(&sessions),
-            }))
-            .map_err(|error| format!("boot failed: session: {error}"))?;
-        let _approvals_publication = ctx
-            .provide(Arc::new(prax_contract::approval::ApprovalLedgerSlot {
-                ledger: Arc::clone(&approvals),
-            }))
-            .map_err(|error| format!("boot failed: approval: {error}"))?;
-        let _ledger_publication = ctx
-            .provide(Arc::new(prax_contract::ledger::EffectLedgerSlot {
-                ledger: Arc::clone(&ledger),
-            }))
-            .map_err(|error| format!("boot failed: checkpoint-policy: {error}"))?;
-
-        // permission-policy: the engine is built above and carried by
-        // the boot itself; no publication is needed for it. One bridge
-        // still travels through the context.
-        // MIGRATION(S9b): the orchestration plugin's apply resolves
-        // this gate (optionally) — the publication's LAST reader; S9b
-        // builds the manager with the gate directly and deletes it.
-        let gate = Arc::clone(&live_policy);
-        let gate: Arc<dyn prax_contract::tool::PolicyGate> = gate;
-        let _gate_publication = ctx
-            .provide(Arc::new(prax_contract::tool::PolicyGateService { gate }))
-            .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
-        // MIGRATION(S10): the builtin tools' apply still resolves the
-        // verdict slot; S10 hands them the trait directly.
-        let verdicts = Arc::clone(&live_policy);
-        let verdicts: Arc<dyn prax_contract::tool::VerdictPolicy> = verdicts;
-        let _verdict_publication = ctx
-            .provide(Arc::new(prax_contract::tool::VerdictPolicySlot {
-                policy: verdicts,
-            }))
-            .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
-
         // terminal: the contract seam the command tools resolve — and,
         // in `bwrap` mode, the confined executor wrapping the shell
         // engine, so the SAME argv the sandbox evidence records
         // confines the execution (receipt and enforcement cannot
         // drift). Both compositions construct the engine directly.
-        let (terminal_service, background) = match &bwrap {
+        let (terminal_executor, terminal_service, background) = match &bwrap {
             None => {
                 let shell = Arc::new(TerminalService::with_default_cwd(config.workspace.clone()));
                 let background = Arc::new(prax_shell::background::BackgroundTaskRegistry::new(
                     Arc::clone(&shell),
                 ));
-                // MIGRATION(S10): the builtin tools' apply resolves the
-                // executor seam; S10 takes the trait directly.
-                let _executor_publication = ctx
-                    .provide(Arc::new(prax_contract::terminal::TerminalExecutorService {
-                        executor: Arc::new(prax_shell::terminal_plugin::ConcreteTerminalExecutor {
-                            engine: Arc::clone(&shell),
-                        }),
-                    }))
-                    .map_err(|error| format!("boot failed: terminal: {error}"))?;
-                // MIGRATION(S10): the builtin tools resolve the
-                // background registry (`run_in_background`,
-                // `task_output`); S10 takes the trait directly.
-                let registry = Arc::clone(&background);
-                let registry: Arc<dyn prax_contract::background::BackgroundRegistry> = registry;
-                let _background_publication = ctx
-                    .provide(Arc::new(
-                        prax_contract::background::BackgroundRegistrySlot { registry },
-                    ))
-                    .map_err(|error| format!("boot failed: terminal: {error}"))?;
-                (shell, Some(background))
+                let executor = Arc::new(prax_shell::terminal_plugin::ConcreteTerminalExecutor {
+                    engine: Arc::clone(&shell),
+                });
+                let executor: Arc<dyn TerminalExecutor> = executor;
+                (executor, shell, Some(background))
             }
             Some(engine) => {
                 let service = prax_sandbox_linux::BwrapSandboxService::select(engine.clone())
@@ -868,12 +788,7 @@ async fn assemble(
                 let executor: Arc<dyn TerminalExecutor> = Arc::new(
                     prax_sandbox_linux::BwrapExecutor::new(inner, service.argv().to_vec()),
                 );
-                // MIGRATION(S10): as above — the builtin tools resolve
-                // the executor seam until S10.
-                let _publication = ctx
-                    .provide(Arc::new(TerminalExecutorService { executor }))
-                    .map_err(|error| format!("boot failed: terminal: {error}"))?;
-                (shell, None)
+                (executor, shell, None)
             }
         };
         down.push("terminal", {
@@ -884,19 +799,19 @@ async fn assemble(
         // composition published — its sweep (the Drop body) kills every
         // running task tree at the ordered teardown point. The bwrap
         // composition publishes no background slot, so nothing to sweep.
-        if let Some(registry) = background {
+        // The coerced seam travels to the builtin deps and the stack.
+        let background_seam: Option<Arc<dyn prax_contract::background::BackgroundRegistry>> =
+            match &background {
+                Some(registry) => {
+                    let registry = Arc::clone(registry);
+                    let registry: Arc<dyn prax_contract::background::BackgroundRegistry> = registry;
+                    Some(registry)
+                }
+                None => None,
+            };
+        if let Some(registry) = background.clone() {
             down.push("background", move || registry.release());
         }
-
-        // MIGRATION(S8): the loop's apply is this seat's only reader;
-        // S8 hands the driver the model directly and deletes it (the
-        // summarizer already holds the client).
-        let _model_publication = ctx
-            .provide(Arc::new(prax_contract::llm::ModelClientService {
-                model: Arc::clone(&model),
-                route: model_route.clone(),
-            }))
-            .map_err(|error| format!("boot failed: llm: {error}"))?;
 
         // sandbox: the preflight the command tool consults before every
         // dispatch — `unconfined` reports honestly, `bwrap` PROVES
@@ -910,14 +825,6 @@ async fn assemble(
                     .map_err(|error| format!("boot failed: sandbox: {error:?}"))?,
             ),
         };
-        // MIGRATION(S10): the builtin tools' apply resolves the seat;
-        // S10 takes the trait directly.
-        let _preflight_publication = ctx
-            .provide(Arc::new(prax_contract::sandbox::SandboxPreflightSlot {
-                preflight,
-            }))
-            .map_err(|error| format!("boot failed: sandbox: {error}"))?;
-
         // mcp-manager: each configured server spawns and handshakes at
         // configure; one that fails to start is dropped with a printed
         // warning (mount_mcp surfaces the warnings post-mount).
@@ -996,34 +903,53 @@ async fn assemble(
                         .to_owned())
                 })),
             };
-            // MIGRATION(S10): the builtin tools' apply is this seat's
-            // only reader; S10 hands them the decider directly.
-            let state = Arc::new(state);
-            let _decider_publication = ctx
-                .provide(Arc::new(prax_contract::approval::ApprovalDeciderService {
-                    decider: state.decider_bridge(),
-                }))
-                .map_err(|error| format!("boot failed: gateway: {error}"))?;
-            gateway_state = Some(Arc::clone(&state));
+            gateway_state = Some(Arc::new(state));
         }
 
         // Post-boot mounting, in order: the builtin tools (after the
         // gateway, when present, so the decider bridge resolves), then
-        // skill, then the MCP tools, then the orchestration plugin
-        // built over the live driver. MIGRATION(S9a): the gateway's
-        // apply still resolves the driver slot — the one seat this
-        // step keeps; S9a builds the gateway state directly.
+        // skill, then the MCP tools, then the delegation surface and
+        // its control tools over the live driver.
         let child_runner = Arc::clone(&driver);
         let child_runner: Arc<dyn prax_contract::orchestration::ChildTurnRunner> = child_runner;
 
-        let builtin = prax_builtin_tools::BuiltinToolsPlugin::new(config.workspace.clone());
-        let builtin_input = builtin
-            .prepare(())
-            .expect("builtin tools prepare is infallible");
-        builtin
-            .apply(ctx.clone(), &builtin_input)
-            .await
-            .map_err(|error| format!("builtin tools failed: {error:?}"))?;
+        let decider = gateway_state
+            .as_ref()
+            .map(prax_frontend_gateway::state::GatewayState::decider_bridge);
+        let decider: Option<Arc<dyn prax_contract::approval::ApprovalDecider>> = match decider {
+            Some(decider) => {
+                let decider: Arc<dyn prax_contract::approval::ApprovalDecider> = decider;
+                Some(decider)
+            }
+            None => None,
+        };
+        let builtin_deps = prax_builtin_tools::BuiltinToolDeps {
+            registry: Arc::clone(&registry),
+            terminal: Arc::clone(&terminal_executor),
+            verdicts: {
+                let v = Arc::clone(&live_policy);
+                let v: Arc<dyn prax_contract::tool::VerdictPolicy> = v;
+                v
+            },
+            approvals: Arc::clone(&approvals),
+            ledger: Arc::clone(&ledger),
+            sessions: Arc::clone(&sessions),
+            decider,
+            sandbox: Some(Arc::clone(&preflight)),
+            background: {
+                let b = background.clone();
+                let b: Option<Arc<dyn prax_contract::background::BackgroundRegistry>> = match b {
+                    Some(b) => {
+                        let b: Arc<dyn prax_contract::background::BackgroundRegistry> = b;
+                        Some(b)
+                    }
+                    None => None,
+                };
+                b
+            },
+        };
+        prax_builtin_tools::mount_builtin_tools(&builtin_deps, &config.workspace)
+            .map_err(|error| format!("builtin tools failed: {error}"))?;
 
         // skill: the catalogue's tool registers into the same registry
         // the boot owns (one door into the catalogue: list in the
@@ -1079,10 +1005,23 @@ async fn assemble(
             Arc::clone(&live_policy),
             Arc::clone(&composition),
             gateway_state,
+            Arc::clone(&terminal_executor),
+            background_seam,
+            std::sync::Arc::<dyn prax_contract::sandbox::SandboxPreflight>::clone(&preflight),
+            Arc::clone(&compactor),
         ))
     }
     .await;
-    let ((addr, app, listener), live_policy, composition, gateway) = match wired {
+    let (
+        (addr, app, listener),
+        live_policy,
+        composition,
+        gateway,
+        terminal,
+        background,
+        preflight,
+        compactor,
+    ) = match wired {
         Ok(bound) => bound,
         Err(error) => {
             // The half-built stack releases in reverse before the error
@@ -1092,50 +1031,6 @@ async fn assemble(
             return Err(error);
         }
     };
-    // The booted stack's handles: the services the steps above
-    // constructed, taken out of the context once every publication
-    // exists. A missing publication is a boot error here — the step
-    // that needed it built nothing to hand over. Every read is
-    // interim: the MIGRATION tag names the stage whose constructor
-    // replaces it.
-    // MIGRATION(S10): the builtin tools are the slot's last reader;
-    // S10 hands them the trait and the stack reads the live policy
-    // directly.
-    let verdicts = ctx
-        .try_service::<prax_contract::tool::VerdictPolicySlot>()
-        .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
-    // MIGRATION(S10): the seat's last reader is the builtin tools'
-    // apply; S10 wires the executor into the stack directly.
-    let terminal = ctx
-        .try_service::<prax_contract::terminal::TerminalExecutorService>()
-        .map_err(|error| format!("boot failed: terminal: {error}"))?;
-    // MIGRATION(S7): the llm plugin dies and the model client is
-    // constructed directly.
-    let model_service = ctx
-        .try_service::<prax_contract::llm::ModelClientService>()
-        .map_err(|error| format!("boot failed: llm: {error}"))?;
-    let model = Arc::clone(&model_service.model);
-    // The posture-conditional seams: absent where the composition
-    // mounts nothing (bwrap ships no background door).
-    // MIGRATION(S10): the builtin tools' apply resolves the seat (and
-    // this read takes the stack field) — S10 wires both directly
-    // (None under bwrap, as today).
-    let background = ctx
-        .try_service::<prax_contract::background::BackgroundRegistrySlot>()
-        .ok()
-        .map(|slot| Arc::clone(&slot.registry));
-    // MIGRATION(S10): the builtin tools' apply resolves the seat (and
-    // this read takes the stack field) — S10 wires both directly.
-    let preflight = ctx
-        .try_service::<prax_contract::sandbox::SandboxPreflightSlot>()
-        .ok()
-        .map(|slot| Arc::clone(&slot.preflight));
-    // MIGRATION(S9a): reads the seat the gateway's compact route uses;
-    // S9a deletes the seat and hands the constructed compactor out.
-    let compactor = ctx
-        .try_service::<prax_contract::session::CompactorSlot>()
-        .ok()
-        .map(|slot| Arc::clone(&slot.compactor));
     Ok(BootedStack {
         sessions,
         agents,
@@ -1146,19 +1041,18 @@ async fn assemble(
         },
         registry,
         executor,
-        verdicts: Arc::clone(&verdicts.policy),
+        verdicts: Arc::clone(&verdicts),
         approvals,
         ledger,
         live_policy,
         composition,
         model,
-        terminal: Arc::clone(&terminal.executor),
-        preflight,
+        terminal,
+        preflight: Some(preflight),
         background,
-        compactor,
+        compactor: Some(compactor),
         manager,
         gateway,
-        ctx,
         teardown: down,
         addr,
         app,

@@ -205,27 +205,6 @@ pub trait SubagentInterrupt: Send + Sync {
     ) -> Result<InterruptReport, InterruptRefused>;
 }
 
-/// The publishable manager slot under `prax/subagent-manager` (a trait
-/// object cannot carry the cordis `Service::NAME`; this newtype does).
-/// The orchestration plugin publishes it over its live manager; the
-/// control tools resolve the interrupt seam from it, so neither plugin
-/// names the other.
-pub struct SubagentManagerSlot {
-    /// The manager's interrupt seam.
-    pub interrupt: std::sync::Arc<dyn SubagentInterrupt>,
-}
-
-impl std::fmt::Debug for SubagentManagerSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SubagentManagerSlot")
-            .finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for SubagentManagerSlot {
-    const NAME: &'static str = <crate::service::SubagentManager as cordis_core::Service>::NAME;
-}
-
 /// Identity of one workflow run, stable across restart (contract §7).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowRunId(

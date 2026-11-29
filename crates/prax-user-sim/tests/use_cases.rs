@@ -33,7 +33,7 @@ fn ctx_for(session: &SessionId) -> prax_contract::tool::ToolContext {
 /// redirect.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc1_tool_error_redirects_and_settles() {
-    let sim = rig::Sim::new("uc1").await;
+    let sim = rig::Sim::new("uc1");
     // Turn: call 1 = run a command that fails (exit 2); call 2 = the
     // redirect answer. FIFO order: push in play order.
     sim.model
@@ -91,7 +91,7 @@ async fn uc1_tool_error_redirects_and_settles() {
 #[tokio::test(flavor = "multi_thread")]
 async fn uc2_permission_deny_blocks_execution() {
     // A policy that DENIES run outright.
-    let sim = rig::Sim::new("uc2").await;
+    let sim = rig::Sim::new("uc2");
     let deny = prax_permission_policy::policy::Policy::from_rules(
         vec![prax_permission_policy::policy::Rule::exact(
             "builtin/run",
@@ -138,7 +138,7 @@ async fn uc2_permission_deny_blocks_execution() {
 /// the spawn and record exactly one decision — decided-at-most-once.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc3_approval_reject_records_once() {
-    let sim = rig::Sim::new("uc3").await;
+    let sim = rig::Sim::new("uc3");
     // Turn: model calls run; policy is Allow (rig default) BUT we
     // simulate the ASK path by using a policy rule of Ask.
     sim.model
@@ -196,7 +196,7 @@ async fn uc3_approval_reject_records_once() {
 /// report the parse failure so the model can fix it in the next call.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc4_edit_lint_reports_broken_rust() {
-    let sim = rig::Sim::new("uc4").await;
+    let sim = rig::Sim::new("uc4");
     std::fs::write(sim.workspace.join("m.rs"), "fn ok() {}\n").expect("fixture");
 
     // First edit breaks the file; second fixes it. The TOOL outcomes
@@ -295,7 +295,7 @@ async fn uc4_edit_lint_reports_broken_rust() {
 /// "crash" and every committed event replays gap-free.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc5_replay_is_gap_free_after_restart() {
-    let sim = rig::Sim::new("uc5").await;
+    let sim = rig::Sim::new("uc5");
     sim.model
         .responses
         .lock()
@@ -328,7 +328,7 @@ async fn uc5_replay_is_gap_free_after_restart() {
 /// ATTACKS: the log-never-rewritten promise — a compaction is an event.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc6_compaction_is_an_appended_event() {
-    let sim = rig::Sim::new("uc6").await;
+    let sim = rig::Sim::new("uc6");
     sim.model
         .responses
         .lock()
@@ -365,7 +365,7 @@ async fn uc6_compaction_is_an_appended_event() {
 /// corrupting the log.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc7_cancel_mid_turn_settles() {
-    let sim = rig::Sim::new("uc7-cancel").await;
+    let sim = rig::Sim::new("uc7-cancel");
     // A script the model never finishes (the turn would run until
     // cancelled).
     for _ in 0..50 {
@@ -399,8 +399,8 @@ async fn uc7_cancel_mid_turn_settles() {
 /// into each other.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc8_parallel_agents_have_isolated_shell_contexts() {
-    let sim_a = rig::Sim::new("uc8-a").await;
-    let sim_b = rig::Sim::new("uc8-b").await;
+    let sim_a = rig::Sim::new("uc8-a");
+    let sim_b = rig::Sim::new("uc8-b");
     // Point both engines at the SAME workspace root for the isolation
     // assertion to be meaningful: different session keys, same disk.
     let run_a = run_for(&sim_a);
@@ -451,7 +451,7 @@ async fn uc8_parallel_agents_have_isolated_shell_contexts() {
 /// and the turn settled only when the command finished on its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc9_cancel_settles_under_one_second() {
-    let sim = rig::Sim::new("uc9-cancel").await;
+    let sim = rig::Sim::new("uc9-cancel");
     // One long command through the REAL engine: the turn cannot settle
     // before it ends unless cancellation interrupts it.
     sim.model
@@ -532,7 +532,7 @@ async fn uc9_cancel_settles_under_one_second() {
 /// settle, and NOTHING may exist or change outside the workspace.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc10_symlink_escape_is_refused_for_read_and_write() {
-    let sim = rig::Sim::new("uc10-symlink").await;
+    let sim = rig::Sim::new("uc10-symlink");
     // A host directory OUTSIDE the workspace, with a file the attacks aim at.
     let outside =
         std::env::temp_dir().join(format!("prax-user-sim-uc10-outside-{}", std::process::id()));
@@ -760,7 +760,7 @@ async fn uc11_unknown_events_round_trip_over_the_real_store() {
 /// result's provenance must trace back to that same operation.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc12_write_records_the_full_ledger_chain() {
-    let sim = rig::Sim::new("uc12-ledger").await;
+    let sim = rig::Sim::new("uc12-ledger");
     {
         let mut script = sim.model.responses.lock().expect("lock");
         script.push_back(Ok(tool_attempt(
@@ -888,7 +888,7 @@ async fn uc12_write_records_the_full_ledger_chain() {
 /// what the owner-side contract promises.
 #[tokio::test(flavor = "multi_thread")]
 async fn uc13_owner_interrupt_flips_the_child_and_the_parent_sees_it() {
-    let sim = rig::Sim::new("uc13-owner").await;
+    let sim = rig::Sim::new("uc13-owner");
     sim.mount_delegation();
 
     // The handshake: the child's command writes the marker the moment it
@@ -1075,7 +1075,7 @@ fn assert_interrupt_settlement(
 /// ATTACKS: the user-level extensibility proof — the whole REAL stack
 /// boots through `BootStackBuilder` with only the model seam swapped for
 /// a script (real registry, executor, terminal, durable JSONL sessions,
-/// real readiness probes and fail-closed boot transaction; nothing
+/// fail-closed construction; nothing
 /// forked), one user message is driven through it, the scripted reply
 /// settles, and the turn lands in the DURABLE ledger — replayed from
 /// disk by a fresh core after shutdown. Zero API calls: the provider
@@ -1225,7 +1225,7 @@ async fn uc15_queued_typing_submits_on_settlement_in_order() {
     use prax_tui::app::{App, Mode, TurnWorker};
     use prax_tui::events::{KeyEvent as K, TermEvent};
 
-    let sim = rig::Sim::new("uc15-queue").await;
+    let sim = rig::Sim::new("uc15-queue");
     // Turn one is slow on purpose (a real command through the engine),
     // so the typing window is provably open. FIFO script: run, answer,
     // then turn two's answer.
@@ -1824,7 +1824,7 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
               journey; the script and its assertions belong together"
 )]
 async fn uc18_todo_replacement_and_rewind_restore_and_refuse() {
-    let sim = rig::Sim::new("uc18-todo-rewind").await;
+    let sim = rig::Sim::new("uc18-todo-rewind");
     std::fs::write(sim.workspace.join("uc18.txt"), "original").expect("pre-write fixture");
 
     // Turn one: two todo calls, the write, the edit, the rewind listing.
@@ -2013,7 +2013,7 @@ async fn uc18_todo_replacement_and_rewind_restore_and_refuse() {
               task's lifetime; the timing asserts belong beside it"
 )]
 async fn uc19_background_tasks_return_now_and_die_on_kill() {
-    let sim = rig::Sim::new("uc19-bg").await;
+    let sim = rig::Sim::new("uc19-bg");
     {
         let mut script = sim.model.responses.lock().expect("lock");
         script.push_back(Ok(tool_attempt(
@@ -2163,7 +2163,7 @@ async fn uc20_operator_secret_redacts_but_plain_env_passes() {
     unsafe { std::env::set_var("SECRET_TOKEN", "hunter-two-operator-secret") };
     // SAFETY: same fixture ownership as SECRET_TOKEN above.
     unsafe { std::env::set_var("PRAX_NOTE", "plain-pass-through-value") };
-    let sim = rig::Sim::new("uc20-redact").await;
+    let sim = rig::Sim::new("uc20-redact");
     {
         let mut script = sim.model.responses.lock().expect("lock");
         script.push_back(Ok(tool_attempt(

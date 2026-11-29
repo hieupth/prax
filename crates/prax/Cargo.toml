@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 tokio = { workspace = true }
-cordis-core = { workspace = true }
 prax-contract = { workspace = true }
 prax-sessions = { workspace = true }
 prax-system-prompt = { workspace = true }

@@ -13,8 +13,6 @@
 //! consumers resolve the slot by `Service::NAME`, and neither side names
 //! the other.
 
-use std::sync::Arc;
-
 use crate::session::AgentId;
 
 /// How one background task stands, as the seam may observe it.
@@ -92,98 +90,4 @@ pub trait BackgroundRegistry: Send + Sync {
     /// finished snapshot comes back unchanged; `None` when the id is
     /// unknown or not this agent's.
     fn kill(&self, agent: &AgentId, task_id: &str) -> Option<BackgroundTaskSnapshot>;
-}
-
-/// The publishable wrapper for a [`BackgroundRegistry`] under the
-/// `prax/background-registry` slot (a trait object cannot carry the
-/// cordis `Service::NAME`; this newtype does — the pattern of
-/// [`TerminalExecutorService`](crate::terminal::TerminalExecutorService)).
-/// The shell plugin publishes it beside the terminal-executor slot;
-/// consumers resolve it OPTIONALLY — a stack without this publication
-/// (the bwrap terminal composition, an alternative engine) simply has
-/// no background execution, and the tools say so rather than fail.
-pub struct BackgroundRegistrySlot {
-    /// The registry implementation.
-    pub registry: Arc<dyn BackgroundRegistry>,
-}
-
-impl std::fmt::Debug for BackgroundRegistrySlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BackgroundRegistrySlot")
-            .finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for BackgroundRegistrySlot {
-    const NAME: &'static str =
-        <crate::service::BackgroundRegistryBridge as cordis_core::Service>::NAME;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A fake registry: enough trait implementation to pin that the
-    /// consumer-facing surface is exactly the three verbs, over plain
-    /// state a test can read back.
-    #[derive(Default)]
-    struct FakeRegistry;
-
-    impl BackgroundRegistry for FakeRegistry {
-        fn spawn(&self, _agent: &AgentId, command: &str) -> Result<String, BackgroundSpawnFailure> {
-            if command == "refuse" {
-                return Err(BackgroundSpawnFailure::Full(32));
-            }
-            Ok("bg-1".to_owned())
-        }
-
-        fn snapshot(&self, _agent: &AgentId, task_id: &str) -> Option<BackgroundTaskSnapshot> {
-            (task_id == "bg-1").then(|| BackgroundTaskSnapshot {
-                task_id: task_id.to_owned(),
-                status: BackgroundTaskStatus::Completed { exit_code: Some(0) },
-                output: "done".to_owned(),
-            })
-        }
-
-        fn kill(&self, agent: &AgentId, task_id: &str) -> Option<BackgroundTaskSnapshot> {
-            self.snapshot(agent, task_id)
-        }
-    }
-
-    #[test]
-    fn the_slot_carries_the_seam_name() {
-        assert_eq!(
-            <BackgroundRegistrySlot as cordis_core::Service>::NAME,
-            <crate::service::BackgroundRegistryBridge as cordis_core::Service>::NAME,
-            "the slot publishes under the seam's rendezvous name"
-        );
-    }
-
-    #[test]
-    fn the_three_verbs_are_the_whole_consumer_surface() {
-        let registry: Arc<dyn BackgroundRegistry> = Arc::new(FakeRegistry);
-        let agent = AgentId(uuid::Uuid::new_v4());
-        let task_id = registry.spawn(&agent, "sleep 5").expect("the fake spawns");
-        assert_eq!(task_id, "bg-1");
-        let snapshot = registry
-            .snapshot(&agent, &task_id)
-            .expect("the fake tracks the task");
-        assert_eq!(
-            snapshot.status,
-            BackgroundTaskStatus::Completed { exit_code: Some(0) },
-            "the snapshot carries status and exit code"
-        );
-        assert!(registry.kill(&agent, &task_id).is_some());
-        assert!(
-            registry.snapshot(&agent, "bg-99").is_none(),
-            "an unknown task id is None, not an error"
-        );
-        assert!(
-            matches!(
-                registry.spawn(&agent, "refuse"),
-                Err(BackgroundSpawnFailure::Full(32))
-            ),
-            "the spawn failure names the registry's own reason"
-        );
-    }
 }

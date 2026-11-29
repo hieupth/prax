@@ -8,7 +8,6 @@
 //! the shell publishes the slot over its engine, consumers resolve the
 //! slot by `Service::NAME`, and neither side names the other.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::session::AgentId;
@@ -97,30 +96,6 @@ pub trait TerminalExecutor: Send + Sync {
         }
         self.run(agent, command, timeout)
     }
-}
-
-/// The publishable wrapper for a [`TerminalExecutor`] under the
-/// `prax/terminal-executor` slot (a trait object cannot carry the
-/// cordis `Service::NAME`; this newtype does — the pattern of
-/// [`ApprovalDeciderService`](crate::approval::ApprovalDeciderService)).
-/// The terminal plugin publishes it over its concrete engine; command
-/// plugins consume it at their own apply, which runs later, so the
-/// ordering holds without a process global.
-pub struct TerminalExecutorService {
-    /// The engine implementation.
-    pub executor: Arc<dyn TerminalExecutor>,
-}
-
-impl std::fmt::Debug for TerminalExecutorService {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TerminalExecutorService")
-            .finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for TerminalExecutorService {
-    const NAME: &'static str =
-        <crate::service::TerminalExecutorBridge as cordis_core::Service>::NAME;
 }
 
 #[cfg(test)]

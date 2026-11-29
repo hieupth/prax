@@ -1,6 +1,6 @@
 # Prax
 
-A minimal agent harness written in Rust, built on [cordis-rs](https://github.com/dshbox/cordis-rs), with a plugin model borrowed from DeepSeek's harness.
+A minimal agent harness written in Rust: one composition root constructs every service and hands each consumer exactly what it needs.
 
 ## License
 

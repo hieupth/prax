@@ -200,18 +200,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-core"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66612b77752dc3f0bd78b0d080ffa50317b87586d4ff1673f349a2105fd195"
-dependencies = [
- "futures",
- "parking_lot",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -388,28 +376,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "futures"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
-dependencies = [
- "futures-channel",
- "futures-core",
- "futures-executor",
- "futures-io",
- "futures-sink",
- "futures-task",
- "futures-util",
-]
-
-[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
- "futures-sink",
 ]
 
 [[package]]
@@ -417,17 +389,6 @@ name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
-
-[[package]]
-name = "futures-executor"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
-dependencies = [
- "futures-core",
- "futures-task",
- "futures-util",
-]
 
 [[package]]
 name = "futures-io"
@@ -464,7 +425,6 @@ version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
- "futures-channel",
  "futures-core",
  "futures-io",
  "futures-macro",
@@ -1055,7 +1015,6 @@ name = "prax"
 version = "0.1.0"
 dependencies = [
  "axum",
- "cordis-core",
  "nix",
  "prax-agent-registry",
  "prax-approval",
@@ -1110,7 +1069,6 @@ dependencies = [
 name = "prax-builtin-tools"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "glob",
  "ignore",
  "prax-approval",
@@ -1143,7 +1101,6 @@ dependencies = [
 name = "prax-contract"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "serde",
  "serde_json",
  "thiserror",
@@ -1177,7 +1134,6 @@ name = "prax-frontend-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
- "cordis-core",
  "futures-util",
  "prax-agent-registry",
  "prax-approval",
@@ -1372,7 +1328,6 @@ dependencies = [
 name = "prax-user-sim"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax",
  "prax-approval",
  "prax-builtin-tools",

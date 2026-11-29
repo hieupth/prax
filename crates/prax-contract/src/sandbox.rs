@@ -11,8 +11,6 @@
 //! seam: the tool records the report as the settlement's receipt and
 //! settles a refusal as a failure where nothing ran.
 
-use std::sync::Arc;
-
 use crate::error::{Error, PolicyRef};
 
 /// What execution mode a caller wants.
@@ -76,82 +74,4 @@ pub trait SandboxPreflight: Send + Sync {
     /// The sandbox's refusal (`SecurityDenied` semantics): the command
     /// must never spawn — fail closed, never a downgrade.
     fn preflight_command(&self, command: &str) -> Result<EnforcementReport, SandboxError>;
-}
-
-/// The publishable wrapper for a [`SandboxPreflight`] under the legacy
-/// rendezvous `prax/sandbox` (a trait object cannot carry the cordis
-/// `Service::NAME`; this newtype does). The sandbox plugin publishes
-/// ONLY this slot — the concrete engine is not a publication; the
-/// command tool resolves it optionally and sees only the trait.
-pub struct SandboxPreflightSlot {
-    /// The preflight implementation.
-    pub preflight: Arc<dyn SandboxPreflight>,
-}
-
-impl std::fmt::Debug for SandboxPreflightSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SandboxPreflightSlot")
-            .finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for SandboxPreflightSlot {
-    const NAME: &'static str = <crate::service::Sandbox as cordis_core::Service>::NAME;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A fake sandbox: proves ANY type satisfying [`SandboxPreflight`]
-    /// wraps into the publication slot and answers through the seam —
-    /// the command tool preflights without naming the sandbox plugin's
-    /// concrete service.
-    struct FakeSandbox {
-        asked: std::sync::Mutex<Vec<String>>,
-    }
-
-    impl SandboxPreflight for FakeSandbox {
-        fn preflight_command(&self, command: &str) -> Result<EnforcementReport, SandboxError> {
-            self.asked
-                .lock()
-                .expect("fake sandbox lock")
-                .push(command.to_owned());
-            Ok(EnforcementReport {
-                enforced: false,
-                details: "fake: nothing enforced".to_owned(),
-                evidence: serde_json::json!({ "command": command }),
-            })
-        }
-    }
-
-    #[test]
-    fn a_fake_impl_satisfies_the_seam_and_wraps_into_the_slot() {
-        let slot = SandboxPreflightSlot {
-            preflight: Arc::new(FakeSandbox {
-                asked: std::sync::Mutex::new(Vec::new()),
-            }),
-        };
-        let report = slot
-            .preflight
-            .preflight_command("cargo build")
-            .expect("the fake answers through the seam");
-        assert!(!report.enforced, "the fake never overclaims");
-        assert_eq!(
-            report.evidence["command"], "cargo build",
-            "the evidence names exactly what was preflighted"
-        );
-        assert_eq!(
-            <SandboxPreflightSlot as cordis_core::Service>::NAME,
-            <crate::service::Sandbox as cordis_core::Service>::NAME,
-            "the slot publishes under the plugin's legacy rendezvous name"
-        );
-        let refusal = SandboxError::NotEnforceable {
-            mode: SandboxMode::ReadOnly,
-        };
-        assert!(
-            matches!(Error::from(refusal), Error::SecurityDenied { .. }),
-            "a refusal is a SecurityDenied, the contract's policy verdict"
-        );
-    }
 }

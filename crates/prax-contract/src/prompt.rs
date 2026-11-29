@@ -9,8 +9,6 @@
 //! function of request + frozen snapshot, so a step's prompt remains
 //! reproducible from its log.
 
-use std::sync::Arc;
-
 use crate::auth::{PrincipalId, WorkspaceId};
 use crate::session::AgentId;
 use crate::tool::ToolSnapshot;
@@ -67,71 +65,4 @@ pub trait SystemPrompt: Send + Sync {
     /// identical prompt and digest; tool schemas enter by name and
     /// one-line description only (full schemas ride the model request).
     fn assemble(&self, request: &PromptRequest, snapshot: &ToolSnapshot) -> Prompt;
-}
-
-/// The publishable wrapper for a [`SystemPrompt`] under the
-/// `prax/system-prompt` slot (a trait object cannot carry the cordis
-/// `Service::NAME`; this newtype does). Named `Slot` because the
-/// concrete plugin type already owns the `…Service` name.
-pub struct SystemPromptSlot {
-    /// The prompt assembler implementation.
-    pub prompt: Arc<dyn SystemPrompt>,
-}
-
-impl std::fmt::Debug for SystemPromptSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SystemPromptSlot").finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for SystemPromptSlot {
-    const NAME: &'static str = <crate::service::SystemPrompt as cordis_core::Service>::NAME;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::llm::ToolSchema;
-    use crate::tool::Generation;
-
-    /// A fake assembler: proves ANY type satisfying the trait wraps
-    /// into the publication slot, and that the slot carries the
-    /// catalogue's rendezvous name — a consumer can resolve this slot
-    /// without naming any concrete plugin crate.
-    struct FakeAssembler;
-
-    impl SystemPrompt for FakeAssembler {
-        fn assemble(&self, request: &PromptRequest, _snapshot: &ToolSnapshot) -> Prompt {
-            Prompt {
-                text: format!("fake prompt for {}", request.agent.0),
-                digest: 7,
-            }
-        }
-    }
-
-    #[test]
-    fn a_fake_impl_satisfies_the_seam_and_wraps_into_the_slot() {
-        let slot = SystemPromptSlot {
-            prompt: Arc::new(FakeAssembler),
-        };
-        let request = PromptRequest {
-            principal: PrincipalId("p".to_owned()),
-            workspace: WorkspaceId("w".to_owned()),
-            agent: AgentId(uuid::Uuid::new_v4()),
-            extra_instructions: Vec::new(),
-            available_skills: Vec::new(),
-        };
-        let snapshot = ToolSnapshot {
-            generation: Generation(0),
-            version: 1,
-            schemas: Vec::<ToolSchema>::new(),
-        };
-        let prompt = slot.prompt.assemble(&request, &snapshot);
-        assert_eq!(prompt.digest, 7, "the fake answered through the seam");
-        assert_eq!(
-            <SystemPromptSlot as cordis_core::Service>::NAME,
-            <crate::service::SystemPrompt as cordis_core::Service>::NAME,
-            "the slot publishes under the catalogue's rendezvous name"
-        );
-    }
 }

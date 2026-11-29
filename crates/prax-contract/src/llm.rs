@@ -394,29 +394,6 @@ pub trait ModelClient: Send + Sync {
     }
 }
 
-/// The publishable wrapper for a [`ModelClient`] under the
-/// `prax/model-client` service slot (a trait object cannot carry the
-/// cordis `Service::NAME`; this newtype does). A provider plugin
-/// publishes it; the agent loop resolves it — the only coupling between
-/// the loop and any provider is this contract type.
-pub struct ModelClientService {
-    /// The model seam implementation.
-    pub model: std::sync::Arc<dyn ModelClient>,
-    /// The route requests should carry (the provider resolves routes by
-    /// NAME inside each request — the caller cannot invent one).
-    pub route: ModelRoute,
-}
-
-impl std::fmt::Debug for ModelClientService {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ModelClientService").finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for ModelClientService {
-    const NAME: &'static str = <crate::service::ModelClient as cordis_core::Service>::NAME;
-}
-
 /// Identity of one provider-side request, for correlation in failures and
 /// logs (contract §3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

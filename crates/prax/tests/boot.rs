@@ -88,7 +88,7 @@ async fn headless_stack_boots_green_under_the_full_step_set() {
 #[tokio::test]
 async fn booted_registry_advertises_the_delegation_tools() {
     // The orchestration plugin applies through the lifecycle inside the
-    // fail-closed boot transaction: after a real boot, the registry
+    // fail-closed boot: after a real boot, the registry
     // snapshot must advertise both delegation tools.
     let dir = boot_dir("delegation");
     let stack = prax::boot_stack(&config(&dir, Posture::Headless, 0))
@@ -1931,9 +1931,8 @@ fn shell_quote(value: &str) -> String {
 /// write lease FOREVER in-process — `JsonlSink` keeps every acquired
 /// flock in a map that nothing evicts, and the sink outlives
 /// `Host::shutdown`'s fiber disposal (the post-boot mounting publishes
-/// through the root context, whose registrations cordis keeps for the
-/// runtime's lifetime, so the session store — and the sink behind it —
-/// is pinned past every drop). A second boot over the same data dir in
+/// through the root context, so the session store — and the sink
+/// behind it — is pinned past every drop). A second boot over the same data dir in
 /// the SAME process then failed its first append with `session log <id>
 /// is locked by pid <this process>` (cross-process restarts worked only
 /// because the kernel releases flock at exit). The documented embedder
