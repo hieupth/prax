@@ -11,13 +11,17 @@ use std::sync::{Arc, Mutex};
 
 use cordis_core::Context;
 use prax_compaction::compact::{CompactionPolicy, CompactionService};
-use prax_contract::llm::{ContentBlock, FinishReason, ModelRoute, TokenUsage};
+use prax_contract::error::{ProviderFailureCode, SafeString};
+use prax_contract::llm::{
+    ContentBlock, DEFAULT_TIMEOUT, FailureKind, FinishReason, LlmFailure, LlmRequest,
+    ModelClientService, ModelRoute, ProviderRequestId, RequestMessage, TokenUsage,
+};
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::{
     AgentId, CompactionError, CompactionId, Compactor, CompactorSlot, SessionEventData,
     SessionHandle, SessionStore, Summarizer,
 };
-use prax_contract::tool::{ToolExecutor, ToolRegistry};
+use prax_contract::tool::{Generation, ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
 use prax_llm_openai_provider::client::AssembledAttempt;
 use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
@@ -90,9 +94,9 @@ impl Summarizer for ScriptedSummary {
     fn summarize<'a>(
         &'a self,
         _events: &'a [prax_contract::session::SessionEvent],
-    ) -> Pin<Box<dyn Future<Output = String> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<String, CompactionError>> + Send + 'a>> {
         Box::pin(async move {
-            "structured summary: goals, work done, decisions, open threads".to_owned()
+            Ok("structured summary: goals, work done, decisions, open threads".to_owned())
         })
     }
 }
@@ -337,5 +341,164 @@ async fn a_failing_compaction_names_the_failure_and_still_settles() {
             .any(|note| note.contains("turn failed")),
         "the note is the compactor's, not a turn failure: {:?}",
         notes(&events)
+    );
+}
+
+/// A contract-model that refuses EVERY request the way a revoked key
+/// does — the failure shape the production summarizer rides when the
+/// provider rejects the compaction call.
+struct RefusingModel;
+
+impl ModelClient for RefusingModel {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<AssembledAttempt, LlmFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            Err(LlmFailure {
+                message: SafeString("invalid api key".to_owned()),
+                code: ProviderFailureCode("invalid_api_key".to_owned()),
+                kind: FailureKind::Unauthorized,
+                status: Some(401),
+                provider_request_id: None,
+                retry_after: None,
+            })
+        })
+    }
+}
+
+/// The production shape at this seam: a summarizer that resolves the
+/// model from the CONTEXT (exactly what the real `LlmSummarizer` in
+/// `prax` rides — that type is `pub(crate)` there and `prax` is no
+/// dependency of this crate, so this rig carries the same seam) and
+/// FAILS the summary when the model refuses or answers nothing usable.
+/// The old seam could not express this: an unreachable model degraded
+/// to a placeholder sentence that compaction committed as the summary.
+struct ModelSeamSummary {
+    ctx: Context,
+    route: ModelRoute,
+}
+
+impl Summarizer for ModelSeamSummary {
+    fn summarize<'a>(
+        &'a self,
+        _events: &'a [prax_contract::session::SessionEvent],
+    ) -> Pin<Box<dyn Future<Output = Result<String, CompactionError>> + Send + 'a>> {
+        Box::pin(async move {
+            let service = self
+                .ctx
+                .try_service::<ModelClientService>()
+                .map_err(|error| CompactionError::SummaryFailed {
+                    detail: format!("no model client on this stack: {error}"),
+                })?;
+            let request = LlmRequest {
+                model_route: self.route.clone(),
+                messages: vec![RequestMessage::User {
+                    content: vec![ContentBlock::Text {
+                        text: "summarize".to_owned(),
+                    }],
+                }],
+                tool_schemas: Vec::new(),
+                generation: Generation(0),
+                timeout: DEFAULT_TIMEOUT,
+                request_id: ProviderRequestId("compaction-test".to_owned()),
+            };
+            let attempt = service.model.complete(&request).await.map_err(|failure| {
+                CompactionError::SummaryFailed {
+                    detail: format!("the model could not be reached: {failure}"),
+                }
+            })?;
+            let text: String = attempt
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if text.trim().is_empty() {
+                return Err(CompactionError::SummaryFailed {
+                    detail: "the model answered an empty summary".to_owned(),
+                });
+            }
+            Ok(text)
+        })
+    }
+}
+
+/// The honest end-to-end variant of the refusing-compactor test above:
+/// the failure comes from the MODEL (a 401 through the model seam the
+/// summarizer resolves from the context), and the compactor is the
+/// REAL engine — nothing is stubbed at the CONTRACT slot. The turn
+/// that just settled still succeeds, the refusal is named durably, no
+/// marker commits, and the earlier turns stay in the projection. RED
+/// while the summarizer seam degraded failures to a placeholder
+/// sentence: the marker committed under the placeholder and no note
+/// appeared.
+#[tokio::test]
+async fn a_model_refusal_names_the_failure_and_still_settles() {
+    let context = Context::new();
+    let _model_seat = context
+        .provide(Arc::new(ModelClientService {
+            model: Arc::new(RefusingModel),
+            route: ModelRoute {
+                provider: "scripted".to_owned(),
+                model: "scripted".to_owned(),
+            },
+        }))
+        .expect("the summarizer's model seam seats");
+    let service = CompactionService::new(
+        Arc::new(ModelSeamSummary {
+            ctx: context.clone(),
+            route: ModelRoute {
+                provider: "scripted".to_owned(),
+                model: "scripted".to_owned(),
+            },
+        }),
+        CompactionPolicy {
+            threshold_tokens: 100,
+            min_events: 2,
+        },
+    );
+    let _compactor_seat = context
+        .provide(Arc::new(CompactorSlot {
+            compactor: Arc::new(service),
+        }))
+        .expect("the compactor seats under the CONTRACT slot");
+
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(vec![answer_with_usage(150, 50)]),
+    });
+    let (_sessions, handle, driver) = driver_with_context(model, Some(context));
+
+    let report = driver
+        .run_turn(AgentId(uuid::Uuid::new_v4()), &handle.id(), "hello")
+        .await
+        .expect("the settled turn is NOT failed by its compaction");
+    assert_eq!(report.final_text, "settled answer");
+
+    let events = handle.events(None);
+    assert_eq!(
+        compaction_markers(&events),
+        0,
+        "a model-refused summary commits no marker"
+    );
+    let note = notes(&events)
+        .into_iter()
+        .find(|note| note.contains("compaction failed"))
+        .expect("the model refusal must be named durably on the session");
+    assert!(
+        note.contains("summary failed"),
+        "the failure is the summarizer's, named for the operator: {note}"
+    );
+    assert!(
+        note.contains("invalid api key"),
+        "the provider's refusal travels verbatim: {note}"
+    );
+    let folded = prax_sessions::projection::fold(&events);
+    let rendered = format!("{folded:?}");
+    assert!(
+        rendered.contains("hello") && rendered.contains("settled answer"),
+        "the earlier turns stay in the projection, retired by nothing: {rendered}"
     );
 }

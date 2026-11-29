@@ -110,47 +110,6 @@ pub struct FileSnapshot {
     pub truncated: bool,
 }
 
-impl FileSnapshot {
-    /// Capture the state of `resolved` (named `path` in the call) before
-    /// a mutation: prior text when the file exists and reads as UTF-8
-    /// within the cap, absence as `None`, an over-cap file as a refusal.
-    ///
-    /// # Errors
-    ///
-    /// The prior content is larger than [`FILE_SNAPSHOT_CAP_BYTES`] — it
-    /// cannot be represented, and the caller should refuse the mutation
-    /// rather than record an unrestorable snapshot.
-    pub fn capture(resolved: &std::path::Path, path: &str) -> Result<Self, String> {
-        match std::fs::read_to_string(resolved) {
-            Ok(text) => {
-                if text.len() > FILE_SNAPSHOT_CAP_BYTES {
-                    return Err(format!(
-                        "the prior content is {} bytes, over the {} byte \
-                         snapshot cap — a faithful rewind would be \
-                         impossible; the file was not changed",
-                        text.len(),
-                        FILE_SNAPSHOT_CAP_BYTES
-                    ));
-                }
-                Ok(Self {
-                    path: path.to_owned(),
-                    inline: Some(text),
-                    truncated: false,
-                })
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
-                path: path.to_owned(),
-                inline: None,
-                truncated: false,
-            }),
-            // A file that exists but is not UTF-8 text cannot be snapshotted
-            // losslessly; the caller refuses the mutation rather than record
-            // an unrestorable (or corrupting) snapshot.
-            Err(error) => Err(error.to_string()),
-        }
-    }
-}
-
 /// One item of the agent's task list ([`SessionEventData::Todo`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoItem {
@@ -850,11 +809,14 @@ pub struct OperationId(
 /// trait with `block_in_place` (which exists only on multi-thread
 /// runtimes) or runtime sniffing.
 pub trait Summarizer: Send + Sync {
-    /// Produce a structured summary of the compacted prefix.
+    /// Produce a structured summary of the compacted prefix. A failure
+    /// (`SummaryFailed`) refuses the compaction: the caller commits
+    /// nothing, so the turns a placeholder would have retired stay in
+    /// the model's view.
     fn summarize<'a>(
         &'a self,
         events: &'a [crate::session::SessionEvent],
-    ) -> Pin<Box<dyn Future<Output = String> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<String, CompactionError>> + Send + 'a>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1259,6 +1221,14 @@ pub enum CompactionError {
     /// Nothing to compact (fewer events than the minimum).
     #[error("nothing to compact: the log is too short")]
     TooShort,
+    /// The summary could not be produced — the model was unreachable or
+    /// answered nothing. Nothing is committed: retiring real turns under
+    /// a placeholder would lose context silently.
+    #[error("compaction summary failed: {detail}")]
+    SummaryFailed {
+        /// Why: the provider's refusal or the empty answer, verbatim.
+        detail: String,
+    },
 }
 
 /// The compactor seam: post-turn maintenance (the agent loop's turn

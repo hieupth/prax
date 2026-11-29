@@ -6,7 +6,9 @@ use std::sync::Arc;
 use prax_compaction::compact::{CompactionPolicy, CompactionService};
 use prax_contract::llm::{ContentBlock, RequestMessage, TokenUsage};
 use prax_contract::session::Summarizer;
-use prax_contract::session::{AssistantSurface, DerivedSurface, SessionEventData, SurfaceOp};
+use prax_contract::session::{
+    AssistantSurface, CompactionError, DerivedSurface, SessionEventData, SurfaceOp,
+};
 use prax_contract::session::{StepId, TurnId};
 use prax_contract::tool::ToolCallId;
 use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
@@ -18,9 +20,11 @@ impl Summarizer for ScriptedSummary {
     fn summarize<'a>(
         &'a self,
         _events: &'a [prax_contract::session::SessionEvent],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send + 'a>,
+    > {
         Box::pin(async move {
-            "structured summary: goals, work done, decisions, open threads".to_owned()
+            Ok("structured summary: goals, work done, decisions, open threads".to_owned())
         })
     }
 }
@@ -224,10 +228,12 @@ async fn the_marker_summary_counts_toward_the_visible_estimate() {
         fn summarize<'a>(
             &'a self,
             _events: &'a [prax_contract::session::SessionEvent],
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send + 'a>,
+        > {
             Box::pin(async move {
                 // ~480 bytes ≈ 120 estimated tokens > the 100 threshold.
-                "decision ".repeat(48)
+                Ok("decision ".repeat(48))
             })
         }
     }
@@ -285,5 +291,84 @@ fn compaction_duplicate_fold_is_gone() {
         !duplicate.exists(),
         "{duplicate:?} must not exist: the compaction-aware fold lives in \
          prax-sessions::projection, not in a drifting duplicate"
+    );
+}
+
+/// A summarizer that refuses — the honest shape of an unreachable
+/// model, which the REAL `LlmSummarizer` reports instead of degrading
+/// to a placeholder sentence.
+struct RefusingSummary;
+
+impl Summarizer for RefusingSummary {
+    fn summarize<'a>(
+        &'a self,
+        _events: &'a [prax_contract::session::SessionEvent],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Err(CompactionError::SummaryFailed {
+                detail: "the model could not be reached: 401 unauthorized".to_owned(),
+            })
+        })
+    }
+}
+
+/// A refused summary fails the compaction with the NAMED error and
+/// commits NOTHING: zero `Compaction` markers in the log, and the
+/// projection still serves the earlier turns exactly as before the
+/// attempt. RED in two stages on the pre-fix tree: the refusal could
+/// not even be expressed on the infallible seam, and on the
+/// signature-only intermediate tree `compact` still committed a
+/// placeholder marker (an `Ok`, one marker, retired turns).
+#[tokio::test]
+async fn a_refused_summary_commits_nothing_and_the_turns_survive() {
+    let service = CompactionService::new(
+        Arc::new(RefusingSummary),
+        CompactionPolicy {
+            threshold_tokens: 100,
+            min_events: 2,
+        },
+    );
+    let handle = session_with(vec![
+        user_event_data("old question 1"),
+        assistant_event_with_usage(TurnId(1), StepId(1), 50),
+        user_event_data("old question 2"),
+        assistant_event_with_usage(TurnId(1), StepId(2), 60),
+    ]);
+
+    let error = service
+        .compact(&handle)
+        .await
+        .expect_err("the refused summary fails the compaction");
+    assert!(
+        matches!(error, CompactionError::SummaryFailed { .. }),
+        "the failure is the named summary refusal: {error:?}"
+    );
+
+    let events = handle.events(None);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.data, SessionEventData::Compaction { .. }))
+            .count(),
+        0,
+        "zero Compaction markers: nothing was committed"
+    );
+    assert_eq!(
+        events.len(),
+        4,
+        "the four originals, nothing appended on the failed attempt"
+    );
+    let folded = projection::fold(&events);
+    assert_eq!(
+        folded.messages.len(),
+        4,
+        "the projection still serves every earlier turn"
+    );
+    let rendered = format!("{:?}", folded.messages);
+    assert!(
+        rendered.contains("old question 1") && rendered.contains("old question 2"),
+        "the turns survive verbatim: {rendered}"
     );
 }
