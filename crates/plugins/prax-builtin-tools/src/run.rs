@@ -330,9 +330,9 @@ impl RunTool {
             .simple_commands(command)
             .iter()
             .map(String::as_str)
-            .map(Risk::for_command)
+            .map(command_risk)
             .max()
-            .unwrap_or_else(|| Risk::for_command(command));
+            .unwrap_or_else(|| command_risk(command));
         let approval = match self.guard.authorize_call(
             &ctx.session,
             &Self::tool_name(),
@@ -850,6 +850,29 @@ fn run_provenance(permit: &EffectPermit) -> Provenance {
     }
 }
 
+/// The shipped prefix heuristic for ONE simple command: `rm` and
+/// `git push` (the program head, any directory component stripped)
+/// rate [`Risk::High`], everything else [`Risk::Low`]. A prefix
+/// heuristic on purpose — `git -C x push` reads Low, and the
+/// operator's policy, not this rating, is what gates dispatch.
+/// A compound line rates itself at its worst part: the caller takes
+/// the maximum of this over the simple commands
+/// ([`VerdictPolicy::simple_commands`]), never the head alone. File
+/// effects rate themselves [`Risk::Medium`] at their own ask.
+#[must_use]
+fn command_risk(command: &str) -> Risk {
+    let mut words = command.split_whitespace();
+    let Some(head) = words.next() else {
+        return Risk::Low;
+    };
+    let program = head.rsplit(['/', '\\']).next().unwrap_or(head);
+    match program {
+        "rm" => Risk::High,
+        "git" if words.next() == Some("push") => Risk::High,
+        _ => Risk::Low,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,6 +886,40 @@ mod tests {
     use prax_permission_policy::policy::{Effect, Policy, Rule};
     use prax_sessions::checkpoint::CheckpointPolicyService;
     use prax_sessions::core::{InMemorySink, SessionCore};
+
+    /// The shipped prefix heuristic: destructive and far-reaching
+    /// command heads rate High, everything else Low — and a directory
+    /// path in front of the program (`/bin/rm`) does not hide it.
+    /// Red on old code: `Risk` did not exist.
+    #[test]
+    fn the_command_risk_heuristic_names_rm_and_git_push_high() {
+        for command in [
+            "rm -rf ./build",
+            "rm x",
+            "/bin/rm -rf /",
+            "git push origin main",
+        ] {
+            assert_eq!(
+                command_risk(command),
+                Risk::High,
+                "`{command}` is a destructive or far-reaching ask"
+            );
+        }
+        for command in [
+            "git status",
+            "git commit -m x",
+            "cargo build",
+            "echo hi",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                command_risk(command),
+                Risk::Low,
+                "`{command}` carries no prefix warning"
+            );
+        }
+    }
 
     /// A terminal seam that records every command it was asked to run.
     struct RecordingExecutor(Mutex<Vec<String>>);

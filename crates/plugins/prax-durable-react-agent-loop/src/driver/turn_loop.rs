@@ -13,6 +13,7 @@ use prax_contract::prompt::{PromptRequest, SkillSummary};
 use prax_contract::session::{AgentId, DerivedSurface, SessionEventData, SessionId, SurfaceOp};
 use prax_contract::session::{SessionHandle, now_millis};
 use prax_contract::session::{StepId, TurnId};
+use prax_contract::text::char_safe_prefix;
 use prax_contract::tool::{CancellationToken, ToolSnapshot};
 
 use super::{DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink, session_failure};
@@ -923,7 +924,7 @@ fn read_workspace_instructions(workspace: &WorkspaceId) -> Option<String> {
     let from_identity = std::path::Path::new(&workspace.0).join(WORKSPACE_INSTRUCTIONS_FILE);
     match std::fs::read_to_string(&from_identity) {
         Ok(text) => {
-            return Some(cap_utf8(&text, WORKSPACE_INSTRUCTIONS_CAP_BYTES).to_owned());
+            return Some(char_safe_prefix(&text, WORKSPACE_INSTRUCTIONS_CAP_BYTES).to_owned());
         }
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             instructions_note(&format!("{} unreadable: {error}", from_identity.display()));
@@ -931,7 +932,7 @@ fn read_workspace_instructions(workspace: &WorkspaceId) -> Option<String> {
         Err(_) => {}
     }
     match std::fs::read_to_string(WORKSPACE_INSTRUCTIONS_FILE) {
-        Ok(text) => Some(cap_utf8(&text, WORKSPACE_INSTRUCTIONS_CAP_BYTES).to_owned()),
+        Ok(text) => Some(char_safe_prefix(&text, WORKSPACE_INSTRUCTIONS_CAP_BYTES).to_owned()),
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             instructions_note(&format!(
                 "cwd {WORKSPACE_INSTRUCTIONS_FILE} unreadable: {error}"
@@ -940,19 +941,6 @@ fn read_workspace_instructions(workspace: &WorkspaceId) -> Option<String> {
         }
         Err(_) => None,
     }
-}
-
-/// Cut to at most `cap` bytes without splitting a UTF-8 character (a
-/// boundary exists at 0, so the scan always terminates).
-fn cap_utf8(text: &str, cap: usize) -> &str {
-    if text.len() <= cap {
-        return text;
-    }
-    let mut end = cap;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// Operator-facing note when an instructions file exists but cannot be

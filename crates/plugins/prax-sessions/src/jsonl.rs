@@ -45,6 +45,7 @@ use std::sync::Mutex;
 
 use crate::core::{EventSink, SessionError, stale_snapshot};
 use prax_contract::session::SessionId;
+use prax_contract::text::char_safe_prefix;
 
 /// Failure of the JSONL backend.
 #[derive(Debug, thiserror::Error)]
@@ -506,7 +507,7 @@ impl EventSink for JsonlSink {
             return Err(SessionError::Persistence {
                 detail: format!(
                     "corrupt log line (not JSON): {}",
-                    floor_boundary(bad, CORRUPT_LINE_SNIPPET_BYTES)
+                    char_safe_prefix(bad, CORRUPT_LINE_SNIPPET_BYTES)
                 ),
             });
         }
@@ -543,17 +544,6 @@ fn complete_line_count(bytes: &[u8]) -> u64 {
         count += u64::from(byte == b'\n');
     }
     count
-}
-
-/// The largest prefix of `text` within `max_bytes`, cut at a char
-/// boundary — a raw byte cut panics the error path itself whenever it
-/// lands mid-character (Round-3 confirmed).
-fn floor_boundary(text: &str, max_bytes: usize) -> &str {
-    let mut end = max_bytes.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// Read the log and truncate a torn tail away when we hold the write

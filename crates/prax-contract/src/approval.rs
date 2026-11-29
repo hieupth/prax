@@ -191,31 +191,6 @@ pub enum Risk {
     High,
 }
 
-impl Risk {
-    /// The shipped prefix heuristic for ONE simple command: `rm` and
-    /// `git push` (the program head, any directory component stripped)
-    /// rate [`Risk::High`], everything else [`Risk::Low`]. A prefix
-    /// heuristic on purpose — `git -C x push` reads Low, and the
-    /// operator's policy, not this rating, is what gates dispatch.
-    /// A compound line rates itself at its worst part: the caller takes
-    /// the maximum of this over the simple commands ([`crate::tool::VerdictPolicy::simple_commands`]),
-    /// never the head alone. File effects rate themselves [`Risk::Medium`]
-    /// at their own ask.
-    #[must_use]
-    pub fn for_command(command: &str) -> Self {
-        let mut words = command.split_whitespace();
-        let Some(head) = words.next() else {
-            return Self::Low;
-        };
-        let program = head.rsplit(['/', '\\']).next().unwrap_or(head);
-        match program {
-            "rm" => Self::High,
-            "git" if words.next() == Some("push") => Self::High,
-            _ => Self::Low,
-        }
-    }
-}
-
 /// One pending ask, carrying what the asking tool honestly knows: where
 /// the approval ledger lives, which exact operation wants authority,
 /// what it does, and until when a human may answer. The digest is what
@@ -392,40 +367,6 @@ mod tests {
             <crate::service::Approval as cordis_core::Service>::NAME,
             "the slot publishes under the plugin's legacy rendezvous name"
         );
-    }
-
-    /// The shipped prefix heuristic: destructive and far-reaching
-    /// command heads rate High, everything else Low — and a directory
-    /// path in front of the program (`/bin/rm`) does not hide it.
-    /// Red on old code: `Risk` did not exist.
-    #[test]
-    fn the_command_risk_heuristic_names_rm_and_git_push_high() {
-        for command in [
-            "rm -rf ./build",
-            "rm x",
-            "/bin/rm -rf /",
-            "git push origin main",
-        ] {
-            assert_eq!(
-                Risk::for_command(command),
-                Risk::High,
-                "`{command}` is a destructive or far-reaching ask"
-            );
-        }
-        for command in [
-            "git status",
-            "git commit -m x",
-            "cargo build",
-            "echo hi",
-            "",
-            "   ",
-        ] {
-            assert_eq!(
-                Risk::for_command(command),
-                Risk::Low,
-                "`{command}` carries no prefix warning"
-            );
-        }
     }
 
     /// The ask's disclosure fields are additive on the wire vocabulary:

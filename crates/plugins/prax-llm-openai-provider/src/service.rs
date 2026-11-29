@@ -1,7 +1,10 @@
 //! The published Llm service: HTTP transport over the routes table.
 
+use prax_contract::error::{Error, SafeString};
 use prax_contract::llm::ProviderRequestId;
-use prax_contract::llm::{FailureKind, LlmChunk, LlmRequest, RequestMessage, ToolSchema};
+use prax_contract::llm::{
+    DEFAULT_TIMEOUT, FailureKind, LlmChunk, LlmRequest, RequestMessage, ToolSchema,
+};
 
 use std::time::Duration;
 
@@ -82,7 +85,7 @@ impl LlmService {
         // Zero is an EXPLICIT contract violation (the declared default
         // lives in `prax_contract::llm::DEFAULT_TIMEOUT`): reject it
         // loudly instead of silently substituting.
-        request.validate().map_err(|error| StartFailure {
+        validate_request(&request).map_err(|error| StartFailure {
             kind: FailureKind::InvalidRequest,
             message: error.to_string(),
             status: None,
@@ -232,6 +235,23 @@ impl StreamingAttempt {
     pub fn attempt_mut(&mut self) -> &mut Attempt {
         &mut self.attempt
     }
+}
+
+/// Contract check on one request: reject zero as the explicit
+/// violation it is, naming the declared default in the error.
+///
+/// # Errors
+///
+/// [`Error::InvalidInput`] when the request's `timeout` is zero.
+fn validate_request(request: &LlmRequest) -> Result<(), Error> {
+    if request.timeout.is_zero() {
+        return Err(Error::InvalidInput {
+            detail: SafeString(format!(
+                "llm request timeout must be > 0 (declared default: {DEFAULT_TIMEOUT:?})"
+            )),
+        });
+    }
+    Ok(())
 }
 
 async fn start_failure_from_status(response: reqwest::Response, status: u16) -> StartFailure {
@@ -392,6 +412,40 @@ mod tests {
     use super::*;
     use prax_contract::llm::{ContentBlock, ModelRoute};
     use prax_contract::tool::{Generation, ToolCallId};
+
+    #[test]
+    fn zero_timeout_is_rejected_and_non_zero_passes() {
+        let request = |timeout: std::time::Duration| LlmRequest {
+            model_route: ModelRoute {
+                provider: "glm".to_owned(),
+                model: "glm-4.7".to_owned(),
+            },
+            messages: vec![RequestMessage::User {
+                content: vec![ContentBlock::Text {
+                    text: "ping".to_owned(),
+                }],
+            }],
+            tool_schemas: vec![],
+            generation: Generation(0),
+            timeout,
+            request_id: ProviderRequestId("test".to_owned()),
+        };
+
+        let error = validate_request(&request(Duration::ZERO))
+            .expect_err("zero timeout is an explicit contract violation");
+        assert!(
+            matches!(error, Error::InvalidInput { .. }),
+            "got: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("120s"),
+            "the error names the declared default: {error}"
+        );
+        assert!(
+            validate_request(&request(Duration::from_secs(1))).is_ok(),
+            "a caller-chosen budget passes unchanged"
+        );
+    }
 
     fn request_with(messages: Vec<RequestMessage>) -> LlmRequest {
         LlmRequest {

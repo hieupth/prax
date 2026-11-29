@@ -348,7 +348,7 @@ impl WriteTool {
         // from it). A prior file that cannot be snapshotted faithfully
         // (not UTF-8, or over the snapshot cap) refuses the write before
         // anything opens or mutates.
-        let before = match FileSnapshot::capture(&resolved, path) {
+        let before = match capture_snapshot(&resolved, path) {
             Ok(snapshot) => snapshot,
             Err(reason) => return invalid(&format!("write refused: {reason}")),
         };
@@ -830,6 +830,45 @@ fn settled_provenance(action: &str, permit: &EffectPermit) -> Provenance {
         provider: format!("builtin/{action}"),
         operation: Some(prax_contract::session::OperationId(permit.operation.0)),
         policy: Some(PolicyRef(format!("builtin/{action}"))),
+    }
+}
+
+/// Capture the state of `resolved` (named `path` in the call) before
+/// a mutation: prior text when the file exists and reads as UTF-8
+/// within the cap, absence as `None`, an over-cap file as a refusal.
+///
+/// # Errors
+///
+/// The prior content is larger than [`FILE_SNAPSHOT_CAP_BYTES`] — it
+/// cannot be represented, and the caller should refuse the mutation
+/// rather than record an unrestorable snapshot.
+fn capture_snapshot(resolved: &Path, path: &str) -> Result<FileSnapshot, String> {
+    match std::fs::read_to_string(resolved) {
+        Ok(text) => {
+            if text.len() > FILE_SNAPSHOT_CAP_BYTES {
+                return Err(format!(
+                    "the prior content is {} bytes, over the {} byte \
+                     snapshot cap — a faithful rewind would be \
+                     impossible; the file was not changed",
+                    text.len(),
+                    FILE_SNAPSHOT_CAP_BYTES
+                ));
+            }
+            Ok(FileSnapshot {
+                path: path.to_owned(),
+                inline: Some(text),
+                truncated: false,
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(FileSnapshot {
+            path: path.to_owned(),
+            inline: None,
+            truncated: false,
+        }),
+        // A file that exists but is not UTF-8 text cannot be snapshotted
+        // losslessly; the caller refuses the mutation rather than record
+        // an unrestorable (or corrupting) snapshot.
+        Err(error) => Err(error.to_string()),
     }
 }
 

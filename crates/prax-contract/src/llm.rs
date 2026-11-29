@@ -155,25 +155,6 @@ pub struct LlmRequest {
     pub request_id: ProviderRequestId,
 }
 
-impl LlmRequest {
-    /// Contract check: reject zero as the explicit violation it is,
-    /// naming the declared default in the error.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::error::Error::InvalidInput`] when `timeout` is zero.
-    pub fn validate(&self) -> Result<(), crate::error::Error> {
-        if self.timeout.is_zero() {
-            return Err(crate::error::Error::InvalidInput {
-                detail: crate::error::SafeString(format!(
-                    "llm request timeout must be > 0 (declared default: {DEFAULT_TIMEOUT:?})"
-                )),
-            });
-        }
-        Ok(())
-    }
-}
-
 /// One streamed chunk of a model attempt. `Finish` is the terminal frame.
 /// # Examples
 ///
@@ -366,41 +347,6 @@ mod tests {
         let text = serde_json::to_string(&chunks).expect("serializes");
         let back: Vec<LlmChunk> = serde_json::from_str(&text).expect("deserializes");
         assert_eq!(back, chunks, "wire text was {text}");
-    }
-
-    #[test]
-    fn zero_timeout_is_rejected_and_non_zero_passes() {
-        let request = |timeout: std::time::Duration| LlmRequest {
-            model_route: ModelRoute {
-                provider: "glm".to_owned(),
-                model: "glm-4.7".to_owned(),
-            },
-            messages: vec![RequestMessage::User {
-                content: vec![ContentBlock::Text {
-                    text: "ping".to_owned(),
-                }],
-            }],
-            tool_schemas: vec![],
-            generation: Generation(0),
-            timeout,
-            request_id: ProviderRequestId("test".to_owned()),
-        };
-
-        let error = request(Duration::ZERO)
-            .validate()
-            .expect_err("zero timeout is an explicit contract violation");
-        assert!(
-            matches!(error, crate::error::Error::InvalidInput { .. }),
-            "got: {error:?}"
-        );
-        assert!(
-            error.to_string().contains("120s"),
-            "the error names the declared default: {error}"
-        );
-        assert!(
-            request(Duration::from_secs(1)).validate().is_ok(),
-            "a caller-chosen budget passes unchanged"
-        );
     }
 }
 

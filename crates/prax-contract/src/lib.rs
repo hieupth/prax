@@ -42,8 +42,9 @@
 //! Technical modules beside the domains: [`error`] (the one stable error
 //! taxonomy and how effects settle — [`EffectStatus`](error::EffectStatus)
 //! is the heart: never started, settled, or *unknown*, never silently
-//! "probably fine"), [`service`] (the 23 typed Cordis service names), and
-//! [`wire`] (the one-JSON-object-per-line log format).
+//! "probably fine"), [`service`] (the 23 typed Cordis service names),
+//! [`text`] (the plain text utilities plugins share), and [`wire`] (the
+//! one-JSON-object-per-line log format).
 //!
 //! # Quick tour
 //!
@@ -96,6 +97,7 @@ pub mod sandbox;
 pub mod service;
 pub mod session;
 pub mod terminal;
+pub mod text;
 pub mod tool;
 pub mod turn;
 pub mod wire;
