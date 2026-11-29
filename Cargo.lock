@@ -1424,6 +1424,7 @@ dependencies = [
  "prax-builtin-tools",
  "prax-contract",
  "prax-durable-react-agent-loop",
+ "prax-frontend-gateway",
  "prax-llm-openai-provider",
  "prax-orchestration",
  "prax-permission-policy",

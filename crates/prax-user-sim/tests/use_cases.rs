@@ -5,7 +5,7 @@
 
 use prax_user_sim::rig;
 
-use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Verdict};
+use prax_contract::approval::Verdict;
 use prax_contract::llm::FinishReason;
 use prax_contract::tool::ToolOutcome;
 use prax_contract::turn::TurnDriverSlot;
@@ -1392,11 +1392,11 @@ async fn uc15_queued_typing_submits_on_settlement_in_order() {
 /// file rule rows): the file deny for one tool overrides the mode's own
 /// default in `default` (first match wins), `plan` refuses a write with
 /// the plan posture's own reason (and the write never lands), back in
-/// `default` the write asks and — with a decider attached, via the
-/// same decider-bridge seam the gateway publishes — proceeds, and
-/// `accept-edits` lets the write pass WITHOUT asking (the ask counter
-/// must not move). Every leg is a scripted TURN through the booted
-/// driver, not a policy-object read.
+/// `default` the write asks and the bridge's human — the rig's
+/// answerer over the gateway's pending queue — allows it, so it
+/// proceeds, and `accept-edits` lets the write pass WITHOUT asking
+/// (the answered-ask count must not move). Every leg is a scripted
+/// TURN through the booted driver, not a policy-object read.
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
@@ -1449,13 +1449,11 @@ async fn uc16_policy_modes_gate_the_real_tools() {
             FinishReason::Stop,
         )));
     }
-    // The human behind the ask, instrumented: a moving counter is the
-    // proof an ask happened; a still counter under a succeeding write is
-    // the proof it did not.
-    let asks = Arc::new(std::sync::Mutex::new(0_usize));
-    let decider: Arc<dyn ApprovalDecider> = Arc::new(RecordingAllow {
-        asks: Arc::clone(&asks),
-    });
+    // The human behind the ask, instrumented: the bridge answerer
+    // allows, and every ask it answers is recorded — a moving count is
+    // the proof an ask happened; a still count under a succeeding write
+    // is the proof it did not.
+    let answered = Arc::new(std::sync::Mutex::new(Vec::new()));
     let stack = boot_over(
         &root,
         prax::PolicyConfig {
@@ -1477,9 +1475,13 @@ async fn uc16_policy_modes_gate_the_real_tools() {
         },
         BootPosture::Serve,
         &model,
-        Some(decider),
     )
     .await;
+    let human = answer_bridge(
+        &gateway_state(&stack),
+        prax_frontend_gateway::state::ApprovalAnswer::Allow,
+        Arc::clone(&answered),
+    );
 
     let agents = stack
         .ctx
@@ -1547,7 +1549,7 @@ async fn uc16_policy_modes_gate_the_real_tools() {
         "the allowed write landed"
     );
     assert_eq!(
-        *asks.lock().expect("ask count lock poisoned"),
+        answered.lock().expect("answered asks lock poisoned").len(),
         1,
         "exactly one ask happened (the denied calls never asked)"
     );
@@ -1568,9 +1570,9 @@ async fn uc16_policy_modes_gate_the_real_tools() {
         "the second write landed"
     );
     assert_eq!(
-        *asks.lock().expect("ask count lock poisoned"),
+        answered.lock().expect("answered asks lock poisoned").len(),
         1,
-        "accept-edits allowed the write WITHOUT asking: the counter must not move"
+        "accept-edits allowed the write WITHOUT asking: the count must not move"
     );
 
     // The backgrounded run answers to the SAME verdict in whatever
@@ -1633,11 +1635,12 @@ async fn uc16_policy_modes_gate_the_real_tools() {
         "zero dispatch: the background registry holds no task"
     );
     assert_eq!(
-        *asks.lock().expect("ask count lock poisoned"),
+        answered.lock().expect("answered asks lock poisoned").len(),
         1,
         "the denied background call never asked"
     );
 
+    human.abort();
     stack.host.shutdown().await.expect("clean teardown");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1654,10 +1657,10 @@ async fn uc16_policy_modes_gate_the_real_tools() {
 /// REDIRECTION form joins the journey: under the `echo ` prefix,
 /// `echo hi > <file>` must not create the marker — an unquoted
 /// redirection blocks the allowlist, the ask names it, and no file is
-/// written. The refusing decider
+/// written. The rejecting bridge answerer
 /// makes both proofs non-vacuous: any ask would fail the call, so
-/// `echo hi` succeeding while the decider is never consulted IS the
-/// ask-free proof, and every ask the decider DOES see carries the
+/// `echo hi` succeeding while the bridge is never consulted IS the
+/// ask-free proof, and every ask the answerer DOES see carries the
 /// allowlist's own fall-through reason. Red on the pre-fx2 allowlist
 /// (a verbatim `starts_with` on the raw line): the composite line ran
 /// ask-free and the rm removed the file.
@@ -1699,9 +1702,6 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
         )));
     }
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let decider: Arc<dyn ApprovalDecider> = Arc::new(RecordingReject {
-        seen: Arc::clone(&seen),
-    });
     let stack = boot_over(
         &root,
         prax::PolicyConfig {
@@ -1712,9 +1712,13 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
         },
         BootPosture::Serve,
         &model,
-        Some(decider),
     )
     .await;
+    let human = answer_bridge(
+        &gateway_state(&stack),
+        prax_frontend_gateway::state::ApprovalAnswer::Reject,
+        Arc::clone(&seen),
+    );
 
     let agents = stack
         .ctx
@@ -1772,7 +1776,7 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
         outcomes[3]
     );
 
-    // The decider saw exactly two asks, each carrying the allowlist's
+    // The answerer saw exactly three asks, each carrying the allowlist's
     // own fall-through reason — the human is told WHY a line did not
     // ride the list.
     {
@@ -1823,6 +1827,7 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
         "the refused redirection never created its marker file"
     );
 
+    human.abort();
     stack.host.shutdown().await.expect("clean teardown");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2380,7 +2385,6 @@ async fn uc21_session_resume_appends_to_the_same_log() {
         prax::PolicyConfig::default(),
         BootPosture::Headless,
         &model_two,
-        None,
     )
     .await;
     let agents = second
@@ -2573,8 +2577,9 @@ fn boot_root(tag: &str) -> std::path::PathBuf {
 
 /// The boot posture a use case stands in, by name: `Headless` is the
 /// TUI/scenario shape (the `permissive` boot — everything shipped
-/// allows), `Serve` is the gateway-less serve shape (the mode's posture
-/// decides, so `ask` refuses or rounds to the bridge decider).
+/// allows), `Serve` is the serve shape — the gateway live on an
+/// ephemeral loopback port, the mode's posture decides, and an `ask`
+/// waits on the gateway's approval bridge for the human's answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BootPosture {
     Headless,
@@ -2582,10 +2587,9 @@ enum BootPosture {
 }
 
 /// One real boot over `root` (`workspace/` + `data/`) with the model seam
-/// scripted and the operator's policy knobs handed in verbatim. `decider`,
-/// when present, rides a plugin override of the `approval` plugin — the
-/// same decider-bridge seam the gateway publishes after boot — so a
-/// gateway-less boot answers `ask` verdicts the way a serve boot would.
+/// scripted and the operator's policy knobs handed in verbatim. Under
+/// [`BootPosture::Serve`] the booted gateway publishes the ask decider;
+/// route its pending asks through [`answer_bridge`].
 ///
 /// # Panics
 ///
@@ -2596,119 +2600,65 @@ async fn boot_over(
     policy: prax::PolicyConfig,
     posture: BootPosture,
     model: &Arc<rig::ScriptedModel>,
-    decider: Option<Arc<dyn ApprovalDecider>>,
 ) -> prax::BootedStack {
     let model_client: Arc<dyn prax_contract::llm::ModelClient> =
         std::sync::Arc::<rig::ScriptedModel>::clone(model);
-    let mut builder = prax::BootStackBuilder::new(prax::StackConfig {
-        gateway: false,
-        permissive: matches!(posture, BootPosture::Headless),
+    let serve = matches!(posture, BootPosture::Serve);
+    prax::BootStackBuilder::new(prax::StackConfig {
+        gateway: serve,
+        permissive: !serve,
         workspace: root.join("workspace"),
         data_dir: root.join("data"),
         port: 0,
         token: None,
     })
     .with_policy_config(policy)
-    .model_client(model_client);
-    if let Some(decider) = decider {
-        builder = builder.plugin_override("approval", DeciderBridgePlugin { decider });
-    }
-    builder
-        .build()
-        .await
-        .expect("boot with the scripted model seam")
+    .model_client(model_client)
+    .build()
+    .await
+    .expect("boot with the scripted model seam")
 }
 
-/// The approval plugin stand-in for a gateway-less boot: it publishes the
-/// SAME `ApprovalLedgerSlot` the real `ApprovalPlugin` publishes, plus the
-/// contract decider bridge the gateway would publish — so the mounted
-/// tools round `ask` verdicts to a decider the test controls.
-#[derive(Clone)]
-struct DeciderBridgePlugin {
-    decider: Arc<dyn ApprovalDecider>,
-}
-
-impl cordis_core::Plugin for DeciderBridgePlugin {
-    type Config = ();
-    type Input = prax_approval::ApprovalInput;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = prax_approval::ApprovalPluginError;
-
-    fn prepare(&self, (): ()) -> Result<Self::Input, std::convert::Infallible> {
-        Ok(prax_approval::ApprovalInput)
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
-    )]
-    async fn apply(
-        &self,
-        ctx: cordis_core::Context,
-        _input: &Self::Input,
-    ) -> Result<(), Self::ApplyError> {
-        let sessions = ctx.try_service::<SessionStoreSlot>().map_err(|error| {
-            prax_approval::ApprovalPluginError(format!(
-                "approvals audit into a session log; spawn the session plugin first: {error}"
-            ))
-        })?;
-        let ledger: Arc<dyn prax_contract::approval::ApprovalLedger> = Arc::new(
-            prax_approval::approval::ApprovalService::new(Arc::clone(&sessions.store)),
-        );
-        let _seat_ledger = ctx
-            .provide(Arc::new(prax_contract::approval::ApprovalLedgerSlot {
-                ledger,
-            }))
-            .map_err(|error| prax_approval::ApprovalPluginError(error.to_string()))?;
-        let _seat_decider = ctx
-            .provide(Arc::new(prax_contract::approval::ApprovalDeciderService {
-                decider: Arc::clone(&self.decider),
-            }))
-            .map_err(|error| prax_approval::ApprovalPluginError(error.to_string()))?;
-        Ok(())
-    }
-}
-
-/// The ask-answering human, instrumented: counts every ask and allows
-/// once — a succeeding write with a still counter is the proof it ran
-/// WITHOUT asking.
-struct RecordingAllow {
-    asks: Arc<std::sync::Mutex<usize>>,
-}
-
-impl std::fmt::Debug for RecordingAllow {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RecordingAllow").finish_non_exhaustive()
-    }
-}
-
-impl ApprovalDecider for RecordingAllow {
-    fn decide(&self, _ask: &ApprovalAsk) -> Verdict {
-        *self.asks.lock().expect("ask count lock poisoned") += 1;
-        Verdict::AllowOnce
-    }
-}
-
-/// A rejecting human that records every ask it saw — the ask summary is
-/// where the policy's (and the allowlist's fall-through) reason lives.
-struct RecordingReject {
+/// The instrumented human behind a serve boot's approval bridge: polls
+/// the gateway's pending queue and answers every ask with `answer`,
+/// recording each answered ask's summary. Run it as a spawned task for
+/// the duration of the turns that may ask, and abort it before
+/// shutdown — a turn's blocked `decide()` returns as soon as its ask is
+/// answered here.
+fn answer_bridge(
+    state: &Arc<prax_frontend_gateway::state::GatewayState>,
+    answer: prax_frontend_gateway::state::ApprovalAnswer,
     seen: Arc<std::sync::Mutex<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        loop {
+            for notice in state.pending_approvals() {
+                if state.respond(&notice.approval, answer) {
+                    seen.lock()
+                        .expect("seen asks lock poisoned")
+                        .push(notice.summary);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
 }
 
-impl std::fmt::Debug for RecordingReject {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RecordingReject").finish_non_exhaustive()
-    }
-}
-
-impl ApprovalDecider for RecordingReject {
-    fn decide(&self, ask: &ApprovalAsk) -> Verdict {
-        self.seen
-            .lock()
-            .expect("seen asks lock poisoned")
-            .push(ask.summary.clone());
-        Verdict::Reject
-    }
+/// The booted gateway's state handle for the bridge helpers.
+///
+/// # Panics
+///
+/// Panics on a headless boot (no gateway): a caller passing
+/// [`BootPosture::Headless`] has no asks to answer.
+fn gateway_state(stack: &prax::BootedStack) -> Arc<prax_frontend_gateway::state::GatewayState> {
+    Arc::clone(
+        &stack
+            .ctx
+            .try_service::<prax_frontend_gateway::GatewayService>()
+            .expect("the gateway resolves after a serve boot")
+            .state,
+    )
 }
 
 /// The TUI's backend over the sim's real driver — the uc15 queue path

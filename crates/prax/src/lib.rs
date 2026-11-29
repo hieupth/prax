@@ -6,9 +6,9 @@
 //! - [`boot_stack`]: the single assembly point — plugin registry, trusted
 //!   profile, readiness probes, post-boot tool mounting (builtin tools,
 //!   skill, orchestration), and (when asked) the gateway HTTP listener
-//! - [`BootStackBuilder`]: the same assembly with the two override
-//!   points rigs and embedders need (a caller-supplied model seam, a
-//!   single-plugin swap); `boot_stack` is its defaults
+//! - [`BootStackBuilder`]: the same assembly with the override point
+//!   rigs and embedders need (a caller-supplied model seam); `boot_stack`
+//!   is its defaults
 //! - [`StackConfig`]: what to boot — gateway on/off, policy posture,
 //!   workspace and data dirs, port, gateway token
 //! - [`PolicyConfig`]: the operator's policy knobs — the initial

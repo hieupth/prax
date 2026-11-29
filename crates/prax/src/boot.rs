@@ -2,11 +2,9 @@
 //! CLI binary, the TUI, and the scenario harness.
 //!
 //! [`boot_stack`] boots the defaults; [`BootStackBuilder`] is the same
-//! assembly with the two override points rigs and embedders need — a
-//! caller-supplied model seam and a single-plugin swap — without
-//! forking the boot internals.
+//! assembly with the override point rigs and embedders need — a
+//! caller-supplied model seam — without forking the boot internals.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -54,7 +52,6 @@ use prax_system_prompt::SystemPromptPlugin;
 use prax_tools::Hooks;
 use prax_tools::ToolExecutorPlugin;
 use prax_tools::registry_plugin::ToolsPlugin;
-use serde::de::DeserializeOwned;
 
 use crate::config::{fallback_model, route_config};
 use crate::policy::boot_policy;
@@ -119,12 +116,6 @@ pub struct BootedStack {
     pub app: Option<axum::Router>,
     /// The bound listener to hand to `axum::serve` (serve mode only).
     pub listener: Option<tokio::net::TcpListener>,
-}
-
-/// One pending single-plugin swap: the registration closure that
-/// installs the replacement under the (already validated) registry key.
-struct PluginOverride {
-    register: Box<dyn Fn(&mut PluginRegistry) + Send + Sync>,
 }
 
 /// Operator-configured policy knobs, handed in through
@@ -243,17 +234,11 @@ impl Default for SandboxConfig {
     }
 }
 
-impl std::fmt::Debug for PluginOverride {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PluginOverride").finish_non_exhaustive()
-    }
-}
-
 /// The boot assembly with its override points. The defaults reproduce
 /// [`boot_stack`] exactly (the function is a thin wrapper over
-/// `BootStackBuilder::new(config).build()`); the overrides are
-/// additive, each documented for what it is for, and each exists for a
-/// proven consumer:
+/// `BootStackBuilder::new(config).build()`); the knobs are additive,
+/// each documented for what it is for, and each exists for a proven
+/// consumer:
 ///
 /// - [`model_client`](BootStackBuilder::model_client): supply the
 ///   model seam (`prax/model-client`) yourself — a scripted client for
@@ -274,15 +259,11 @@ impl std::fmt::Debug for PluginOverride {
 ///   always was; `mode = "bwrap"` swaps BOTH the sandbox engine and
 ///   the terminal composition, and is refused when the binary is
 ///   absent.
-/// - [`plugin_override`](BootStackBuilder::plugin_override): swap ONE
-///   registered plugin by its registry key before boot (a fake gateway
-///   in tests, a variant plugin for a scenario). The key must be one
-///   the defaults register — overrides never add plugins.
 ///
 /// `build` validates the SAME invariants as [`boot_stack`] (the
-/// refused gateway+permissive pairing, the readiness probes, and now
-/// also the override keys — fail-closed, before anything spawns) and
-/// lands in the SAME fail-closed boot transaction.
+/// refused gateway+permissive pairing, the readiness probes —
+/// fail-closed, before anything spawns) and lands in the SAME
+/// fail-closed boot transaction.
 pub struct BootStackBuilder {
     /// What to boot.
     config: StackConfig,
@@ -302,9 +283,6 @@ pub struct BootStackBuilder {
     /// The gateway's trust-write seam (see [`TrustSeam`]); `None` — the
     /// default — leaves `POST /v1/trust` honestly refusing.
     trust_seam: Option<TrustSeam>,
-    /// Pending single-plugin swaps, keyed by registry key (a repeated
-    /// key keeps the last one).
-    overrides: BTreeMap<String, PluginOverride>,
 }
 
 impl std::fmt::Debug for BootStackBuilder {
@@ -320,17 +298,13 @@ impl std::fmt::Debug for BootStackBuilder {
             .field("sandbox", &self.sandbox)
             .field("model_client", &self.model.is_some())
             .field("trust_seam", &self.trust_seam.is_some())
-            .field(
-                "plugin_overrides",
-                &self.overrides.keys().collect::<Vec<_>>(),
-            )
             .finish_non_exhaustive()
     }
 }
 
 impl BootStackBuilder {
     /// The default assembly for `config` — exactly what [`boot_stack`]
-    /// does, no overrides applied.
+    /// does.
     #[must_use]
     pub fn new(config: StackConfig) -> Self {
         Self {
@@ -341,7 +315,6 @@ impl BootStackBuilder {
             sandbox: SandboxConfig::default(),
             model: None,
             trust_seam: None,
-            overrides: BTreeMap::new(),
         }
     }
 
@@ -417,49 +390,12 @@ impl BootStackBuilder {
         self
     }
 
-    /// Swap ONE registered plugin before boot. Test-facing: this hook
-    /// exists for test rigs and embedded builds — a fake gateway in a
-    /// test, a variant plugin in a scenario harness — and no shipped
-    /// boot path calls it (the shipped `boot_stack` boots the defaults
-    /// unchanged). `name` is the plugin's
-    /// registry key (as used by the profile selections — `"llm"`,
-    /// `"system-prompt"`, `"gateway"`, …); `plugin` is the replacement,
-    /// which must publish the same services the default published (the
-    /// profile selections and readiness probes are unchanged and still
-    /// enforced).
-    ///
-    /// The boot is REFUSED (before anything spawns) when `name` is not
-    /// a registered key — overrides replace one default plugin, they
-    /// never add one. Overrides apply after the defaults, so a plugin
-    /// override of `"llm"` also wins over
-    /// [`model_client`](BootStackBuilder::model_client); overriding the
-    /// same key twice keeps the last one.
-    #[must_use]
-    pub fn plugin_override<P>(mut self, name: &str, plugin: P) -> Self
-    where
-        P: Plugin + Clone + Send + Sync + 'static,
-        P::Config: DeserializeOwned,
-        P::PrepareError: std::error::Error,
-    {
-        let key = name.to_owned();
-        self.overrides.insert(
-            key.clone(),
-            PluginOverride {
-                register: Box::new(move |registry: &mut PluginRegistry| {
-                    registry.register_plugin(&key, plugin.clone());
-                }),
-            },
-        );
-        self
-    }
-
-    /// Boot with the configured overrides.
+    /// Boot the configured stack.
     ///
     /// # Errors
     ///
     /// Any refused boot or wiring step, exactly as [`boot_stack`]: the
     /// gateway+permissive posture (via the flag or the initial mode),
-    /// an override naming a plugin the defaults do not register,
     /// boot/readiness failures, and (serve mode) bind failures —
     /// startup problems are operator-facing.
     ///
@@ -491,7 +427,6 @@ impl BootStackBuilder {
             &self.sandbox,
             self.model.as_ref(),
             self.trust_seam.as_ref(),
-            &self.overrides,
             &skill_catalog,
         )
         .await
@@ -499,7 +434,7 @@ impl BootStackBuilder {
 }
 
 /// Boot the whole stack per `config` — the posture defaults, no policy
-/// config, no overrides. See [`StackConfig`] and
+/// config. See [`StackConfig`] and
 /// [`BootStackBuilder::with_policy_config`].
 ///
 /// # Errors
@@ -572,7 +507,7 @@ fn refused_posture(config: &StackConfig, policy: &PolicyConfig) -> Result<(), St
 }
 
 /// The boot transaction, parameterized by the builder's policy config,
-/// MCP servers, hooks, model override, and plugin overrides.
+/// MCP servers, hooks, and model override.
 /// `boot_stack` runs it with all defaults.
 #[expect(
     clippy::too_many_arguments,
@@ -594,7 +529,6 @@ async fn assemble(
     sandbox: &SandboxConfig,
     model: Option<&Arc<dyn ModelClient>>,
     trust_seam: Option<&TrustSeam>,
-    overrides: &BTreeMap<String, PluginOverride>,
     skill_catalog: &Arc<prax_skill::SkillCatalog>,
 ) -> Result<BootedStack, String> {
     refused_posture(config, policy)?;
@@ -608,7 +542,6 @@ async fn assemble(
         &ctx,
         model,
         trust_seam,
-        overrides,
         skill_catalog,
     )?;
     let profile = profile(config.gateway);
@@ -670,10 +603,8 @@ async fn assemble(
         mount_mcp(&ctx)?;
 
         // The child ceiling: the SEAM, never the policy engine's
-        // concrete type — whatever published `prax/child-ceiling` bounds
-        // delegation, so a replacement policy engine implementing the
-        // contract traits boots through `plugin_override` (the terminal
-        // standard, below).
+        // concrete type — whatever publishes `prax/child-ceiling` bounds
+        // delegation.
         let ceiling = ctx
             .try_service::<ChildCeilingSlot>()
             .map_err(|error| format!("child ceiling unavailable: {error}"))?;
@@ -793,9 +724,8 @@ fn selection(kind: ServiceName, plugin: &'static str) -> ProviderSelection {
 /// drift test pins the probed set to the catalogue's boot requirement.
 /// Each probe demands the CONSUMED SEAM — the contract type the
 /// consumer resolves — never the publishing plugin's concrete engine
-/// type, so an alternative engine publishing only the seam boots
-/// through `plugin_override` (the terminal standard below, carried to
-/// every row with a seam).
+/// type, so an alternative engine publishing only the seam is a valid
+/// provider.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "one private flag selecting the gateway probes"
@@ -831,7 +761,7 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
         probe::<AgentRegistrySlot>(ServiceName::AgentRegistry),
         // The terminal SEAM, never the shell engine's private type: any
         // engine that publishes `prax/terminal-executor` is a valid
-        // provider, so an alternative boots through `plugin_override`.
+        // provider.
         probe::<TerminalExecutorService>(ServiceName::TerminalExecutorBridge),
         // `prax/llm` rides beside the model seam but nothing resolves
         // it yet — informational, so the catalogue does not require it
@@ -842,8 +772,7 @@ fn readiness(gateway: bool) -> Vec<ReadinessProbe> {
         // The sandbox-preflight SEAM, never the sandbox engine's
         // concrete type: the command tool preflights through the slot
         // under the legacy rendezvous `prax/sandbox`, so an alternative
-        // confinement engine publishing only it boots through
-        // `plugin_override`.
+        // confinement engine publishing only it is a valid provider.
         probe::<SandboxPreflightSlot>(ServiceName::Sandbox),
         // prax/mcp-manager keeps the concrete probe: the boot itself
         // resolves this exact type to emit its warnings and mount its
@@ -892,7 +821,6 @@ fn build_registry(
     ctx: &Context,
     model: Option<&Arc<dyn ModelClient>>,
     trust_seam: Option<&TrustSeam>,
-    overrides: &BTreeMap<String, PluginOverride>,
     skill_catalog: &Arc<prax_skill::SkillCatalog>,
 ) -> Result<PluginRegistry, String> {
     let route_config = route_config();
@@ -1017,19 +945,6 @@ fn build_registry(
             trust_seam,
             &route_config.name,
         );
-    }
-    // Single-plugin swaps apply AFTER the defaults, validated
-    // fail-closed before anything spawns: an override naming a key the
-    // defaults do not register is a refused boot, never a silently
-    // ignored override (or a plugin nobody selects).
-    for (key, swap) in overrides {
-        if !registry.contains_key(key) {
-            return Err(format!(
-                "refused boot: plugin_override `{key}` names no registered plugin — \
-                 overrides replace one default plugin, they never add one"
-            ));
-        }
-        (swap.register)(&mut registry);
     }
     Ok(registry)
 }
