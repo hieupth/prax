@@ -21,7 +21,7 @@ proc-macro2 = { workspace = true }
 [dev-dependencies]
 prax-shell = { workspace = true }
 # The concrete services behind the seams are test fixtures only —
-# production resolves every seam through its contract slot.
+# production receives every seam as a constructor argument.
 prax-approval = { workspace = true }
 prax-permission-policy = { workspace = true }
 prax-sessions = { workspace = true }

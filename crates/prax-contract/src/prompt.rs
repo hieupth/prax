@@ -1,5 +1,4 @@
-//! The system-prompt seam: pure per-step prompt assembly, rendezvoused
-//! by name (`prax/system-prompt`).
+//! The system-prompt seam: pure per-step prompt assembly.
 //!
 //! The agent loop consumes THIS module's trait — never the concrete
 //! assembler of one particular plugin — so a different prompt engine can

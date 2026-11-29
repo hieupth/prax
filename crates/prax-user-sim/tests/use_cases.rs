@@ -2718,9 +2718,9 @@ impl prax_tui::backend::ChatBackend for DriverBackend {
 ///
 /// # Panics
 ///
-/// Panics when the driver slot is unresolvable (rig wiring) or the turn
-/// fails — a failed turn here is a scenario outcome the caller asserts on
-/// only through the log, so a driver error is a hard stop.
+/// Panics when the turn fails — a failed turn here is a scenario
+/// outcome the caller asserts on only through the log, so a driver
+/// error is a hard stop.
 async fn stack_turn(
     stack: &prax::BootedStack,
     agent: &prax_contract::session::AgentId,

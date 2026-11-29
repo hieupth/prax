@@ -375,7 +375,7 @@ fn a_policy_refused_delegation_is_refused_before_any_child_runs() {
 /// run completes without delegating) and records the grandchild's job —
 /// the witness for what the grandchild turn was actually granted.
 struct ReDelegator {
-    /// The task tool slot, bound by the test after construction (the
+    /// The task tool cell, bound by the test after construction (the
     /// executor and the tool reference each other).
     task: Arc<std::sync::OnceLock<Arc<TaskTool>>>,
     sessions: Arc<dyn SessionStore>,
@@ -456,9 +456,9 @@ impl ChildExecutor for ReDelegator {
 fn a_restricted_child_cannot_mint_an_unrestricted_grandchild() {
     let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
-    let slot: Arc<std::sync::OnceLock<Arc<TaskTool>>> = Arc::new(std::sync::OnceLock::new());
+    let cell: Arc<std::sync::OnceLock<Arc<TaskTool>>> = Arc::new(std::sync::OnceLock::new());
     let redelegator = Arc::new(ReDelegator {
-        task: Arc::clone(&slot),
+        task: Arc::clone(&cell),
         sessions: Arc::clone(&sessions),
         redone: AtomicBool::new(false),
         grandchild: std::sync::Mutex::new(None),
@@ -474,7 +474,7 @@ fn a_restricted_child_cannot_mint_an_unrestricted_grandchild() {
             max_concurrent: 4,
         },
     ));
-    slot.set(Arc::clone(&task)).expect("the tool binds once");
+    cell.set(Arc::clone(&task)).expect("the tool binds once");
 
     let root_ctx = ToolContext {
         session: SessionId(session.0),

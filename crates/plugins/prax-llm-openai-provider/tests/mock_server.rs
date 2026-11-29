@@ -626,11 +626,11 @@ async fn fatal_primary_failure_retries_once_through_the_fallback_model() {
         Some("mock-fallback".to_owned()),
         "PRAX_TEST_LLM_KEY_FB1",
     );
-    let slot = model_service(plugin);
+    let model = model_service(plugin);
 
-    // The composition publishes under the SAME slot: the resolved model
-    // completes the request the primary refused.
-    let attempt = prax_contract::llm::ModelClient::complete(slot.0.as_ref(), &request())
+    // The built client composes the fallback over the primary route:
+    // it completes the request the primary refused.
+    let attempt = prax_contract::llm::ModelClient::complete(model.0.as_ref(), &request())
         .await
         .expect("the fallback route completes the turn");
     assert_eq!(
@@ -670,9 +670,9 @@ async fn retryable_primary_failure_never_reaches_the_fallback() {
         Some("mock-fallback".to_owned()),
         "PRAX_TEST_LLM_KEY_FB2",
     );
-    let slot = model_service(plugin);
+    let model = model_service(plugin);
 
-    let failure = prax_contract::llm::ModelClient::complete(slot.0.as_ref(), &request())
+    let failure = prax_contract::llm::ModelClient::complete(model.0.as_ref(), &request())
         .await
         .expect_err("429 still refuses");
     assert_eq!(
@@ -709,9 +709,9 @@ async fn healthy_primary_never_touches_the_fallback() {
         Some("mock-fallback".to_owned()),
         "PRAX_TEST_LLM_KEY_FB3",
     );
-    let slot = model_service(plugin);
+    let model = model_service(plugin);
 
-    let attempt = prax_contract::llm::ModelClient::complete(slot.0.as_ref(), &request())
+    let attempt = prax_contract::llm::ModelClient::complete(model.0.as_ref(), &request())
         .await
         .expect("the primary completes");
     assert_eq!(
@@ -738,9 +738,9 @@ async fn double_fatal_failure_surfaces_the_fallbacks_failure() {
         Some("mock-fallback".to_owned()),
         "PRAX_TEST_LLM_KEY_FB4",
     );
-    let slot = model_service(plugin);
+    let model = model_service(plugin);
 
-    let failure = prax_contract::llm::ModelClient::complete(slot.0.as_ref(), &request())
+    let failure = prax_contract::llm::ModelClient::complete(model.0.as_ref(), &request())
         .await
         .expect_err("both routes refuse");
     assert_eq!(
@@ -770,9 +770,9 @@ async fn no_fallback_configured_keeps_todays_single_route_behavior() {
     // primary failure is final.
     let (endpoint, served) = spawn_model_router(vec![NOT_FOUND_MODEL]).await;
     let plugin = plugin_for(endpoint, None, "PRAX_TEST_LLM_KEY_FB5");
-    let slot = model_service(plugin);
+    let model = model_service(plugin);
 
-    let failure = prax_contract::llm::ModelClient::complete(slot.0.as_ref(), &request())
+    let failure = prax_contract::llm::ModelClient::complete(model.0.as_ref(), &request())
         .await
         .expect_err("the fatal failure is final without a fallback");
     assert_eq!(failure.kind, FailureKind::InvalidRequest);

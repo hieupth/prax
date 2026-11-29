@@ -125,8 +125,8 @@ impl RunTool {
         Self::from_seams(executor, policy, approval, ledger)
     }
 
-    /// The same assembly over the seam trait objects a resolved slot
-    /// already carries (a generic constructor cannot take those on
+    /// The same assembly over the seam trait objects the caller
+    /// already holds (a generic constructor cannot take those on
     /// stable Rust: the `Unsize` bound it would need is not stable).
     pub(crate) fn from_seams(
         executor: Arc<dyn TerminalExecutor>,
@@ -177,8 +177,8 @@ impl RunTool {
         self.guard.attach_decider(decider);
     }
 
-    /// Mount the sandbox slot every command of this tool must preflight
-    /// against, exactly like the optional approval decider. Without it,
+    /// Attach the sandbox preflight every command of this tool must
+    /// answer to, exactly like the optional approval decider. Without it,
     /// no preflight is possible — and the tool says so in its output.
     ///
     /// # Panics

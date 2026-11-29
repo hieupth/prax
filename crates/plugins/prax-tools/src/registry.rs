@@ -31,7 +31,7 @@ struct Inner {
     tools: RwLock<ToolMap>,
 }
 
-/// The tool registry service (`prax/tool-registry`).
+/// The tool registry service.
 pub struct ToolRegistryService {
     inner: Inner,
 }

@@ -2,7 +2,7 @@
 //!
 //! # What this crate is
 //!
-//! The `prax/frontend-gateway` service: the HTTP + SSE surface every frontend
+//! The gateway: the HTTP + SSE surface every frontend
 //! (TUI first) talks to. Its three jobs:
 //!
 //! - **admission is idempotent** — a message carries the client's
@@ -27,7 +27,7 @@
 //!
 //! 1. [`state`] — `GatewayState`, the decider bridge, approval notices
 //! 2. [`http`] — the router and every handler
-//! 3. this module — the Cordis wiring
+//! 3. this module — the `router` convenience over a gateway state
 //!
 //! # How to check this crate
 //!

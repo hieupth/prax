@@ -131,7 +131,7 @@ pub enum Error {
     /// A required service is not currently available.
     #[error("service unavailable: {service}")]
     Unavailable {
-        /// The unavailable service's Cordis name.
+        /// The unavailable service's name.
         service: Cow<'static, str>,
     },
     /// A protocol invariant was violated on a wire or plugin boundary.
@@ -177,10 +177,11 @@ pub enum Error {
         /// The status code the process reported.
         exit_code: i32,
     },
-    /// A handle outlived its Cordis generation.
+    /// A handle outlived the registry's registration generation.
     #[error("stale generation, expected {expected:?}")]
     StaleGeneration {
-        /// The generation the handle was minted in.
+        /// The registry's registration-counter generation the handle
+        /// was minted in.
         expected: Generation,
     },
     /// The security policy denied the operation.
@@ -226,7 +227,7 @@ enum WireRepr {
     },
     /// `Unavailable`.
     Unavailable {
-        /// Cordis service name.
+        /// The unavailable service's name.
         service: String,
     },
     /// `Protocol`.

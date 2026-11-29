@@ -1,5 +1,4 @@
-//! The effect-ledger seam (published under the legacy rendezvous
-//! `prax/checkpoint-policy`): the transaction every
+//! The effect-ledger seam: the transaction every
 //! external effect settles through, as the CONTRACT sees it — durable
 //! intent, dispatch marker, one terminal settlement.
 //!

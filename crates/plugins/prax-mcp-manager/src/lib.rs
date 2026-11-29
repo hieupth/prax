@@ -3,7 +3,7 @@
 //!
 //! # What this crate is
 //!
-//! The `prax/mcp-manager` service: it owns MCP server connections. The
+//! The MCP manager: it owns MCP server connections. The
 //! server list comes from the operator's `prax.toml` only (`prax.toml
 //! [mcp.servers]` through the boot) — never from the model: nothing
 //! client-facing reaches [`McpManagerService::configure`], so the
@@ -30,8 +30,8 @@
 //! operator's full environment passes only with the per-server
 //! `inherit_env = true` opt-in, never by default.
 //!
-//! Each server-declared tool registers through the CONTRACT registry
-//! slot (`prax/tool-registry`) as a first-class
+//! Each server-declared tool registers into the boot's tool registry
+//! as a first-class
 //! [`ToolImpl`](prax_contract::tool::ToolImpl) named
 //! `mcp/<server>/<tool>`, schema = the server-declared `inputSchema`
 //! verbatim (bounded: a schema over 32 KiB skips the tool with a
@@ -558,7 +558,7 @@ struct ManagerState {
     warnings: Vec<String>,
 }
 
-/// The manager service (`prax/mcp-manager`): the configured servers'
+/// The manager service: the configured servers'
 /// connections and tool lists, the boot warnings for the dropped ones.
 #[derive(Debug, Default)]
 pub struct McpManagerService {

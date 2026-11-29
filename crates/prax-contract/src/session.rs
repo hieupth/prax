@@ -1,6 +1,6 @@
 //! Canonical session event contract (contract §4).
 //!
-//! [`SessionStore`][crate::service::SessionStore] is the sole owner of ordered facts
+//! [`SessionStore`] is the sole owner of ordered facts
 //! and their model-facing projection. The shapes here make the rules
 //! structural:
 //!
@@ -823,10 +823,9 @@ pub trait Summarizer: Send + Sync {
 // The session-store seam
 //
 // The store and the live log as every consumer calls them. The session
-// plugin implements both over its event-sink-backed core and publishes
-// the implementation under `prax/session-store` through
+// plugin implements both over its event-sink-backed core behind
 // the `SessionStore` trait; the approval and checkpoint engines,
-// the gateway, and the orchestration tools resolve that slot and see
+// the gateway, and the orchestration tools receive that trait object and see
 // only the traits — a second store drops in without touching a consumer,
 // and no consumer depends on the session plugin.
 // ---------------------------------------------------------------------------
@@ -1083,8 +1082,8 @@ impl SessionHandle {
 // Agents and idempotent admission as every frontend calls them: mint an
 // agent with its session, look it up, open its log, and admit a command
 // at most once. The registry plugin implements the trait over its
-// concrete registry and publishes it under `prax/agent-registry` through
-// the `AgentRegistry` trait; the gateway receives it and names no
+// concrete registry behind the `AgentRegistry` trait; the gateway
+// receives it and names no
 // registry crate — a second registry drops in without touching it. The
 // admission vocabulary it builds on (`PrincipalId`, `CommandId`) lives
 // in [`crate::auth`].

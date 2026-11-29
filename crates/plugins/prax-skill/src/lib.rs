@@ -20,7 +20,7 @@
 //! # Reading order
 //!
 //! 1. [`discovery`] — `discover`, `discover_layered`, `Skill`, `prompt_section`
-//! 2. this module — the `skill` tool + Cordis wiring
+//! 2. this module — the `SkillCatalog` and the `skill` tool
 //!
 //! # Quick tour
 //!

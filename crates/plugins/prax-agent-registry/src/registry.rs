@@ -11,8 +11,8 @@ use prax_contract::session::{AgentId, SessionHandle, SessionId, SessionStore};
 /// failure taxonomy); re-exported so existing paths keep working.
 pub use prax_contract::session::{Admission, AdmittedCommand, AgentEntry, RegistryError};
 
-/// The concrete registry behind the `prax/agent-registry` slot: creates
-/// agents, hands out their sessions, and admits commands exactly once.
+/// The concrete agent registry: creates agents, hands out their
+/// sessions, and admits commands exactly once.
 pub struct AgentRegistryService {
     session_core: std::sync::Arc<dyn SessionStore>,
     agents: std::sync::Mutex<Inner>,

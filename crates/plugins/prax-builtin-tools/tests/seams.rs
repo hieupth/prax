@@ -343,10 +343,10 @@ where
     RunTool::new(executor, policy, approval, ledger)
 }
 
-// ---------- the plugin resolves every slot and wires the fakes into the tools ----------
+// ---------- the mount wires the fakes into the tools ----------
 
-/// A stack mounted through the plugin's real apply over five fakes —
-/// one per slot — with no provider plugin in sight.
+/// A stack assembled over five fakes —
+/// one per seam — with no provider plugin in sight.
 struct Mounted {
     registry: Arc<ToolRegistryService>,
     ledger: Arc<RecordingLedger>,
@@ -358,8 +358,8 @@ fn mount_over_fakes(root: &std::path::Path) -> Mounted {
     mount_over_fakes_with(root, None)
 }
 
-/// The same stack with an OPTIONAL `prax/background-registry` slot: the
-/// background seam is mounted only where an engine publishes it, and
+/// The same stack with an OPTIONAL background registry: the
+/// background seam is attached only where the caller hands one in, and
 /// the tests below pin what the tool surface looks like in both cases.
 fn mount_over_fakes_with(
     root: &std::path::Path,
@@ -424,8 +424,8 @@ impl Mounted {
 #[tokio::test]
 async fn the_plugin_wires_fakes_from_every_slot_into_run() {
     let mounted = mount_over_fakes(&workspace("apply-run"));
-    // `run` preflights through the sandbox slot, executes through the
-    // executor slot, and settles through the effect-ledger slot — the
+    // `run` preflights through the sandbox seam, executes through the
+    // executor, and settles through the effect ledger — the
     // sandbox's evidence lands in the receipt the fake ledger recorded.
     let outcome = mounted
         .tool("builtin/run")
@@ -438,7 +438,7 @@ async fn the_plugin_wires_fakes_from_every_slot_into_run() {
     assert_eq!(
         *mounted.sandbox.asked.lock().expect("sandbox lock"),
         vec!["echo hi".to_owned()],
-        "the command answered the sandbox through the slot"
+        "the command answered the sandbox preflight"
     );
     assert_eq!(commands(&mounted.executor), vec!["echo hi".to_owned()]);
     assert_eq!(mounted.ledger.steps(), vec!["begin", "mark", "settle"]);
@@ -463,7 +463,7 @@ async fn the_plugin_wires_fakes_from_every_slot_into_run() {
 async fn the_plugin_wires_fakes_from_every_slot_into_write() {
     let root = workspace("apply-write");
     let mounted = mount_over_fakes(&root);
-    // `write` settles through the same effect-ledger slot.
+    // `write` settles through the same effect ledger.
     let outcome = mounted
         .tool("builtin/write")
         .invoke_with_session(

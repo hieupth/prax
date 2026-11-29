@@ -252,8 +252,8 @@ impl WriteTool {
         Self::from_seams(root, policy, approval, ledger)
     }
 
-    /// The same assembly over the seam trait objects a resolved slot
-    /// already carries (the stable-Rust limit [`RunTool::from_seams`]
+    /// The same assembly over the seam trait objects the caller
+    /// already holds (the stable-Rust limit [`RunTool::from_seams`]
     /// documents applies here too).
     pub(crate) fn from_seams(
         root: WorkspaceRoot,
@@ -461,8 +461,8 @@ impl EditTool {
         Self::from_seams(root, policy, approval, ledger)
     }
 
-    /// The same assembly over the seam trait objects a resolved slot
-    /// already carries (the stable-Rust limit [`RunTool::from_seams`]
+    /// The same assembly over the seam trait objects the caller
+    /// already holds (the stable-Rust limit [`RunTool::from_seams`]
     /// documents applies here too).
     pub(crate) fn from_seams(
         root: WorkspaceRoot,
@@ -979,8 +979,8 @@ fn io_failed(path: &Path, reason: &str) -> ToolOutcome {
     invalid(&format!("{}: {reason}", path.display()))
 }
 
-/// The registration over the seam trait objects a resolved slot
-/// already carries (the stable-Rust limit [`RunTool::from_seams`]
+/// The registration over the seam trait objects the caller
+/// already holds (the stable-Rust limit [`RunTool::from_seams`]
 /// documents applies here too). The read tool carries `redactor` so its
 /// served text masks captured secrets.
 pub(crate) fn register_seams(

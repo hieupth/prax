@@ -10,9 +10,9 @@
 //! implementation runs children in-process (`in_process`); tests script
 //! this trait.
 //!
-//! There is no plugin here: `prax/subagent-manager` is published by
-//! `plugin` — exactly one manager instance, exactly one publisher on
-//! the contract slot.
+//! There is no plugin here: the crate's `mount` constructs exactly
+//! one manager instance and hands it to its consumers as a
+//! constructor argument.
 
 /// The execution seam: how a child actually runs. The in-process
 /// provider implements this over the shared `ReAct` driver; tests script

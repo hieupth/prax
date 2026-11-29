@@ -26,7 +26,7 @@
 // ---------------------------------------------------------------------------
 
 /// Authorized caller of a command. Access is checked on every command and
-/// effect, never inferred from a Cordis `ServiceRealm`.
+/// effect, never inferred from the principal's identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PrincipalId(
     /// Opaque principal name issued by the gateway's authentication layer.

@@ -42,9 +42,8 @@
 //! Technical modules beside the domains: [`error`] (the one stable error
 //! taxonomy and how effects settle — [`EffectStatus`](error::EffectStatus)
 //! is the heart: never started, settled, or *unknown*, never silently
-//! "probably fine"), [`service`] (the 23 typed Cordis service names),
-//! [`text`] (the plain text utilities plugins share), and [`wire`] (the
-//! one-JSON-object-per-line log format).
+//! "probably fine"), [`text`] (the plain text utilities plugins share),
+//! and [`wire`] (the one-JSON-object-per-line log format).
 //!
 //! # Quick tour
 //!

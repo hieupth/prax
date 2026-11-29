@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::client::{Attempt, StartFailure};
 use crate::routes::Routes;
 
-/// The Llm service (`prax/llm`): resolves a route, performs exactly one
+/// The Llm service: resolves a route, performs exactly one
 /// POST per attempt, and streams parsed chunks.
 pub struct LlmService {
     http: reqwest::Client,

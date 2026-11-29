@@ -2,8 +2,8 @@
 //!
 //! # What this module is
 //!
-//! Part of the `prax-orchestration` crate (the selected
-//! `prax/workflow-engine`): it runs a validated [`WorkflowSpec`] to
+//! Part of the `prax-orchestration` crate: it runs a validated
+//! [`WorkflowSpec`] to
 //! exactly one terminal. The rules that make it safe:
 //!
 //! - **orchestration only through the `SubagentManager`** — every node is
@@ -127,7 +127,7 @@ pub struct RunOutcome {
     pub nodes: Vec<NodeReport>,
 }
 
-/// The engine (`prax/workflow-engine`).
+/// The workflow engine.
 pub struct WorkflowEngine {
     runs: std::sync::Arc<WorkflowService>,
     manager: std::sync::Arc<SubagentManagerService>,

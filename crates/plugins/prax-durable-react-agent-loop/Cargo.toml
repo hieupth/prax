@@ -18,8 +18,8 @@ uuid = { workspace = true }
 # contract `SessionStore` trait.
 prax-sessions = { workspace = true }
 # The real compaction engine, for the auto-compaction tests: the loop
-# resolves the compactor through the CONTRACT slot, and the tests mount
-# the real engine under it.
+# takes the compactor as a constructor argument, and the tests hand it
+# the real engine.
 prax-compaction = { workspace = true }
 prax-llm-openai-provider = { workspace = true }
 prax-approval = { workspace = true }

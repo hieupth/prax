@@ -47,7 +47,8 @@ impl Evidence {
 /// and takes it back); re-exported so existing paths keep working.
 pub use prax_contract::ledger::EffectPermit;
 
-/// The checkpoint policy service (`prax/checkpoint-policy`).
+/// The checkpoint policy service: the effect-ledger engine over the
+/// session log.
 pub struct CheckpointPolicyService {
     sessions: Arc<dyn SessionStore>,
     /// Operations settled through this service, so a concurrent second

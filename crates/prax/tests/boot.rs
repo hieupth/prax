@@ -875,8 +875,8 @@ fn mcp_stack(dir: &Path, log: &Path, file_rules: Vec<Rule>) -> BootStackBuilder 
 
 /// RED (p0a): MCP was a stub — the manager refused configure and no
 /// tool ever registered. Through the REAL boot: a configured stdio
-/// server comes up during the plugin phase, both its tools mount
-/// through the same registry slot as every other provider, and a
+/// server comes up at configure time, both its tools mount
+/// into the same registry as every other provider, and a
 /// scripted turn calling `mcp/demo/echo` settles Succeeded in the
 /// ledger with the server's answer — the operator's allow rule
 /// (`mcp/demo/*`) admitted it.
@@ -902,7 +902,7 @@ async fn a_booted_stack_mounts_configured_mcp_servers() {
         .collect();
     assert!(
         names.contains(&"mcp/demo/echo".to_owned()) && names.contains(&"mcp/demo/shout".to_owned()),
-        "the server's tools mount through the registry slot: {names:?}"
+        "the server's tools mount into the registry: {names:?}"
     );
     let manager = &stack.manager;
     assert!(
@@ -2024,10 +2024,9 @@ async fn a_shut_down_stack_releases_the_session_write_lease() {
 
 // ---------- the gateway's manual compact rides the boot's compactor ----------
 
-/// RED guard for the boot's apply ORDER: the gateway mounts its wired
-/// surfaces by resolving the CONTRACT slots its apply finds on the
-/// context — applied before the compaction plugin, the compactor slot
-/// would not be there and the manual compact route would answer
+/// RED guard for the boot's wiring: the gateway state receives the
+/// boot's compactor as a constructor argument — without it, the manual
+/// compact route would answer
 /// "no compactor is wired into this gateway". Through the REAL serve
 /// boot, `compact_session` NEVER answers that refusal: the compaction
 /// id, or the compaction's own honestly named refusal (an empty

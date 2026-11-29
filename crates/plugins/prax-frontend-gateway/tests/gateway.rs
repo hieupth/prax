@@ -1309,11 +1309,10 @@ impl ModelClient for ScriptedTextModel {
 /// A state-level rig without HTTP: enough wiring to drive
 /// `submit_message`'s spawned turn task — the crash self-heal and
 /// post-turn compaction paths — with an optional compaction service.
-/// The compactor, when given, is mounted under the CONTRACT slot in
-/// the DRIVER's context: the trigger lives in the loop's turn
-/// boundary now, exactly as the boot's compaction plugin publishes
-/// it. Returns the state, one admitted agent, and that agent's
-/// session.
+/// The compactor, when given, is handed to the DRIVER as a
+/// constructor argument: the trigger lives in the loop's turn
+/// boundary, exactly as the boot wires it. Returns the state, one
+/// admitted agent, and that agent's session.
 fn state_rig(
     model: Arc<dyn ModelClient>,
     compaction: Option<Arc<dyn prax_contract::session::Compactor>>,

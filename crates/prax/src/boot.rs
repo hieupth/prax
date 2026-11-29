@@ -135,8 +135,6 @@ pub struct BootedStack {
     pub executor: Arc<dyn prax_contract::tool::ToolExecutor>,
     /// The self-gated tools' verdict seam over the live policy.
     pub verdicts: Arc<dyn prax_contract::tool::VerdictPolicy>,
-    /// The exact-operation approval ledger the guard chains settle through.
-    pub approvals: Arc<dyn prax_contract::approval::ApprovalLedger>,
     /// The external-effect ledger every effectful tool settles through.
     pub ledger: Arc<dyn prax_contract::ledger::EffectLedger>,
     /// The swappable live policy the mode/trust switches mutate.
@@ -154,9 +152,6 @@ pub struct BootedStack {
     /// The tracked background-task registry, when the terminal
     /// composition mounts one (the bwrap engine does not).
     pub background: Option<Arc<dyn prax_contract::background::BackgroundRegistry>>,
-    /// The post-turn compactor — `Some` in every boot posture; `Option`
-    /// because hand-built stacks may carry none.
-    pub compactor: Option<Arc<dyn prax_contract::session::Compactor>>,
     /// The MCP connection manager (its warnings, status, and teardown).
     pub manager: Arc<prax_mcp_manager::McpManagerService>,
     /// The gateway state, when the boot serves.
@@ -294,11 +289,10 @@ impl Default for SandboxConfig {
 /// consumer:
 ///
 /// - [`model_client`](BootStackBuilder::model_client): supply the
-///   model seam (`prax/model-client`) yourself — a scripted client for
-///   tests, a different provider for an embedded build — without
-///   forking the boot. The provider wiring for `prax/llm` stays on the
-///   same routes; only the seam the agent loop (and the compaction
-///   summarizer) ride is replaced.
+///   model client yourself — a scripted client for tests, a different
+///   provider for an embedded build — without forking the boot. The
+///   provider wiring stays on the same routes; only the client the
+///   agent loop (and the compaction summarizer) ride is replaced.
 /// - [`policy_config`](BootStackBuilder::with_policy_config): carry
 ///   the operator's policy knobs into the boot (initial permission
 ///   mode, `prax.toml` rule rows, command-prefix allowlist). Absent,
@@ -396,8 +390,8 @@ impl BootStackBuilder {
     }
 
     /// Carry the operator's configured MCP stdio servers into the boot:
-    /// each one spawns and handshakes during the boot's plugin phase,
-    /// its tools register through the registry slot, and one that
+    /// the manager spawns and handshakes each one at configure time,
+    /// its tools register into the boot's tool registry, and one that
     /// fails to start is dropped with a printed warning. An empty (or
     /// absent) list is exactly the zero-server boot.
     #[must_use]
@@ -427,16 +421,15 @@ impl BootStackBuilder {
         self
     }
 
-    /// Replace the model seam the agent loop resolves — the red-team
-    /// rig's need: script the model through the REAL boot (every plugin
-    /// the shipped constructor builds, fail-closed step order) and
-    /// serve turns off the script, or bind a different provider for an
-    /// embedded build. `prax/llm` still publishes the provider service over the
-    /// same routes (informational — no core consumer resolves it); only
-    /// the `prax/model-client` slot — the loop's ONLY view of a model —
-    /// carries `model`, together with the same default route the
-    /// default wiring would publish (the provider resolves routes by
-    /// name inside each request; the caller cannot invent one).
+    /// Replace the model client the boot hands its consumers — the
+    /// red-team rig's need: script the model through the REAL boot
+    /// (every service the shipped constructor builds, fail-closed step
+    /// order) and serve turns off the script, or bind a different
+    /// provider for an embedded build. The caller's client is the ONE
+    /// model both the agent loop and the compaction summarizer use,
+    /// together with the same default route the default wiring uses
+    /// (the provider resolves routes by name inside each request; the
+    /// caller cannot invent one).
     #[must_use]
     pub fn model_client(mut self, model: Arc<dyn ModelClient>) -> Self {
         self.model = Some(model);
@@ -451,11 +444,6 @@ impl BootStackBuilder {
     /// gateway+permissive posture (via the flag or the initial mode),
     /// a step failure (`boot failed: <step>: …`), and (serve mode) bind
     /// failures — startup problems are operator-facing.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the builtin or skill plugin's prepare step fails — both
-    /// are infallible by construction (unit-config prepare).
     pub async fn build(self) -> Result<BootedStack, String> {
         let skill_catalog = Arc::new(prax_skill::SkillCatalog::new(self.config.workspace.clone()));
         let policy = self.policy;
@@ -494,11 +482,6 @@ impl BootStackBuilder {
 ///
 /// Any refused boot or wiring step, as a human-readable string
 /// (startup problems are operator-facing).
-///
-/// # Panics
-///
-/// Panics if the builtin or skill plugin's prepare step fails — both
-/// are infallible by construction (unit-config prepare).
 pub async fn boot_stack(config: &StackConfig) -> Result<BootedStack, String> {
     BootStackBuilder::new(config.clone()).build().await
 }
@@ -559,18 +542,27 @@ fn refused_posture(config: &StackConfig, policy: &PolicyConfig) -> Result<(), St
     Ok(())
 }
 
-/// The flattened boot: one ordered constructor. The steps run in
-/// today's spawn order — persistence, session, prompt, tools,
-/// permission policy, tool executor, approval, effect ledger, agent
-/// registry, terminal, llm, agent loop, sandbox, MCP manager,
-/// compaction, then the gateway in the serve posture — each one
-/// constructed and published directly (`prepare(())` + `apply`), each
-/// fallible step `?`, and every release recorded on the teardown list
-/// as the resource is built. After the plugins: the post-boot mounts
-/// (builtin tools, skill, the MCP tools, orchestration over the live
-/// driver, the control tools) and, in the serve posture, the gateway
-/// bind — any failure releases the half-built stack in reverse before
-/// the error escapes.
+/// The flattened boot: one ordered constructor. The refusals fire
+/// first — the gateway+permissive pairing and the sandbox mode
+/// selection — then the steps construct in this order: the permission
+/// policy, the persistence sink, the session store over it (the
+/// approval ledger, the effect ledger, and the agent registry audit
+/// into the same log), the tool registry, the tool executor (gated by
+/// the live policy, with the operator's hooks), the model client, the
+/// prompt assembler, the compactor (before the loop that consumes it),
+/// the agent loop, the MCP manager (configured — each server spawns
+/// and handshakes — before the terminal), the terminal composition
+/// with its tracked background registry, the sandbox preflight engine,
+/// then the gateway state in the serve posture. After those: the
+/// post-boot mounts, in order — builtin tools, skill, the MCP tools,
+/// orchestration over the live driver, the control tools — and, in
+/// the serve posture, the gateway bind. Every fallible step is `?`,
+/// and every release lands on the teardown list as the resource is
+/// built, so any failure releases the half-built stack in reverse
+/// before the error escapes. Teardown runs in reverse construction
+/// order — the background task trees, the terminal state directory,
+/// the MCP server children, then the session sink's write leases —
+/// the initiators stop before the resources they use.
 #[expect(
     clippy::too_many_arguments,
     reason = "each parameter is one resolved builder knob; grouping them \
@@ -796,9 +788,9 @@ async fn assemble(
             move || shell.release()
         });
         // The background-task trees: the concrete registry the terminal
-        // composition published — its sweep (the Drop body) kills every
+        // composition constructs — its sweep (the Drop body) kills every
         // running task tree at the ordered teardown point. The bwrap
-        // composition publishes no background slot, so nothing to sweep.
+        // composition builds no background registry, so nothing to sweep.
         // The coerced seam travels to the builtin deps and the stack.
         let background_seam: Option<Arc<dyn prax_contract::background::BackgroundRegistry>> =
             match &background {
@@ -825,10 +817,6 @@ async fn assemble(
                     .map_err(|error| format!("boot failed: sandbox: {error:?}"))?,
             ),
         };
-        // mcp-manager: each configured server spawns and handshakes at
-        // configure; one that fails to start is dropped with a printed
-        // warning (mount_mcp surfaces the warnings post-mount).
-
         // gateway (serve posture only): the state is built here — the
         // runtime mode switch, the live-posture read, and the trust
         // lift over the boot's composition, sharing ONE tracked
@@ -1008,29 +996,20 @@ async fn assemble(
             Arc::clone(&terminal_executor),
             background_seam,
             std::sync::Arc::<dyn prax_contract::sandbox::SandboxPreflight>::clone(&preflight),
-            Arc::clone(&compactor),
         ))
     }
     .await;
-    let (
-        (addr, app, listener),
-        live_policy,
-        composition,
-        gateway,
-        terminal,
-        background,
-        preflight,
-        compactor,
-    ) = match wired {
-        Ok(bound) => bound,
-        Err(error) => {
-            // The half-built stack releases in reverse before the error
-            // escapes — the teardown steps are best-effort and cannot
-            // fail loudly.
-            down.shutdown();
-            return Err(error);
-        }
-    };
+    let ((addr, app, listener), live_policy, composition, gateway, terminal, background, preflight) =
+        match wired {
+            Ok(bound) => bound,
+            Err(error) => {
+                // The half-built stack releases in reverse before the error
+                // escapes — the teardown steps are best-effort and cannot
+                // fail loudly.
+                down.shutdown();
+                return Err(error);
+            }
+        };
     Ok(BootedStack {
         sessions,
         agents,
@@ -1042,7 +1021,6 @@ async fn assemble(
         registry,
         executor,
         verdicts: Arc::clone(&verdicts),
-        approvals,
         ledger,
         live_policy,
         composition,
@@ -1050,7 +1028,6 @@ async fn assemble(
         terminal,
         preflight: Some(preflight),
         background,
-        compactor: Some(compactor),
         manager,
         gateway,
         teardown: down,
@@ -1110,8 +1087,8 @@ fn sandbox_preflight(
 /// The MCP mount: the manager's boot warnings reach the operator (a
 /// configured server that failed to start is dropped — visibly, never
 /// silently; an empty server list warns nothing), then its tools
-/// register through the SAME registry slot as every other provider.
-/// The manager's connections opened during the plugin phase, so the
+/// register into the SAME registry every other provider mounts into.
+/// The manager's connections opened at configure time, so the
 /// registration is a pure snapshot push — and a refusal fails the
 /// boot (fail-closed), never a silently missing tool.
 fn mount_mcp(manager: &McpManagerService, registry: &dyn ToolRegistry) -> Result<(), String> {

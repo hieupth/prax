@@ -27,8 +27,8 @@ prax-agent-registry = { workspace = true }
 prax-approval = { workspace = true }
 prax-compaction = { workspace = true }
 reqwest = { workspace = true }
-# The concrete driver is a test fixture only — production resolves the
-# contract `TurnDriver` slot.
+# The concrete driver is a test fixture only — production receives the
+# contract `TurnDriver` seam as a constructor argument.
 prax-durable-react-agent-loop = { workspace = true }
 prax-shell = { workspace = true }
 prax-llm-openai-provider = { workspace = true }

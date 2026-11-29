@@ -723,7 +723,7 @@ fn view_is_honest_when_a_window_reaches_past_the_scan_cap() {
     );
 }
 
-// ---------- w2b: the sandbox slot is consumed or its absence is stated ----------
+// ---------- w2b: the sandbox seam is consumed or its absence is stated ----------
 
 /// A sandbox test double wearing the contract seam: answers every
 /// command with the M1 unconfined report and records what it was asked
@@ -805,7 +805,7 @@ fn settled_status(rig: &LedgerRig) -> prax_contract::error::EffectStatus {
 fn run_with_sandbox_mounted_records_preflight_evidence_in_the_ledger() {
     // The sandbox was a REQUIRED profile service nobody consumed: runs
     // executed with full host authority and no evidence ever landed.
-    // With the slot mounted, the success settlement's checkpoint
+    // With the sandbox mounted, the success settlement's checkpoint
     // receipt must carry the preflight evidence (kind "sandbox") — the
     // honest M1 answer included — and the output carries no absence
     // note, because enforcement is mounted.
@@ -928,8 +928,8 @@ fn sandbox_refusal_settles_failed_with_the_reason_and_never_spawns() {
 #[test]
 fn boot_without_sandbox_prints_the_absence_note_in_run_output() {
     const NOTE: &str = "[prax] note: no sandbox enforcement mounted";
-    // The sandbox is a REQUIRED profile service, but `run` resolved the
-    // slot never — commands executed with full host authority and no
+    // The sandbox is a REQUIRED profile service, but a `run` without
+    // one consulted no enforcement — commands executed with full host authority and no
     // evidence ever landed. A posture that legitimately runs
     // unsandboxed must still SAY so, once per call, in the run output.
     let rig = rig();

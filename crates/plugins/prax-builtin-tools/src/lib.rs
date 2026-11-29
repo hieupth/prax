@@ -27,8 +27,8 @@
 //!   contract `terminal-executor` seam. The shell context is keyed by
 //!   session, so `cd`/`export` persist across calls of one
 //!   conversation. With `run_in_background: true` the command spawns
-//!   as a tracked background task through the contract
-//!   `prax/background-registry` seam (mounted ⇒ the task id returns
+//!   as a tracked background task through
+//!   the boot's background registry (mounted ⇒ the task id returns
 //!   immediately, NO timeout applies, the ledger settles the observed
 //!   spawn as Succeeded with evidence kind `background`; unmounted ⇒
 //!   the call refuses before dispatch instead of silently running in
@@ -51,7 +51,7 @@
 //!
 //! Every seam is contract-owned: the terminal engine, the verdict
 //! policy, the approval ledger, the effect ledger, and the sandbox
-//! preflight are each resolved through their contract slot, so this
+//! preflight are each handed in as constructor arguments, so this
 //! crate never names the plugin behind any of them — a sandbox or PTY
 //! engine, a second policy, or another ledger replaces its
 //! implementation without touching a line here.

@@ -31,7 +31,7 @@ pub struct RunHandle {
     pub session: SessionId,
 }
 
-/// The `prax/workflow` service: the run registry over the ledger.
+/// The run registry over the ledger.
 pub struct WorkflowService {
     sessions: std::sync::Arc<dyn SessionStore>,
 }

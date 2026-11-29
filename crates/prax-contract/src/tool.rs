@@ -303,9 +303,8 @@ pub enum GateVerdict {
 }
 
 /// Who answers the executor's pre-dispatch gate. Implemented by the
-/// permission plugin's policy; published as
-/// [`crate::service::PolicyGateBridge`](crate::service::PolicyGateBridge)
-/// so the executor never depends on the policy plugin.
+/// permission plugin's policy; the executor takes the gate as a
+/// constructor argument, so it never depends on the policy plugin.
 pub trait PolicyGate: Send + Sync {
     /// The pre-dispatch verdict for one tool name.
     fn gate(&self, tool: &NamespacedName) -> GateVerdict;

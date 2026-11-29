@@ -208,7 +208,7 @@ impl ToolImpl for WorkflowTool {
                         cause: Arc::new(error.clone()),
                     },
                     crate::engine::EngineError::Run { .. } => Error::Unavailable {
-                        service: std::borrow::Cow::Borrowed("prax/workflow-engine"),
+                        service: std::borrow::Cow::Borrowed("workflow-engine"),
                     },
                 };
                 let content = match &run_id {

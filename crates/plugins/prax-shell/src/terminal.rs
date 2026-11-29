@@ -58,7 +58,7 @@ pub enum TerminalError {
 /// the model context).
 pub const OUTPUT_BOUND_BYTES: usize = 256 * 1024;
 
-/// The terminal engine (published behind `prax/terminal-executor`): one persistent bash context
+/// The terminal engine: one persistent bash context
 /// per agent — the working directory and environment changes (exports
 /// AND unsets) survive across commands; each command runs as the leader
 /// of its own SESSION (pid == pgid == sid) so a timeout or a

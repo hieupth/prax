@@ -5,8 +5,9 @@
 //! timeouts, bounded output) lives in the shell plugin, not here.
 //! Plugins that need to RUN commands consume THIS seam instead of
 //! the shell's concrete service, so plugins never depend on plugins:
-//! the shell publishes the slot over its engine, consumers resolve the
-//! slot by `Service::NAME`, and neither side names the other.
+//! the composition root hands the executor over the shell's engine,
+//! consumers receive it as a constructor argument, and neither side
+//! names the other.
 
 use std::time::Duration;
 

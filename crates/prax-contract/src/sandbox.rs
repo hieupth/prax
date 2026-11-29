@@ -1,5 +1,4 @@
-//! The sandbox-preflight seam (published under the legacy rendezvous
-//! `prax/sandbox`): the question
+//! The sandbox-preflight seam: the question
 //! every command answers before it dispatches — "is this execution
 //! confined?" — and the report or refusal that answers it.
 //!

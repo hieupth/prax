@@ -9,9 +9,9 @@
 //! lives in the shell plugin; the command tools consume THIS seam, so
 //! plugins never depend on plugins (the
 //! [`TerminalExecutor`](crate::terminal::TerminalExecutor) pattern, audit
-//! V-12): the shell publishes the slot beside the terminal-executor one,
-//! consumers resolve the slot by `Service::NAME`, and neither side names
-//! the other.
+//! V-12): the composition root hands the shell's registry beside its
+//! executor, consumers receive both as constructor arguments, and
+//! neither side names the other.
 
 use crate::session::AgentId;
 

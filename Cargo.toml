@@ -64,7 +64,6 @@ license-file = "LICENSE"
 publish = false
 
 [workspace.dependencies]
-# Cordis pin: one version of the runtime vocabulary workspace-wide.
 prax-contract = { path = "crates/prax-contract" }
 prax-sessions = { path = "crates/plugins/prax-sessions" }
 prax-system-prompt = { path = "crates/plugins/prax-system-prompt" }

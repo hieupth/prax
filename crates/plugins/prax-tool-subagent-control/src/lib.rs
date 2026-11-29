@@ -19,9 +19,9 @@
 //!   family that governs `task`, so a policy that carries delegation
 //!   carries its control tools.
 //!
-//! The manager is resolved at apply time through the contract
-//! `SubagentInterrupt` seam of the manager, handed over by
-//! orchestration plugin — no plugin imports another plugin here.
+//! The control tools receive the manager's contract
+//! `SubagentInterrupt` seam as a constructor argument from the
+//! composition root — no plugin imports another plugin here.
 //!
 //! # How to check this crate
 //!

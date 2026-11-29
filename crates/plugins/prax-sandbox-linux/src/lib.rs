@@ -59,7 +59,7 @@ pub use bwrap::{
     bwrap_argv,
 };
 
-/// The sandbox service (`prax/sandbox`). Constructed from
+/// The sandbox service. Constructed from
 /// the operator's explicit unconfined opt-in.
 pub struct SandboxService {
     operator_opted_in: bool,
@@ -152,7 +152,8 @@ impl SandboxService {
 
 /// The same engine through the CONTRACT seam: the command tool
 /// preflights through `SandboxPreflight` and never names this crate —
-/// a different engine publishes the same slot without touching the tool.
+/// a different engine implements the same seam without touching the
+/// tool.
 /// Forwards to the inherent sibling (inherent methods win name
 /// resolution, so the forwarding cannot recurse).
 impl prax_contract::sandbox::SandboxPreflight for SandboxService {

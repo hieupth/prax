@@ -14,7 +14,7 @@
 //! land behind the same seam without changing callers.
 //!
 //! The composition root adapts the engine onto the CONTRACT terminal
-//! seam (`prax/terminal-executor`); command tools take the trait and
+//! seam; command tools take the trait and
 //! never learn this crate's concrete engine exists.
 //!
 //! # Reading order
@@ -55,7 +55,7 @@ use crate::terminal::TerminalService;
 
 /// The concrete engine wearing the contract seam: a thin
 /// adapter that puts [`TerminalService`] behind the
-/// `prax/terminal-executor` trait, translating the engine's outcome and
+/// contract terminal-executor trait, translating the engine's outcome and
 /// error kinds into the contract vocabulary. The composition root
 /// builds this adapter; consumers only ever hold the trait object.
 pub struct ConcreteTerminalExecutor {

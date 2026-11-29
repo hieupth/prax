@@ -51,7 +51,7 @@ struct Records {
     loaded: HashSet<SessionId>,
 }
 
-/// The approval service (`prax/approval`).
+/// The approval service over the durable session log.
 pub struct ApprovalService {
     sessions: Arc<dyn SessionStore>,
     records: Mutex<Records>,

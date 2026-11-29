@@ -116,8 +116,8 @@ pub struct ChildTurnLimits {
 }
 
 /// Run one child turn to its terminal. Implemented by the agent-loop
-/// plugin's driver service; orchestration consumes it via the
-/// `prax/agent-driver-factory` slot.
+/// crate's driver; orchestration receives it from the composition
+/// root as a constructor argument.
 pub trait ChildTurnRunner: Send + Sync {
     /// Drive the child turn; errors are human-readable diagnostics
     /// (the executor only ever stringifies them).

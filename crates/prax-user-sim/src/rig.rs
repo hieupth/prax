@@ -149,8 +149,8 @@ impl Sim {
         let registry = Arc::new(ToolRegistryService::new());
         let checkpoint = Arc::new(CheckpointPolicyService::new(Arc::clone(&sessions)));
         let approval = Arc::new(ApprovalService::new(Arc::clone(&sessions)));
-        // One engine shared by both seams the terminal plugin publishes
-        // in production: the executor slot below and the tracked
+        // One engine shared by both seams the terminal composition
+        // constructs in production: the executor below and the tracked
         // background-task registry here. Without the registry seat,
         // `builtin/run` refuses `run_in_background` honestly and
         // `builtin/task_output` is not advertised — so a sim without it

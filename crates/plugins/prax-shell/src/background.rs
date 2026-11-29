@@ -71,8 +71,8 @@ impl TaskState {
 }
 
 /// The tracked background-task registry. Implements the contract
-/// [`BackgroundRegistry`] seam; the terminal plugin publishes it beside
-/// the terminal-executor slot, and consumers resolve the slot — never
+/// [`BackgroundRegistry`] seam; the composition root hands it beside
+/// the terminal executor, and consumers hold the trait object — never
 /// this type.
 pub struct BackgroundTaskRegistry {
     engine: Arc<TerminalService>,

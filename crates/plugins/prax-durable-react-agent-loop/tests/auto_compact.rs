@@ -101,7 +101,8 @@ impl Summarizer for ScriptedSummary {
 }
 
 /// A compactor that wants every session and refuses every compaction —
-/// the failure shape injected through the CONTRACT slot, the same one
+/// the failure shape injected through the contract `Compactor` seam,
+/// the same one
 /// the gateway's pinned tests used (the `Summarizer` seam itself is
 /// infallible, so an unreachable model degrades to a note there, not
 /// to an error).
@@ -260,8 +261,8 @@ async fn without_a_compactor_the_turn_reports_exactly_as_before() {
     assert_eq!(notes(&events), Vec::<&str>::new(), "no note expected");
 }
 
-/// A failing compaction (the refusing compactor through the CONTRACT
-/// slot, the shape the gateway's pinned test injected) is named
+/// A failing compaction (the refusing compactor through the contract
+/// `Compactor` seam, the shape the gateway's pinned test injected) is named
 /// durably and never fails the turn that just succeeded: the report
 /// comes back settled, no marker commits, and the note carries the
 /// failure verbatim — with no turn-failed note beside it.
@@ -381,8 +382,8 @@ impl Summarizer for ModelSeamSummary {
 
 /// The honest end-to-end variant of the refusing-compactor test above:
 /// the failure comes from the MODEL (a 401 through the model seam the
-/// summarizer resolves from the context), and the compactor is the
-/// REAL engine — nothing is stubbed at the CONTRACT slot. The turn
+/// summarizer carries), and the compactor is the
+/// REAL engine — nothing is stubbed. The turn
 /// that just settled still succeeds, the refusal is named durably, no
 /// marker commits, and the earlier turns stay in the projection. RED
 /// while the summarizer seam degraded failures to a placeholder

@@ -10,7 +10,7 @@ use prax_contract::tool::ToolSnapshot;
 /// here so every existing import path keeps working.
 pub use prax_contract::prompt::{Prompt, PromptRequest};
 
-/// The system-prompt service (`prax/system-prompt`). Pure: it holds
+/// The system-prompt service. Pure: it holds
 /// only the assistant name.
 pub struct SystemPromptService {
     assistant_name: String,

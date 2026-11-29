@@ -1,4 +1,4 @@
-//! The turn-driver seam (`prax/agent-driver-factory`): run, resume, and
+//! The turn-driver seam: run, resume, and
 //! cancel one turn of an agent, and what the turn reports back.
 //!
 //! The frontends (the gateway, the TUI, the CLI) drive turns through
@@ -122,8 +122,8 @@ pub enum TurnError {
 
 /// The turn-driver seam: frontends run, resume, and cancel an agent's
 /// turns through this interface. The agent-loop plugin implements it
-/// over its concrete driver and hands it out as the trait object;
-/// a frontend resolves the slot and names no driver crate.
+/// over its concrete driver; the composition root hands the trait
+/// object to each frontend, which names no driver crate.
 pub trait TurnDriver: Send + Sync {
     /// Run one full turn for a user message: admit → steps → settle.
     ///

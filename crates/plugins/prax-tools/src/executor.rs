@@ -22,7 +22,7 @@ pub use prax_contract::tool::SettledCall;
 /// answer, the raw arguments.
 type ResolvedCall = (ToolCallId, Result<ResolvedTool, Error>, serde_json::Value);
 
-/// The executor service (`prax/tool-executor`): validates every call
+/// The executor service: validates every call
 /// through the frozen snapshot, runs parallel-safe calls in a bounded
 /// pool, runs exclusive calls as barriers, and returns results in **model
 /// order** regardless of completion order.

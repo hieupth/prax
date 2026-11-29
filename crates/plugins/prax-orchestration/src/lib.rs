@@ -13,7 +13,7 @@
 //! - `run` / `dag`: the workflow run ledger and spec validation
 //! - `workflow_tool`: the `tool-workflow/workflow` tool
 //! - `engine`: the bounded wave engine that executes a DAG
-//! - `plugin`: the delegation-surface mount — the manager plus both
+//! - `mount`: the delegation-surface mount — the manager plus both
 //!   delegation tools registered into the boot's registry
 //!
 //! # How to check this crate
@@ -27,12 +27,12 @@ pub mod dag;
 pub mod engine;
 pub mod in_process;
 pub mod manager;
-pub mod plugin;
+pub mod mount;
 pub mod run;
 pub mod subagents;
 pub mod task_tool;
 pub mod workflow_tool;
 
-pub use plugin::{OrchestrationMountError, mount};
+pub use mount::{OrchestrationMountError, mount};
 /// The delegation seam hosts implement (re-exported for callers).
 pub use subagents::ChildExecutor;

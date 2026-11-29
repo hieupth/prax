@@ -194,7 +194,8 @@ struct SettledActivation {
     allowed_tools: Option<Vec<String>>,
 }
 
-/// The `prax/subagent-manager` service.
+/// The delegation manager: activations, budgets, and lifecycles for
+/// the subagent surface.
 pub struct SubagentManagerService {
     sessions: Arc<dyn SessionStore>,
     inner: Mutex<Inner>,

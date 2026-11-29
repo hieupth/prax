@@ -93,11 +93,11 @@ pub(super) fn session_failure(error: &SessionError) -> DriverError {
     }
 }
 
-/// The durable `ReAct` driver (`prax/agent-driver-factory` service
-/// payload, published as the contract [`TurnDriver`]).
-/// Its tool and prompt dependencies arrive as the CONTRACT seams
-/// ([`ToolRegistry`], [`ToolExecutor`], [`SystemPrompt`]) — the loop
-/// names no plugin crate; the assembling plugin resolves the slots.
+/// The durable `ReAct` driver behind the contract [`TurnDriver`]
+/// seam. Its dependencies arrive as constructor arguments
+/// ([`ToolRegistry`], [`ToolExecutor`], [`SystemPrompt`], the model
+/// client) — the loop names no plugin crate; the composition root
+/// hands them in.
 pub struct ReactDriver {
     sessions: Arc<dyn SessionStore>,
     registry: Arc<dyn ToolRegistry>,

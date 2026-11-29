@@ -39,7 +39,7 @@ impl std::fmt::Debug for TaskOutputTool {
 }
 
 impl TaskOutputTool {
-    /// Assemble over the resolved background-registry slot.
+    /// Assemble over the background-registry seam the caller hands in.
     #[must_use]
     pub fn new(registry: Arc<dyn BackgroundRegistry>) -> Self {
         Self {
