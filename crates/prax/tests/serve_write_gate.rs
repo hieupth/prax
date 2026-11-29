@@ -19,11 +19,8 @@ use prax::contract::error::Error;
 use prax::contract::llm::{
     AssembledAttempt, ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelClient,
 };
-use prax::contract::session::{
-    AgentRegistrySlot, SessionEventData, SessionHandle, SessionStoreSlot,
-};
+use prax::contract::session::{SessionEventData, SessionHandle};
 use prax::contract::tool::ToolOutcome;
-use prax_frontend_gateway::GatewayService;
 use prax_frontend_gateway::state::ApprovalAnswer;
 
 /// The bridge's answer window: short enough that the unanswered phase
@@ -152,31 +149,15 @@ async fn serve_boot_gates_an_unanswered_write_closed_and_an_answered_one_through
         .await
         .expect("serve boot");
     let gateway = stack
-        .ctx
-        .try_service::<GatewayService>()
+        .gateway
+        .as_ref()
         .expect("gateway resolves after a serve boot");
-    let agents = stack
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .expect("the agent registry resolves after boot");
-    let agent = gateway
-        .state
-        .create_agent()
-        .expect("the gateway mints an agent");
-    let session = agents
-        .registry
-        .get(&agent)
-        .expect("the agent entry")
-        .session;
-    let sessions = stack
-        .ctx
-        .try_service::<SessionStoreSlot>()
-        .expect("the session store resolves after boot");
-    let handle = sessions.store.open(&session).expect("open the session log");
+    let agent = gateway.create_agent().expect("the gateway mints an agent");
+    let session = stack.agents.get(&agent).expect("the agent entry").session;
+    let handle = stack.sessions.open(&session).expect("open the session log");
 
     // Phase A: nobody answers the ask — the write refuses closed.
     gateway
-        .state
         .submit_message(
             &agent,
             CommandId("unanswered-write".to_owned()),
@@ -203,7 +184,6 @@ async fn serve_boot_gates_an_unanswered_write_closed_and_an_answered_one_through
     // Phase B: the human answers AllowOnce through the bridge — the
     // exact approved write runs.
     gateway
-        .state
         .submit_message(
             &agent,
             CommandId("answered-write".to_owned()),
@@ -211,18 +191,16 @@ async fn serve_boot_gates_an_unanswered_write_closed_and_an_answered_one_through
         )
         .expect("admits");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while gateway.state.pending_approvals().is_empty() {
+    while gateway.pending_approvals().is_empty() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the second write never surfaced its approval ask"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let notice = &gateway.state.pending_approvals()[0];
+    let notice = &gateway.pending_approvals()[0];
     assert!(
-        gateway
-            .state
-            .respond(&notice.approval, ApprovalAnswer::Allow),
+        gateway.respond(&notice.approval, ApprovalAnswer::Allow),
         "the pending ask answers once"
     );
     let settled = await_settled(&handle, 2, "the answered write").await;

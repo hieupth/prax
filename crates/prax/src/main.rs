@@ -313,7 +313,7 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
         Mode::Turn | Mode::Print => {
             let prompt = invocation.prompt.expect("one-shot modes carry a prompt");
             note("boot ok, headless turn");
-            match run_one_shot(&stack.ctx, &prompt, invocation.mode, invocation.format).await? {
+            match run_one_shot(&stack, &prompt, invocation.mode, invocation.format).await? {
                 OneShotOutput::Printed => {}
                 OneShotOutput::Report(rendered) => println!("{rendered}"),
             }
@@ -408,10 +408,10 @@ enum OneShotOutput {
 ///
 /// # Errors
 ///
-/// Unavailable seams, a turn that failed or did not settle within
-/// [`TURN_TIMEOUT`] — human-readable.
+/// A turn that failed or did not settle within [`TURN_TIMEOUT`] —
+/// human-readable.
 async fn run_one_shot(
-    ctx: &cordis_core::Context,
+    stack: &prax::BootedStack,
     prompt: &str,
     mode: Mode,
     format: print::OutputFormat,
@@ -419,29 +419,23 @@ async fn run_one_shot(
     if mode == Mode::Turn && format == print::OutputFormat::Text {
         // The chatty face prints its own narration and the framed
         // final text on stdout.
-        run_turn(ctx, prompt).await?;
+        run_turn(stack, prompt).await?;
         Ok(OneShotOutput::Printed)
     } else {
         // The quiet face narrates on stderr; stdout gets the rendered
         // report and nothing else.
         Ok(OneShotOutput::Report(
-            print::one_shot(ctx, prompt, format).await?,
+            print::one_shot(stack, prompt, format).await?,
         ))
     }
 }
 
 /// One agent, one session, one user message, driven to settlement —
 /// the human-facing `--turn` face (stdout narration included).
-async fn run_turn(ctx: &cordis_core::Context, text: &str) -> Result<(), String> {
-    let agents = ctx
-        .try_service::<prax::contract::session::AgentRegistrySlot>()
-        .map_err(|error| format!("agent registry unavailable: {error}"))?;
-    let driver = ctx
-        .try_service::<prax::contract::turn::TurnDriverSlot>()
-        .map_err(|error| format!("driver unavailable: {error}"))?;
+async fn run_turn(stack: &prax::BootedStack, text: &str) -> Result<(), String> {
     let now = prax_sessions::core::now_millis();
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(
             prax::contract::auth::PrincipalId("operator".to_owned()),
             now,
@@ -451,7 +445,7 @@ async fn run_turn(ctx: &cordis_core::Context, text: &str) -> Result<(), String> 
 
     let report = tokio::time::timeout(
         TURN_TIMEOUT,
-        driver.driver.run_turn(agent.id, &agent.session, text),
+        stack.driver.run_turn(agent.id, &agent.session, text),
     )
     .await
     .map_err(|_| format!("turn did not settle within {TURN_TIMEOUT:?}"))?
@@ -747,14 +741,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn turn_with_json_output_rides_the_quiet_printer_path() {
         let stack = scripted_stack("turn-json").await;
-        let outcome = run_one_shot(
-            &stack.ctx,
-            "ping",
-            Mode::Turn,
-            crate::print::OutputFormat::Json,
-        )
-        .await
-        .expect("the turn settles");
+        let outcome = run_one_shot(&stack, "ping", Mode::Turn, crate::print::OutputFormat::Json)
+            .await
+            .expect("the turn settles");
         let OneShotOutput::Report(rendered) = outcome else {
             panic!(
                 "--turn --output-format json must render through the quiet \
@@ -785,14 +774,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn turn_with_text_output_keeps_the_printed_face() {
         let stack = scripted_stack("turn-text").await;
-        let outcome = run_one_shot(
-            &stack.ctx,
-            "ping",
-            Mode::Turn,
-            crate::print::OutputFormat::Text,
-        )
-        .await
-        .expect("the turn settles");
+        let outcome = run_one_shot(&stack, "ping", Mode::Turn, crate::print::OutputFormat::Text)
+            .await
+            .expect("the turn settles");
         assert!(
             matches!(outcome, OneShotOutput::Printed),
             "text --turn narrates on stdout"

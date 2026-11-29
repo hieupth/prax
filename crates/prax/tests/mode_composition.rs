@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use cordis_core::Context;
 use prax::{ModeComposition, WorkspaceTrust, boot_policy, is_trusted, switch_mode, trust_session};
 use prax_contract::tool::NamespacedName;
 use prax_permission_policy::LivePolicy;
@@ -30,13 +29,9 @@ fn tool(target: &str) -> NamespacedName {
 /// old code: `switch_mode` did not exist.
 #[test]
 fn switch_mode_swaps_the_live_policy_and_refuses_unknown_names() {
-    let ctx = Context::new();
     let live = Arc::new(LivePolicy::new(serve_policy()));
-    let _publication = ctx
-        .provide(Arc::clone(&live))
-        .expect("the live policy seats into an empty context");
 
-    switch_mode(&ctx, "plan").expect("plan is a known mode");
+    switch_mode(&live, None, "plan").expect("plan is a known mode");
     match live.current().decide(&tool("builtin/write")) {
         Decision::Deny { reason } => assert!(
             reason.contains("plan mode"),
@@ -45,7 +40,7 @@ fn switch_mode_swaps_the_live_policy_and_refuses_unknown_names() {
         other => panic!("plan mode must refuse the write: {other:?}"),
     }
 
-    switch_mode(&ctx, "accept-edits").expect("accept-edits is a known mode");
+    switch_mode(&live, None, "accept-edits").expect("accept-edits is a known mode");
     assert!(
         matches!(
             live.current().decide(&tool("builtin/write")),
@@ -61,7 +56,7 @@ fn switch_mode_swaps_the_live_policy_and_refuses_unknown_names() {
         "accept-edits still asks for commands"
     );
 
-    let error = switch_mode(&ctx, "yolo").expect_err("an unknown mode is refused");
+    let error = switch_mode(&live, None, "yolo").expect_err("an unknown mode is refused");
     assert!(
         error.contains("yolo"),
         "the refusal names the bad mode: {error}"
@@ -76,13 +71,6 @@ fn switch_mode_swaps_the_live_policy_and_refuses_unknown_names() {
             Decision::Allow
         ),
         "a refused switch leaves the live policy untouched"
-    );
-
-    let empty = Context::new();
-    let error = switch_mode(&empty, "plan").expect_err("no live policy: refuse");
-    assert!(
-        error.contains("live policy"),
-        "the refusal says what is missing: {error}"
     );
 }
 
@@ -114,17 +102,11 @@ fn mode_switch_preserves_operator_rules_and_trust() {
         false,
     ));
     let live = Arc::new(LivePolicy::new(restricted_policy()));
-    let ctx = Context::new();
-    let _live_seat = ctx
-        .provide(Arc::clone(&live))
-        .expect("the live policy seats");
-    let _composition_seat = ctx
-        .provide(Arc::clone(&composition))
-        .expect("the composition seats");
 
     // Untrusted: the switch refuses with the trust reason, nothing
     // changes, and the withheld file rule is not smuggled in.
-    let error = switch_mode(&ctx, "accept-edits").expect_err("untrusted switch refuses");
+    let error = switch_mode(&live, Some(&composition), "accept-edits")
+        .expect_err("untrusted switch refuses");
     assert!(
         error.contains("untrusted workspace"),
         "the refusal names the gate: {error}"
@@ -136,14 +118,16 @@ fn mode_switch_preserves_operator_rules_and_trust() {
         ),
         other => panic!("a refused switch must change nothing: {other:?}"),
     }
-    let error = switch_mode(&ctx, "yolo").expect_err("an unknown mode refuses");
+    let error =
+        switch_mode(&live, Some(&composition), "yolo").expect_err("an unknown mode refuses");
     assert!(error.contains("yolo"), "names the bad mode: {error}");
 
     // /trust: lifts to the trusted-local posture (gateway-less),
     // records the directory in the operator-level store, and the
     // label name comes back.
     let store = root.join("operator-store").join("trusted.toml");
-    let posture = trust_session(&ctx, &store, &workspace).expect("the session trusts");
+    let posture =
+        trust_session(&live, &composition, &store, &workspace).expect("the session trusts");
     assert_eq!(
         posture, "permissive",
         "gateway-less /trust is trusted-local"
@@ -166,7 +150,7 @@ fn mode_switch_preserves_operator_rules_and_trust() {
 
     // Post-trust, every switch composes the file rules FIRST: the
     // operator's deny on view rides the accept-edits posture.
-    switch_mode(&ctx, "accept-edits").expect("a trusted switch composes");
+    switch_mode(&live, Some(&composition), "accept-edits").expect("a trusted switch composes");
     assert!(
         matches!(
             live.current().decide(&tool("builtin/write")),
@@ -183,7 +167,7 @@ fn mode_switch_preserves_operator_rules_and_trust() {
         "the operator's file rule survives the switch: {:?}",
         live.current().decide(&tool("builtin/view"))
     );
-    switch_mode(&ctx, "plan").expect("a trusted switch composes");
+    switch_mode(&live, Some(&composition), "plan").expect("a trusted switch composes");
     match live.current().decide(&tool("builtin/run")) {
         Decision::Deny { reason } => assert!(
             reason.contains("plan mode"),
@@ -295,15 +279,8 @@ fn trust_persists_before_it_lifts() {
 
     let composition = Arc::new(ModeComposition::new(Vec::new(), false, false));
     let live = Arc::new(LivePolicy::new(restricted_policy()));
-    let ctx = Context::new();
-    let _live_seat = ctx
-        .provide(Arc::clone(&live))
-        .expect("the live policy seats");
-    let _composition_seat = ctx
-        .provide(Arc::clone(&composition))
-        .expect("the composition seats");
 
-    let error = trust_session(&ctx, &store, &workspace)
+    let error = trust_session(&live, &composition, &store, &workspace)
         .expect_err("an unwritable trust store must refuse the lift");
     assert!(
         error.contains("trust record"),

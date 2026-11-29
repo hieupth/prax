@@ -131,12 +131,53 @@ impl std::fmt::Debug for Teardown {
 
 /// A fully booted stack. `teardown.shutdown()` when done; when
 /// [`StackConfig::gateway`] was set, serve `app` on `listener`.
+///
+/// The boot's constructed services are handed out as plain fields —
+/// consumers take the handles the boot built instead of resolving a
+/// service locator.
 #[expect(
     missing_debug_implementations,
     reason = "Router is finish_non_exhaustive by design; this is an assembly handle"
 )]
 pub struct BootedStack {
+    /// The session log store behind every durable fact.
+    pub sessions: Arc<dyn prax_contract::session::SessionStore>,
+    /// The registry of live agents.
+    pub agents: Arc<dyn prax_contract::session::AgentRegistry>,
+    /// The agent loop's driver: frontends drive whole turns through it.
+    pub driver: Arc<dyn prax_contract::turn::TurnDriver>,
+    /// The tool registry every provider mounted into.
+    pub registry: Arc<dyn prax_contract::tool::ToolRegistry>,
+    /// The batch executor behind the loop's dispatches.
+    pub executor: Arc<dyn prax_contract::tool::ToolExecutor>,
+    /// The self-gated tools' verdict seam over the live policy.
+    pub verdicts: Arc<dyn prax_contract::tool::VerdictPolicy>,
+    /// The exact-operation approval ledger the guard chains settle through.
+    pub approvals: Arc<dyn prax_contract::approval::ApprovalLedger>,
+    /// The external-effect ledger every effectful tool settles through.
+    pub ledger: Arc<dyn prax_contract::ledger::EffectLedger>,
+    /// The swappable live policy the mode/trust switches mutate.
+    pub live_policy: Arc<prax_permission_policy::LivePolicy>,
+    /// The mode/trust composition the switches run through.
+    pub composition: Arc<crate::policy::ModeComposition>,
+    /// The model seam the loop (and compaction) ride.
+    pub model: Arc<dyn prax_contract::llm::ModelClient>,
+    /// The terminal engine the command tools dispatch through.
+    pub terminal: Arc<dyn prax_contract::terminal::TerminalExecutor>,
+    /// The sandbox preflight, when the posture mounts one.
+    pub preflight: Option<Arc<dyn prax_contract::sandbox::SandboxPreflight>>,
+    /// The tracked background-task registry, when the terminal
+    /// composition mounts one (the bwrap engine does not).
+    pub background: Option<Arc<dyn prax_contract::background::BackgroundRegistry>>,
+    /// The post-turn compactor, when the posture mounts one.
+    pub compactor: Option<Arc<dyn prax_contract::session::Compactor>>,
+    /// The MCP connection manager (its warnings, status, and teardown).
+    pub manager: Arc<prax_mcp_manager::McpManagerService>,
+    /// The gateway state, when the boot serves.
+    pub gateway: Option<Arc<prax_frontend_gateway::state::GatewayState>>,
     /// The live boot context — resolve services from it.
+    /// MIGRATION(S10): the locator dies with the last consumer; every
+    /// reader below already takes the constructed fields instead.
     pub ctx: Context,
     /// The ordered teardown list; `shutdown()` releases in reverse.
     pub teardown: Teardown,
@@ -712,7 +753,6 @@ async fn assemble(
         // the caller cannot invent one).
         let route_config = route_config();
         let route = Routes::new(vec![route_config.clone()]);
-        let model_route = route_config.model_route();
         match model {
             None => apply_plugin(&ctx, llm_plugin(route, fallback_model()), "llm").await?,
             Some(model) => {
@@ -724,11 +764,18 @@ async fn assemble(
                 let _model_publication = ctx
                     .provide(Arc::new(ModelClientService {
                         model: Arc::clone(model),
-                        route: model_route.clone(),
+                        route: route_config.model_route(),
                     }))
                     .map_err(|error| format!("boot failed: llm: {error}"))?;
             }
         }
+        // The model handle the summarizer (and the booted stack) ride:
+        // the seam the llm step published, with the route it carries.
+        let model_service = ctx
+            .try_service::<prax_contract::llm::ModelClientService>()
+            .map_err(|error| format!("boot failed: llm: {error}"))?;
+        let model = Arc::clone(&model_service.model);
+        let model_route = model_service.route.clone();
 
         // agent-loop: the stack's REAL identity — the principal every
         // admission runs under and the configured workspace directory.
@@ -799,7 +846,7 @@ async fn assemble(
         // which every boot publishes — the `llm` step above, or a
         // caller's model override.
         let summarizer = LlmSummarizer {
-            ctx: ctx.clone(),
+            model: Arc::clone(&model),
             route: model_route,
         };
         apply_plugin(
@@ -850,7 +897,8 @@ async fn assemble(
             // so a boot without them keeps the route's honest 400.
             let plugin = match trust_seam {
                 Some(seam) => {
-                    let ctx = ctx.clone();
+                    let live = Arc::clone(&live_policy);
+                    let composition = Arc::clone(&composition);
                     let store = seam.store.clone();
                     let launch_dir = seam.launch_dir.clone();
                     let tracked = Arc::clone(&tracked);
@@ -859,7 +907,8 @@ async fn assemble(
                         // the operator-level record FIRST (a failed write
                         // refuses and the session stays restricted), then
                         // lift the live policy through the composition.
-                        let posture = crate::policy::trust_session(&ctx, &store, &launch_dir)?;
+                        let posture =
+                            crate::policy::trust_session(&live, &composition, &store, &launch_dir)?;
                         posture
                             .clone_into(&mut tracked.lock().expect("tracked mode cell poisoned"));
                         Ok(posture)
@@ -950,7 +999,90 @@ async fn assemble(
             return Err(error);
         }
     };
+    // The booted stack's handles: the services the steps above
+    // constructed, taken out of the context once every publication
+    // exists. A missing publication is a boot error here — the step
+    // that needed it built nothing to hand over.
+    let sessions = ctx
+        .try_service::<prax_contract::session::SessionStoreSlot>()
+        .map_err(|error| format!("boot failed: session: {error}"))?;
+    let agents = ctx
+        .try_service::<prax_contract::session::AgentRegistrySlot>()
+        .map_err(|error| format!("boot failed: agent-registry: {error}"))?;
+    let driver = ctx
+        .try_service::<prax_contract::turn::TurnDriverSlot>()
+        .map_err(|error| format!("driver unavailable: {error}"))?;
+    let registry = ctx
+        .try_service::<prax_contract::tool::ToolRegistrySlot>()
+        .map_err(|error| format!("tool registry unavailable: {error}"))?;
+    let executor = ctx
+        .try_service::<prax_contract::tool::ToolExecutorSlot>()
+        .map_err(|error| format!("boot failed: tool-executor: {error}"))?;
+    let verdicts = ctx
+        .try_service::<prax_contract::tool::VerdictPolicySlot>()
+        .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
+    let approvals = ctx
+        .try_service::<prax_contract::approval::ApprovalLedgerSlot>()
+        .map_err(|error| format!("boot failed: approval: {error}"))?;
+    let ledger = ctx
+        .try_service::<prax_contract::ledger::EffectLedgerSlot>()
+        .map_err(|error| format!("boot failed: checkpoint-policy: {error}"))?;
+    let terminal = ctx
+        .try_service::<prax_contract::terminal::TerminalExecutorService>()
+        .map_err(|error| format!("boot failed: terminal: {error}"))?;
+    // The policy handles the switches mutate, straight from the
+    // publications the permission step made.
+    let live_policy = ctx
+        .try_service::<prax_permission_policy::LivePolicy>()
+        .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
+    let composition = ctx
+        .try_service::<crate::policy::ModeComposition>()
+        .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
+    let manager = ctx
+        .try_service::<prax_mcp_manager::McpManagerService>()
+        .map_err(|error| format!("boot failed: mcp-manager: {error}"))?;
+    // The model handle the summarizer already rides (resolved beside the
+    // llm step above): the same publication, taken for the stack.
+    let model_service = ctx
+        .try_service::<prax_contract::llm::ModelClientService>()
+        .map_err(|error| format!("boot failed: llm: {error}"))?;
+    let model = Arc::clone(&model_service.model);
+    // The posture-conditional seams: absent where the composition
+    // mounts nothing (bwrap ships no background door).
+    let background = ctx
+        .try_service::<prax_contract::background::BackgroundRegistrySlot>()
+        .ok()
+        .map(|slot| Arc::clone(&slot.registry));
+    let preflight = ctx
+        .try_service::<prax_contract::sandbox::SandboxPreflightSlot>()
+        .ok()
+        .map(|slot| Arc::clone(&slot.preflight));
+    let compactor = ctx
+        .try_service::<prax_contract::session::CompactorSlot>()
+        .ok()
+        .map(|slot| Arc::clone(&slot.compactor));
+    let gateway = ctx
+        .try_service::<GatewayService>()
+        .ok()
+        .map(|service| Arc::clone(&service.state));
     Ok(BootedStack {
+        sessions: Arc::clone(&sessions.store),
+        agents: Arc::clone(&agents.registry),
+        driver: Arc::clone(&driver.driver),
+        registry: Arc::clone(&registry.registry),
+        executor: Arc::clone(&executor.executor),
+        verdicts: Arc::clone(&verdicts.policy),
+        approvals: Arc::clone(&approvals.ledger),
+        ledger: Arc::clone(&ledger.ledger),
+        live_policy,
+        composition,
+        model,
+        terminal: Arc::clone(&terminal.executor),
+        preflight,
+        background,
+        compactor,
+        manager,
+        gateway,
         ctx,
         teardown: down,
         addr,

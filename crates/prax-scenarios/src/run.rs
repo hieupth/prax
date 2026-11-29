@@ -4,9 +4,6 @@
 use std::path::Path;
 use std::time::Instant;
 
-use prax_contract::session::AgentRegistrySlot;
-use prax_contract::turn::TurnDriverSlot;
-
 use crate::ScenarioResult;
 
 /// How long one turn may take before the scenario gives up.
@@ -54,16 +51,8 @@ pub async fn run_one(scenario: Scenario, base: &Path) -> Result<ScenarioResult, 
     })
     .await?;
 
-    let agents = stack
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .map_err(|e| format!("registry: {e}"))?;
-    let driver = stack
-        .ctx
-        .try_service::<TurnDriverSlot>()
-        .map_err(|e| format!("driver: {e}"))?;
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(
             prax_contract::auth::PrincipalId("operator".to_owned()),
             prax_contract::session::now_millis(),
@@ -74,7 +63,7 @@ pub async fn run_one(scenario: Scenario, base: &Path) -> Result<ScenarioResult, 
     for (index, message) in scenario.turns.iter().enumerate() {
         let report = tokio::time::timeout(
             TURN_TIMEOUT,
-            driver.driver.run_turn(
+            stack.driver.run_turn(
                 prax_contract::session::AgentId(agent.id.0),
                 &agent.session,
                 message,

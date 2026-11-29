@@ -7,7 +7,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cordis_core::Context;
 use prax_permission_policy::LivePolicy;
 use prax_permission_policy::policy::{Policy, Rule};
 
@@ -223,47 +222,41 @@ impl ModeComposition {
 ///
 /// # Errors
 ///
-/// No live policy or no [`ModeComposition`] behind `ctx` (nothing
-/// happened), or the trust-store write refused (the session stays
-/// restricted) — human-readable.
+/// The trust-store write refused (the session stays restricted) —
+/// human-readable.
 pub fn trust_session(
-    ctx: &Context,
+    live: &LivePolicy,
+    composition: &ModeComposition,
     trust_store: &Path,
     launch_dir: &Path,
 ) -> Result<String, String> {
-    let live = ctx
-        .try_service::<LivePolicy>()
-        .map_err(|error| format!("no live policy in this stack: {error}"))?;
-    let composition = ctx
-        .try_service::<ModeComposition>()
-        .map_err(|error| format!("no mode composition in this stack: {error}"))?;
     crate::config::write_trust(trust_store, launch_dir)
         .map_err(|error| format!("could not write the trust record: {error}"))?;
-    let posture = composition.trust(&live);
+    let posture = composition.trust(live);
     Ok(posture.to_owned())
 }
 
-/// Swap the live policy published in `ctx` to the posture `mode`
-/// names — the host-side switch the TUI's `/mode` path uses (the
-/// gateway's `POST /v1/mode` swaps the same mapping through the
-/// closure the boot wires). The boot's [`ModeComposition`] is the
-/// sanctioned path: file rules compose first and the trust gate holds.
-/// A stack without a live policy refuses, as does a name outside
-/// [`KNOWN_MODES`]; a stack without a composition (test rigs) keeps
-/// the bare mode posture. A refused call changes nothing.
+/// Swap the live policy to the posture `mode` names — the host-side
+/// switch the TUI's `/mode` path uses (the gateway's `POST /v1/mode`
+/// swaps the same mapping through the closure the boot wires). The
+/// boot's [`ModeComposition`] is the sanctioned path: file rules
+/// compose first and the trust gate holds. `composition = None` keeps
+/// the bare mode posture (test rigs). A name outside [`KNOWN_MODES`]
+/// refuses, as does an untrusted workspace (the trust ceiling survives
+/// switching); a refused call changes nothing.
 ///
 /// # Errors
 ///
-/// No live policy behind `ctx`, `mode` is not one of [`KNOWN_MODES`],
-/// or the workspace is untrusted (the trust ceiling survives
-/// switching) — human-readable.
-pub fn switch_mode(ctx: &Context, mode: &str) -> Result<(), String> {
-    let live = ctx
-        .try_service::<LivePolicy>()
-        .map_err(|error| format!("no live policy in this stack: {error}"))?;
-    let policy = match ctx.try_service::<ModeComposition>() {
-        Ok(composition) => composition.policy_for(mode)?,
-        Err(_) => mode_policy(mode).ok_or_else(|| {
+/// `mode` is not one of [`KNOWN_MODES`], or the workspace is untrusted
+/// (the trust ceiling survives switching) — human-readable.
+pub fn switch_mode(
+    live: &LivePolicy,
+    composition: Option<&ModeComposition>,
+    mode: &str,
+) -> Result<(), String> {
+    let policy = match composition {
+        Some(composition) => composition.policy_for(mode)?,
+        None => mode_policy(mode).ok_or_else(|| {
             format!(
                 "unknown mode \"{mode}\" (known: {})",
                 KNOWN_MODES.join(", ")

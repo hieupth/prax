@@ -17,13 +17,9 @@ use prax::contract::auth::PrincipalId;
 use prax::contract::error::Error;
 use prax::contract::llm::{
     AssembledAttempt, ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelClient,
-    ModelClientService,
 };
 use prax::contract::session::{AgentId, SessionEventData, SessionId};
-use prax::contract::terminal::TerminalExecutorService;
 use prax::contract::tool::ToolOutcome;
-use prax::contract::turn::TurnDriverSlot;
-use prax_contract::session::{AgentRegistrySlot, SessionStoreSlot};
 use prax_permission_policy::policy::{Effect, Rule};
 use prax_sessions::core::now_millis;
 
@@ -98,11 +94,7 @@ async fn booted_registry_advertises_the_delegation_tools() {
     let stack = prax::boot_stack(&config(&dir, Posture::Headless, 0))
         .await
         .expect("headless boot");
-    let slot = stack
-        .ctx
-        .try_service::<prax::contract::tool::ToolRegistrySlot>()
-        .expect("registry slot resolves after boot");
-    let names: Vec<String> = slot
+    let names: Vec<String> = stack
         .registry
         .snapshot()
         .schemas
@@ -129,11 +121,7 @@ async fn mounted_tools_appear_in_the_registry_snapshot_after_boot() {
     let stack = prax::boot_stack(&config(&dir, Posture::Headless, 0))
         .await
         .expect("headless boot");
-    let registry = stack
-        .ctx
-        .try_service::<prax::contract::tool::ToolRegistrySlot>()
-        .expect("the tool registry is probed at boot");
-    let snapshot = registry.registry.snapshot();
+    let snapshot = stack.registry.snapshot();
     let names: Vec<String> = snapshot
         .schemas
         .iter()
@@ -231,19 +219,11 @@ async fn builder_with_custom_model_client_boots_and_serves_a_turn() {
         .build()
         .await
         .expect("scripted boot");
-    let agents = stack
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .expect("agent registry resolves after boot");
-    let driver = stack
-        .ctx
-        .try_service::<TurnDriverSlot>()
-        .expect("driver resolves after boot");
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation");
-    let report = driver
+    let report = stack
         .driver
         .run_turn(agent.id, &agent.session, "ping")
         .await
@@ -270,11 +250,7 @@ async fn boot_stack_wrapper_behaves_identically() {
         .await
         .expect("builder boot");
     let mounted = |stack: &BootedStack| -> Vec<String> {
-        let slot = stack
-            .ctx
-            .try_service::<prax::contract::tool::ToolRegistrySlot>()
-            .expect("the registry slot resolves after boot");
-        let mut names: Vec<String> = slot
+        let mut names: Vec<String> = stack
             .registry
             .snapshot()
             .schemas
@@ -285,14 +261,6 @@ async fn boot_stack_wrapper_behaves_identically() {
         names
     };
     assert_eq!(mounted(&stack), mounted(&built), "identical mounted tools");
-    assert!(
-        stack.ctx.try_service::<ModelClientService>().is_ok(),
-        "the wrapper path still publishes the model seam"
-    );
-    assert!(
-        built.ctx.try_service::<ModelClientService>().is_ok(),
-        "the builder path publishes the model seam too"
-    );
     stack.teardown.shutdown();
     built.teardown.shutdown();
 }
@@ -377,11 +345,7 @@ fn tool_call_attempt(name: &str, arguments: &str) -> AssembledAttempt {
 
 /// The committed ledger of a booted session, as plain event data.
 fn ledger(stack: &BootedStack, session: &SessionId) -> Vec<SessionEventData> {
-    let sessions = stack
-        .ctx
-        .try_service::<SessionStoreSlot>()
-        .expect("the session store resolves after boot");
-    let handle = sessions.store.open(session).expect("open the session log");
+    let handle = stack.sessions.open(session).expect("open the session log");
     handle
         .events(None)
         .into_iter()
@@ -413,19 +377,11 @@ async fn serve_boot_executes_a_deny_rule_as_security_denied() {
         .build()
         .await
         .expect("serve boot");
-    let agents = stack
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .expect("agent registry resolves after boot");
-    let driver = stack
-        .ctx
-        .try_service::<TurnDriverSlot>()
-        .expect("driver resolves after boot");
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation");
-    let report = driver
+    let report = stack
         .driver
         .run_turn(agent.id, &agent.session, "run the workflow")
         .await
@@ -487,19 +443,11 @@ async fn permissive_boot_still_allows_builtin_tools() {
         .build()
         .await
         .expect("headless boot");
-    let agents = stack
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .expect("agent registry resolves after boot");
-    let driver = stack
-        .ctx
-        .try_service::<TurnDriverSlot>()
-        .expect("driver resolves after boot");
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation");
-    driver
+    stack
         .driver
         .run_turn(agent.id, &agent.session, "view the note")
         .await
@@ -549,11 +497,11 @@ async fn permissive_boot_still_allows_builtin_tools() {
 /// the teardown handle.
 fn serve_gateway(stack: BootedStack) -> (String, prax::Teardown) {
     let BootedStack {
-        ctx: _,
         teardown,
         addr,
         app,
         listener,
+        ..
     } = stack;
     let listener = listener.expect("serve mode binds a listener");
     let app = app.expect("serve mode assembles a router");
@@ -615,8 +563,7 @@ async fn serve_boot_hands_the_configured_token_to_the_listener() {
 #[tokio::test]
 async fn the_gateway_mode_switch_flips_the_live_policy() {
     use prax::PolicyConfig;
-    use prax::contract::tool::{NamespacedName, VerdictPolicySlot};
-    use prax_frontend_gateway::GatewayService;
+    use prax::contract::tool::NamespacedName;
 
     let dir = boot_dir("mode-switch");
     let write = NamespacedName {
@@ -631,11 +578,7 @@ async fn the_gateway_mode_switch_flips_the_live_policy() {
         .build()
         .await
         .expect("plan-mode serve boot");
-    let verdicts = stack
-        .ctx
-        .try_service::<VerdictPolicySlot>()
-        .expect("the verdict-policy seam resolves after boot");
-    match verdicts.policy.decide(&write) {
+    match stack.verdicts.decide(&write) {
         prax::contract::tool::Decision::Deny { reason } => assert!(
             reason.contains("plan mode"),
             "the booted posture is plan: {reason}"
@@ -644,22 +587,20 @@ async fn the_gateway_mode_switch_flips_the_live_policy() {
     }
 
     let gateway = stack
-        .ctx
-        .try_service::<GatewayService>()
+        .gateway
+        .as_ref()
         .expect("the gateway resolves after a serve boot");
     gateway
-        .state
         .set_mode("accept-edits")
         .expect("a known mode switches");
     assert!(
         matches!(
-            verdicts.policy.decide(&write),
+            stack.verdicts.decide(&write),
             prax::contract::tool::Decision::Allow
         ),
         "accept-edits allows the write after the switch"
     );
     gateway
-        .state
         .set_mode("yolo")
         .expect_err("an unknown mode refuses");
 
@@ -678,7 +619,7 @@ async fn the_gateway_mode_switch_flips_the_live_policy() {
 /// tree — neither the route nor the two postures existed.
 #[tokio::test]
 async fn the_gateway_mode_route_accepts_plan_and_accept_edits() {
-    use prax::contract::tool::{Decision, NamespacedName, VerdictPolicySlot};
+    use prax::contract::tool::{Decision, NamespacedName};
 
     async fn post_mode(client: &reqwest::Client, base: &str, mode: &str) -> (u16, String) {
         let response = client
@@ -705,15 +646,12 @@ async fn the_gateway_mode_route_accepts_plan_and_accept_edits() {
     let stack = prax::boot_stack(&config(&dir, Posture::Serve, 0))
         .await
         .expect("serve boot");
-    let verdicts = stack
-        .ctx
-        .try_service::<VerdictPolicySlot>()
-        .expect("the verdict-policy seam resolves after boot");
+    let verdicts = Arc::clone(&stack.verdicts);
     let (base, teardown) = serve_gateway(stack);
 
     let (status, body) = post_mode(&client, &base, "plan").await;
     assert_eq!(status, 200, "plan is a known mode: {body}");
-    match verdicts.policy.decide(&write) {
+    match verdicts.decide(&write) {
         Decision::Deny { reason } => assert!(
             reason.contains("plan mode"),
             "the live policy carries the plan posture's own reason: {reason}"
@@ -721,7 +659,7 @@ async fn the_gateway_mode_route_accepts_plan_and_accept_edits() {
         other => panic!("plan mode must refuse builtin/write: {other:?}"),
     }
     assert!(
-        matches!(verdicts.policy.decide(&read), Decision::Allow),
+        matches!(verdicts.decide(&read), Decision::Allow),
         "plan mode allows builtin/read"
     );
 
@@ -739,14 +677,14 @@ async fn the_gateway_mode_route_accepts_plan_and_accept_edits() {
     let (status, body) = post_mode(&client, &base, "accept-edits").await;
     assert_eq!(status, 200, "accept-edits is a known mode: {body}");
     assert!(
-        matches!(verdicts.policy.decide(&write), Decision::Allow),
+        matches!(verdicts.decide(&write), Decision::Allow),
         "accept-edits lets the write pass"
     );
 
     let (status, body) = post_mode(&client, &base, "default").await;
     assert_eq!(status, 200, "default is a known mode: {body}");
     assert!(
-        matches!(verdicts.policy.decide(&write), Decision::Ask { .. }),
+        matches!(verdicts.decide(&write), Decision::Ask { .. }),
         "back to default, the write asks the human again"
     );
 
@@ -955,11 +893,7 @@ async fn a_booted_stack_mounts_configured_mcp_servers() {
         .await
         .expect("a boot with one configured mcp server");
 
-    let slot = stack
-        .ctx
-        .try_service::<prax::contract::tool::ToolRegistrySlot>()
-        .expect("the registry resolves after boot");
-    let names: Vec<String> = slot
+    let names: Vec<String> = stack
         .registry
         .snapshot()
         .schemas
@@ -970,10 +904,7 @@ async fn a_booted_stack_mounts_configured_mcp_servers() {
         names.contains(&"mcp/demo/echo".to_owned()) && names.contains(&"mcp/demo/shout".to_owned()),
         "the server's tools mount through the registry slot: {names:?}"
     );
-    let manager = stack
-        .ctx
-        .try_service::<prax_mcp_manager::McpManagerService>()
-        .expect("the manager resolves after boot");
+    let manager = &stack.manager;
     assert!(
         manager.warnings().is_empty(),
         "a healthy server warns nothing: {:?}",
@@ -986,19 +917,11 @@ async fn a_booted_stack_mounts_configured_mcp_servers() {
         manager.status()
     );
 
-    let agents = stack
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .expect("agent registry resolves after boot");
-    let driver = stack
-        .ctx
-        .try_service::<TurnDriverSlot>()
-        .expect("driver resolves after boot");
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation");
-    driver
+    stack
         .driver
         .run_turn(agent.id, &agent.session, "call the mcp tool")
         .await
@@ -1053,11 +976,7 @@ async fn zero_servers_boots_identically() {
         .await
         .expect("the empty-list boot");
     let mounted = |stack: &BootedStack| -> Vec<String> {
-        let slot = stack
-            .ctx
-            .try_service::<prax::contract::tool::ToolRegistrySlot>()
-            .expect("the registry slot resolves after boot");
-        let mut names: Vec<String> = slot
+        let mut names: Vec<String> = stack
             .registry
             .snapshot()
             .schemas
@@ -1073,10 +992,7 @@ async fn zero_servers_boots_identically() {
         "an empty server list changes nothing about the boot"
     );
     for (stack, label) in [(&absent, "absent"), (&empty, "empty")] {
-        let manager = stack
-            .ctx
-            .try_service::<prax_mcp_manager::McpManagerService>()
-            .expect("the manager resolves after boot");
+        let manager = &stack.manager;
         assert!(
             manager.status().is_empty(),
             "{label}: zero servers configured, zero live"
@@ -1086,12 +1002,8 @@ async fn zero_servers_boots_identically() {
             "{label}: zero servers warn nothing: {:?}",
             manager.warnings()
         );
-        let slot = stack
-            .ctx
-            .try_service::<prax::contract::tool::ToolRegistrySlot>()
-            .expect("the registry resolves after boot");
         assert!(
-            !slot
+            !stack
                 .registry
                 .snapshot()
                 .schemas
@@ -1156,10 +1068,7 @@ async fn untrusted_boot_does_not_spawn_mcp_servers() {
         !marker.exists(),
         "an untrusted boot must not spawn the configured server — no marker file"
     );
-    let manager = stack
-        .ctx
-        .try_service::<prax_mcp_manager::McpManagerService>()
-        .expect("the manager resolves after boot");
+    let manager = &stack.manager;
     assert!(
         manager.status().is_empty(),
         "no server is live in an untrusted boot: {:?}",
@@ -1193,10 +1102,7 @@ async fn untrusted_file_rules_cannot_override_the_restricted_posture() {
         .build()
         .await
         .expect("the untrusted boot");
-    let live = stack
-        .ctx
-        .try_service::<prax_permission_policy::LivePolicy>()
-        .expect("the live policy resolves after boot");
+    let live = &stack.live_policy;
     let write = NamespacedName {
         namespace: "builtin".to_owned(),
         name: "write".to_owned(),
@@ -1223,7 +1129,7 @@ async fn untrusted_file_rules_cannot_override_the_restricted_posture() {
 /// 200, and the write ALLOWED afterwards.
 #[tokio::test]
 async fn mode_switch_preserves_trust_in_an_untrusted_workspace() {
-    use prax::contract::tool::{Decision, NamespacedName, VerdictPolicySlot};
+    use prax::contract::tool::{Decision, NamespacedName};
 
     let client = reqwest::Client::new();
     let dir = boot_dir("untrusted-mode-route");
@@ -1238,15 +1144,12 @@ async fn mode_switch_preserves_trust_in_an_untrusted_workspace() {
         .build()
         .await
         .expect("the untrusted serve boot");
-    let verdicts = stack
-        .ctx
-        .try_service::<VerdictPolicySlot>()
-        .expect("the verdict-policy seam resolves after boot");
+    let verdicts = Arc::clone(&stack.verdicts);
     let write = NamespacedName {
         namespace: "builtin".to_owned(),
         name: "write".to_owned(),
     };
-    match verdicts.policy.decide(&write) {
+    match verdicts.decide(&write) {
         Decision::Deny { reason } => assert!(
             reason.contains("untrusted workspace"),
             "the boot itself is restricted: {reason}"
@@ -1271,7 +1174,7 @@ async fn mode_switch_preserves_trust_in_an_untrusted_workspace() {
         body.contains("untrusted"),
         "the refusal names the trust gate: {body}"
     );
-    match verdicts.policy.decide(&write) {
+    match verdicts.decide(&write) {
         Decision::Deny { reason } => assert!(
             reason.contains("untrusted workspace"),
             "the refused switch leaves the trust ceiling in force: {reason}"
@@ -1290,7 +1193,7 @@ async fn mode_switch_preserves_trust_in_an_untrusted_workspace() {
 /// allowed.
 #[tokio::test]
 async fn the_mode_switch_composes_the_operator_file_rules() {
-    use prax::contract::tool::{Decision, NamespacedName, VerdictPolicySlot};
+    use prax::contract::tool::{Decision, NamespacedName};
 
     let client = reqwest::Client::new();
     let dir = boot_dir("trusted-mode-composition");
@@ -1303,10 +1206,7 @@ async fn the_mode_switch_composes_the_operator_file_rules() {
         .build()
         .await
         .expect("the trusted serve boot");
-    let verdicts = stack
-        .ctx
-        .try_service::<VerdictPolicySlot>()
-        .expect("the verdict-policy seam resolves after boot");
+    let verdicts = Arc::clone(&stack.verdicts);
     let view = NamespacedName {
         namespace: "builtin".to_owned(),
         name: "view".to_owned(),
@@ -1316,9 +1216,9 @@ async fn the_mode_switch_composes_the_operator_file_rules() {
         name: "write".to_owned(),
     };
     assert!(
-        matches!(verdicts.policy.decide(&view), Decision::Deny { .. }),
+        matches!(verdicts.decide(&view), Decision::Deny { .. }),
         "the boot itself composes the operator's deny: {:?}",
-        verdicts.policy.decide(&view)
+        verdicts.decide(&view)
     );
     let (base, teardown) = serve_gateway(stack);
 
@@ -1334,11 +1234,11 @@ async fn the_mode_switch_composes_the_operator_file_rules() {
         "accept-edits is a known mode in a trusted workspace"
     );
     assert!(
-        matches!(verdicts.policy.decide(&write), Decision::Allow),
+        matches!(verdicts.decide(&write), Decision::Allow),
         "the switch happened: accept-edits allows the write: {:?}",
-        verdicts.policy.decide(&write)
+        verdicts.decide(&write)
     );
-    match verdicts.policy.decide(&view) {
+    match verdicts.decide(&view) {
         Decision::Deny { reason } => assert!(
             reason.contains("denied by policy"),
             "the operator's deny survived the switch: {reason}"
@@ -1365,10 +1265,7 @@ async fn trusted_boot_applies_file_rules_and_mcp() {
         .build()
         .await
         .expect("the trusted boot");
-    let manager = stack
-        .ctx
-        .try_service::<prax_mcp_manager::McpManagerService>()
-        .expect("the manager resolves after boot");
+    let manager = &stack.manager;
     assert_eq!(
         manager.status().len(),
         1,
@@ -1380,10 +1277,7 @@ async fn trusted_boot_applies_file_rules_and_mcp() {
         "a healthy server warns nothing: {:?}",
         manager.warnings()
     );
-    let live = stack
-        .ctx
-        .try_service::<prax_permission_policy::LivePolicy>()
-        .expect("the live policy resolves after boot");
+    let live = &stack.live_policy;
     assert!(
         matches!(
             live.current().decide(&NamespacedName {
@@ -1416,19 +1310,11 @@ async fn a_plan_turn_refuses_the_write_with_the_models_visible_reason() {
         .build()
         .await
         .expect("the plan-mode serve boot");
-    let agents = stack
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .expect("agent registry resolves after boot");
-    let driver = stack
-        .ctx
-        .try_service::<TurnDriverSlot>()
-        .expect("driver resolves after boot");
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation");
-    driver
+    stack
         .driver
         .run_turn(agent.id, &agent.session, "write the file")
         .await
@@ -1480,7 +1366,6 @@ static TRUST_ENV_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hostile_workspace_cannot_trust_itself() {
     use prax::contract::tool::NamespacedName;
-    use prax_permission_policy::LivePolicy;
     use prax_permission_policy::policy::Decision;
 
     let _env_gate = TRUST_ENV_GATE.lock().await;
@@ -1543,19 +1428,13 @@ async fn a_hostile_workspace_cannot_trust_itself() {
             !spawn_marker.exists(),
             "a hostile workspace must not spawn its own server at boot"
         );
-        let manager = stack
-            .ctx
-            .try_service::<prax_mcp_manager::McpManagerService>()
-            .expect("the manager resolves after boot");
+        let manager = &stack.manager;
         assert!(
             manager.status().is_empty(),
             "no server is live from a hostile file: {:?}",
             manager.status()
         );
-        let live = stack
-            .ctx
-            .try_service::<LivePolicy>()
-            .expect("the live policy resolves after boot");
+        let live = &stack.live_policy;
         match live.current().decide(&NamespacedName {
             namespace: "builtin".to_owned(),
             name: "write".to_owned(),
@@ -1779,17 +1658,14 @@ async fn the_trust_store_decides_which_dirs_boot_trusted() {
 /// switch (200).
 #[tokio::test]
 async fn the_gateway_mode_route_refuses_permissive() {
-    use prax::contract::tool::{Decision, NamespacedName, VerdictPolicySlot};
+    use prax::contract::tool::{Decision, NamespacedName};
 
     let client = reqwest::Client::new();
     let dir = boot_dir("serve-permissive-route");
     let stack = prax::boot_stack(&config(&dir, Posture::Serve, 0))
         .await
         .expect("serve boot");
-    let verdicts = stack
-        .ctx
-        .try_service::<VerdictPolicySlot>()
-        .expect("the verdict-policy seam resolves after boot");
+    let verdicts = Arc::clone(&stack.verdicts);
     let run = NamespacedName {
         namespace: "builtin".to_owned(),
         name: "run".to_owned(),
@@ -1821,7 +1697,7 @@ async fn the_gateway_mode_route_refuses_permissive() {
         body.contains("permissive"),
         "the refusal names the refused posture: {body}"
     );
-    match verdicts.policy.decide(&run) {
+    match verdicts.decide(&run) {
         Decision::Ask { .. } => {}
         other => panic!("the refused switch leaves the human gate in force: {other:?}"),
     }
@@ -1858,17 +1734,9 @@ async fn the_operators_hooks_reach_the_booted_executor() {
         .build()
         .await
         .expect("headless boot");
-    let registry = stack
-        .ctx
-        .try_service::<prax::contract::tool::ToolRegistrySlot>()
-        .expect("the registry resolves after boot");
-    let slot = stack
-        .ctx
-        .try_service::<prax::contract::tool::ToolExecutorSlot>()
-        .expect("the executor resolves after boot");
     // Dispatch the first registered builtin — WHICH tool is irrelevant:
     // the hook boundary wraps the one dispatch path every call takes.
-    let snapshot = registry.registry.snapshot();
+    let snapshot = stack.registry.snapshot();
     let target = snapshot
         .schemas
         .first()
@@ -1889,7 +1757,7 @@ async fn the_operators_hooks_reach_the_booted_executor() {
         }],
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
-    let settled = slot
+    let settled = stack
         .executor
         .execute(&batch, prax_contract::session::Timestamp(0));
     assert_eq!(settled.len(), 1, "the refusal settles in the batch");
@@ -1983,11 +1851,10 @@ async fn a_bwrap_boot_proves_confinement_at_both_seams() {
     // The preflight seam: PROVEN confinement, evidence naming the
     // engine, the enforced mode, the command, and the argv.
     let preflight = stack
-        .ctx
-        .try_service::<prax::contract::sandbox::SandboxPreflightSlot>()
+        .preflight
+        .as_ref()
         .expect("the sandbox preflight seam resolves after a bwrap boot");
     let report = preflight
-        .preflight
         .preflight_command("echo hi")
         .expect("the confined engine answers for one command");
     assert!(report.enforced, "bwrap mode is PROVEN confinement");
@@ -2007,13 +1874,9 @@ async fn a_bwrap_boot_proves_confinement_at_both_seams() {
 
     // The terminal seam: the SAME confinement executes. Outside the
     // workspace: blocked, and nothing lands on the host.
-    let executor = stack
-        .ctx
-        .try_service::<TerminalExecutorService>()
-        .expect("the terminal seam resolves after a bwrap boot");
+    let executor = &stack.terminal;
     let agent = AgentId(uuid::Uuid::new_v4());
     let blocked = executor
-        .executor
         .run(
             &agent,
             "printf blocked > /etc/prax-boot-bwrap-probe",
@@ -2033,7 +1896,6 @@ async fn a_bwrap_boot_proves_confinement_at_both_seams() {
     // Inside the workspace: the write lands and is host-visible.
     let in_workspace = dir.join("prax-boot-bwrap-allowed.txt");
     let allowed = executor
-        .executor
         .run(
             &agent,
             &format!(
@@ -2061,51 +1923,6 @@ async fn a_bwrap_boot_proves_confinement_at_both_seams() {
 /// engine's helper is crate-private).
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-/// The catalogue collapse leaves ONE publication per provider plugin:
-/// the seam slot under the plugin's legacy rendezvous name. RED
-/// (pd4-D4): the plugins published the concrete engine BESIDE the
-/// slot, so the first boot after the slot inherited the legacy name
-/// died on `service `prax/approval` belongs to a different contract` —
-/// and even before that rename, the concrete engine resolved from a
-/// live boot, contradicting the seam-only rule. After a real boot each
-/// slot resolves under its legacy name and the concrete engine does
-/// not: the engine is an implementation detail, not a publication.
-#[tokio::test]
-async fn provider_plugins_publish_only_the_seam_slots() {
-    let dir = boot_dir("seam-only-publications");
-    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
-        .build()
-        .await
-        .expect("the default headless boot");
-    let ctx = &stack.ctx;
-
-    ctx.try_service::<prax_contract::approval::ApprovalLedgerSlot>()
-        .expect("the approval slot publishes under `prax/approval`");
-    assert!(
-        ctx.try_service::<prax_approval::approval::ApprovalService>()
-            .is_err(),
-        "the concrete approval engine is not a publication"
-    );
-
-    ctx.try_service::<prax_contract::ledger::EffectLedgerSlot>()
-        .expect("the effect-ledger slot publishes under `prax/checkpoint-policy`");
-    assert!(
-        ctx.try_service::<prax_sessions::checkpoint::CheckpointPolicyService>()
-            .is_err(),
-        "the concrete checkpoint engine is not a publication"
-    );
-
-    ctx.try_service::<prax_contract::sandbox::SandboxPreflightSlot>()
-        .expect("the sandbox slot publishes under `prax/sandbox`");
-    assert!(
-        ctx.try_service::<prax_sandbox_linux::SandboxService>()
-            .is_err(),
-        "the concrete sandbox engine is not a publication"
-    );
-
-    stack.teardown.shutdown();
 }
 
 // ---------- the jsonl write lease dies with the stack ----------
@@ -2145,20 +1962,12 @@ async fn a_shut_down_stack_releases_the_session_write_lease() {
             .build()
             .await
             .expect("boot A");
-        let agents = stack
-            .ctx
-            .try_service::<AgentRegistrySlot>()
-            .expect("agent registry resolves after boot A");
-        let driver = stack
-            .ctx
-            .try_service::<TurnDriverSlot>()
-            .expect("driver resolves after boot A");
-        let agent = agents
-            .registry
+        let agent = stack
+            .agents
             .create(PrincipalId("operator".to_owned()), now_millis())
             .expect("agent creation");
         let agent_id = agent.id.clone();
-        driver
+        stack
             .driver
             .run_turn(agent_id, &agent.session, "hello")
             .await
@@ -2192,20 +2001,12 @@ async fn a_shut_down_stack_releases_the_session_write_lease() {
         .build()
         .await
         .expect("boot B over the same data dir");
-    let agents_b = stack_b
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .expect("agent registry resolves after boot B");
-    let driver_b = stack_b
-        .ctx
-        .try_service::<TurnDriverSlot>()
-        .expect("driver resolves after boot B");
-    let operator_b = agents_b
-        .registry
+    let operator_b = stack_b
+        .agents
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation in boot B");
     let agent_b_id = operator_b.id.clone();
-    driver_b
+    stack_b
         .driver
         .run_turn(agent_b_id, &agent.session, "again")
         .await
@@ -2240,22 +2041,12 @@ async fn a_serve_boot_wires_the_compactor_the_gateway_compacts_through() {
         .await
         .expect("serve boot");
     let gateway = stack
-        .ctx
-        .try_service::<prax_frontend_gateway::GatewayService>()
+        .gateway
+        .as_ref()
         .expect("the gateway resolves after boot");
-    let agent = gateway
-        .state
-        .create_agent()
-        .expect("the gateway mints an agent");
-    let session = stack
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .expect("the agent registry resolves after boot")
-        .registry
-        .get(&agent)
-        .expect("the agent entry")
-        .session;
-    let outcome = gateway.state.compact_session(&session).await;
+    let agent = gateway.create_agent().expect("the gateway mints an agent");
+    let session = stack.agents.get(&agent).expect("the agent entry").session;
+    let outcome = gateway.compact_session(&session).await;
     let no_compactor = matches!(
         &outcome,
         Err(prax_frontend_gateway::state::GatewayError::Refused(reason))

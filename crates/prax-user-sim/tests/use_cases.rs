@@ -8,12 +8,12 @@ use prax_user_sim::rig;
 use prax_contract::approval::Verdict;
 use prax_contract::llm::FinishReason;
 use prax_contract::tool::ToolOutcome;
-use prax_contract::turn::TurnDriverSlot;
+
 use prax_tools::registry::ToolImpl;
 use prax_user_sim::rig::{text_attempt, tool_attempt};
 use std::sync::Arc;
 
-use prax_contract::session::{SessionId, SessionStore, SessionStoreSlot};
+use prax_contract::session::{SessionId, SessionStore};
 
 /// The executor's per-call context for a direct tool call in these
 /// tests: the given session under a throwaway agent and token.
@@ -1113,23 +1113,15 @@ async fn uc14_boot_builder_override_serves_a_scripted_turn_and_ledgers_it() {
     .await
     .expect("boot with the scripted model seam");
 
-    let agents = stack
-        .ctx
-        .try_service::<prax_contract::session::AgentRegistrySlot>()
-        .expect("the agent registry resolves after boot");
-    let driver = stack
-        .ctx
-        .try_service::<TurnDriverSlot>()
-        .expect("the driver resolves after boot");
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(
             prax_contract::auth::PrincipalId("operator".to_owned()),
             prax_sessions::core::now_millis(),
         )
         .expect("agent creation");
 
-    let report = driver
+    let report = stack
         .driver
         .run_turn(agent.id, &agent.session, "xin chào")
         .await
@@ -1142,12 +1134,8 @@ async fn uc14_boot_builder_override_serves_a_scripted_turn_and_ledgers_it() {
 
     // The REAL ledger recorded the whole turn — durably.
     let sessions_dir = dir.join("data").join("sessions");
-    let sessions = stack
-        .ctx
-        .try_service::<SessionStoreSlot>()
-        .expect("the session store resolves after boot");
     assert_turn_ledgered(
-        sessions.store.as_ref(),
+        stack.sessions.as_ref(),
         &agent.session,
         "Đáp án theo kịch bản.",
     );
@@ -1483,12 +1471,8 @@ async fn uc16_policy_modes_gate_the_real_tools() {
         Arc::clone(&answered),
     );
 
-    let agents = stack
-        .ctx
-        .try_service::<prax_contract::session::AgentRegistrySlot>()
-        .expect("the agent registry resolves after boot");
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(
             prax_contract::auth::PrincipalId("operator".to_owned()),
             prax_sessions::core::now_millis(),
@@ -1514,7 +1498,8 @@ async fn uc16_policy_modes_gate_the_real_tools() {
     );
 
     // plan: the write refuses with the plan posture's reason.
-    prax::switch_mode(&stack.ctx, "plan").expect("plan is a known mode and the boot is trusted");
+    prax::switch_mode(&stack.live_policy, Some(&stack.composition), "plan")
+        .expect("plan is a known mode and the boot is trusted");
     stack_turn(&stack, &agent.id, &session, "ghi tập tin").await;
     let outcomes = logged_tool_outcomes(store.as_ref(), &session);
     assert_eq!(outcomes.len(), 2, "only the write call settled");
@@ -1534,7 +1519,8 @@ async fn uc16_policy_modes_gate_the_real_tools() {
     );
 
     // default: the write asks, and the attached decider lets it proceed.
-    prax::switch_mode(&stack.ctx, "default").expect("default is a known mode");
+    prax::switch_mode(&stack.live_policy, Some(&stack.composition), "default")
+        .expect("default is a known mode");
     stack_turn(&stack, &agent.id, &session, "ghi lại tập tin").await;
     let outcomes = logged_tool_outcomes(store.as_ref(), &session);
     assert_eq!(outcomes.len(), 3, "only the write call settled");
@@ -1555,7 +1541,8 @@ async fn uc16_policy_modes_gate_the_real_tools() {
     );
 
     // accept-edits: the write passes without asking.
-    prax::switch_mode(&stack.ctx, "accept-edits").expect("accept-edits is a known mode");
+    prax::switch_mode(&stack.live_policy, Some(&stack.composition), "accept-edits")
+        .expect("accept-edits is a known mode");
     stack_turn(&stack, &agent.id, &session, "ghi tập tin thứ hai").await;
     let outcomes = logged_tool_outcomes(store.as_ref(), &session);
     assert_eq!(outcomes.len(), 4, "only the write call settled");
@@ -1586,13 +1573,7 @@ async fn uc16_policy_modes_gate_the_real_tools() {
     // see one. Red on the mutation that skipped the verdict for
     // backgrounded commands: the call spawned, wrote the marker, and
     // registered a task.
-    let registry = std::sync::Arc::clone(
-        &stack
-            .ctx
-            .try_service::<prax_contract::tool::ToolRegistrySlot>()
-            .expect("the tool registry resolves after boot")
-            .registry,
-    );
+    let registry = std::sync::Arc::clone(&stack.registry);
     let snapshot = registry.snapshot();
     let run_tool = registry
         .resolve(&snapshot, "builtin/run")
@@ -1624,12 +1605,11 @@ async fn uc16_policy_modes_gate_the_real_tools() {
         "the denied background command never wrote its marker"
     );
     let background = stack
-        .ctx
-        .try_service::<prax_contract::background::BackgroundRegistrySlot>()
+        .background
+        .as_ref()
         .expect("the background registry resolves after boot");
     assert!(
         background
-            .registry
             .snapshot(&prax_contract::session::AgentId(session.0), "bg-1")
             .is_none(),
         "zero dispatch: the background registry holds no task"
@@ -1720,12 +1700,8 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
         Arc::clone(&seen),
     );
 
-    let agents = stack
-        .ctx
-        .try_service::<prax_contract::session::AgentRegistrySlot>()
-        .expect("the agent registry resolves after boot");
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(
             prax_contract::auth::PrincipalId("operator".to_owned()),
             prax_sessions::core::now_millis(),
@@ -2387,12 +2363,8 @@ async fn uc21_session_resume_appends_to_the_same_log() {
         &model_two,
     )
     .await;
-    let agents = second
-        .ctx
-        .try_service::<prax_contract::session::AgentRegistrySlot>()
-        .expect("the agent registry resolves after boot");
-    let agent = agents
-        .registry
+    let agent = second
+        .agents
         .create(
             prax_contract::auth::PrincipalId("operator".to_owned()),
             prax_sessions::core::now_millis(),
@@ -2656,11 +2628,10 @@ fn answer_bridge(
 /// [`BootPosture::Headless`] has no asks to answer.
 fn gateway_state(stack: &prax::BootedStack) -> Arc<prax_frontend_gateway::state::GatewayState> {
     Arc::clone(
-        &stack
-            .ctx
-            .try_service::<prax_frontend_gateway::GatewayService>()
-            .expect("the gateway resolves after a serve boot")
-            .state,
+        stack
+            .gateway
+            .as_ref()
+            .expect("the gateway resolves after a serve boot"),
     )
 }
 
@@ -2756,11 +2727,7 @@ async fn stack_turn(
     session: &SessionId,
     text: &str,
 ) -> prax_contract::turn::TurnReport {
-    let driver = stack
-        .ctx
-        .try_service::<prax_contract::turn::TurnDriverSlot>()
-        .expect("the driver resolves after boot");
-    driver
+    stack
         .driver
         .run_turn(agent.clone(), session, text)
         .await
@@ -2768,18 +2735,8 @@ async fn stack_turn(
 }
 
 /// The session store a booted stack persists through.
-///
-/// # Panics
-///
-/// Panics when the slot is unresolvable — rig wiring, not an outcome.
 fn stack_sessions(stack: &prax::BootedStack) -> Arc<dyn SessionStore> {
-    Arc::clone(
-        &stack
-            .ctx
-            .try_service::<SessionStoreSlot>()
-            .expect("the session store resolves after boot")
-            .store,
-    )
+    Arc::clone(&stack.sessions)
 }
 
 /// The session log's settled tool outcomes, in ledger order.

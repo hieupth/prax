@@ -21,8 +21,6 @@ use prax::contract::llm::{
     AssembledAttempt, ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelClient,
 };
 use prax::contract::session::AgentId;
-use prax::contract::turn::TurnDriverSlot;
-use prax_contract::session::AgentRegistrySlot;
 use prax_sessions::core::now_millis;
 
 /// Serializes the three tests: each observes filesystem state (the
@@ -216,12 +214,8 @@ async fn a_shut_down_stack_sweeps_running_background_tasks() {
         .build()
         .await
         .expect("headless boot");
-    let agents = stack
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .expect("agent registry resolves after boot");
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation");
     // The run tool's shell key — the session id wearing an agent id —
@@ -232,13 +226,7 @@ async fn a_shut_down_stack_sweeps_running_background_tasks() {
         agent: AgentId(uuid::Uuid::new_v4()),
         cancellation: prax::contract::tool::CancellationToken::new(),
     };
-    let registry = {
-        let slot = stack
-            .ctx
-            .try_service::<prax::contract::tool::ToolRegistrySlot>()
-            .expect("registry slot resolves after boot");
-        std::sync::Arc::clone(&slot.registry)
-    };
+    let registry = std::sync::Arc::clone(&stack.registry);
     let snapshot = registry.snapshot();
     let run = registry
         .resolve(&snapshot, "builtin/run")
@@ -254,11 +242,11 @@ async fn a_shut_down_stack_sweeps_running_background_tasks() {
         )
         .expect("session-aware call");
     let background = stack
-        .ctx
-        .try_service::<prax::contract::background::BackgroundRegistrySlot>()
+        .background
+        .as_ref()
         .expect("the background registry resolves after boot");
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while background.registry.snapshot(&shell_key, "bg-1").is_none() {
+    while background.snapshot(&shell_key, "bg-1").is_none() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the background task never registered"
@@ -300,21 +288,13 @@ async fn a_shut_down_stack_removes_the_terminal_state_dir() {
         .build()
         .await
         .expect("headless boot");
-    let agents = stack
-        .ctx
-        .try_service::<AgentRegistrySlot>()
-        .expect("agent registry resolves after boot");
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(PrincipalId("operator".to_owned()), now_millis())
         .expect("agent creation");
-    let driver = stack
-        .ctx
-        .try_service::<TurnDriverSlot>()
-        .expect("driver resolves after boot");
 
     let before = state_dirs();
-    driver
+    stack
         .driver
         .run_turn(agent.id, &agent.session, "run export note")
         .await
@@ -410,13 +390,7 @@ async fn a_shut_down_stack_kills_a_busy_mcp_server() {
         .expect("the pid");
     let proc_entry = PathBuf::from(format!("/proc/{pid}"));
     assert!(proc_entry.exists(), "the server is alive before the call");
-    let registry = {
-        let slot = stack
-            .ctx
-            .try_service::<prax::contract::tool::ToolRegistrySlot>()
-            .expect("registry slot resolves after boot");
-        std::sync::Arc::clone(&slot.registry)
-    };
+    let registry = std::sync::Arc::clone(&stack.registry);
     let snapshot = registry.snapshot();
     let echo = registry
         .resolve(&snapshot, "mcp/demo/echo")

@@ -10,8 +10,7 @@
 use serde::Serialize;
 
 use prax::contract::auth::PrincipalId;
-use prax::contract::session::AgentRegistrySlot;
-use prax::contract::turn::{TurnDriverSlot, TurnReport};
+use prax::contract::turn::TurnReport;
 
 /// How a one-shot turn's report renders on stdout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,29 +46,23 @@ impl OutputFormat {
 ///
 /// # Errors
 ///
-/// Unavailable seams, refused agent creation, a turn that failed or
-/// did not settle within [`crate::TURN_TIMEOUT`] — human-readable.
+/// Refused agent creation, a turn that failed or did not settle within
+/// [`crate::TURN_TIMEOUT`] — human-readable.
 pub(crate) async fn one_shot(
-    ctx: &cordis_core::Context,
+    stack: &prax::BootedStack,
     prompt: &str,
     format: OutputFormat,
 ) -> Result<String, String> {
-    let agents = ctx
-        .try_service::<AgentRegistrySlot>()
-        .map_err(|error| format!("agent registry unavailable: {error}"))?;
-    let driver = ctx
-        .try_service::<TurnDriverSlot>()
-        .map_err(|error| format!("driver unavailable: {error}"))?;
     let now = prax_sessions::core::now_millis();
-    let agent = agents
-        .registry
+    let agent = stack
+        .agents
         .create(PrincipalId("operator".to_owned()), now)
         .map_err(|error| format!("agent creation failed: {error:?}"))?;
     eprintln!("agent {} — turn starts", agent.id.0);
 
     let report = tokio::time::timeout(
         crate::TURN_TIMEOUT,
-        driver.driver.run_turn(agent.id, &agent.session, prompt),
+        stack.driver.run_turn(agent.id, &agent.session, prompt),
     )
     .await
     .map_err(|_| format!("turn did not settle within {:?}", crate::TURN_TIMEOUT))?
@@ -197,7 +190,7 @@ mod tests {
         )
         .await;
 
-        let printed = one_shot(&stack.ctx, "ping", OutputFormat::Json)
+        let printed = one_shot(&stack, "ping", OutputFormat::Json)
             .await
             .expect("one-shot turn settles");
         let parsed: serde_json::Value = serde_json::from_str(&printed).unwrap_or_else(|error| {
@@ -232,7 +225,7 @@ mod tests {
         )
         .await;
 
-        let printed = one_shot(&stack.ctx, "ping", OutputFormat::Text)
+        let printed = one_shot(&stack, "ping", OutputFormat::Text)
             .await
             .expect("one-shot turn settles");
         assert_eq!(

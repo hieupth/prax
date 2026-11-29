@@ -3,9 +3,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
-use cordis_core::Context;
-use prax_contract::llm::ModelClientService;
+use prax_contract::llm::ModelClient;
 use prax_contract::session::{CompactionError, Summarizer};
 
 /// The largest byte offset `<= i` that is a char boundary of `s` (`i`
@@ -24,8 +24,8 @@ fn floor_char_boundary(s: &str, mut i: usize) -> usize {
 /// transcript (bounded), asks the same route the loop uses, and
 /// degrades to a deterministic note when the model cannot be reached.
 pub(crate) struct LlmSummarizer {
-    /// The live rendezvous; the model seam resolves at summarize time.
-    pub(crate) ctx: Context,
+    /// The model seam the boot wired (the same client the loop rides).
+    pub(crate) model: Arc<dyn ModelClient>,
     /// The route summaries ride.
     pub(crate) route: prax_contract::llm::ModelRoute,
 }
@@ -108,27 +108,24 @@ impl Summarizer for LlmSummarizer {
             // their place. The provider's own message travels to the
             // operator verbatim.
             let refusal = |detail: String| CompactionError::SummaryFailed { detail };
-            let summary = match self.ctx.try_service::<ModelClientService>() {
-                Ok(service) => match service.model.complete(&request).await {
-                    Ok(attempt) => {
-                        let mut text = String::new();
-                        for block in &attempt.content {
-                            if let ContentBlock::Text { text: fragment } = block {
-                                text.push_str(fragment);
-                            }
-                        }
-                        if text.trim().is_empty() {
-                            Err("the model answered nothing".to_owned())
-                        } else {
-                            Ok(text)
+            let summary = match self.model.complete(&request).await {
+                Ok(attempt) => {
+                    let mut text = String::new();
+                    for block in &attempt.content {
+                        if let ContentBlock::Text { text: fragment } = block {
+                            text.push_str(fragment);
                         }
                     }
-                    Err(failure) => Err(format!(
-                        "the model could not be reached: {} ({})",
-                        failure.message, failure.code.0
-                    )),
-                },
-                Err(_) => Err("no model client is mounted".to_owned()),
+                    if text.trim().is_empty() {
+                        Err("the model answered nothing".to_owned())
+                    } else {
+                        Ok(text)
+                    }
+                }
+                Err(failure) => Err(format!(
+                    "the model could not be reached: {} ({})",
+                    failure.message, failure.code.0
+                )),
             };
             summary.map_err(refusal)
         })
@@ -139,6 +136,7 @@ impl Summarizer for LlmSummarizer {
 mod tests {
     use super::*;
     use crate::config::route_config;
+    use cordis_core::Context;
     use prax_compaction::compact::{CompactionPolicy, CompactionService};
     use prax_contract::error::{ProviderFailureCode, SafeString};
     use prax_contract::llm::{AssembledAttempt, FailureKind, FinishReason, LlmFailure, TokenUsage};
@@ -226,15 +224,8 @@ mod tests {
     }
 
     fn summarizer_over(model: Arc<dyn ModelClient>) -> LlmSummarizer {
-        let ctx = Context::new();
-        let _seat = ctx
-            .provide(Arc::new(ModelClientService {
-                model,
-                route: route_config().model_route(),
-            }))
-            .expect("provides the model");
         LlmSummarizer {
-            ctx,
+            model,
             route: route_config().model_route(),
         }
     }
@@ -247,25 +238,6 @@ mod tests {
             .build()
             .expect("current-thread runtime");
         runtime.block_on(Summarizer::summarize(summarizer, events))
-    }
-
-    #[test]
-    fn summarizer_without_a_model_fails_instead_of_degrading() {
-        // Empty context: no prax/model-client service registered. The
-        // old summarizer degraded to a placeholder sentence, compaction
-        // treated it as a valid summary, and the real turns were
-        // retired under it. The seam is fallible now: no model, no
-        // summary — RED while the placeholder existed.
-        let summarizer = LlmSummarizer {
-            ctx: Context::new(),
-            route: route_config().model_route(),
-        };
-        let error =
-            summarize_on_current_thread(&summarizer, &[]).expect_err("no model, no summary");
-        assert!(
-            matches!(error, CompactionError::SummaryFailed { .. }),
-            "the failure is the named summary refusal: {error:?}"
-        );
     }
 
     #[test]
@@ -441,15 +413,11 @@ mod tests {
             Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
         let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
 
+        // MIGRATION(S2): the compactor still reaches the driver through
+        // a seated slot; S2 passes it to the driver directly.
         let context = Context::new();
-        let _model_seat = context
-            .provide(Arc::new(ModelClientService {
-                model: Arc::clone(&model),
-                route: route_config().model_route(),
-            }))
-            .expect("the summarizer's model seam seats");
         let summarizer = LlmSummarizer {
-            ctx: context.clone(),
+            model: Arc::clone(&model),
             route: route_config().model_route(),
         };
         let service = CompactionService::new(
