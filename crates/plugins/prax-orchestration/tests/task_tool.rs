@@ -182,6 +182,15 @@ impl ChildTurnRunner for LimitsRecorder {
 /// One delegation through the REAL in-process executor, observed at the
 /// runner seam: `TaskTool → manager → executor → ChildTurnLimits`.
 fn delegate_with(arguments: &serde_json::Value) -> (Option<ToolOutcome>, Option<ChildTurnLimits>) {
+    delegate_gated(arguments, None)
+}
+
+/// The same delegation, with the task tool bound to `gate` — the
+/// witness for how the policy's verdict shapes the delegation.
+fn delegate_gated(
+    arguments: &serde_json::Value,
+    gate: Option<Arc<dyn prax_contract::tool::PolicyGate>>,
+) -> (Option<ToolOutcome>, Option<ChildTurnLimits>) {
     let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let session = sessions.create(None, now_millis()).expect("session").id();
     let seen = Arc::new(std::sync::Mutex::new(None));
@@ -193,7 +202,7 @@ fn delegate_with(arguments: &serde_json::Value) -> (Option<ToolOutcome>, Option<
     );
     let executor: Arc<dyn ChildExecutor> = Arc::new(child_executor);
     let manager = Arc::new(SubagentManagerService::new(Arc::clone(&sessions)));
-    let task = TaskTool::new(
+    let mut task = TaskTool::new(
         manager,
         executor,
         0,
@@ -202,6 +211,9 @@ fn delegate_with(arguments: &serde_json::Value) -> (Option<ToolOutcome>, Option<
             max_concurrent: 2,
         },
     );
+    if let Some(gate) = gate {
+        task = task.with_gate(gate);
+    }
     let ctx = ToolContext {
         session: SessionId(session.0),
         agent: AgentId(uuid::Uuid::new_v4()),
@@ -283,6 +295,77 @@ fn a_malformed_model_argument_is_refused_honestly() {
     assert!(
         captured.is_none(),
         "a refused delegation never runs a child: {captured:?}"
+    );
+}
+
+/// A policy gate that refuses the delegation tool outright, with the
+/// wording a shipped deny rule produces.
+struct DenyAllGate;
+
+impl prax_contract::tool::PolicyGate for DenyAllGate {
+    fn gate(&self, tool: &prax_contract::tool::NamespacedName) -> prax_contract::tool::GateVerdict {
+        prax_contract::tool::GateVerdict::Deny {
+            reason: format!("`{tool}` is denied by policy"),
+        }
+    }
+}
+
+/// A policy gate that admits everything (the positive control).
+struct AllowAllGate;
+
+impl prax_contract::tool::PolicyGate for AllowAllGate {
+    fn gate(
+        &self,
+        _tool: &prax_contract::tool::NamespacedName,
+    ) -> prax_contract::tool::GateVerdict {
+        prax_contract::tool::GateVerdict::Allow
+    }
+}
+
+/// RED (c11): a delegation the policy refuses must be refused by the
+/// task tool itself, with the policy's reason as the model-visible
+/// content, and no child may run — the workflow surface is not the only
+/// path a denied delegation could sneak through. The positive control
+/// proves the same delegation runs under an admitting gate.
+#[test]
+fn a_policy_refused_delegation_is_refused_before_any_child_runs() {
+    let (outcome, captured) = delegate_gated(
+        &serde_json::json!({ "prompt": "write it up" }),
+        Some(Arc::new(DenyAllGate)),
+    );
+    let Some(ToolOutcome::Failed { error, content }) = outcome else {
+        panic!("a policy-denied delegation must refuse: {outcome:?}");
+    };
+    assert!(
+        matches!(error, prax_contract::error::Error::Forbidden { .. }),
+        "the refusal is a policy forbidden: {error:?}"
+    );
+    let text = content.iter().find_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    assert_eq!(
+        text.map(str::to_owned),
+        Some("forbidden: `tool-subagent/task` is denied by policy".to_owned()),
+        "the model sees the policy's reason: {content:?}"
+    );
+    assert!(
+        captured.is_none(),
+        "a refused delegation never runs a child: {captured:?}"
+    );
+
+    // Positive control: the same delegation under an allowing gate runs.
+    let (outcome, captured) = delegate_gated(
+        &serde_json::json!({ "prompt": "write it up" }),
+        Some(Arc::new(AllowAllGate)),
+    );
+    assert!(
+        matches!(outcome, Some(ToolOutcome::Succeeded { .. })),
+        "the delegation runs where the policy admits it: {outcome:?}"
+    );
+    assert!(
+        captured.is_some(),
+        "the admitted delegation reached the child turn: {captured:?}"
     );
 }
 

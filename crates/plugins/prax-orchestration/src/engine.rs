@@ -15,10 +15,10 @@
 //! - **bounded parallelism** — ready nodes run up to a configurable
 //!   width, each awaiting its dependencies; a width below 1 is refused,
 //!   never hung;
-//! - **delegation is policy-checked** — with a [`ChildCeiling`] bound,
-//!   the run's node delegations are admitted only under the same
-//!   ceiling the `task` tool answers to (children never get more than
-//!   their parent), so the workflow surface cannot bypass the policy;
+//! - **delegation is policy-checked** — with a [`PolicyGate`] bound,
+//!   the run's node delegations are admitted only where the same gate
+//!   the `task` tool answers to admits them, so the workflow surface
+//!   cannot bypass the policy;
 //! - **resume reuses only proven-settled nodes** — the ledger's
 //!   `workflow/node-settled` events name the real DAG node ids, and
 //!   resume reads that set (never a settlement count, never a schedule
@@ -48,7 +48,7 @@ use crate::subagents::ChildExecutor;
 use prax_contract::orchestration::{WorkflowRunId, WorkflowStop};
 use prax_contract::session::AgentId;
 use prax_contract::session::WorkflowNodeOutcome;
-use prax_contract::tool::{ChildCeiling, GateVerdict};
+use prax_contract::tool::{GateVerdict, PolicyGate};
 
 /// Engine configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +91,7 @@ pub enum EngineError {
     /// could never terminate. Nothing was ledgered.
     #[error("engine config: {0}")]
     Config(String),
-    /// The child ceiling refused the run's delegations before anything
+    /// The policy gate refused the run's delegations before anything
     /// executed: children never get more than their parent (contract
     /// §6), whatever surface starts them.
     #[error("delegation policy: {0}")]
@@ -133,10 +133,11 @@ pub struct WorkflowEngine {
     manager: std::sync::Arc<SubagentManagerService>,
     executor: std::sync::Arc<dyn ChildExecutor>,
     config: EngineConfig,
-    /// The child ceiling bound by the composition root. `None` admits
-    /// node delegations without a per-delegation ceiling; the manager's
-    /// depth and budget gates still bound every child.
-    ceiling: Option<std::sync::Arc<dyn ChildCeiling>>,
+    /// The delegation's policy gate, resolved by the plugin from the
+    /// live context. `None` admits node delegations without a
+    /// per-delegation check; the manager's depth and budget gates still
+    /// bound every child.
+    gate: Option<std::sync::Arc<dyn PolicyGate>>,
 }
 
 impl std::fmt::Debug for WorkflowEngine {
@@ -162,16 +163,16 @@ impl WorkflowEngine {
             manager,
             executor,
             config,
-            ceiling: None,
+            gate: None,
         }
     }
 
-    /// Bind the child ceiling: the run's node delegations are admitted
-    /// only under the policy's intersected ceiling (children never get
-    /// more than their parent), whatever surface starts them.
+    /// Bind the delegation's policy gate: the run's node delegations
+    /// are admitted only where the policy admits them, whatever surface
+    /// starts them.
     #[must_use]
-    pub fn with_ceiling(mut self, ceiling: std::sync::Arc<dyn ChildCeiling>) -> Self {
-        self.ceiling = Some(ceiling);
+    pub fn with_gate(mut self, gate: std::sync::Arc<dyn PolicyGate>) -> Self {
+        self.gate = Some(gate);
         self
     }
 
@@ -183,18 +184,18 @@ impl WorkflowEngine {
     /// # Errors
     ///
     /// [`EngineError::Config`] for an unusable width;
-    /// [`EngineError::Policy`] when the ceiling denies the delegation.
+    /// [`EngineError::Policy`] when the gate denies the delegation.
     fn ensure_admissible(&self) -> Result<(), EngineError> {
         if self.config.width == 0 {
             return Err(EngineError::Config(
                 "wave width must be at least 1; a width of 0 can never admit a node".to_owned(),
             ));
         }
-        if let Some(ceiling) = &self.ceiling {
+        if let Some(gate) = &self.gate {
             // Workflow nodes delegate through the SAME `task` tool the
-            // ceiling was composed for — the verdict is about the
-            // delegation, not the surface that asked for it.
-            if let GateVerdict::Deny { reason } = ceiling.ceiling(&crate::task_tool::task_name()) {
+            // gate answers for — the verdict is about the delegation,
+            // not the surface that asked for it.
+            if let GateVerdict::Deny { reason } = gate.gate(&crate::task_tool::task_name()) {
                 return Err(EngineError::Policy(reason));
             }
         }

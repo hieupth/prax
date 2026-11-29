@@ -25,7 +25,7 @@ use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::tool::{
-    ChildCeiling, GateVerdict, NamespacedName, Provenance, ToolContext, ToolOutcome,
+    GateVerdict, NamespacedName, PolicyGate, Provenance, ToolContext, ToolOutcome,
 };
 use prax_contract::tool::{ToolDefinition, ToolImpl};
 
@@ -35,10 +35,11 @@ pub struct TaskTool {
     executor: Arc<dyn ChildExecutor>,
     depth: u32,
     budget: Budget,
-    /// The child ceiling bound by the host that composed the policy.
-    /// Without it the tool admits no per-delegation ceiling; the
-    /// executor's global gate still bounds every dispatched call.
-    ceiling: Option<Arc<dyn ChildCeiling>>,
+    /// The policy gate resolved from the live context: the delegation is
+    /// admitted only where the policy admits it. Without it the tool
+    /// admits no per-delegation check; the executor's global gate still
+    /// bounds every dispatched call.
+    gate: Option<Arc<dyn PolicyGate>>,
 }
 
 impl std::fmt::Debug for TaskTool {
@@ -72,16 +73,15 @@ impl TaskTool {
             executor,
             depth,
             budget,
-            ceiling: None,
+            gate: None,
         }
     }
 
-    /// Bind the child ceiling: the delegation is admitted only under
-    /// the policy's intersected ceiling (children never get more than
-    /// their parent).
+    /// Bind the delegation's policy gate: the delegation is admitted
+    /// only where the policy admits it.
     #[must_use]
-    pub fn with_ceiling(mut self, ceiling: Arc<dyn ChildCeiling>) -> Self {
-        self.ceiling = Some(ceiling);
+    pub fn with_gate(mut self, gate: Arc<dyn PolicyGate>) -> Self {
+        self.gate = Some(gate);
         self
     }
 }
@@ -144,11 +144,10 @@ impl ToolImpl for TaskTool {
                 }
             },
         };
-        // Children never get more than their parent (contract §6): the
-        // child turn is admitted only under the ceiling the policy
-        // intersects from the parent's and the child's own decisions.
-        if let Some(ceiling) = self.ceiling.as_ref()
-            && let GateVerdict::Deny { reason } = ceiling.ceiling(&task_name())
+        // The delegation is admitted only where the policy gate admits
+        // it: a Deny refuses the child turn before anything runs.
+        if let Some(gate) = self.gate.as_ref()
+            && let GateVerdict::Deny { reason } = gate.gate(&task_name())
         {
             return Some(ToolOutcome::Failed {
                 error: Error::Forbidden {

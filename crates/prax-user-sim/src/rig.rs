@@ -293,13 +293,14 @@ impl Sim {
     /// (its in-process child executor runs children on THIS sim's
     /// driver) and publishes the manager's interrupt seam; the control
     /// plugin registers the owner tools (`subagent.interrupt`) that
-    /// resolve that seam. Unlike the boot (`crates/prax` boot.rs calls
-    /// `.with_ceiling(policy)`), this mount binds NO child ceiling:
-    /// binding the sim's own posture policy would refuse every
-    /// delegation (that policy allows only `builtin/*`), and these use
-    /// cases exercise delegation routing and interrupts, not permission
-    /// bounding. Delegation use cases call this once after
-    /// [`Sim::new`].
+    /// resolve that seam. Unlike the boot (its context publishes
+    /// `prax/policy-gate` from the shipped policy), this mount's context
+    /// publishes no policy gate, so the orchestration plugin binds no
+    /// delegation gate: seating the sim's own posture policy would
+    /// refuse every delegation (that policy allows only `builtin/*`),
+    /// and these use cases exercise delegation routing and interrupts,
+    /// not permission bounding. Delegation use cases call this once
+    /// after [`Sim::new`].
     ///
     /// # Panics
     ///

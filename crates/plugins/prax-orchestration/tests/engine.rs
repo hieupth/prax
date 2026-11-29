@@ -844,29 +844,29 @@ fn a_zero_width_engine_is_refused_not_hung() {
 
 // ---------------------------------------------------------------------------
 // Round 3 (fix3-orchestration): the workflow surface answers to the same
-// child ceiling as the `task` tool.
+// policy gate as the `task` tool.
 // ---------------------------------------------------------------------------
 
-/// A ceiling seam that refuses every child delegation.
-struct DenyCeiling;
+/// A policy gate that refuses every child delegation.
+struct DenyGate;
 
-impl prax_contract::tool::ChildCeiling for DenyCeiling {
-    fn ceiling(
+impl prax_contract::tool::PolicyGate for DenyGate {
+    fn gate(
         &self,
         _tool: &prax_contract::tool::NamespacedName,
     ) -> prax_contract::tool::GateVerdict {
         prax_contract::tool::GateVerdict::Deny {
-            reason: "the ceiling refuses".to_owned(),
+            reason: "the policy refuses".to_owned(),
         }
     }
 }
 
-/// A ceiling seam that admits every child delegation (the positive
+/// A policy gate that admits every child delegation (the positive
 /// control).
-struct AllowCeiling;
+struct AllowGate;
 
-impl prax_contract::tool::ChildCeiling for AllowCeiling {
-    fn ceiling(
+impl prax_contract::tool::PolicyGate for AllowGate {
+    fn gate(
         &self,
         _tool: &prax_contract::tool::NamespacedName,
     ) -> prax_contract::tool::GateVerdict {
@@ -874,26 +874,26 @@ impl prax_contract::tool::ChildCeiling for AllowCeiling {
     }
 }
 
-/// Workflow nodes are child activations: the SAME ceiling that gates the
-/// `task` tool must gate the engine's node admission. The engine used to
-/// admit child nodes with NO ceiling check, so the workflow surface
-/// bypassed the delegation policy entirely. A denying ceiling refuses
-/// the run before anything executes or is ledgered.
+/// Workflow nodes are child activations: the SAME policy gate the
+/// `task` tool answers to must gate the engine's node admission. The
+/// engine used to admit child nodes with NO policy check, so the
+/// workflow surface bypassed the delegation policy entirely. A denying
+/// gate refuses the run before anything executes or is ledgered.
 #[test]
-fn workflow_node_admission_answers_to_the_child_ceiling() {
+fn workflow_node_admission_answers_to_the_policy_gate() {
     let counter = Arc::new(AlwaysOk {
         runs: AtomicUsize::new(0),
     });
     let shared: Arc<AlwaysOk> = Arc::clone(&counter);
     let executor: Arc<dyn ChildExecutor> = shared;
     let (engine, sessions, session, _runs) = engine_with(executor);
-    let engine = engine.with_ceiling(Arc::new(DenyCeiling));
+    let engine = engine.with_gate(Arc::new(DenyGate));
     let spec = dag(serde_json::json!([{ "id": "a", "task": "one" }]));
 
     let result = engine.execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec);
-    let error = result.expect_err("a denied ceiling refuses the run");
+    let error = result.expect_err("a denied delegation refuses the run");
     assert!(
-        error.to_string().contains("the ceiling refuses"),
+        error.to_string().contains("the policy refuses"),
         "the policy's reason surfaces: {error}"
     );
     assert_eq!(
@@ -909,13 +909,13 @@ fn workflow_node_admission_answers_to_the_child_ceiling() {
         "the refusal lands before anything is ledgered"
     );
 
-    // Positive control: the same spec under an allowing ceiling runs.
+    // Positive control: the same spec under an allowing gate runs.
     let (engine, _sessions, session, _runs) = engine_with(Arc::new(AlwaysOk {
         runs: AtomicUsize::new(0),
     }));
-    let engine = engine.with_ceiling(Arc::new(AllowCeiling));
+    let engine = engine.with_gate(Arc::new(AllowGate));
     let outcome = engine
         .execute(&AgentId(uuid::Uuid::new_v4()), &session, &spec)
-        .expect("an allowing ceiling admits the run");
+        .expect("an allowing gate admits the run");
     assert_eq!(outcome.stop, WorkflowStop::Completed);
 }

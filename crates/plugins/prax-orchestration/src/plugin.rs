@@ -4,18 +4,17 @@
 //! `task` and `workflow` registration lives in this Cordis plugin, not
 //! hand-mounted in the composition root: inside the boot's step order
 //! it is visible to every later consumer and unrolls as a unit.
-//! `prepare`
-//! seals nothing but the child-turn seam, `apply` resolves its
-//! dependencies from the live context and registers both tools, so an
-//! apply failure aborts the boot instead of leaking a half-mounted
-//! stack.
+//! `prepare` seals nothing but the child-turn seam, `apply` resolves its
+//! dependencies — registry, sessions, and the delegation's policy gate —
+//! from the live context and registers both tools, so an apply failure
+//! aborts the boot instead of leaking a half-mounted stack.
 
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
 use prax_contract::orchestration::ChildTurnRunner;
 use prax_contract::session::SessionStoreSlot;
-use prax_contract::tool::{ChildCeiling, ToolRegistrySlot};
+use prax_contract::tool::{PolicyGateService, ToolRegistrySlot};
 
 use crate::engine::{EngineConfig, WorkflowEngine};
 use crate::in_process::InProcessExecutor;
@@ -44,16 +43,12 @@ pub struct OrchestrationPluginError(pub String);
 #[derive(Clone)]
 pub struct OrchestrationPlugin {
     child_runner: Arc<dyn ChildTurnRunner>,
-    /// The child ceiling bound by the composition root (the policy is
-    /// composed there). `None` mounts `task` without a per-delegation
-    /// ceiling; the executor's global gate still bounds every call.
-    ceiling: Option<Arc<dyn ChildCeiling>>,
 }
 
-/// Prepared input: the sealed child-turn seam and ceiling.
+/// Prepared input: the sealed child-turn seam. The delegation's policy
+/// gate is resolved in `apply`, from the live context.
 pub struct OrchestrationInput {
     child_runner: Arc<dyn ChildTurnRunner>,
-    ceiling: Option<Arc<dyn ChildCeiling>>,
 }
 
 impl std::fmt::Debug for OrchestrationPlugin {
@@ -74,19 +69,7 @@ impl OrchestrationPlugin {
     /// in-process through the shared driver's runner).
     #[must_use]
     pub fn new(child_runner: Arc<dyn ChildTurnRunner>) -> Self {
-        Self {
-            child_runner,
-            ceiling: None,
-        }
-    }
-
-    /// Bind the child ceiling: `task` admits children only under the
-    /// policy's intersected ceiling (children never get more than
-    /// their parent).
-    #[must_use]
-    pub fn with_ceiling(mut self, ceiling: Arc<dyn ChildCeiling>) -> Self {
-        self.ceiling = Some(ceiling);
-        self
+        Self { child_runner }
     }
 }
 
@@ -99,7 +82,6 @@ impl Plugin for OrchestrationPlugin {
     fn prepare(&self, (): ()) -> Result<OrchestrationInput, std::convert::Infallible> {
         Ok(OrchestrationInput {
             child_runner: Arc::clone(&self.child_runner),
-            ceiling: self.ceiling.clone(),
         })
     }
 
@@ -143,27 +125,37 @@ impl Plugin for OrchestrationPlugin {
             Arc::clone(&sessions.store),
             Arc::clone(&input.child_runner),
         ));
+        // The delegation's policy bound is the SAME policy gate the
+        // executor resolves (`prax/policy-gate`), resolved here so the
+        // composition root wires no ceiling of its own: `task` and the
+        // workflow surface admit children only where the policy admits
+        // them. A context with no policy mounts the tools unbounded
+        // here; the executor's global gate still bounds every call.
+        let gate = ctx
+            .try_service::<PolicyGateService>()
+            .ok()
+            .map(|slot| Arc::clone(&slot.gate));
         let mut task = TaskTool::new(
             Arc::clone(&manager),
             Arc::clone(&child_executor),
             1,
             Budget::default(),
         );
-        if let Some(ceiling) = &input.ceiling {
-            task = task.with_ceiling(Arc::clone(ceiling));
+        if let Some(gate) = &gate {
+            task = task.with_gate(Arc::clone(gate));
         }
         registry
             .register(Arc::new(task))
             .map_err(|error| OrchestrationPluginError(error.to_string()))?;
         let runs = Arc::new(WorkflowService::new(Arc::clone(&sessions.store)));
-        // The workflow surface answers to the SAME child ceiling the
+        // The workflow surface answers to the SAME policy gate the
         // `task` tool does: a workflow's nodes are child activations,
         // and children never get more than their parent (contract §6)
         // whatever surface starts them.
         let mut engine =
             WorkflowEngine::new(runs, manager, child_executor, EngineConfig::default());
-        if let Some(ceiling) = &input.ceiling {
-            engine = engine.with_ceiling(Arc::clone(ceiling));
+        if let Some(gate) = &gate {
+            engine = engine.with_gate(Arc::clone(gate));
         }
         let engine = Arc::new(engine);
         registry

@@ -13,14 +13,13 @@
 //!
 //! - **first match wins** — rules are evaluated in order, like a firewall
 //!   list; put specific exceptions before broad grants;
-//! - **children never get more than their parent** — delegating an agent
-//!   intersects the child's policy with the parent's effective decision
-//!   ([`Policy::ceiling`]), so a subagent cannot unlock what its parent
-//!   was denied.
+//! - **delegation runs under the same gate** — starting a subagent is
+//!   the `tool-subagent/task` call, admitted only where the policy
+//!   admits it, so a subagent cannot unlock what its parent was denied.
 //!
 //! # Reading order
 //!
-//! 1. `policy` — `Decision`, `Rule`, `Policy::decide`, `Policy::ceiling`
+//! 1. `policy` — `Decision`, `Rule`, `Policy::decide`
 //! 2. `modes` — the shipped permission modes: one posture per mode name
 //!    ([`serve_policy`], [`plan_policy`], …) plus [`KNOWN_MODES`]
 //! 3. this module — [`LivePolicy`], the runtime-switchable engine the
@@ -135,24 +134,6 @@ impl prax_contract::tool::VerdictPolicy for PermissionPolicyService {
 
     fn still_current(&self, sealed: &crate::policy::SealedDecision) -> bool {
         self.policy.still_current(sealed)
-    }
-}
-
-/// The child ceiling through the CONTRACT seam: the child's effective
-/// decision is its own and its parent's intersected
-/// ([`Policy::ceiling`]) — a child never gets more than its parent.
-/// The child policy is the same sealed policy today, so the
-/// intersection lands as the parent's own decision; the call stays
-/// because the invariant must hold by construction, not by the
-/// accident of one shared `Arc`.
-impl prax_contract::tool::ChildCeiling for PermissionPolicyService {
-    fn ceiling(
-        &self,
-        tool: &prax_contract::tool::NamespacedName,
-    ) -> prax_contract::tool::GateVerdict {
-        let parent = self.policy.decide(tool);
-        let child = self.policy.decide(tool);
-        verdict_for(self.policy.ceiling(&parent, &child))
     }
 }
 
@@ -853,22 +834,6 @@ impl prax_contract::tool::VerdictPolicy for LivePolicy {
     }
 }
 
-/// The delegation ceiling over the live policy. Mixing two reads (a
-/// swap mid-ceiling) can only land on the MORE restrictive of the two
-/// snapshots — the ceiling takes the more restrictive decision, so the
-/// invariant "a child never gets more than its parent" holds in the
-/// safe direction under any interleaving.
-impl prax_contract::tool::ChildCeiling for LivePolicy {
-    fn ceiling(
-        &self,
-        tool: &prax_contract::tool::NamespacedName,
-    ) -> prax_contract::tool::GateVerdict {
-        let parent = self.current().decide(tool);
-        let child = self.current().decide(tool);
-        verdict_for(self.current().ceiling(&parent, &child))
-    }
-}
-
 /// Failure while publishing the service.
 #[derive(Debug, thiserror::Error)]
 #[error("permission plugin failed: {0}")]
@@ -960,19 +925,6 @@ impl Plugin for PermissionPlugin {
                 policy: verdicts,
             }))
             .map_err(|error| PermissionPluginError(error.to_string()))?;
-        // The delegation seam (`prax/child-ceiling`) sits beside the
-        // concrete service exactly like the gate and the verdict slot:
-        // the composition root resolves `ChildCeilingSlot` and wires the
-        // orchestration ceiling, so a replacement policy engine
-        // implementing the contract traits bounds delegation the same
-        // way. Move-and-coerce, as above.
-        let ceilings = Arc::clone(&live);
-        let ceilings: Arc<dyn prax_contract::tool::ChildCeiling> = ceilings;
-        let _ceiling_publication = ctx
-            .provide(Arc::new(prax_contract::tool::ChildCeilingSlot {
-                ceiling: ceilings,
-            }))
-            .map_err(|error| PermissionPluginError(error.to_string()))?;
         Ok(())
     }
 }
@@ -988,28 +940,6 @@ mod tests {
             namespace: namespace.to_owned(),
             name: name.to_owned(),
         }
-    }
-
-    #[test]
-    fn the_shipped_policy_answers_the_child_ceiling_seam() {
-        // The seam the composition root wires (`prax/child-ceiling`):
-        // the shipped policy satisfies it through the slot, and a
-        // deny-by-default policy refuses delegation through it.
-        let slot = prax_contract::tool::ChildCeilingSlot {
-            ceiling: Arc::new(PermissionPolicyService {
-                policy: Arc::new(Policy::from_rules(Vec::new(), Effect::Deny)),
-            }),
-        };
-        assert_eq!(
-            <prax_contract::tool::ChildCeilingSlot as cordis_core::Service>::NAME,
-            "prax/child-ceiling",
-            "the seam owns the child-ceiling rendezvous name"
-        );
-        let delegation = tool("tool-subagent", "task");
-        assert!(
-            matches!(slot.ceiling.ceiling(&delegation), GateVerdict::Deny { .. }),
-            "deny-by-default refuses delegation through the seam"
-        );
     }
 
     /// RED (p0a): the published policy was Arc-immutable — a runtime

@@ -192,8 +192,8 @@ impl ToolImpl for WorkflowTool {
                 // run's committed ledger state — the engine and its
                 // store were healthy, so `Unavailable` would send the
                 // model chasing a service that never went away. A
-                // ceiling denial is the policy's `Forbidden`, exactly
-                // as the `task` tool reports it. A boot-time
+                // policy-denied delegation is the policy's `Forbidden`,
+                // exactly as the `task` tool reports it. A boot-time
                 // misconfiguration is OUR breakage (`Internal`). Only a
                 // ledger-path failure keeps `Unavailable` (the store is
                 // genuinely unreachable then).

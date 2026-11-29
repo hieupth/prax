@@ -9,8 +9,9 @@ their parent.
 - **First match wins** over an ordered rule list (`"ns/name"`, `"ns/*"`,
   `"*"` targets); no match falls to the default effect (deny in every
   shipped preset).
-- **Child ceiling** — `Policy::ceiling` returns the *more* restrictive of
-  parent and child decisions, so delegation can never unlock anything.
+- **Delegation is a gated tool call** — starting a subagent is the
+  `tool-subagent/task` call, admitted only where this policy admits it,
+  so delegation can never unlock anything.
 - **Dispatch-time revalidation** — `seal`/`still_current` fingerprints the
   policy revision; a policy swap between check and dispatch is caught.
 

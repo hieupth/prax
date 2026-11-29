@@ -373,20 +373,6 @@ pub enum Decision {
     },
 }
 
-impl Decision {
-    /// How restrictive the decision is (higher = tighter). Used for child
-    /// ceilings: a child's effective decision is the *more* restrictive of
-    /// the two.
-    #[must_use]
-    pub fn restrictiveness(&self) -> u8 {
-        match self {
-            Self::Allow => 0,
-            Self::Ask { .. } => 1,
-            Self::Deny { .. } => 2,
-        }
-    }
-}
-
 /// A decision plus the fingerprint of the policy that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedDecision {
@@ -455,46 +441,6 @@ impl std::fmt::Debug for VerdictPolicySlot {
 
 impl cordis_core::Service for VerdictPolicySlot {
     const NAME: &'static str = <crate::service::VerdictPolicyBridge as cordis_core::Service>::NAME;
-}
-
-/// The child ceiling over the coarse gate vocabulary (contract §6): a
-/// delegated agent's effective decision is the MORE RESTRICTIVE of the
-/// parent's and the child's own — a child never gets more than its
-/// parent. Contract-owned so the delegation tools never depend on the
-/// policy plugin (same routing as [`PolicyGate`]); the permission
-/// plugin implements it over its sealed policy and publishes it through
-/// [`ChildCeilingSlot`].
-pub trait ChildCeiling: Send + Sync {
-    /// The effective ceiling verdict for admitting a child delegation
-    /// at `tool`: the parent's and the child's own decisions
-    /// intersected by the policy behind this seam. A `Deny` refuses the
-    /// delegation itself.
-    fn ceiling(&self, tool: &NamespacedName) -> GateVerdict;
-}
-
-/// The publishable wrapper for a [`ChildCeiling`] under the
-/// `prax/child-ceiling` slot (a trait object cannot carry the cordis
-/// `Service::NAME`; this newtype does). Named `Slot` like its sibling
-/// seams: the composition root resolves this wrapper to wire the
-/// orchestration ceiling, and the delegation tool sees only the trait —
-/// the ceiling follows whatever engine published the slot, never one
-/// plugin's concrete type.
-pub struct ChildCeilingSlot {
-    /// The child-ceiling implementation.
-    pub ceiling: Arc<dyn ChildCeiling>,
-}
-
-impl std::fmt::Debug for ChildCeilingSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChildCeilingSlot").finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for ChildCeilingSlot {
-    // The seam owns the `prax/child-ceiling` rendezvous name: it never
-    // had a legacy duplicate, so the collapse left this slot as the one
-    // place the name is written.
-    const NAME: &'static str = "prax/child-ceiling";
 }
 
 /// A resolved tool: its definition plus the live implementation behind
@@ -807,40 +753,6 @@ mod seam_tests {
             <VerdictPolicySlot as cordis_core::Service>::NAME,
             <crate::service::VerdictPolicyBridge as cordis_core::Service>::NAME,
             "the slot publishes under the catalogue's rendezvous name"
-        );
-    }
-
-    /// A fake ceiling: proves ANY type satisfying [`ChildCeiling`] wraps
-    /// into the publication slot and answers through it — the
-    /// composition root wires the delegation ceiling from the slot and
-    /// never names the policy plugin's concrete service.
-    struct DenyAllCeiling;
-
-    impl ChildCeiling for DenyAllCeiling {
-        fn ceiling(&self, tool: &NamespacedName) -> GateVerdict {
-            GateVerdict::Deny {
-                reason: format!("`{tool}` is refused by the fake ceiling"),
-            }
-        }
-    }
-
-    #[test]
-    fn a_fake_child_ceiling_satisfies_the_seam_and_wraps_into_the_slot() {
-        let slot = ChildCeilingSlot {
-            ceiling: Arc::new(DenyAllCeiling),
-        };
-        let tool = NamespacedName {
-            namespace: "tool-subagent".to_owned(),
-            name: "task".to_owned(),
-        };
-        assert!(
-            matches!(slot.ceiling.ceiling(&tool), GateVerdict::Deny { .. }),
-            "the fake's verdict reaches the caller through the slot"
-        );
-        assert_eq!(
-            <ChildCeilingSlot as cordis_core::Service>::NAME,
-            "prax/child-ceiling",
-            "the seam owns the child-ceiling rendezvous name"
         );
     }
 }

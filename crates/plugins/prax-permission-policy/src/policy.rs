@@ -1,5 +1,5 @@
-//! The permission engine: ordered rules, deny-by-default, child ceilings,
-//! and dispatch-time revalidation fingerprints.
+//! The permission engine: ordered rules, deny-by-default, and
+//! dispatch-time revalidation fingerprints.
 
 use prax_contract::tool::NamespacedName;
 
@@ -195,19 +195,6 @@ impl Policy {
         }
     }
 
-    /// The child ceiling: a delegated agent's effective decision is the
-    /// *more* restrictive of the parent's and the child's own. A child
-    /// can never turn a parent's Ask into an Allow, or a Deny into
-    /// anything.
-    #[must_use]
-    pub fn ceiling(&self, parent: &Decision, child: &Decision) -> Decision {
-        if parent.restrictiveness() >= child.restrictiveness() {
-            parent.clone()
-        } else {
-            child.clone()
-        }
-    }
-
     /// Whether a decision made earlier against *this* policy is still
     /// valid — i.e. the policy object is the same revision. Executors call
     /// this right before dispatch to catch policy swaps between check and
@@ -387,30 +374,6 @@ mod tests {
         assert!(
             matches!(danger.decide(&tool("mcp-server", "exec")), Decision::Allow),
             "the dangerous preset allows even unknown namespaces, by design"
-        );
-    }
-
-    #[test]
-    fn child_ceiling_never_widens() {
-        let policy = Policy::workspace_write();
-        let parent = policy.decide(&tool("builtin", "run")); // Ask
-        let permissive_child = Decision::Allow;
-        assert!(
-            matches!(
-                policy.ceiling(&parent, &permissive_child),
-                Decision::Ask { .. }
-            ),
-            "child cannot unlock a parent Ask"
-        );
-        let denied = Decision::Deny {
-            reason: String::new(),
-        };
-        assert!(
-            matches!(
-                policy.ceiling(&denied, &permissive_child),
-                Decision::Deny { .. }
-            ),
-            "child cannot unlock a parent Deny"
         );
     }
 

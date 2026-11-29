@@ -16,7 +16,7 @@ use prax_compaction::compact::CompactionPolicy;
 use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::llm::{ModelClient, ModelClientService};
 use prax_contract::terminal::{TerminalExecutor, TerminalExecutorService};
-use prax_contract::tool::{ChildCeilingSlot, ToolRegistrySlot};
+use prax_contract::tool::ToolRegistrySlot;
 use prax_contract::turn::TurnDriverSlot;
 use prax_durable_react_agent_loop::ReactLoopPlugin;
 use prax_durable_react_agent_loop::driver::BackoffPolicy;
@@ -896,15 +896,10 @@ async fn assemble(
 
         mount_mcp(&ctx)?;
 
-        // The child ceiling: the SEAM, never the policy engine's
-        // concrete type — whatever publishes `prax/child-ceiling` bounds
-        // delegation.
-        let ceiling = ctx
-            .try_service::<ChildCeilingSlot>()
-            .map_err(|error| format!("child ceiling unavailable: {error}"))?;
+        // The delegation tools bind the policy gate themselves — the
+        // plugin resolves `prax/policy-gate` from this context.
         let orchestration =
-            prax_orchestration::OrchestrationPlugin::new(Arc::clone(&driver.runner))
-                .with_ceiling(Arc::clone(&ceiling.ceiling));
+            prax_orchestration::OrchestrationPlugin::new(Arc::clone(&driver.runner));
         let orchestration_input = orchestration
             .prepare(())
             .expect("orchestration prepare is infallible");
