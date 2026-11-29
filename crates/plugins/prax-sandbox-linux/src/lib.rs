@@ -10,7 +10,8 @@
 //! Two things are true in M1 and the report says both:
 //!
 //! - the only available mode is **unconfined**, which the operator must
-//!   opt into explicitly in the trusted profile (`allow_unconfined_host`
+//!   opt into explicitly in the operator's configuration
+//!   (`allow_unconfined_host`
 //!   semantics live in the host profile; this service records the audit
 //!   fact);
 //! - requesting any enforced mode (`workspace-write`, `read-only`) is
@@ -59,7 +60,7 @@ pub use bwrap::{
 };
 
 /// The sandbox service (`prax/sandbox`). Constructed by the plugin from
-/// the trusted profile's explicit unconfined opt-in.
+/// the operator's explicit unconfined opt-in.
 pub struct SandboxService {
     operator_opted_in: bool,
 }
@@ -86,7 +87,8 @@ impl SandboxService {
         }
     }
 
-    /// The fail-closed sibling: the trusted profile did NOT record the
+    /// The fail-closed sibling: the operator's configuration did NOT
+    /// record the
     /// operator's unconfined opt-in, and this build cannot enforce any
     /// confined mode — so every preflight refuses rather than silently
     /// downgrading. For postures (and tests) that must prove refusal.

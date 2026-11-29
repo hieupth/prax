@@ -5,7 +5,8 @@
 //! single-provider service in the applicable realm; plugins must not publish
 //! competing definitions of the same interface (§1). These are semantic
 //! contracts, not claims about concrete crate or symbol names — concrete
-//! implementations live in their plugins and are composed by the Host.
+//! implementations live in their plugins and are composed by the
+//! composition root.
 //!
 //! # Naming
 //!

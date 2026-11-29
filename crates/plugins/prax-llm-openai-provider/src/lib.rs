@@ -20,7 +20,8 @@
 //!
 //! # Reading order
 //!
-//! 1. [`routes`] — named endpoints, resolved from the trusted profile
+//! 1. [`routes`] — named endpoints, resolved from the operator's
+//!    `prax.toml` configuration
 //! 2. [`sse`] — the streaming wire format (two rules, nothing more)
 //! 3. [`client`] — attempt assembly: fragments → whole tool calls
 //! 4. [`service`] — the POST, status mapping, the published service

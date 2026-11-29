@@ -281,7 +281,7 @@ impl Default for SandboxConfig {
 ///   mode, `prax.toml` rule rows, command-prefix allowlist). Absent,
 ///   the boot is the posture-default boot it always was.
 /// - [`mcp_servers`](BootStackBuilder::with_mcp_servers): carry the
-///   trusted profile's MCP stdio servers into the boot. Absent or
+///   operator's configured MCP stdio servers into the boot. Absent or
 ///   empty, the boot is the zero-server boot it always was.
 /// - [`sandbox`](BootStackBuilder::with_sandbox_config): carry the
 ///   operator's sandbox knobs (the `[sandbox]` confinement mode) into
@@ -300,7 +300,7 @@ pub struct BootStackBuilder {
     /// The operator's policy knobs (initial mode, file rules,
     /// command allowlist); `Default` = today's posture defaults.
     policy: PolicyConfig,
-    /// The trusted profile's MCP stdio servers; empty = the
+    /// The operator's configured MCP stdio servers; empty = the
     /// zero-server boot.
     mcp_servers: Vec<ServerSpec>,
     /// The operator's pre/post dispatch hooks; empty = the hook-less
@@ -372,7 +372,7 @@ impl BootStackBuilder {
         self
     }
 
-    /// Carry the trusted profile's MCP stdio servers into the boot:
+    /// Carry the operator's configured MCP stdio servers into the boot:
     /// each one spawns and handshakes during the boot's plugin phase,
     /// its tools register through the registry slot, and one that
     /// fails to start is dropped with a printed warning. An empty (or
@@ -971,7 +971,7 @@ async fn assemble(
 const RESTRICTED_MODE_LABEL: &str = "restricted";
 
 /// Run one plugin's lifecycle directly — `prepare(())`, then `apply` —
-/// the constructor the loader used to drive through the registry.
+/// the constructor the composition root runs in its step order.
 /// `step` names the plugin in the operator-facing failure.
 ///
 /// # Errors

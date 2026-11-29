@@ -39,7 +39,8 @@ impl RouteConfig {
     }
 }
 
-/// The route table resolved from the trusted profile.
+/// The route table resolved from the operator's `prax.toml`
+/// configuration.
 #[derive(Debug, Clone, Default)]
 pub struct Routes {
     routes: Vec<RouteConfig>,

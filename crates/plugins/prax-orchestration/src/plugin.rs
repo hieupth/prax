@@ -2,13 +2,13 @@
 //! lifecycle.
 //!
 //! `task` and `workflow` registration lives in this Cordis plugin, not
-//! hand-mounted in the composition root after `Host::boot`: inside the
-//! lifecycle it is visible to profile selection and unrolls as a unit.
+//! hand-mounted in the composition root: inside the boot's step order
+//! it is visible to every later consumer and unrolls as a unit.
 //! `prepare`
 //! seals nothing but the child-turn seam, `apply` resolves its
 //! dependencies from the live context and registers both tools, so an
-//! apply failure aborts the boot transaction instead of leaking a
-//! half-mounted stack.
+//! apply failure aborts the boot instead of leaking a half-mounted
+//! stack.
 
 use std::sync::Arc;
 
@@ -31,8 +31,9 @@ use crate::workflow_tool::WorkflowTool;
 pub struct OrchestrationPluginError(pub String);
 
 /// Cordis plugin registering the delegation tools
-/// (`tool-subagent/task`, `tool-workflow/workflow`). Apply post-boot,
-/// inside the composition root's fail-closed transaction: it publishes
+/// (`tool-subagent/task`, `tool-workflow/workflow`). Applied by the
+/// composition root after the manager it mounts on, inside the boot's
+/// fail-closed step order: it publishes
 /// ONE service — the manager's interrupt seam under
 /// `prax/subagent-manager` (the CONTRACT slot) — which is how the
 /// control tools reach the manager without either plugin naming the

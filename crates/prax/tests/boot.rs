@@ -883,7 +883,7 @@ async fn the_booted_gateway_reports_and_lifts_the_posture_over_http() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------- MCP stdio servers from the trusted profile ----------
+// ---------- MCP stdio servers from the operator's configuration ----------
 
 /// The scripted stdio MCP server the boot tests spawn (`sh -c`, the
 /// task's "scripted process echoing the JSON-RPC"): enough protocol

@@ -1,9 +1,10 @@
-//! prax-mcp-manager — MCP stdio servers from the trusted profile.
+//! prax-mcp-manager — MCP stdio servers from the operator's
+//! `prax.toml` configuration.
 //!
 //! # What this crate is
 //!
 //! The `prax/mcp-manager` service: it owns MCP server connections. The
-//! server list comes from the trusted profile only (`prax.toml
+//! server list comes from the operator's `prax.toml` only (`prax.toml
 //! [mcp.servers]` through the boot) — never from the model: nothing
 //! client-facing reaches [`McpManagerService::configure`], so the
 //! model cannot install or modify servers.
@@ -173,7 +174,7 @@ fn inheritable_environment() -> BTreeMap<String, String> {
 }
 
 /// One configured MCP server: a stdio command with arguments and extra
-/// environment. Configured by the trusted profile only.
+/// environment. Configured by the operator's configuration only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerSpec {
     /// The configured name; tool names become `mcp/<name>/<tool>`.
@@ -924,11 +925,11 @@ fn failed(error: Error, text: String) -> ToolOutcome {
     }
 }
 
-/// Cordis plugin configuring the manager from the trusted profile's
-/// server list and publishing it (`prax/mcp-manager`). The spawning
-/// and handshakes happen in `apply`, inside the boot's fail-closed
-/// transaction: by the time the boot reports readiness, every live
-/// server really is live.
+/// Cordis plugin configuring the manager from the operator's
+/// configured server list and publishing it (`prax/mcp-manager`). The
+/// spawning and handshakes happen in `apply`, inside the boot's
+/// fail-closed step order: by the time the boot delivers the stack,
+/// every live server really is live.
 #[derive(Debug, Clone, Default)]
 pub struct McpManagerPlugin {
     servers: Vec<ServerSpec>,
@@ -949,7 +950,7 @@ pub struct McpManagerPluginError(
 );
 
 impl McpManagerPlugin {
-    /// A plugin over the trusted profile's server list.
+    /// A plugin over the operator's configured server list.
     #[must_use]
     pub fn new(servers: Vec<ServerSpec>) -> Self {
         Self { servers }

@@ -875,7 +875,7 @@ impl prax_contract::tool::ChildCeiling for LivePolicy {
 pub struct PermissionPluginError(pub String);
 
 /// Cordis plugin publishing the live policy (composed by the host from
-/// the trusted profile and the operator's `prax.toml [policy]` rows;
+/// the boot posture and the operator's `prax.toml [policy]` rows;
 /// runtime MODE switching is the one sanctioned mutation — the host
 /// swaps through [`LivePolicy::swap`] — rule editing stays absent).
 #[derive(Debug, Clone)]
@@ -964,8 +964,8 @@ impl Plugin for PermissionPlugin {
         // concrete service exactly like the gate and the verdict slot:
         // the composition root resolves `ChildCeilingSlot` and wires the
         // orchestration ceiling, so a replacement policy engine
-        // implementing the contract traits boots through
-        // `plugin_override`. Move-and-coerce, as above.
+        // implementing the contract traits bounds delegation the same
+        // way. Move-and-coerce, as above.
         let ceilings = Arc::clone(&live);
         let ceilings: Arc<dyn prax_contract::tool::ChildCeiling> = ceilings;
         let _ceiling_publication = ctx
