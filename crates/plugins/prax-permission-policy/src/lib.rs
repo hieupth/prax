@@ -21,7 +21,9 @@
 //! # Reading order
 //!
 //! 1. `policy` — `Decision`, `Rule`, `Policy::decide`, `Policy::ceiling`
-//! 2. this module — [`LivePolicy`], the runtime-switchable engine the
+//! 2. `modes` — the shipped permission modes: one posture per mode name
+//!    ([`serve_policy`], [`plan_policy`], …) plus [`KNOWN_MODES`]
+//! 3. this module — [`LivePolicy`], the runtime-switchable engine the
 //!    shipped stack publishes, and `PermissionPlugin`: the Cordis wiring
 //!
 //! # Quick tour
@@ -53,7 +55,13 @@
 //! cargo clippy -p prax-permission-policy --all-targets -- -D warnings
 //! ```
 
+pub mod modes;
 pub mod policy;
+
+pub use modes::{
+    KNOWN_MODES, accept_edits_policy, initial_policy, mode_policy, permissive_policy, plan_policy,
+    restricted_policy, serve_policy,
+};
 
 use std::sync::{Arc, RwLock};
 
