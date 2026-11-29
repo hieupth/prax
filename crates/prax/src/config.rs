@@ -2,6 +2,7 @@
 //! overrides, the model route table the boot and the summarizer share,
 //! and the per-directory workspace-trust read.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use prax_llm_openai_provider::routes::{RouteConfig, Routes};
@@ -79,29 +80,45 @@ struct TrustStore {
 
 /// The trust store path under `config_home` — `${config_home}/prax/
 /// trusted.toml`. `None` resolves the operator's default config home
-/// (`XDG_CONFIG_HOME`, else `$HOME/.config`): that one env read is the
-/// function's only non-pure step, confined to the `None` arm — every
-/// test hands an explicit path and touches no environment.
+/// via [`operator_config_home`]: that one env read is the function's
+/// only non-pure step, confined to the `None` arm — every test hands
+/// an explicit path and touches no environment. With no configuration
+/// home there is NO store (`None`): the reader trusts nothing and the
+/// trust lift has no target to write (A-F1 — the old cwd fallback
+/// resolved the store INSIDE the launch directory).
 #[must_use]
-pub fn trust_store_path(config_home: Option<&Path>) -> PathBuf {
+pub fn trust_store_path(config_home: Option<&Path>) -> Option<PathBuf> {
     match config_home {
-        Some(home) => home.join("prax").join(TRUST_STORE_FILE),
-        None => operator_config_home().join("prax").join(TRUST_STORE_FILE),
+        Some(home) => Some(home.join("prax").join(TRUST_STORE_FILE)),
+        None => operator_config_home().map(|home| home.join("prax").join(TRUST_STORE_FILE)),
     }
 }
 
-/// The operator's config home: `XDG_CONFIG_HOME` when set and
-/// non-empty, else `$HOME/.config` (an environment without `HOME`
-/// degrades to the process cwd — a store there is simply never
-/// consulted by a real operator).
-fn operator_config_home() -> PathBuf {
-    if let Some(home) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(home);
+/// Pure core of [`operator_config_home`]: the `XDG_CONFIG_HOME` and
+/// `HOME` values are handed in, so the rule is testable without a
+/// live environment. `XDG_CONFIG_HOME` set and non-empty wins; else a
+/// non-empty `HOME` yields `$HOME/.config`; an EMPTY value counts as
+/// unset. With neither set there is NO configuration home — `None`,
+/// never the process cwd: a store under the cwd sits inside the very
+/// launch directory the trust gate is judging, so a workspace could
+/// ship its own proof of trust (A-F1).
+fn config_home(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg));
     }
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| PathBuf::from("."), PathBuf::from)
-        .join(".config")
+    home.filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".config"))
+}
+
+/// The operator's config home: `XDG_CONFIG_HOME` when set and
+/// non-empty, else `$HOME/.config`, else `None` — a boot without a
+/// configuration home has NO operator-level store (see
+/// [`trust_store_path`]: the reader fails closed, the writer refuses).
+fn operator_config_home() -> Option<PathBuf> {
+    config_home(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
 }
 
 /// Read the trust store at `store`: the trusted-directory list, or
@@ -128,25 +145,28 @@ pub fn is_trusted(store: &Path, launch_dir: &Path) -> bool {
         .is_some_and(|entries| entries.iter().any(|entry| Path::new(entry) == key))
 }
 
-/// Pure core of [`workspace_trusted`]: the store path, the launch
-/// directory, and the CI env value are handed in, so the rule is
-/// testable without a live environment.
+/// Pure core of [`workspace_trusted`]: the store path (`None` — no
+/// configuration home, no operator store), the launch directory, and
+/// the CI env value are handed in, so the rule is testable without a
+/// live environment.
 #[must_use]
-pub fn trusted_from(store: &Path, launch_dir: &Path, prax_trust: Option<&str>) -> bool {
-    prax_trust == Some("1") || is_trusted(store, launch_dir)
+pub fn trusted_from(store: Option<&Path>, launch_dir: &Path, prax_trust: Option<&str>) -> bool {
+    prax_trust == Some("1") || store.is_some_and(|store| is_trusted(store, launch_dir))
 }
 
 /// Whether this LAUNCH directory is trusted for full-posture effects:
 /// the operator-level trust store (see [`trust_store_path`]) lists it,
 /// or `PRAX_TRUST=1` marks it trusted (the CI escape hatch — a batch
-/// run cannot confirm a dialog). Anything else is untrusted: the boot
-/// starts restricted. The caller passes the directory `prax.toml` was
-/// loaded from — NEVER a root read out of that file (fx1: the gated
-/// file must not choose the trust key).
+/// run cannot confirm a dialog). Without a configuration home there is
+/// no store and NOTHING is trusted — fail closed; only the explicit
+/// `PRAX_TRUST=1` opt-in lifts the boot (A-F1). Anything else is
+/// untrusted: the boot starts restricted. The caller passes the
+/// directory `prax.toml` was loaded from — NEVER a root read out of
+/// that file (fx1: the gated file must not choose the trust key).
 #[must_use]
 pub fn workspace_trusted(launch_dir: &Path) -> bool {
     trusted_from(
-        &trust_store_path(None),
+        trust_store_path(None).as_deref(),
         launch_dir,
         std::env::var("PRAX_TRUST").ok().as_deref(),
     )
@@ -1284,6 +1304,64 @@ mod tests {
         );
     }
 
+    /// RED (A-F1): `XDG_CONFIG_HOME` set and non-empty wins; else a
+    /// non-empty `HOME` yields `$HOME/.config`; with NEITHER set there
+    /// is NO configuration home — `None`, never the process cwd (the
+    /// old `.` fallback read the operator store from
+    /// `./.config/prax/trusted.toml`, inside the launch directory). An
+    /// EMPTY variable counts as unset, exactly as before.
+    #[test]
+    fn config_home_resolves_from_the_handed_env_only() {
+        let xdg = || Some(OsString::from("/xdg"));
+        let home = || Some(OsString::from("/home"));
+        assert_eq!(
+            config_home(xdg(), home()),
+            Some(PathBuf::from("/xdg")),
+            "XDG_CONFIG_HOME wins over HOME"
+        );
+        assert_eq!(
+            config_home(None, home()),
+            Some(PathBuf::from("/home/.config")),
+            "HOME yields $HOME/.config"
+        );
+        assert_eq!(
+            config_home(Some(OsString::from("")), home()),
+            Some(PathBuf::from("/home/.config")),
+            "an empty XDG_CONFIG_HOME is unset"
+        );
+        assert_eq!(
+            config_home(None, None),
+            None,
+            "no configuration home at all: None, never the cwd"
+        );
+        assert_eq!(
+            config_home(None, Some(OsString::from(""))),
+            None,
+            "an empty HOME is unset too"
+        );
+        assert_eq!(
+            config_home(xdg(), None),
+            Some(PathBuf::from("/xdg")),
+            "XDG_CONFIG_HOME alone is enough"
+        );
+    }
+
+    /// The store path shape under an explicit config home; the
+    /// explicit-home arm never reads the environment (the `None` arm's
+    /// env read is pinned by the boot-level gate test).
+    #[test]
+    fn trust_store_path_sits_under_the_handed_home() {
+        assert_eq!(
+            trust_store_path(Some(Path::new("/xdg"))),
+            Some(PathBuf::from("/xdg/prax/trusted.toml")),
+            "the documented shape: <config home>/prax/trusted.toml"
+        );
+        assert_eq!(
+            trust_store_path(Some(Path::new("/home/.config"))),
+            Some(PathBuf::from("/home/.config/prax/trusted.toml")),
+        );
+    }
+
     /// RED (pd6-trust, rewritten by fx1-trust-store): the trust record
     /// moved OUT of the workspace into the operator-level store. The
     /// rule, pure and on the filesystem at an explicit store path: a
@@ -1307,14 +1385,24 @@ mod tests {
             "an absent store trusts nothing"
         );
         assert!(
-            trusted_from(&store, &trusted, Some("1")),
+            trusted_from(Some(store.as_path()), &trusted, Some("1")),
             "PRAX_TRUST=1 is the CI escape hatch"
         );
         assert!(
-            !trusted_from(&store, &trusted, Some("0"))
-                && !trusted_from(&store, &trusted, Some("yes"))
-                && !trusted_from(&store, &trusted, None),
+            !trusted_from(Some(store.as_path()), &trusted, Some("0"))
+                && !trusted_from(Some(store.as_path()), &trusted, Some("yes"))
+                && !trusted_from(Some(store.as_path()), &trusted, None),
             "any other env value is untrusted, not truthy-parsed"
+        );
+        // No configuration home, no store: nothing is trusted — and the
+        // CI escape hatch still lifts (A-F1, fail closed).
+        assert!(
+            !trusted_from(None, &trusted, None),
+            "a missing store trusts nothing"
+        );
+        assert!(
+            trusted_from(None, &trusted, Some("1")),
+            "the CI escape hatch survives a missing store"
         );
 
         // The record writes, reads back, and covers exactly its
@@ -1392,11 +1480,11 @@ mod tests {
             .expect("the hostile root pointer");
         write_trust(&store, &pointed).expect("the operator trusted the pointed dir");
         assert!(
-            !trusted_from(&store, &launch, None),
+            !trusted_from(Some(store.as_path()), &launch, None),
             "pointing the workspace root at a trusted dir does not trust the launch dir"
         );
         assert!(
-            trusted_from(&store, &pointed, None),
+            trusted_from(Some(store.as_path()), &pointed, None),
             "the trusted dir itself is trusted"
         );
         let _ = std::fs::remove_dir_all(&root);

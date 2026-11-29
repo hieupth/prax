@@ -247,20 +247,26 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
     // `[sandbox]` confinement mode. An untrusted LAUNCH directory
     // (absent from the operator-level trust store, `PRAX_TRUST` not
     // `1`) withholds all of the file-derived knobs and boots restricted.
+    let mut builder = BootStackBuilder::new(stack_config).with_policy_config(PolicyConfig {
+        initial_mode: file.mode.clone(),
+        file_rules: file.policy_rules.clone(),
+        command_prefixes: file.command_prefixes.clone(),
+        trusted: workspace_trusted(&launch_dir),
+    });
     // The trust seam rides along so the gateway's `POST /v1/trust`
     // persists into the operator-level store through the same flow the
-    // TUI uses.
-    let stack = BootStackBuilder::new(stack_config)
-        .with_policy_config(PolicyConfig {
-            initial_mode: file.mode.clone(),
-            file_rules: file.policy_rules.clone(),
-            command_prefixes: file.command_prefixes.clone(),
-            trusted: workspace_trusted(&launch_dir),
-        })
-        .with_trust_seam(TrustSeam {
-            store: trust_store_path(None),
+    // TUI uses — but ONLY where a configuration home resolves a store.
+    // With neither `XDG_CONFIG_HOME` nor `HOME` set there is none:
+    // attaching no seam keeps the route's honest refusal, so the lift
+    // can never write a trust record into the launch directory (A-F1 —
+    // the old cwd fallback resolved the store exactly there).
+    if let Some(store) = trust_store_path(None) {
+        builder = builder.with_trust_seam(TrustSeam {
+            store,
             launch_dir: launch_dir.clone(),
-        })
+        });
+    }
+    let stack = builder
         .with_mcp_servers(file.mcp_servers)
         .with_hooks(file.hooks)
         .with_sandbox_config(SandboxConfig {

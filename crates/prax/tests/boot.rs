@@ -1577,6 +1577,97 @@ async fn a_hostile_workspace_cannot_trust_itself() {
     }
 }
 
+/// Removes the planted `.config/prax` store when the no-config-home
+/// test ends — success or panic. The `remove_dir`s only ever remove
+/// EMPTY directories, so a pre-existing `.config` keeps its content.
+struct PlantedStoreGuard(std::path::PathBuf);
+
+impl Drop for PlantedStoreGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("trusted.toml"));
+        let _ = std::fs::remove_dir(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+/// RED (A-F1 HIGH, red-team 2026-11-28): with BOTH `XDG_CONFIG_HOME`
+/// and `HOME` unset, the config-home resolution fell back to the
+/// process cwd, so the operator-level store was read from
+/// `./.config/prax/trusted.toml` INSIDE the launch directory — a
+/// workspace shipping that file vouched for itself. Fail closed: no
+/// configuration home means no operator store and nothing is trusted,
+/// while `PRAX_TRUST=1` (the documented CI escape) keeps working.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_cannot_trust_itself_without_a_config_home() {
+    let _env_gate = TRUST_ENV_GATE.lock().await;
+    let saved = (
+        std::env::var_os("PRAX_TRUST"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    );
+    // SAFETY: each block clears one variable this test owns for its
+    // whole body (TRUST_ENV_GATE serializes every env-mutating trust
+    // test).
+    let unset = |name: &str| {
+        // SAFETY: the test owns the variable and is clearing it.
+        unsafe { std::env::remove_var(name) }
+    };
+    unset("PRAX_TRUST");
+    unset("XDG_CONFIG_HOME");
+    unset("HOME");
+
+    // The launch directory is the process cwd — how `prax` is
+    // normally launched. The planted store is the EXACT path the cwd
+    // fallback read (`./.config/prax/trusted.toml`), keyed on the
+    // directory's canonical path.
+    let launch = std::env::current_dir().expect("the test process cwd");
+    let store_dir = launch.join(".config").join("prax");
+    std::fs::create_dir_all(&store_dir).expect("the planted config dir");
+    let _guard = PlantedStoreGuard(store_dir.clone());
+    let key = std::fs::canonicalize(&launch).expect("the launch dir canonicalizes");
+    std::fs::write(
+        store_dir.join("trusted.toml"),
+        format!("trusted = [\"{}\"]\n", key.display()),
+    )
+    .expect("the planted store");
+
+    assert!(
+        !prax::workspace_trusted(&launch),
+        "a store planted in the launch directory is not trust when no \
+         configuration home resolves: {:?}",
+        std::fs::read_to_string(store_dir.join("trusted.toml"))
+    );
+    // The writer pin: no configuration home resolves no store, so the
+    // CLI attaches no trust seam and the lift can write nothing (the
+    // route's own honest refusal is pinned in the gateway tests).
+    assert!(
+        prax::trust_store_path(None).is_none(),
+        "no configuration home, no operator store to write"
+    );
+
+    // The documented escape hatch survives the missing home.
+    // SAFETY: this test still owns PRAX_TRUST (TRUST_ENV_GATE held).
+    unsafe { std::env::set_var("PRAX_TRUST", "1") };
+    assert!(
+        prax::workspace_trusted(&launch),
+        "PRAX_TRUST=1 is the explicit opt-in with no configuration home"
+    );
+
+    // SAFETY: each block restores one pre-test value this test owned.
+    let restore = |name: &str, value: Option<std::ffi::OsString>| match value {
+        // SAFETY: the test owns the variable and is putting back the
+        // value it saved.
+        Some(value) => unsafe { std::env::set_var(name, value) },
+        // SAFETY: the test owns the variable and is clearing it again.
+        None => unsafe { std::env::remove_var(name) },
+    };
+    restore("PRAX_TRUST", saved.0);
+    restore("XDG_CONFIG_HOME", saved.1);
+    restore("HOME", saved.2);
+}
+
 /// The trust store's round trip through REAL boots: `write_trust` on
 /// the operator store marks exactly its directory — a boot of that
 /// directory comes up trusted and the file config applies (the server
