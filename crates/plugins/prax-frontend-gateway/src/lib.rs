@@ -182,7 +182,7 @@ impl Plugin for GatewayPlugin {
         // Route `ask` verdicts from the booted bash tool to humans.
         // The ask-verdict bridge publishes under the CONTRACT slot —
         // the shell consumes it without either plugin importing the
-        // other (audit V-06).
+        // other.
         let _decider_publication = ctx
             .provide(Arc::new(prax_contract::approval::ApprovalDeciderService {
                 decider: state.decider_bridge(),

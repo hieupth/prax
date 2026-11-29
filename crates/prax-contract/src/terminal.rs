@@ -1,5 +1,5 @@
 //! The terminal-executor seam: one command inside an agent's shell
-//! context, as the CONTRACT sees it (audit V-12).
+//! context, as the CONTRACT sees it.
 //!
 //! The concrete engine (persistent per-agent bash, process-group
 //! timeouts, bounded output) lives in the shell plugin, not here.

@@ -196,7 +196,7 @@ impl Plugin for ReactLoopPlugin {
 
         // The model arrives through the contract seam the LLM plugin
         // publishes (`prax/model-client`): the loop never names a
-        // provider crate (audit V-03/V-04). The route travels INSIDE
+        // provider crate. The route travels INSIDE
         // each request, so the loop needs no routes table either.
         let model = ctx
             .try_service::<prax_contract::llm::ModelClientService>()

@@ -12,7 +12,7 @@ use prax_contract::tool::{Generation, Provenance, ToolSnapshot};
 /// The tool seam — definition, implementation trait, retire token,
 /// resolved tool, contract registry seam — lives in the CONTRACT layer
 /// (`prax_contract::tool`) so tool crates implement ONE interface and
-/// never depend on the tools plugin (audit V-07). Re-exported here so
+/// never depend on the tools plugin. Re-exported here so
 /// every existing import path keeps working.
 pub use prax_contract::tool::{Registration, ResolvedTool, ToolDefinition, ToolImpl};
 
@@ -165,11 +165,11 @@ impl ToolRegistryService {
     /// name is unknown.
     pub fn resolve(&self, snapshot: &ToolSnapshot, name: &str) -> Result<ResolvedTool, Error> {
         // ONE lock scope for the pair (generation, map): the two reads
-        // must not straddle a registration. In the old shape a
-        // register/retire landing between the atomic load and the lock
-        // slipped a tool in under the stale snapshot's identity — the
-        // model never saw that tool, so the dispatch must fail closed
-        // instead. `register` and `retire` bump the generation while
+        // must not straddle a registration — a register/retire landing
+        // between them would slip a tool in under the stale snapshot's
+        // identity. The model never saw that tool, so the dispatch must
+        // fail closed instead. `register` and `retire` bump the
+        // generation while
         // holding the write lock, so a generation read under the read
         // lock always describes exactly this map.
         let tools = self.inner.tools.read().expect("registry lock poisoned");

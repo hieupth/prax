@@ -210,7 +210,7 @@ const UNTRUSTED_SWITCH_REFUSAL: &str = "untrusted workspace: confirm it with /tr
 /// the session (fx1-serve-permissive): `permissive` auto-approves
 /// `builtin/run`, and behind a reachable listener that is exactly the
 /// posture the boot itself refuses (`refused_posture` — one token-less
-/// request used to convert the human gate into auto-approve).
+/// request must not convert the human gate into auto-approve).
 const SERVE_PERMISSIVE_REFUSAL: &str = "refused: \"permissive\" behind a gateway listens on the \
      network while auto-approving every `builtin/run` — serve mode keeps the human \
      gate (switch to default, plan, or accept-edits)";
@@ -369,8 +369,8 @@ impl ModeComposition {
 /// operator-level trust record FIRST, then lift the live policy
 /// through the boot's composition. The order is the fail-closed one
 /// (fx1-trust-order): a failed write returns `Err` and the session
-/// stays fully restricted — the old lift-first order left the session
-/// permissive behind an error and an "untrusted" label. Returns the
+/// stays fully restricted, where a lift-first order would leave the
+/// session permissive behind an error and an "untrusted" label. Returns the
 /// posture name the live policy now carries (`default` behind a
 /// gateway, `permissive` in a gateway-less boot) so callers can label
 /// honestly.

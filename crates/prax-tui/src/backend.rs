@@ -233,8 +233,7 @@ pub(crate) const UNTRUSTED_MODE_LABEL: &str = "chưa tin cậy";
 
 /// The label the status line shows when the boot's route table has no
 /// resolvable name — the provider's own honest word for it. The label
-/// never carries a hardcoded model name (fx4-tui-fixes: the old
-/// literal could disagree with the boot's actual route).
+/// never carries a hardcoded model name (fx4-tui-fixes).
 pub(crate) const UNROUTED_LABEL: &str = "unrouted";
 
 /// The in-process backend: boots the stack (headless posture — no
@@ -288,10 +287,9 @@ pub struct LocalBackend {
 }
 
 /// The status-line model label: the boot's RESOLVED route name, read
-/// from the same `ModelClientService` slot the agent loop drives — the
-/// label can no longer disagree with what requests actually name
-/// (fx4-tui-fixes: it was seeded from `PRAX_LLM_MODEL` or a literal
-/// `glm` regardless of the route). A stack without the slot (a rig)
+/// from the same `ModelClientService` slot the agent loop drives, so
+/// the label cannot disagree with what requests actually name
+/// (fx4-tui-fixes). A stack without the slot (a rig)
 /// labels itself [`UNROUTED_LABEL`] honestly.
 fn route_label(ctx: &cordis_core::Context) -> String {
     ctx.try_service::<prax_contract::llm::ModelClientService>()
@@ -352,9 +350,8 @@ impl LocalBackend {
             std::env::var("PRAX_TRUST").ok().as_deref(),
         );
         // The operator's `prax.toml`, read from THIS workspace root
-        // through the same loader the CLI uses (round 5: the TUI boot
-        // used to build its own PolicyConfig and silently ignore the
-        // file). Under the SAME trust contract: a trusted workspace's
+        // through the same loader the CLI uses (round 5). Under the
+        // SAME trust contract: a trusted workspace's
         // file-derived knobs — policy rules, mode, command prefixes,
         // hooks, sandbox mode, MCP servers — reach the boot; an
         // untrusted one has them withheld by the boot builder (the

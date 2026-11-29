@@ -16,9 +16,8 @@
 //! The plugin publishes its engine behind the CONTRACT terminal seam
 //! (`prax/terminal-executor`) and nothing else: plugins that run
 //! commands resolve that slot, never this crate — plugins never depend
-//! on plugins (audit V-12). The engine's concrete type is not a service
-//! (it used to be published as `prax/terminal`, which nothing resolved),
-//! so an engine that publishes only the seam is a complete provider.
+//! on plugins. The engine's concrete type is not a service, so an
+//! engine that publishes only the seam is a complete provider.
 //!
 //! # Reading order
 //!
@@ -95,7 +94,7 @@ impl TerminalPlugin {
     }
 }
 
-/// The concrete engine wearing the contract seam (audit V-12): a thin
+/// The concrete engine wearing the contract seam: a thin
 /// adapter that puts [`TerminalService`] behind the
 /// `prax/terminal-executor` seam, translating the engine's outcome and
 /// error kinds into the contract vocabulary. Kept here, at publication,
@@ -186,7 +185,7 @@ impl Plugin for TerminalPlugin {
     )]
     async fn apply(&self, ctx: Context, input: &TerminalInput) -> Result<(), Self::ApplyError> {
         // The contract seam, and nothing else: command plugins resolve
-        // THIS (audit V-12), so another engine behind the same seam
+        // THIS, so another engine behind the same seam
         // swaps in without touching them.
         let executor = prax_contract::terminal::TerminalExecutorService {
             executor: Arc::new(ConcreteTerminalExecutor {

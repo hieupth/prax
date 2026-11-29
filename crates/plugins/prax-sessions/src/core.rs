@@ -342,8 +342,8 @@ impl SessionHandle {
         // commit (seq in `(through_seq, marker_seq)`) would be silently
         // destroyed — neither in the summary nor model-visible. The
         // append lock makes this check and the commit one atomic step, so
-        // the race window between snapshot and marker can no longer
-        // produce a committed lie (Round-3 confirmed).
+        // the race window between snapshot and marker cannot
+        // produce a committed lie.
         for (index, event) in events.iter().enumerate() {
             if let SessionEventData::Compaction { through_seq, .. } = &event.data {
                 let marker_seq = base.0 + u64::try_from(index).expect("index fits u64");

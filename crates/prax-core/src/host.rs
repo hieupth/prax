@@ -7,8 +7,7 @@
 // working system (`Ok(Host)` with a live context and roster) or leaves
 // nothing behind — plus the matching deterministic teardown.
 //
-// Situation: observed against boot_toy — a valid profile boots and the
-// roster prints; a probe for a service nobody provides
+// Behavior: a probe for a service nobody provides
 // (`published::<Missing>("toy/missing")`) fails AFTER the plugin spawned:
 // the error surfaces as `Error: Readiness { service: "toy/missing" }` and
 // the already-spawned greeter is rolled back SILENTLY (the rollback's own

@@ -1,10 +1,10 @@
 //! The orchestration plugin: the delegation tools behind the Cordis
 //! lifecycle.
 //!
-//! The composition root used to mount `task` and `workflow` by hand
-//! after `Host::boot` — outside the plugin lifecycle, invisible to
-//! profile selection, and unrolled as a unit by nothing. This module
-//! is the same registration expressed as a Cordis plugin: `prepare`
+//! `task` and `workflow` registration lives in this Cordis plugin, not
+//! hand-mounted in the composition root after `Host::boot`: inside the
+//! lifecycle it is visible to profile selection and unrolls as a unit.
+//! `prepare`
 //! seals nothing but the child-turn seam, `apply` resolves its
 //! dependencies from the live context and registers both tools, so an
 //! apply failure aborts the boot transaction instead of leaking a

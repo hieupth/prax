@@ -69,8 +69,8 @@ const TRUST_STORE_FILE: &str = "trusted.toml";
 /// directories the operator has trusted, sorted and deduplicated —
 /// human-editable. The record lives OUTSIDE every workspace on
 /// purpose (fx1-trust-store): a file inside the tree the gate
-/// distrusts (`<workspace>/.prax/trusted`) was itself shippable by a
-/// hostile repo, which made the gate self-defeating.
+/// distrusts is itself shippable by a hostile repo, which would
+/// make the gate self-defeating.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct TrustStore {
     #[serde(default)]

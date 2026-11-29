@@ -926,8 +926,7 @@ fn build_registry(
     // The compaction plugin publishes `prax/compactor` in EVERY posture:
     // the agent loop's turn-boundary maintenance resolves it in every
     // boot (auto-compaction), the TUI's `/compact` resolves it too
-    // (round 5: the plugin used to register only behind the gateway
-    // flag, which left the TUI's command dead at boot). The summarizer
+    // (round 5). The summarizer
     // rides the same model route the agent loop drives, which every
     // boot publishes — the `llm` entry above, or a caller's model
     // override.
@@ -992,8 +991,8 @@ fn build_registry(
 /// — the operator's file rules first, then the mode posture, with the
 /// trust gate holding in an untrusted workspace (its refusal is the
 /// route's 400). Unknown names are the route's 400 too, never a silent
-/// no-op. (The compaction plugin it used to register beside it now
-/// boots in every posture — see `build_registry`.)
+/// no-op. (Compaction is not wired here: it boots in every posture —
+/// see `build_registry`.)
 fn wire_gateway(
     registry: &mut PluginRegistry,
     config: &StackConfig,
@@ -1246,8 +1245,7 @@ fn profile(gateway: bool) -> TrustedProfile {
         // The compactor resolves in EVERY posture: the gateway's
         // post-turn maintenance and the TUI's `/compact` both resolve
         // the slot, so the compaction plugin spawns in gateway-less
-        // boots too (round 5: it used to be serve-only, which left the
-        // TUI's `/compact` dead at boot).
+        // boots too (round 5).
         selection(ServiceName::Compactor, "compaction"),
     ];
     // The posture flag: legal boots pair `gateway: false` with

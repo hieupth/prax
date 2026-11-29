@@ -12,7 +12,7 @@
 //! mutation: in the serve posture it must round to a human, and an
 //! unattended stack refuses it. Read serves bytes and mutates nothing.
 //!
-//! Writes and edits serialize two ways (red-team: parallel same-path
+//! Writes and edits serialize two ways (parallel same-path
 //! effects could invert the rename order against the ledger's settle
 //! order, leaving a Succeeded receipt for bytes no longer on disk):
 //! both declare `Scheduling::Exclusive` — the executor runs such a call
@@ -128,7 +128,7 @@ impl WorkspaceRoot {
         if !normalized.starts_with(&self.root) {
             return Err(FileError::Escape);
         }
-        // RT-5 NO-FOLLOW WALK (red-team): the lexical check above cannot
+        // RT-5 NO-FOLLOW WALK: the lexical check above cannot
         // see the filesystem — `create_dir_all`, `fs::write`,
         // `fs::rename`, and `fs::read` all FOLLOW symlinks, so one
         // symlinked component inside the workspace (planted by a clone
@@ -288,10 +288,10 @@ impl WriteTool {
         ) else {
             return invalid("write requires `path` and `content` strings");
         };
-        // RED-TEAM: the content used to be unbounded — one call could
-        // balloon the workspace (or the tmp partition) with a single
-        // fat argument. Mirrors the read bound: refuse with the cap
-        // named, so the model can split the write.
+        // The content is bounded like the read: an unbounded one-call
+        // write could balloon the workspace (or the tmp partition)
+        // with a single fat argument. Refuse with the cap named, so
+        // the model can split the write.
         if content.len() > MAX_WRITE_BYTES {
             return invalid(&format!(
                 "write: `content` is {} bytes, over the {} byte cap — \
@@ -304,7 +304,7 @@ impl WriteTool {
             return escape();
         };
         // The root itself is not a file: `""`, `"."`, and `"sub/.."` all
-        // normalize onto it, and an unconditional write used to
+        // normalize onto it, and an unconditional write would
         // `create_dir_all` the parent and rename a plain file ONTO the
         // (possibly not-yet-existing) root — converting the workspace
         // root into a FILE and bricking every later call. Refused before

@@ -190,8 +190,8 @@ impl ReactDriver {
     /// write a false "crash before it executed" over them). Continuing
     /// past a refused settlement would drive the next model request with
     /// an orphan `tool_use` (the `ToolCall` is already in the ledger —
-    /// the RT-6 failure the failed-settlement fix exists to prevent), so
-    /// the turn ends here instead. The closure leaves the call
+    /// the RT-6 failure), so the turn ends here instead. The closure
+    /// leaves the call
     /// UNANSWERED until the evidence-aware repair runs — the next
     /// `resume` or turn admission settles it — and the diagnostic says
     /// exactly that. Best-effort closure: if even the bracket append is
@@ -620,7 +620,7 @@ fn orphan_settlement(
 /// The speak-and-ledger half of a tool step: commit the assistant
 /// message AND every `ToolCall` it carries in ONE atomic append (the
 /// store path is all-or-nothing: validate the whole batch, persist,
-/// then commit — a crash or a refusal can no longer land between the
+/// then commit — a crash or a refusal cannot land between the
 /// message and its call ledgerings and leave a `tool_use` with no
 /// `ToolCall` event), then tell the live sink what landed (the
 /// message's text first, then each tool call — before execution, so a
@@ -688,10 +688,10 @@ pub(super) fn speak_and_ledger_calls(
                     summary: summarize_arguments(arguments),
                 },
             );
-            // RT-6 (red-team): malformed arguments were skipped
-            // AFTER the ToolCall event was ledgered — the call id
-            // became an orphan (tool_use with no tool_result, a
-            // provider protocol violation). Settle it as failed.
+            // RT-6: malformed arguments settle as a failed result
+            // here — skipped AFTER the ToolCall event was ledgered,
+            // the call id becomes an orphan (tool_use with no
+            // tool_result, a provider protocol violation).
             let parsed = match serde_json::from_str::<serde_json::Value>(arguments) {
                 Ok(value) => value,
                 Err(error) => {

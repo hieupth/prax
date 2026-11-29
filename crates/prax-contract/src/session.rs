@@ -231,10 +231,9 @@ pub struct AssistantSurface {
     pub op: SurfaceOp,
 }
 
-/// Surface intent of user/system/tool-result messages. A `source_event_seqs`
-/// citation field used to ride along; every writer sent it empty and no
-/// reader ever consumed it, so it was removed. Old log lines that still
-/// carry the key deserialize unchanged (unknown surface keys are ignored).
+/// Surface intent of user/system/tool-result messages. Old log lines
+/// that still carry the removed `source_event_seqs` citation key
+/// deserialize unchanged (unknown surface keys are ignored).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedSurface {
     /// What happens to the model-visible surface.

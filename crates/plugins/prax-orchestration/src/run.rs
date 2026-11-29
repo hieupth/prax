@@ -43,9 +43,6 @@ impl std::fmt::Debug for WorkflowService {
 }
 
 impl cordis_core::Service for WorkflowService {
-    // The catalogue marker this name used to borrow was removed with
-    // the `workflow-engine-linux` realm; the service keeps its
-    // rendezvous name as a literal.
     const NAME: &'static str = "prax/workflow-engine";
 }
 
@@ -88,11 +85,10 @@ impl WorkflowService {
     }
 
     /// Settle one node: ledger `workflow/node-settled`. `node` carries
-    /// the DAG node id from the spec — the settlement maps back to its
-    /// node directly (RED-TEAM: it used to mint a fresh uuid no reader
-    /// could map back, with the node id smuggled into `detail`).
-    /// `detail` is only the reason: the child's error text or stop
-    /// reason for a non-completed node.
+    /// the DAG node id from the spec, so the settlement maps back to
+    /// its node directly — a minted uuid would leave no reader able to
+    /// map it back. `detail` is only the reason: the child's error text
+    /// or stop reason for a non-completed node.
     ///
     /// # Errors
     ///

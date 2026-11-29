@@ -1,13 +1,12 @@
 //! `builtin/run` — the ONE gated command executor.
 //!
-//! Everything the old `tool-shell/bash` and `aci/run` pair did, merged:
-//! bash's guard chain (policy → `ask` ⇒ approval → revalidation) and
-//! checkpoint ledger, aci/run's agent-shaped presentation (exit code
-//! first, bounded tail, honest timeout), and a shell context keyed by
-//! SESSION so `cd`/`export` persist across the calls of one
-//! conversation — through the contract seam, never naming the engine.
-//! When a sandbox is mounted, every command also answers the sandbox
-//! preflight before dispatch; when none is, the output says so.
+//! One executor with: a guard chain (policy → `ask` ⇒ approval →
+//! revalidation) and checkpoint ledger, agent-shaped presentation
+//! (exit code first, bounded tail, honest timeout), and a shell
+//! context keyed by SESSION so `cd`/`export` persist across the calls
+//! of one conversation — through the contract seam, never naming the
+//! engine. When a sandbox is mounted, every command also answers the
+//! sandbox preflight before dispatch; when none is, the output says so.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -242,9 +241,9 @@ impl RunTool {
 
     /// The guard chain for one session-aware call, honoring the batch's
     /// cancellation token. The only entry: an executor always supplies
-    /// the context, and a second entry minting its own token and a
-    /// fabricated agent used to exist here (it had no callers, and it
-    /// detached its commands from cancellation).
+    /// the context — a second entry minting its own token or
+    /// fabricating an agent would detach its commands from
+    /// cancellation.
     fn invoke_ctx(&self, ctx: &ToolContext, arguments: &serde_json::Value) -> ToolOutcome {
         let Some(command) = arguments.get("command").and_then(|value| value.as_str()) else {
             return invalid("run requires a `command` string");
@@ -252,9 +251,10 @@ impl RunTool {
         if command.trim().is_empty() {
             return invalid("run requires a non-empty `command` string");
         }
-        // ATTACK (hunt): an unbounded model-supplied timeout made the
-        // elapsed() check unreachable (u64::MAX) — one call could hold
-        // the executor slot forever. A malformed or over-ceiling value
+        // ATTACK (hunt): the timeout is ceiling-clamped — an unbounded
+        // model-supplied value would make the elapsed() check
+        // unreachable (u64::MAX) and let one call hold the executor
+        // slot forever. A malformed or over-ceiling value
         // is invalid-argument feedback, never a silent fallback that
         // looks like the caller's request was honored.
         //
@@ -504,10 +504,10 @@ impl RunTool {
                 let mut status = settle_status(&outcome, timeout);
                 stamp_preflight_receipt(&mut status, preflight.as_ref(), outcome.exit_code);
                 let settled = status.clone();
-                // ATTACK (hunt): this settlement was dropped with
-                // `let _ =` — a ledger that refuses the settle left the
-                // operation dispatched-forever. Surface it as the
-                // honest unknown instead of silently succeeding.
+                // ATTACK (hunt): this settlement must not be dropped
+                // with `let _ =` — a ledger refusing the settle would
+                // leave the operation dispatched-forever. Surface it as
+                // the honest unknown instead of silently succeeding.
                 if let Err(outcome) = transaction.settle(settled) {
                     return *outcome;
                 }
@@ -820,9 +820,9 @@ fn present(
             }],
             provenance: run_provenance(permit),
         },
-        // RED-TEAM: the failure used to collapse into a vacuous
-        // InvalidInput ("command did not succeed") — a non-zero exit is
-        // NOT a malformed argument; the settlement's own error (Timeout,
+        // A non-zero exit must not collapse into a vacuous
+        // InvalidInput ("command did not succeed") — it is NOT a
+        // malformed argument; the settlement's own error (Timeout,
         // ExecutionFailed with the code, Internal) is the honest one.
         EffectStatus::Failed { error } => ToolOutcome::Failed {
             error: error.clone(),

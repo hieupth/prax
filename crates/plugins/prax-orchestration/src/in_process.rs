@@ -55,7 +55,7 @@ use prax_contract::session::{
 
 /// The in-process child executor over the shared driver — consumed as
 /// the CONTRACT `ChildTurnRunner` seam, never the agent-loop plugin's
-/// concrete type (audit V-09).
+/// concrete type.
 pub struct InProcessExecutor {
     sessions: std::sync::Arc<dyn SessionStore>,
     runner: std::sync::Arc<dyn prax_contract::orchestration::ChildTurnRunner>,

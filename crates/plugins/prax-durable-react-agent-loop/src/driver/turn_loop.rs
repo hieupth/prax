@@ -300,9 +300,9 @@ impl ReactDriver {
     ///
     /// Same as [`run_turn`](Self::run_turn). Calling from inside a
     /// CURRENT-THREAD runtime is refused with a clear error instead of
-    /// panicking in `block_in_place` (RED-TEAM: `block_in_place` only
-    /// works on the multi-threaded flavor — from a current-thread
-    /// runtime this panicked the caller's worker outright).
+    /// panicking in `block_in_place`, which only works on the
+    /// multi-threaded flavor — from a current-thread runtime it
+    /// panics the caller's worker outright.
     pub fn run_turn_blocking(
         &self,
         agent: AgentId,

@@ -1,7 +1,7 @@
 //! The approval-bridge seam: the `ask` verdict contract shared by the
 //! tool that asks (bash) and whoever can answer (a gateway, a test, an
 //! operator preset). Contract-owned so neither side depends on the
-//! other (audit V-06).
+//! other.
 //!
 //! The same discipline carries the ledger behind an ask: the asking
 //! tool opens, decides, and rechecks approval records through

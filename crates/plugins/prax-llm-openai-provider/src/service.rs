@@ -262,8 +262,8 @@ async fn start_failure_from_status(response: reqwest::Response, status: u16) -> 
 
 /// Cut `text` to at most `max` bytes. The cut backs up to the last
 /// UTF-8 character boundary — a byte-offset slice would panic on a
-/// multibyte character straddling it (round 3: an error body is
-/// arbitrary provider bytes decoded as UTF-8, and the panic killed the
+/// multibyte character straddling it (an error body is arbitrary
+/// provider bytes decoded as UTF-8, and the panic would kill the
 /// turn instead of returning the typed failure).
 fn truncate(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -314,8 +314,8 @@ fn wire_message(message: &RequestMessage) -> serde_json::Value {
             let mut text = join_text(content);
             // The OpenAI protocol has no error flag on a tool result: the
             // standard content field is the only contractual channel, so a
-            // failed settlement is NAMED there. (A prax-private wire field
-            // used to sit beside it; strict OpenAI-compatible gateways
+            // failed settlement is NAMED there. (No prax-private wire
+            // field beside it: strict OpenAI-compatible gateways
             // reject unknown fields outright.)
             if *is_error {
                 text = format!("error: {text}");
@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(request_body(&request)["model"], "child-cheap");
     }
 
-    /// Prompt caching (P2): OpenAI-compatible prefix caching is IMPLICIT —
+    /// Prompt caching: OpenAI-compatible prefix caching is IMPLICIT —
     /// the provider ships no explicit cache-marker field (strict
     /// gateways reject unknown fields outright), so the whole contract is
     /// that consecutive requests of one turn share a byte-identical wire

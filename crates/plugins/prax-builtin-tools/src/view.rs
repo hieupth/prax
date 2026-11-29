@@ -53,12 +53,10 @@ impl ToolImpl for ViewTool {
                 return invalid(&format!("{path}: escapes the workspace root"));
             }
         };
-        // ATTACKS (hunt): view had NO size bound while read had one —
-        // a huge file drowned the model through the "bounded" tool.
-        // Symlinked components (the other hunt leak) are refused by
-        // `resolve`'s no-follow walk above.
-        // The window arithmetic is decided BEFORE any scanning, exactly
-        // as before — only the read below changed shape.
+        // ATTACKS (hunt): the view is size-bounded like read — an
+        // unbounded one would drown the model through the "bounded"
+        // tool. Symlinked components (the other hunt leak) are refused
+        // by `resolve`'s no-follow walk above.
         let start: usize = arguments
             .get("start")
             .and_then(serde_json::Value::as_u64)
@@ -71,9 +69,9 @@ impl ToolImpl for ViewTool {
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(default_end);
-        // ATTACK (hunt, critical-adjacent): `end < start` underflowed
-        // `window_end - start + 1` — panic in debug, a ~usize::MAX
-        // take() (bound bypass) in release.
+        // ATTACK (hunt, critical-adjacent): without the clamp, `end <
+        // start` underflows `window_end - start + 1` — panic in debug,
+        // a ~usize::MAX take() (bound bypass) in release.
         let window_end = end
             .min(start.saturating_add(VIEW_MAX_LINES).saturating_sub(1))
             .max(start);

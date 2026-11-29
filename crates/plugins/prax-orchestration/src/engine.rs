@@ -415,9 +415,9 @@ impl WorkflowEngine {
             let outcomes = self.run_wave(&requests);
             let mut failed = false;
             for (node, outcome) in wave.iter().zip(outcomes) {
-                // RED-TEAM: a child failure used to collapse to a bare
-                // `Failed` — the error text died with the match, so the
-                // model/resume path never learned WHY the node died.
+                // A child failure must not collapse to a bare `Failed`:
+                // the error text would die with the match, and the
+                // model/resume path would never learn WHY the node died.
                 let (node_outcome, detail) = match outcome {
                     Ok(child)
                         if child.stop == prax_contract::orchestration::SubagentStop::Completed =>

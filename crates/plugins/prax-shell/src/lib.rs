@@ -11,9 +11,9 @@
 //! sandbox or PTY engine can replace this one without touching a
 //! consumer.
 //!
-//! The bash TOOL that used to live here moved to `prax-builtin-tools`
-//! (`builtin/run`) — the engine stays swappable precisely because the
-//! tool does not live in its pocket.
+//! The command tool (`builtin/run`) lives in `prax-builtin-tools`,
+//! not here — the engine stays swappable precisely because the tool
+//! does not live in its pocket.
 //!
 //! [`background`] is the tracked background-task registry beside the
 //! engine: long-running commands (dev servers, watchers) spawn with a

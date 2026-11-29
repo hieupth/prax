@@ -203,7 +203,7 @@ impl Plugin for LlmPlugin {
         // The agent loop's ONLY view of this provider: the contract-typed
         // model seam over the same service. A future provider crate
         // publishes its own `prax/model-client` and the loop never
-        // changes (audit V-04).
+        // changes.
         // The default route travels WITH the slot: the provider resolves
         // routes by name inside each request, so a caller that does not
         // know the table must not invent a name.
@@ -417,8 +417,7 @@ impl ModelClient for FallbackModelClient {
 
 /// The streaming adapter from [`LlmService`] to the contract's
 /// [`ModelClient`] seam — this provider's production wiring, living
-/// HERE so the agent loop never depends on provider internals
-/// (audit V-03).
+/// HERE so the agent loop never depends on provider internals.
 pub struct StreamingModelClient {
     service: Arc<LlmService>,
 }

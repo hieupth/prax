@@ -237,7 +237,7 @@ enum OneShotOutput {
 /// format picks the face: plain-text `--turn` keeps today's stdout
 /// narration, while `--print` — and `--turn --output-format json`,
 /// which rides the SAME printer path (one serializer, no second
-/// format; round 5: the flag used to be silently ignored) — keep
+/// format; round 5: the flag is never silently ignored) — keep
 /// stdout report-only, narration on stderr.
 ///
 /// # Errors

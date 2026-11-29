@@ -104,11 +104,9 @@ impl Plugin for ToolExecutorPlugin {
                 ))
             })?;
         // The policy gate resolves at EXECUTE time, from the live
-        // runtime handle the service keeps (FIX: this plugin used to
-        // resolve it here, at apply — but the permission plugin
-        // publishes the gate AFTER the executor applies, so the lookup
-        // always missed and every shipped boot ran ungated; the absent
-        // case also fell back to an ungated executor). The plugin never
+        // runtime handle the service keeps: the permission plugin
+        // publishes the gate AFTER the executor applies, so a lookup
+        // at apply would always miss and boot ungated. The plugin never
         // publishes an ungated executor: a boot that mounts no policy
         // refuses every call CLOSED.
         let service = ToolExecutorService::with_context_gate(

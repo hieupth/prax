@@ -184,8 +184,8 @@ impl GatewayState {
     /// reliable consumption contract (polling); the SSE feed is
     /// best-effort live push on top. An ask past its expiry is
     /// unanswerable — the bridge denies it — so it does not render here
-    /// as pending (round 3: a timed-out, durably denied approval must
-    /// not be advertised forever).
+    /// as pending: a timed-out, durably denied approval must
+    /// not be advertised forever.
     ///
     /// # Panics
     ///
@@ -466,9 +466,8 @@ impl ApprovalDecider for HumanDecider {
             // The answer window closed with nobody answering — including
             // the sender side being gone (a concurrent `respond` already
             // removed the entry). The ask is durably denied, so the
-            // bridge must leave the pending view: only `respond` and the
-            // turn-cancel path removed entries before, so a timed-out
-            // approval was advertised as pending forever (round 3).
+            // bridge must remove it from the pending view: a timed-out,
+            // denied approval must not be advertised as pending forever.
             Err(_) => {
                 self.gateway
                     .pending

@@ -264,7 +264,7 @@ impl Plugin for BuiltinToolsPlugin {
         if let Some(background) = &background {
             // The task tail passes through the SAME redactor as every
             // other built output: a background task echoing a captured
-            // secret used to leak it verbatim into the transcript.
+            // secret must not leak it verbatim into the transcript.
             tools.push(Arc::new(
                 task_output::TaskOutputTool::new(Arc::clone(&background.registry))
                     .with_redactor(Arc::clone(&redactor)),

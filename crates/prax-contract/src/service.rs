@@ -23,9 +23,9 @@
 //! (what profile validation accepts), [`required_for_posture`] (what the
 //! boot transaction requires per posture), and, in the composition root,
 //! the readiness-probe and provider-selection lists. Hand-maintained
-//! parallel lists drifted before (a readiness-probe gap booted green and
-//! surfaced later as a tool-mount failure); the table plus its drift tests
-//! are the guard.
+//! parallel lists are the hazard (a readiness-probe gap boots green and
+//! only surfaces later as a tool-mount failure); the table plus its drift
+//! tests are the guard.
 
 use cordis_core::Service;
 
@@ -86,7 +86,7 @@ pub struct ModelClient;
 /// The `ask` verdict bridge (`prax/approval-decider`): whoever can
 /// route a pending approval to a human publishes this slot; the bash
 /// tool consumes it. Contract-owned so neither side depends on the
-/// other (audit V-06).
+/// other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ApprovalDeciderBridge;
 
@@ -101,7 +101,7 @@ pub struct PolicyGateBridge;
 /// The contract terminal seam (`prax/terminal-executor`): run one
 /// command in an agent's shell context. The `terminal` plugin publishes
 /// it over its concrete engine; the built-in command tool consumes it —
-/// never the shell crate itself (audit V-12).
+/// never the shell crate itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalExecutorBridge;
 
@@ -109,13 +109,13 @@ pub struct TerminalExecutorBridge;
 /// long-running shell tasks — spawn with a task id, read status and
 /// output tail, kill the group. The `terminal` plugin publishes it
 /// beside the terminal-executor seam; the built-in command tools
-/// consume it (audit V-12 pattern).
+/// consume it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BackgroundRegistryBridge;
 
 /// Mandatory preflight and typed OS enforcement proof (§6). The name of
-/// the `sandbox-linux` publication — which since the seam collapse is
-/// the [`crate::sandbox::SandboxPreflightSlot`] alone (the engine is an
+/// the `sandbox-linux` publication — the
+/// [`crate::sandbox::SandboxPreflightSlot`] alone (the engine is an
 /// implementation detail; absent enforcement fails closed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sandbox;
@@ -141,8 +141,7 @@ pub struct SessionPersistence;
 
 /// The effect-transaction rules (§4): durable intent, dispatch barrier,
 /// one settlement. The name of the checkpoint plugin's publication —
-/// which since the seam collapse is the [`crate::ledger::EffectLedgerSlot`]
-/// alone.
+/// the [`crate::ledger::EffectLedgerSlot`] alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CheckpointPolicy;
 

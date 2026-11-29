@@ -87,7 +87,7 @@ pub enum WorkflowStop {
 /// fields the executor actually maps (final text + whether the step
 /// budget ended it). Contract-owned so the orchestration plugin drives
 /// children through an interface, never through the agent-loop plugin's
-/// concrete driver (audit V-09).
+/// concrete driver.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChildTurnReport {
     /// The child's final assistant text.

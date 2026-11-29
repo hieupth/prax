@@ -65,11 +65,11 @@ pub struct ToolExecutorService {
     /// not only this crate's concrete one.
     registry: Arc<dyn ToolRegistry>,
     max_parallel: usize,
-    /// The pre-dispatch policy boundary (RED-TEAM HIGH: the policy used
-    /// to be enforced only inside `builtin/run`'s own guard chain — any
-    /// other registered tool dispatched untouched, so a policy Deny for
-    /// e.g. an mcp tool was pure decoration). Where it resolves from,
-    /// and what happens when it cannot, is the [`GateSource`] story.
+    /// The pre-dispatch policy boundary: EVERY resolved call passes it
+    /// here, before any dispatch — a policy Deny must bind every
+    /// registered tool (e.g. an mcp one), not only one tool's own guard
+    /// chain. Where it resolves from, and what happens when it cannot,
+    /// is the [`GateSource`] story.
     gate_source: GateSource,
     /// The operator's hooks (`prax.toml [hooks]`), shared by every
     /// dispatch. `None` — the bare-test-rig and hook-less boot — leaves
@@ -185,14 +185,13 @@ impl ToolExecutorService {
 
         let mut results: Vec<(ToolCallId, ToolOutcome)> = Vec::with_capacity(resolved.len());
 
-        // Executor-level policy gate (RED-TEAM HIGH): the policy used to
-        // bind only `builtin/run`'s private guard chain, so any other
-        // registered tool dispatched untouched — a Deny verdict was pure
-        // decoration for it. EVERY resolved call passes this boundary
-        // before any dispatch — and through the plugin path the gate
-        // resolves HERE, per execute, from the live runtime: a gate
-        // mounted after the executor applies still binds, and a boot
-        // with no policy at all refuses closed.
+        // Executor-level policy gate: EVERY resolved call passes this
+        // boundary before any dispatch — a Deny verdict enforced only
+        // inside one tool's private guard chain would be decoration
+        // for every other registered tool. Through the plugin path the
+        // gate resolves HERE, per execute, from the live runtime: a
+        // gate mounted after the executor applies still binds, and a
+        // boot with no policy at all refuses closed.
         match &self.gate_source {
             GateSource::Ungated => {}
             GateSource::Fixed(gate) => Self::gate_resolved(gate, &mut resolved, &mut results),
@@ -206,9 +205,9 @@ impl ToolExecutorService {
             },
         }
 
-        // ATTACK (hunt, high): the mode came from `resolved.first()`
-        // only — a batch [parallel, exclusive] ran the exclusive call
-        // on a worker thread alongside the others, violating the
+        // ATTACK (hunt, high): the mode is not the first call's alone
+        // — a batch [parallel, exclusive] that ran its exclusive call
+        // on a worker thread alongside the others would violate the
         // barrier contract. Any Exclusive call in the batch forces the
         // sequential barrier path.
         let mode = resolved
@@ -256,11 +255,11 @@ impl ToolExecutorService {
                     let handles: Vec<_> = chunk
                         .into_iter()
                         .map(|(call, tool, arguments)| {
-                            // RT-3 (red-team): the call id used to move
-                            // INTO the thread, so a panic lost it — the
-                            // substituted result never matched the
-                            // model-order filter and STILL vanished.
-                            // The id stays outside; only the inputs
+                            // RT-3: the call id stays OUTSIDE the
+                            // thread — a panic inside it must not
+                            // lose the id, or the substituted result
+                            // never matches the model-order filter
+                            // and STILL vanishes. Only the inputs
                             // move.
                             let ctx = Self::context_for(batch);
                             let hooks = hooks.clone();
@@ -273,9 +272,10 @@ impl ToolExecutorService {
                         })
                         .collect();
                     for (call, handle) in handles {
-                        // ATTACK (hunt): a panicked tool impl silently
-                        // vanished from the settled list — the model saw
-                        // nothing. Substitute an honest Failed outcome.
+                        // ATTACK (hunt): a panicked tool impl must not
+                        // silently vanish from the settled list — the
+                        // model would see nothing. Substitute an honest
+                        // Failed outcome.
                         let outcome = match handle.join() {
                             Ok(outcome) => outcome,
                             Err(panic) => panicked_settlement(&panic_message(&panic)),
@@ -326,19 +326,19 @@ impl ToolExecutorService {
         ctx: &ToolContext,
         _now: Timestamp,
     ) -> ToolOutcome {
-        // RED-TEAM: the batch token reached the executor but it never
-        // looked at it between dispatches — a cancelled batch kept
-        // spawning every remaining call, and tools that only implement
-        // `invoke` (no token of their own) ran to completion. Checked
-        // here, on the one path every call takes.
+        // The batch token is checked here, on the one path every call
+        // takes: the executor is the only place that sees it between
+        // dispatches, and tools that only implement `invoke` have no
+        // token of their own — an unchecked cancelled batch would keep
+        // spawning every remaining call to completion.
         if ctx.cancellation.is_cancelled() {
             return cancelled_before_dispatch();
         }
         let tool = match tool {
             Ok(tool) => tool,
-            // RT-7 (red-team): an empty content made an unknown/failed
-            // resolution a silent dead end for the model — say what
-            // happened and what tools exist.
+            // RT-7: an unknown/failed resolution must say what happened
+            // and what tools exist — an empty content is a silent dead
+            // end for the model.
             Err(error) => {
                 let message = format!("tool unavailable: {error}");
                 return ToolOutcome::Failed {

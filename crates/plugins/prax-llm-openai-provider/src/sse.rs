@@ -56,10 +56,10 @@ impl SseParser {
             if let Some(payload) = line.strip_prefix("data:") {
                 // SSE strips exactly ONE optional space after the
                 // field name; everything after it IS the payload. A
-                // full `trim()` here used to EAT spaces that fell on a
+                // full `trim()` here would EAT spaces that fell on a
                 // chunk boundary, silently gluing streamed words
-                // together ("Xin chào" + " bạn" arrived as
-                // "Xin chàobạn") — the red-team battery caught it.
+                // together ("Xin chào" + " bạn" would arrive as
+                // "Xin chàobạn").
                 let payload = payload.strip_prefix(' ').unwrap_or(payload);
                 if payload == "[DONE]" {
                     events.push(SseEvent::Done);

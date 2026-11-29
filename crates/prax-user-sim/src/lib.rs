@@ -4,10 +4,10 @@
 //! real builtin tools) with a scripted model — zero API calls.
 //!
 //! Each use case simulates a hard conversation and asserts observable
-//! outcomes. Where the old unit suite verified happy paths, these tests
-//! ATTACK the flows that broke real models: mid-turn tool failure,
-//! permission deny, approval rejection, edit-lint loops, replay,
-//! cancellation, and parallel agents sharing one stack.
+//! outcomes. These tests ATTACK the flows that break real models:
+//! mid-turn tool failure, permission deny, approval rejection,
+//! edit-lint loops, replay, cancellation, and parallel agents sharing
+//! one stack.
 
 /// The shared rig: real plugins + a scripted model queue.
 pub mod rig;

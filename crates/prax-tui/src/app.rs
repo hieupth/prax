@@ -6,7 +6,7 @@ use crate::events::TermEvent;
 use crate::spinner::Spinner;
 use crate::theme::Theme;
 
-/// IMAGE PASTE (p2): the visible token a binary image paste collapses
+/// IMAGE PASTE: the visible token a binary image paste collapses
 /// to — it rides the submitted prompt so the attachment is honestly
 /// noted (full multimodal send is roadmap).
 const IMAGE_PASTE_PLACEHOLDER: &str = "[ảnh đính kèm]";
@@ -186,8 +186,7 @@ fn slash_mode(app: &mut App) {
     };
     // The trust ceiling shapes the offer: while untrusted the
     // composition refuses EVERY switch, so the command offers nothing
-    // (fx1-honest-offer — the old restricted cycle advertised stops the
-    // seam would refuse) and says so in one note. After `/trust` the
+    // (fx1-honest-offer) and says so in one note. After `/trust` the
     // full cycle returns.
     if !link.is_trusted() {
         app.transcript
@@ -345,8 +344,7 @@ impl TurnLink {
 
     /// The backend's own label — the boot's resolved route name. The
     /// status line's model slot re-seeds from it at attach, so the line
-    /// shows what requests actually name (fx4-tui-fixes: the old seed
-    /// came from `PRAX_LLM_MODEL` or a literal and could lie).
+    /// shows what requests actually name (fx4-tui-fixes).
     #[must_use]
     pub fn label(&self) -> String {
         self.backend.label()
@@ -614,7 +612,7 @@ pub struct App {
     /// this turn (`run_turn_streaming`): `Done` then finalizes without
     /// appending the same text a second time.
     streamed_final: Option<String>,
-    /// TRANSCRIPT SCROLL MODE (p2): the live search pattern typed
+    /// TRANSCRIPT SCROLL MODE: the live search pattern typed
     /// after `/` in the scroll mode; `None` = not searching. The
     /// renderer highlights its matches and shows the count.
     pub search: Option<String>,
@@ -811,7 +809,7 @@ impl App {
         // (after Ok or Err alike). `submit` routes through the same
         // mpsc channel the worker already serializes on, so there is
         // no re-entrancy. The LIVE DRAFT survives the handoff
-        // (fx4-tui-fixes: the old code submitted straight over it): it
+        // (fx4-tui-fixes): it
         // is lifted out before the queued text takes the line and is
         // back the same frame. Judged against the alternatives —
         // restoring at settle-time would hide the user's typing for
@@ -882,7 +880,7 @@ impl App {
         if self.mode == Mode::Input && matches!(key, K::Named("up" | "down")) {
             return self.on_key_input_extra(&key);
         }
-        // TRANSCRIPT SCROLL MODE (p2): its own key handler — search
+        // TRANSCRIPT SCROLL MODE: its own key handler — search
         // entry, jumps, scrolling, the Esc-Esc exit (Ctrl+R enters; a
         // /scroll slash does the same).
         if self.mode == Mode::Transcript {
@@ -910,7 +908,7 @@ impl App {
                     link.cancel();
                 }
             }
-            // TRANSCRIPT SCROLL MODE (p2): Ctrl+R enters (a /scroll
+            // TRANSCRIPT SCROLL MODE: Ctrl+R enters (a /scroll
             // slash does the same). Search entry and the scroll keys
             // are guarded on an OPEN search so k/j and `/` type into
             // the pattern while it is live.
@@ -927,8 +925,8 @@ impl App {
                 self.cursor = 0;
                 self.history_pos = None; // editing leaves history browsing
             }
-            // LEDGER (round 3): arrows moved nothing — the cursor was
-            // reachable only by typing and backspace. Char-index steps,
+            // Arrow keys move the cursor (without them it is reachable
+            // only by typing and backspace). Char-index steps,
             // saturating at both ends; Home/End jump.
             (Mode::Input, K::Named("left")) => {
                 self.cursor = self.cursor.saturating_sub(1);
@@ -948,16 +946,17 @@ impl App {
                 self.slash_selected = 0;
             }
             // ATTACK (hunt): the placeholder and the status line
-            // advertise `?` for help, but no arm matched it — the
-            // character typed instead. Only on an empty line, so a `?`
-            // typed after text stays an ordinary character.
+            // advertise `?` for help, so an arm must match it —
+            // otherwise the character just types. Only on an empty
+            // line, so a `?` typed after text stays an ordinary
+            // character.
             (Mode::Input, K::Char('?')) if self.input.is_empty() => {
                 self.mode = Mode::Help;
             }
             (Mode::Input | Mode::Working, K::Char(c)) => {
                 self.insert_at_cursor(c);
             }
-            // MULTI-LINE INPUT (p2): Shift+Enter inserts a newline —
+            // MULTI-LINE INPUT: Shift+Enter inserts a newline —
             // Enter still submits, the box grows one row per line.
             (Mode::Input | Mode::Working, K::ShiftEnter) => {
                 self.insert_at_cursor('\n');
@@ -993,9 +992,9 @@ impl App {
     // handler keeps its keys inside the main match), plus the paste
     // handler and the history they browse.
 
-    /// Insert one char at the cursor — CHAR indices, not bytes (the
-    /// ledger note on the old Char arm: Vietnamese input corrupted the
-    /// line after the first multibyte char).
+    /// Insert one char at the cursor — CHAR indices, not bytes (byte
+    /// indices corrupt the line after the first multibyte char,
+    /// Vietnamese text included).
     fn insert_at_cursor(&mut self, c: char) {
         let mut chars: Vec<char> = self.input.chars().collect();
         chars.insert(self.cursor.min(chars.len()), c);
@@ -1120,7 +1119,7 @@ impl App {
         self.transcript.scroll = u16::try_from(after).unwrap_or(u16::MAX);
     }
 
-    /// TOOLRESULT STREAM (p2): fill the turn's `nth` streamed tool
+    /// TOOLRESULT STREAM: fill the turn's `nth` streamed tool
     /// block with its settled result tail — the driver's
     /// `TurnEvent::ToolResult`, landed mid-turn. The nth call pairs
     /// with the nth tool block streamed since the user block that
@@ -1250,7 +1249,7 @@ impl App {
         if !matches!(self.mode, Mode::Input | Mode::Working) {
             return;
         }
-        // IMAGE PASTE (p2): binary image pastes (PNG/JPEG magic
+        // IMAGE PASTE: binary image pastes (PNG/JPEG magic
         // bytes) and base64 data-URL images collapse to the
         // placeholder token instead of mangled bytes — nothing is
         // silently lost, the note rides the prompt.
@@ -1284,7 +1283,7 @@ impl App {
     fn submit(&mut self) {
         let text = std::mem::take(&mut self.input);
         self.cursor = 0;
-        // MULTI-LINE INPUT (p2): a line ending in a backslash joins
+        // MULTI-LINE INPUT: a line ending in a backslash joins
         // the next line on submit (shell continuation) — the joined
         // text is what is sent, recorded, and shown.
         let text = text.replace("\\\n", "");

@@ -192,7 +192,7 @@ pub struct TurnDriverSlot {
     /// The driver as frontends drive whole turns through it.
     pub driver: Arc<dyn TurnDriver>,
     /// The same driver as the CONTRACT child-turn seam — orchestration
-    /// consumes THIS, never the concrete driver (audit V-09).
+    /// consumes THIS, never the concrete driver.
     pub runner: Arc<dyn ChildTurnRunner>,
 }
 

@@ -57,7 +57,7 @@ pub fn router(state: Arc<GatewayState>) -> GatewayRouter {
     GatewayRouter { inner: protected }
 }
 
-/// The CORS posture (FE-A3 enabler): a DEV-LOOPBACK allow, not a
+/// The CORS posture: a DEV-LOOPBACK allow, not a
 /// production policy. Origins `http://localhost:*` and
 /// `http://127.0.0.1:*` may send GET/POST with `Authorization` and
 /// `Content-Type`; everything else gets no allow headers. The server
@@ -224,10 +224,10 @@ async fn session_events(
         prax_contract::session::SessionSeq(0),
         prax_contract::session::SessionSeq,
     );
-    // SUBSCRIBE FIRST (round-3 race fix): an event committed between
-    // "read the log" and "attach live" used to land in NEITHER — read
-    // and subscribe were two calls, and the window between them was a
-    // permanent gap. Subscribing before the read means that window's
+    // SUBSCRIBE FIRST: an event committed between "read the log" and
+    // "attach live" would land in NEITHER — read and subscribe are two
+    // calls, and the window between them is a permanent gap.
+    // Subscribing before the read means that window's
     // commits sit in the live buffer; the catch-up below delivers them
     // from the durable log, and the live leg skips every seq the
     // catch-up already covered (the cursor seeds at the catch-up
@@ -390,7 +390,7 @@ fn render_committed(
     }
 }
 
-/// The committed-events PAGE (the app-core `fetchEventPage` seam, FE-A3):
+/// The committed-events PAGE (the app-core `fetchEventPage` seam):
 /// the same projection the SSE catch-up replays, one JSON response
 /// instead of a stream. Cursor semantics match the SSE `after` exactly —
 /// `after=0` (or absent) means the whole log, otherwise strictly the

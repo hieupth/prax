@@ -121,9 +121,9 @@ fn draw_transcript(f: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     // Select VISUAL rows bottom-up: a wrapped line occupies every row
-    // it wraps to, so a wrapped tail can no longer push content off
-    // the bottom (the old path picked height logical lines first and
-    // wrapped after, clipping the newest content).
+    // it wraps to, so a wrapped tail cannot push content off the
+    // bottom (picking height logical lines first and wrapping after
+    // would clip the newest content).
     let scroll = usize::from(app.transcript.scroll);
     let mut skip = scroll;
     let mut take = height;
@@ -329,7 +329,7 @@ fn render_block(block: &Block, theme: crate::theme::Theme, width: u16) -> Vec<Li
                 width,
             ));
             if *expanded {
-                // DIFF COLORING (p2): a body that looks like a diff
+                // DIFF COLORING: a body that looks like a diff
                 // (unified hunk headers) colors its +/- lines with the
                 // theme's diff pair; the rest keeps the dim pipe.
                 let is_diff = body.lines().any(|line| line.trim_start().starts_with("@@"));
@@ -494,7 +494,7 @@ fn input_body_columns(width: u16) -> usize {
     usize::from(width).saturating_sub(4).max(1)
 }
 
-/// MULTI-LINE INPUT (p2): rows the input box may show — the box grows
+/// MULTI-LINE INPUT: rows the input box may show — the box grows
 /// one content row per logical line, capped here (then the lines
 /// window).
 const INPUT_MAX_ROWS: usize = 10;
@@ -506,8 +506,8 @@ struct InputRow {
 
 /// The input's rows plus the caret's `(row index, column offset from
 /// the prompt)`. The input splits on `\n`; each logical line renders
-/// as one row, windowed around the cursor horizontally exactly like
-/// the old single-line model; the box shows at most [`INPUT_MAX_ROWS`]
+/// as one row, windowed around the cursor horizontally; the box shows
+/// at most [`INPUT_MAX_ROWS`]
 /// rows, windowed so the cursor's row stays visible. An empty input
 /// renders the placeholder row (caret on it).
 fn input_rows(app: &App, body_columns: usize) -> (Vec<InputRow>, Option<(usize, u16)>) {
@@ -545,9 +545,7 @@ fn input_rows(app: &App, body_columns: usize) -> (Vec<InputRow>, Option<(usize, 
     // The cap holds a WINDOW of at most [`INPUT_MAX_ROWS`] rows and
     // the cursor's row is always inside it: the window slides with the
     // cursor (anchored as far up as the cap allows) and clamps to the
-    // last [`INPUT_MAX_ROWS`] lines. (fx4-tui-fixes: the old start
-    // anchor rendered everything from the cursor's row down — an early
-    // cursor grew the box past the cap and crushed the transcript.)
+    // last [`INPUT_MAX_ROWS`] lines (fx4-tui-fixes).
     let window_top = cursor_line
         .saturating_sub(INPUT_MAX_ROWS - 1)
         .min(starts.len().saturating_sub(INPUT_MAX_ROWS));
@@ -702,7 +700,7 @@ fn input_window_start(chars: &[char], cursor: usize, body_columns: usize) -> usi
     start
 }
 
-/// MULTI-LINE INPUT (p2): the input chunk's height — one row per
+/// MULTI-LINE INPUT: the input chunk's height — one row per
 /// visible input line plus the two borders. In Transcript scroll mode
 /// the box stays one row (the hint/search line).
 fn input_box_height(app: &App, width: u16) -> u16 {
@@ -718,7 +716,7 @@ fn input_box_height(app: &App, width: u16) -> u16 {
 /// The input box: rounded borders, `❯`, placeholder, cursor. A
 /// multi-line input renders one row per logical line — the box grows
 /// upward, capped, windowed around the cursor; each line windows
-/// horizontally like the old single line. In Transcript scroll mode
+/// horizontally. In Transcript scroll mode
 /// the box shows the hint/search row instead (no hardware caret).
 fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
     let theme = app.theme;
@@ -760,10 +758,9 @@ fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
     }
 }
 
-/// The status line. `queued: N` LEADS (fx4-tui-fixes: appended last,
-/// it was clipped off a loaded line at 80 columns exactly when the
-/// operator most needed it — first is the one slot a clipped Paragraph
-/// cannot hide), and an untrusted workspace's label leads right behind
+/// The status line. `queued: N` LEADS (fx4-tui-fixes: first is the one
+/// slot a clipped Paragraph cannot hide), and an untrusted workspace's
+/// label leads right behind
 /// it in the error color — the restricted posture is the frame's first
 /// word, with `/mode` held to the safe cycle until `/trust`. Then
 /// model · dir · turn/step · tok total, the todo list, the active
