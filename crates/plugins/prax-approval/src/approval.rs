@@ -63,10 +63,6 @@ impl std::fmt::Debug for ApprovalService {
     }
 }
 
-impl cordis_core::Service for ApprovalService {
-    const NAME: &'static str = <prax_contract::service::Approval as cordis_core::Service>::NAME;
-}
-
 impl ApprovalService {
     /// Build over the session core (audit trail). Recorded approval
     /// facts are replayed from the ledger on first access per session,

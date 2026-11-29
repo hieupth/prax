@@ -2,7 +2,7 @@
 //!
 //! # What this crate is
 //!
-//! The sandbox plugin. Its M1 job is **honesty first**: it answers the
+//! The sandbox engine. Its M1 job is **honesty first**: it answers the
 //! preflight question "is this execution confined?" with a report that
 //! never overclaims, and it refuses — fail closed — modes it cannot
 //! enforce on this machine.

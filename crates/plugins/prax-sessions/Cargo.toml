@@ -7,7 +7,6 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
-cordis-core = { workspace = true }
 nix = { workspace = true }
 prax-contract = { workspace = true }
 serde = { workspace = true }

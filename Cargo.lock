@@ -1090,7 +1090,6 @@ dependencies = [
 name = "prax-agent-registry"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-contract",
  "prax-sessions",
  "thiserror",
@@ -1101,7 +1100,6 @@ dependencies = [
 name = "prax-approval"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-contract",
  "prax-sessions",
  "thiserror",
@@ -1292,7 +1290,6 @@ dependencies = [
 name = "prax-sessions"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "nix",
  "prax-contract",
  "serde",

@@ -2,7 +2,7 @@
 //!
 //! # What this crate is
 //!
-//! The approval plugin: before a dangerous effect runs, the executor asks
+//! The approval ledger: before a dangerous effect runs, the executor asks
 //! for a decision here. The rules that make approvals trustworthy:
 //!
 //! - **durable before visible** — the request is committed to the session
@@ -24,7 +24,6 @@
 //!
 //! 1. [`approval`] — `ApprovalService`, `ApprovalRequest`,
 //!    `DecisionOutcome`, `Recheck`
-//! 2. this module — the Cordis wiring (spawn after `session`)
 //!
 //! # Quick tour
 //!
@@ -78,64 +77,3 @@
 //! ```
 
 pub mod approval;
-
-use std::sync::Arc;
-
-use cordis_core::{Context, Plugin};
-use prax_contract::service::Approval as ApprovalName;
-use prax_contract::session::SessionStoreSlot;
-
-use crate::approval::ApprovalService;
-
-/// Failure while publishing the service.
-#[derive(Debug, thiserror::Error)]
-#[error("approval plugin failed: {0}")]
-pub struct ApprovalPluginError(pub String);
-
-/// Cordis plugin publishing the approval service over the session core.
-/// Spawn **after** `session`; audit records land in the session log.
-#[derive(Debug, Clone, Default)]
-pub struct ApprovalPlugin;
-
-/// Prepared input: nothing to seal (the session core resolves live).
-#[derive(Debug, Default)]
-pub struct ApprovalInput;
-
-impl Plugin for ApprovalPlugin {
-    type Config = ();
-    type Input = ApprovalInput;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = ApprovalPluginError;
-
-    fn prepare(&self, (): ()) -> Result<ApprovalInput, std::convert::Infallible> {
-        Ok(ApprovalInput)
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; service resolution is synchronous"
-    )]
-    async fn apply(&self, ctx: Context, _input: &ApprovalInput) -> Result<(), Self::ApplyError> {
-        let sessions = ctx.try_service::<SessionStoreSlot>().map_err(|error| {
-            ApprovalPluginError(format!(
-                "approvals audit into a session log; spawn the session plugin first: {error}"
-            ))
-        })?;
-        let service = Arc::new(ApprovalService::new(Arc::clone(&sessions.store)));
-        // Seam-only publication: the slot carries the legacy rendezvous
-        // `prax/approval` (its `Service::NAME` derives from the contract
-        // `Approval` marker); the concrete engine is not a publication —
-        // the asking tool resolves `ApprovalLedgerSlot` and sees only
-        // the trait. Move-and-coerce: `Arc::clone` would
-        // infer T before the unsizing coercion and fail to typecheck.
-        let ledger = service;
-        let ledger: Arc<dyn prax_contract::approval::ApprovalLedger> = ledger;
-        let _ledger_publication = ctx
-            .provide(Arc::new(prax_contract::approval::ApprovalLedgerSlot {
-                ledger,
-            }))
-            .map_err(|error| ApprovalPluginError(error.to_string()))?;
-        let _ = <ApprovalName as cordis_core::Service>::NAME;
-        Ok(())
-    }
-}

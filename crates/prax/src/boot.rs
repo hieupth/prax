@@ -9,8 +9,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
-use prax_agent_registry::AgentRegistryPlugin;
-use prax_approval::ApprovalPlugin;
 use prax_compaction::compact::{CompactionPolicy, CompactionService};
 use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::llm::{ModelClient, ModelClientService};
@@ -30,8 +28,6 @@ use prax_mcp_manager::McpManagerService;
 use prax_mcp_manager::ServerSpec;
 use prax_permission_policy::LivePolicy;
 use prax_permission_policy::policy::Rule;
-use prax_sessions::core::SessionPersistenceService;
-use prax_sessions::{CheckpointPolicyPlugin, PersistencePlugin, SessionPlugin};
 use prax_shell::terminal::TerminalService;
 use prax_skill::SkillPlugin;
 use prax_system_prompt::SystemPromptPlugin;
@@ -646,35 +642,71 @@ async fn assemble(
     let ctx = Context::new();
     let mut down = Teardown::default();
 
+    // The session log and everything that lives in it: the durable
+    // JSONL sink (its cross-process write leases ride the teardown
+    // list — the sink outlives every seam, so the release runs at the
+    // one point every stack teardown passes through and a second boot
+    // over the same data dir in the same process can take the leases),
+    // the store over it, and the three engines that audit into the
+    // same log.
+    let sink: Arc<dyn prax_sessions::core::EventSink> = Arc::new(
+        prax_sessions::jsonl::JsonlSink::open(config.data_dir.join("sessions"))
+            .map_err(|error| format!("boot failed: persistence: {error}"))?,
+    );
+    down.push("persistence", {
+        let sink = Arc::clone(&sink);
+        move || sink.release()
+    });
+    let sessions: Arc<dyn prax_contract::session::SessionStore> =
+        Arc::new(prax_sessions::core::SessionCore::new(Arc::clone(&sink)));
+    let approvals: Arc<dyn prax_contract::approval::ApprovalLedger> = Arc::new(
+        prax_approval::approval::ApprovalService::new(Arc::clone(&sessions)),
+    );
+    let ledger: Arc<dyn prax_contract::ledger::EffectLedger> = Arc::new(
+        prax_sessions::checkpoint::CheckpointPolicyService::new(Arc::clone(&sessions)),
+    );
+    let agents: Arc<dyn prax_contract::session::AgentRegistry> = Arc::new(
+        prax_agent_registry::AgentRegistryService::new(Arc::clone(&sessions)),
+    );
+
     // The fail-closed core: any `?` below releases what was built so
     // far before the error escapes — a half-booted stack never leaks.
     let wired = async {
-        // persistence — and with it, the session sink's cross-process
-        // write leases on the teardown list: the sink outlives every
-        // publication (root-context registrations are pinned for the
-        // runtime's lifetime), so the release runs at the one point
-        // every stack teardown passes through and a second boot over
-        // the same data dir in the same process can take the leases.
-        apply_plugin(
-            &ctx,
-            PersistencePlugin::new(config.data_dir.join("sessions")),
-            "persistence",
-        )
-        .await?;
-        // MIGRATION(S5): the persistence plugin dies and the sink is
-        // constructed directly (the plugin's only job is the open).
-        let persistence = ctx
-            .try_service::<SessionPersistenceService>()
-            .map_err(|_| "boot failed: persistence: the sink did not publish".to_owned())?;
-        down.push("persistence", {
-            let sink = Arc::clone(&persistence.sink);
-            move || sink.release()
-        });
-
-        // session, prompt, tools.
-        apply_plugin(&ctx, SessionPlugin::new(), "session").await?;
+        // prompt, tools.
         apply_plugin(&ctx, SystemPromptPlugin::default(), "system-prompt").await?;
         apply_plugin(&ctx, ToolsPlugin, "tools").await?;
+
+        // The session log's seats: the consumers that have not
+        // converted still resolve their seams here.
+        // MIGRATION(S10): the builtin tools resolve the session store
+        // (todo, rewind), the approval ledger, and the effect ledger —
+        // S10 hands them the traits. The session store also serves the
+        // loop (MIGRATION(S8)), the gateway (MIGRATION(S9a)), and
+        // orchestration + control (MIGRATION(S9b)); the approval
+        // ledger also serves the gateway's pending-ask bridge
+        // (MIGRATION(S9a)). The seats die with their last reader.
+        let _sessions_publication = ctx
+            .provide(Arc::new(prax_contract::session::SessionStoreSlot {
+                store: Arc::clone(&sessions),
+            }))
+            .map_err(|error| format!("boot failed: session: {error}"))?;
+        let _approvals_publication = ctx
+            .provide(Arc::new(prax_contract::approval::ApprovalLedgerSlot {
+                ledger: Arc::clone(&approvals),
+            }))
+            .map_err(|error| format!("boot failed: approval: {error}"))?;
+        let _ledger_publication = ctx
+            .provide(Arc::new(prax_contract::ledger::EffectLedgerSlot {
+                ledger: Arc::clone(&ledger),
+            }))
+            .map_err(|error| format!("boot failed: checkpoint-policy: {error}"))?;
+        // MIGRATION(S9a): the gateway's agent-registry seat — the boot
+        // itself carries the registry directly.
+        let _agents_publication = ctx
+            .provide(Arc::new(prax_contract::session::AgentRegistrySlot {
+                registry: Arc::clone(&agents),
+            }))
+            .map_err(|error| format!("boot failed: agent-registry: {error}"))?;
 
         // permission-policy: the engine is built above and carried by
         // the boot itself; no publication is needed for it. Its bridges
@@ -708,11 +740,6 @@ async fn assemble(
             "tool-executor",
         )
         .await?;
-
-        // approval, effect ledger, agent registry.
-        apply_plugin(&ctx, ApprovalPlugin, "approval").await?;
-        apply_plugin(&ctx, CheckpointPolicyPlugin, "checkpoint-policy").await?;
-        apply_plugin(&ctx, AgentRegistryPlugin, "agent-registry").await?;
 
         // terminal: the contract seam the command tools resolve — and,
         // in `bwrap` mode, the confined executor wrapping the shell
@@ -1052,16 +1079,6 @@ async fn assemble(
     // that needed it built nothing to hand over. Every read is
     // interim: the MIGRATION tag names the stage whose constructor
     // replaces it.
-    // MIGRATION(S5): the session plugin dies and the sink/store are
-    // constructed directly.
-    let sessions = ctx
-        .try_service::<prax_contract::session::SessionStoreSlot>()
-        .map_err(|error| format!("boot failed: session: {error}"))?;
-    // MIGRATION(S5): the agent-registry plugin dies and the registry is
-    // constructed directly.
-    let agents = ctx
-        .try_service::<prax_contract::session::AgentRegistrySlot>()
-        .map_err(|error| format!("boot failed: agent-registry: {error}"))?;
     // MIGRATION(S8): the agent-loop plugin dies and the driver is
     // constructed directly.
     let driver = ctx
@@ -1077,23 +1094,14 @@ async fn assemble(
     let executor = ctx
         .try_service::<prax_contract::tool::ToolExecutorSlot>()
         .map_err(|error| format!("boot failed: tool-executor: {error}"))?;
-    // MIGRATION(S3): the permission plugin dies; the live policy the
-    // boot builds IS the seam.
+    // MIGRATION(S10): the builtin tools are the slot's last reader;
+    // S10 hands them the trait and the stack reads the live policy
+    // directly.
     let verdicts = ctx
         .try_service::<prax_contract::tool::VerdictPolicySlot>()
         .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
-    // MIGRATION(S5): the approval plugin dies and the ledger is
-    // constructed directly.
-    let approvals = ctx
-        .try_service::<prax_contract::approval::ApprovalLedgerSlot>()
-        .map_err(|error| format!("boot failed: approval: {error}"))?;
-    // MIGRATION(S5): the checkpoint plugin dies and the ledger is
-    // constructed directly.
-    let ledger = ctx
-        .try_service::<prax_contract::ledger::EffectLedgerSlot>()
-        .map_err(|error| format!("boot failed: checkpoint-policy: {error}"))?;
-    // MIGRATION(S4): the terminal plugin dies and the engine is
-    // constructed directly.
+    // MIGRATION(S10): the seat's last reader is the builtin tools'
+    // apply; S10 wires the executor into the stack directly.
     let terminal = ctx
         .try_service::<prax_contract::terminal::TerminalExecutorService>()
         .map_err(|error| format!("boot failed: terminal: {error}"))?;
@@ -1135,14 +1143,14 @@ async fn assemble(
         .ok()
         .map(|service| Arc::clone(&service.state));
     Ok(BootedStack {
-        sessions: Arc::clone(&sessions.store),
-        agents: Arc::clone(&agents.registry),
+        sessions,
+        agents,
         driver: Arc::clone(&driver.driver),
         registry: Arc::clone(&registry.registry),
         executor: Arc::clone(&executor.executor),
         verdicts: Arc::clone(&verdicts.policy),
-        approvals: Arc::clone(&approvals.ledger),
-        ledger: Arc::clone(&ledger.ledger),
+        approvals,
+        ledger,
         live_policy,
         composition,
         model,

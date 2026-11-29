@@ -18,7 +18,7 @@
 //! loop's job, not the session's.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use prax_contract::session::{AssistantDelta, SessionId, SessionSeq};
 use prax_contract::session::{
@@ -810,35 +810,4 @@ fn replay_is_contiguous(events: &[SessionEvent]) -> Result<(), SessionError> {
         }
     }
     Ok(())
-}
-
-/// The durable-storage service value: what the persistence plugin
-/// publishes and the session plugin consumes. Defined here because the
-/// session crate owns the [`EventSink`] seam; backend crates only
-/// construct it.
-pub struct SessionPersistenceService {
-    /// The sink every new session persists through.
-    pub sink: Arc<dyn EventSink>,
-}
-
-impl std::fmt::Debug for SessionPersistenceService {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionPersistenceService")
-            .finish_non_exhaustive()
-    }
-}
-
-impl cordis_core::Service for SessionPersistenceService {
-    const NAME: &'static str =
-        <prax_contract::service::SessionPersistence as cordis_core::Service>::NAME;
-}
-
-/// A once-initialized global in-memory sink for plugins that run without a
-/// persistence backend (documented as volatile).
-pub fn volatile_sink() -> Arc<dyn EventSink> {
-    static SINK: OnceLock<Arc<InMemorySink>> = OnceLock::new();
-    let concrete: Arc<InMemorySink> =
-        Arc::clone(SINK.get_or_init(|| Arc::new(InMemorySink::new())));
-    let sink: Arc<dyn EventSink> = concrete;
-    sink
 }

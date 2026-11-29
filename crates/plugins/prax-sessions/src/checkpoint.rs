@@ -65,11 +65,6 @@ impl std::fmt::Debug for CheckpointPolicyService {
     }
 }
 
-impl cordis_core::Service for CheckpointPolicyService {
-    const NAME: &'static str =
-        <prax_contract::service::CheckpointPolicy as cordis_core::Service>::NAME;
-}
-
 impl CheckpointPolicyService {
     /// Build over the session core.
     #[must_use]
