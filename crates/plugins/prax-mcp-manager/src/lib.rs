@@ -53,7 +53,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use cordis_core::{Context, Plugin};
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::tool::{
@@ -566,10 +565,6 @@ pub struct McpManagerService {
     state: Mutex<ManagerState>,
 }
 
-impl cordis_core::Service for McpManagerService {
-    const NAME: &'static str = <prax_contract::service::McpManager as cordis_core::Service>::NAME;
-}
-
 /// Failure of a tool registration (a name conflict — practically
 /// impossible for MCP names, but the registry's refusal never
 /// vanishes).
@@ -925,59 +920,6 @@ fn failed(error: Error, text: String) -> ToolOutcome {
     }
 }
 
-/// Cordis plugin configuring the manager from the operator's
-/// configured server list and publishing it (`prax/mcp-manager`). The
-/// spawning and handshakes happen in `apply`, inside the boot's
-/// fail-closed step order: by the time the boot delivers the stack,
-/// every live server really is live.
-#[derive(Debug, Clone, Default)]
-pub struct McpManagerPlugin {
-    servers: Vec<ServerSpec>,
-}
-
-/// Prepared input: the manager, sealed before the connections open.
-#[derive(Debug, Default)]
-pub struct McpManagerInput {
-    service: std::sync::Arc<McpManagerService>,
-}
-
-/// Failure while publishing the manager service.
-#[derive(Debug, thiserror::Error)]
-#[error("mcp-manager plugin failed: {0}")]
-pub struct McpManagerPluginError(
-    /// The underlying publication failure.
-    pub String,
-);
-
-impl McpManagerPlugin {
-    /// A plugin over the operator's configured server list.
-    #[must_use]
-    pub fn new(servers: Vec<ServerSpec>) -> Self {
-        Self { servers }
-    }
-}
-
-impl Plugin for McpManagerPlugin {
-    type Config = ();
-    type Input = McpManagerInput;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = McpManagerPluginError;
-
-    fn prepare(&self, (): ()) -> Result<McpManagerInput, std::convert::Infallible> {
-        Ok(McpManagerInput {
-            service: std::sync::Arc::new(McpManagerService::new()),
-        })
-    }
-
-    async fn apply(&self, ctx: Context, input: &McpManagerInput) -> Result<(), Self::ApplyError> {
-        input.service.configure(self.servers.clone()).await;
-        let _publication = ctx
-            .provide(std::sync::Arc::clone(&input.service))
-            .map_err(|error| McpManagerPluginError(error.to_string()))?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1238,50 +1180,22 @@ TOOLS="${TOOLS%,}]"
         );
     }
 
-    /// A refused publication fails the plugin apply — and a server
-    /// that fails to start does NOT: the warnings travel as data, the
-    /// manager still publishes (a broken server must not fail the
-    /// boot).
+    /// A server that fails to start does NOT fail the manager: the
+    /// warnings travel as data (a broken server must not fail the
+    /// boot). The squat-refusal half of the old pin tested the
+    /// publication mechanism — gone.
     #[tokio::test]
-    async fn a_failing_server_warns_but_a_refused_publication_fails() {
-        let plugin = McpManagerPlugin::new(vec![ServerSpec {
-            name: "ghost".to_owned(),
-            command: "/no-such-binary-prax-mcp-test".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            inherit_env: false,
-        }]);
-        let input = plugin.prepare(()).expect("infallible prepare");
-        let ctx = Context::new();
-        // Squat the exact `prax/mcp-manager` slot first: the plugin's
-        // own publication is then refused (DuplicatePublication), and
-        // a fail-closed apply must surface that refusal instead of
-        // dropping it and reporting boot success with the service
-        // missing.
-        let _squatting_publication = ctx
-            .provide(std::sync::Arc::new(McpManagerService::new()))
-            .expect("squatting publication");
-        let error = plugin
-            .apply(ctx.clone(), &input)
-            .await
-            .expect_err("a refused publication must fail the plugin apply");
-        let message = error.to_string();
-        assert!(
-            message.contains("prax/mcp-manager") && message.contains("already has a publication"),
-            "error names the refusal: {message}"
-        );
-
-        // A clean context: the configure ran (the failure is recorded
-        // on the service), the plugin still published.
-        let input = plugin.prepare(()).expect("infallible prepare");
-        let clean = Context::new();
-        plugin
-            .apply(clean.clone(), &input)
-            .await
-            .expect("a failing SERVER never fails the apply");
-        let manager = clean
-            .try_service::<McpManagerService>()
-            .expect("the manager published");
+    async fn a_failing_server_warns_and_the_boot_goes_on() {
+        let manager = McpManagerService::new();
+        manager
+            .configure(vec![ServerSpec {
+                name: "ghost".to_owned(),
+                command: "/no-such-binary-prax-mcp-test".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                inherit_env: false,
+            }])
+            .await;
         assert_eq!(
             manager.warnings().len(),
             1,

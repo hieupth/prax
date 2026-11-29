@@ -1231,7 +1231,6 @@ dependencies = [
 name = "prax-mcp-manager"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-contract",
  "prax-permission-policy",
  "prax-tools",
@@ -1312,7 +1311,6 @@ dependencies = [
 name = "prax-skill"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-contract",
  "serde",
  "serde_json",

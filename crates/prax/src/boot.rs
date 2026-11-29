@@ -13,19 +13,17 @@ use prax_compaction::compact::{CompactionPolicy, CompactionService};
 use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::llm::ModelClient;
 use prax_contract::terminal::{TerminalExecutor, TerminalExecutorService};
-use prax_contract::tool::ToolRegistrySlot;
+use prax_contract::tool::ToolRegistry;
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ReactDriver};
 use prax_frontend_gateway::http::router;
+use prax_frontend_gateway::state::GatewayState;
 use prax_frontend_gateway::state::{ModeStatus, ModeStatusRead, ModeSwitch};
-use prax_frontend_gateway::{GatewayPlugin, GatewayService};
 use prax_llm_openai_provider::routes::Routes;
-use prax_mcp_manager::McpManagerPlugin;
 use prax_mcp_manager::McpManagerService;
 use prax_mcp_manager::ServerSpec;
 use prax_permission_policy::LivePolicy;
 use prax_permission_policy::policy::Rule;
 use prax_shell::terminal::TerminalService;
-use prax_skill::SkillPlugin;
 use prax_tools::Hooks;
 
 use crate::config::{fallback_model, route_config};
@@ -751,6 +749,16 @@ async fn assemble(
         .with_compactor(Some(Arc::clone(&compactor))),
     );
 
+    // The MCP connection manager: configured here (each server spawns
+    // and handshakes), its release on the teardown list — a failed boot
+    // kills the children too (the fail-path pin).
+    let manager = Arc::new(prax_mcp_manager::McpManagerService::new());
+    manager.configure(mcp_servers.to_vec()).await;
+    down.push("mcp-manager", {
+        let manager = Arc::clone(&manager);
+        move || manager.release()
+    });
+
     // The fail-closed core: any `?` below releases what was built so
     // far before the error escapes — a half-booted stack never leaks.
     let wired = async {
@@ -758,22 +766,13 @@ async fn assemble(
         // handles follow right after.
         // MIGRATION(S10): the builtin tools' apply resolves the
         // registry (it registers into it); S10 takes the trait.
-        // MIGRATION(S9a/S9b): the mcp mount, the skill plugin, the
-        // gateway's rewind pair, the orchestration plugin, and the
-        // control tools resolve the same seat until their stages.
+        // MIGRATION(S9b): the orchestration plugin and the control
+        // tools resolve the same seat until their stage.
         let _registry_publication = ctx
             .provide(Arc::new(prax_contract::tool::ToolRegistrySlot {
                 registry: Arc::clone(&registry),
             }))
             .map_err(|error| format!("boot failed: tools: {error}"))?;
-        // MIGRATION(S9a): the loop's dispatch (S8) and the gateway's
-        // rewind route (S9a) resolve the executor seat; the seat dies
-        // with the later of the two.
-        let _executor_publication = ctx
-            .provide(Arc::new(prax_contract::tool::ToolExecutorSlot {
-                executor: Arc::clone(&executor),
-            }))
-            .map_err(|error| format!("boot failed: tool-executor: {error}"))?;
 
         // The session log's seats: the consumers that have not
         // converted still resolve their seams here.
@@ -784,6 +783,9 @@ async fn assemble(
         // orchestration + control (MIGRATION(S9b)); the approval
         // ledger also serves the gateway's pending-ask bridge
         // (MIGRATION(S9a)). The seats die with their last reader.
+        // MIGRATION(S10): builtin (todo, rewind); MIGRATION(S9b):
+        // orchestration and control. The seat dies with its last
+        // reader.
         let _sessions_publication = ctx
             .provide(Arc::new(prax_contract::session::SessionStoreSlot {
                 store: Arc::clone(&sessions),
@@ -799,31 +801,6 @@ async fn assemble(
                 ledger: Arc::clone(&ledger),
             }))
             .map_err(|error| format!("boot failed: checkpoint-policy: {error}"))?;
-        // MIGRATION(S9a): the gateway's agent-registry seat — the boot
-        // itself carries the registry directly.
-        let _agents_publication = ctx
-            .provide(Arc::new(prax_contract::session::AgentRegistrySlot {
-                registry: Arc::clone(&agents),
-            }))
-            .map_err(|error| format!("boot failed: agent-registry: {error}"))?;
-        // MIGRATION(S9a): the gateway's apply is this seat's only
-        // remaining reader (frontends hold `BootedStack.driver`
-        // directly since S1); S9a builds the gateway state with the
-        // driver and deletes the seat.
-        let _driver_publication = ctx
-            .provide(Arc::new(prax_contract::turn::TurnDriverSlot {
-                driver: {
-                    let seat = Arc::clone(&driver);
-                    let seat: Arc<dyn prax_contract::turn::TurnDriver> = seat;
-                    seat
-                },
-                runner: {
-                    let seat = Arc::clone(&driver);
-                    let seat: Arc<dyn prax_contract::orchestration::ChildTurnRunner> = seat;
-                    seat
-                },
-            }))
-            .map_err(|error| format!("boot failed: agent-loop: {error}"))?;
 
         // permission-policy: the engine is built above and carried by
         // the boot itself; no publication is needed for it. One bridge
@@ -941,38 +918,18 @@ async fn assemble(
             }))
             .map_err(|error| format!("boot failed: sandbox: {error}"))?;
 
-        // mcp-manager: each configured server spawns and handshakes in
-        // this apply; one that fails to start is dropped with a printed
+        // mcp-manager: each configured server spawns and handshakes at
+        // configure; one that fails to start is dropped with a printed
         // warning (mount_mcp surfaces the warnings post-mount).
-        apply_plugin(
-            &ctx,
-            McpManagerPlugin::new(mcp_servers.to_vec()),
-            "mcp-manager",
-        )
-        .await?;
-        // MIGRATION(S9a): the mcp-manager plugin dies and the manager is
-        // constructed directly (this read only registers its release).
-        let manager = ctx
-            .try_service::<McpManagerService>()
-            .map_err(|_| "boot failed: mcp-manager: the manager did not publish".to_owned())?;
-        down.push("mcp-manager", move || manager.release());
 
-        // MIGRATION(S9a): the same compactor the loop already carries,
-        // seated for the gateway plugin's apply — its manual compact
-        // route resolves the slot. S9a builds the gateway state in the
-        // composition root and deletes this seat.
-        let _compactor_publication = ctx
-            .provide(Arc::new(prax_contract::session::CompactorSlot {
-                compactor: Arc::clone(&compactor),
-            }))
-            .map_err(|error| format!("boot failed: compaction: {error}"))?;
-
-        // gateway (serve posture only): the runtime mode switch, the
-        // live-posture read, and — when the boot carries the seam — the
-        // trust lift, all over the boot's composition, sharing ONE
-        // tracked mode-name cell so `GET /v1/mode` can never disagree
-        // with what the routes installed. The gateway runs LAST: its
-        // apply resolves the driver and the compactor slot.
+        // gateway (serve posture only): the state is built here — the
+        // runtime mode switch, the live-posture read, and the trust
+        // lift over the boot's composition, sharing ONE tracked
+        // mode-name cell so `GET /v1/mode` can never disagree with what
+        // the routes installed. Without the boot's trust seam, the
+        // switch refuses with the CAUSE named — the configuration home
+        // is missing, not some anonymous missing wiring.
+        let mut gateway_state: Option<Arc<prax_frontend_gateway::state::GatewayState>> = None;
         if config.gateway {
             let boot_mode = if policy.trusted {
                 resolved_initial_mode(config, policy).to_owned()
@@ -1000,20 +957,28 @@ async fn assemble(
                     model: route.clone(),
                 })
             };
-            let plugin = GatewayPlugin::new(config.token.clone())
-                .with_mode_switch(mode_switch)
-                .with_mode_status(mode_status);
-            // The trust lift exists only when the boot carries its seam
-            // — the store path and the launch directory are boot facts,
-            // so a boot without them keeps the route's honest 400.
-            let plugin = match trust_seam {
+            let state = GatewayState::new(
+                Arc::clone(&sessions),
+                Arc::clone(&agents),
+                {
+                    let seat = Arc::clone(&driver);
+                    let seat: Arc<dyn prax_contract::turn::TurnDriver> = seat;
+                    seat
+                },
+                config.token.clone(),
+            )
+            .with_compactor(Arc::clone(&compactor))
+            .with_tools(Arc::clone(&executor), Arc::clone(&registry))
+            .with_mode_switch(mode_switch)
+            .with_mode_status(mode_status);
+            let state = match trust_seam {
                 Some(seam) => {
                     let live = Arc::clone(&live_policy);
                     let composition = Arc::clone(&composition);
                     let store = seam.store.clone();
                     let launch_dir = seam.launch_dir.clone();
                     let tracked = Arc::clone(&tracked);
-                    plugin.with_trust_switch(Arc::new(move || {
+                    state.with_trust_switch(Arc::new(move || {
                         // `trust_session` is the ONE /trust flow: persist
                         // the operator-level record FIRST (a failed write
                         // refuses and the session stays restricted), then
@@ -1025,9 +990,21 @@ async fn assemble(
                         Ok(posture)
                     }))
                 }
-                None => plugin,
+                None => state.with_trust_switch(Arc::new(|| {
+                    Err("no configuration home: set HOME or XDG_CONFIG_HOME, \
+                         or boot with PRAX_TRUST=1"
+                        .to_owned())
+                })),
             };
-            apply_plugin(&ctx, plugin, "gateway").await?;
+            // MIGRATION(S10): the builtin tools' apply is this seat's
+            // only reader; S10 hands them the decider directly.
+            let state = Arc::new(state);
+            let _decider_publication = ctx
+                .provide(Arc::new(prax_contract::approval::ApprovalDeciderService {
+                    decider: state.decider_bridge(),
+                }))
+                .map_err(|error| format!("boot failed: gateway: {error}"))?;
+            gateway_state = Some(Arc::clone(&state));
         }
 
         // Post-boot mounting, in order: the builtin tools (after the
@@ -1048,14 +1025,17 @@ async fn assemble(
             .await
             .map_err(|error| format!("builtin tools failed: {error:?}"))?;
 
-        let skill = SkillPlugin::with_catalog(config.workspace.clone(), Arc::clone(skill_catalog));
-        let skill_input = skill.prepare(()).expect("skill prepare is infallible");
-        skill
-            .apply(ctx.clone(), &skill_input)
-            .await
-            .map_err(|error| format!("skill failed: {error:?}"))?;
+        // skill: the catalogue's tool registers into the same registry
+        // the boot owns (one door into the catalogue: list in the
+        // prompt, load on call).
+        let skill_tool = Arc::new(prax_skill::SkillTool {
+            catalog: Arc::clone(skill_catalog),
+        });
+        registry
+            .register(skill_tool)
+            .map_err(|error| format!("skill failed: {error}"))?;
 
-        mount_mcp(&ctx)?;
+        mount_mcp(&manager, registry.as_ref())?;
 
         // The delegation tools bind the policy gate themselves — the
         // plugin resolves `prax/policy-gate` from this context.
@@ -1085,12 +1065,10 @@ async fn assemble(
             Option<tokio::net::TcpListener>,
         ) = (None, None, None);
         if config.gateway {
-            // MIGRATION(S9a): the gateway plugin dies and the state is
-            // constructed directly.
-            let gateway = ctx
-                .try_service::<GatewayService>()
-                .map_err(|error| format!("boot failed: gateway: {error}"))?;
-            let app = router(Arc::clone(&gateway.state)).inner;
+            let state = gateway_state
+                .as_ref()
+                .expect("the serve posture built the gateway state");
+            let app = router(Arc::clone(state)).inner;
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port))
                 .await
                 .map_err(|error| format!("cannot bind 127.0.0.1:{}: {error}", config.port))?;
@@ -1099,10 +1077,15 @@ async fn assemble(
                 .map_err(|error| format!("bound address unreadable: {error}"))?;
             bound = (Some(addr), Some(app), Some(listener));
         }
-        Ok::<_, String>((bound, Arc::clone(&live_policy), Arc::clone(&composition)))
+        Ok::<_, String>((
+            bound,
+            Arc::clone(&live_policy),
+            Arc::clone(&composition),
+            gateway_state,
+        ))
     }
     .await;
-    let ((addr, app, listener), live_policy, composition) = match wired {
+    let ((addr, app, listener), live_policy, composition, gateway) = match wired {
         Ok(bound) => bound,
         Err(error) => {
             // The half-built stack releases in reverse before the error
@@ -1129,11 +1112,6 @@ async fn assemble(
     let terminal = ctx
         .try_service::<prax_contract::terminal::TerminalExecutorService>()
         .map_err(|error| format!("boot failed: terminal: {error}"))?;
-    // MIGRATION(S9a): the mcp-manager plugin dies and the manager is
-    // constructed directly.
-    let manager = ctx
-        .try_service::<prax_mcp_manager::McpManagerService>()
-        .map_err(|error| format!("boot failed: mcp-manager: {error}"))?;
     // MIGRATION(S7): the llm plugin dies and the model client is
     // constructed directly.
     let model_service = ctx
@@ -1161,12 +1139,6 @@ async fn assemble(
         .try_service::<prax_contract::session::CompactorSlot>()
         .ok()
         .map(|slot| Arc::clone(&slot.compactor));
-    // MIGRATION(S9a): the gateway plugin dies and the state is
-    // constructed directly.
-    let gateway = ctx
-        .try_service::<GatewayService>()
-        .ok()
-        .map(|service| Arc::clone(&service.state));
     Ok(BootedStack {
         sessions,
         agents,
@@ -1202,28 +1174,6 @@ async fn assemble(
 /// trust posture. Deliberately not in [`KNOWN_MODES`] — it names the
 /// boot's trust posture, not a switchable mode.
 const RESTRICTED_MODE_LABEL: &str = "restricted";
-
-/// Run one plugin's lifecycle directly — `prepare(())`, then `apply` —
-/// the constructor the composition root runs in its step order.
-/// `step` names the plugin in the operator-facing failure.
-///
-/// # Errors
-///
-/// The step's prepare or apply failure, as `boot failed: <step>: …`.
-async fn apply_plugin<P>(ctx: &Context, plugin: P, step: &'static str) -> Result<(), String>
-where
-    P: cordis_core::Plugin<Config = ()>,
-    P::PrepareError: std::fmt::Debug,
-    P::ApplyError: std::fmt::Debug,
-{
-    let input = plugin
-        .prepare(())
-        .map_err(|error| format!("boot failed: {step} prepare: {error:?}"))?;
-    plugin
-        .apply(ctx.clone(), &input)
-        .await
-        .map_err(|error| format!("boot failed: {step}: {error:?}"))
-}
 
 /// The sandbox mode selection, taken before anything is constructed:
 /// `unconfined` is the default boot; `bwrap` refuses loudly when the
@@ -1273,18 +1223,10 @@ fn sandbox_preflight(
 /// The manager's connections opened during the plugin phase, so the
 /// registration is a pure snapshot push — and a refusal fails the
 /// boot (fail-closed), never a silently missing tool.
-fn mount_mcp(ctx: &Context) -> Result<(), String> {
-    // MIGRATION(S9a): both reads die with their plugins — the manager
-    // and the registry are constructed directly by then.
-    let manager = ctx
-        .try_service::<McpManagerService>()
-        .map_err(|error| format!("mcp manager unavailable: {error}"))?;
+fn mount_mcp(manager: &McpManagerService, registry: &dyn ToolRegistry) -> Result<(), String> {
     emit_boot_warnings(&manager.warnings());
-    let registry = ctx
-        .try_service::<ToolRegistrySlot>()
-        .map_err(|error| format!("tool registry unavailable: {error}"))?;
     manager
-        .register_tools(registry.registry.as_ref())
+        .register_tools(registry)
         .map_err(|error| format!("mcp tools failed: {error}"))?;
     Ok(())
 }

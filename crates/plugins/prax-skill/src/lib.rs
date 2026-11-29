@@ -47,18 +47,12 @@ pub mod discovery;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use cordis_core::{Context, Plugin};
 use prax_contract::error::Error;
 use prax_contract::llm::ContentBlock;
 use prax_contract::tool::{NamespacedName, Provenance, Scheduling, ToolOutcome};
-use prax_contract::tool::{ToolDefinition, ToolImpl, ToolRegistrySlot};
+use prax_contract::tool::{ToolDefinition, ToolImpl};
 
 use crate::discovery::{Skill, SkillError, allowed_tools_note};
-
-/// Failure while publishing the service.
-#[derive(Debug, thiserror::Error)]
-#[error("skill plugin failed: {0}")]
-pub struct SkillPluginError(pub String);
 
 /// The live skill catalogue (rescanned per snapshot; a broken or new
 /// skill only affects the NEXT step, never an in-flight one).
@@ -355,9 +349,17 @@ fn render_loaded(skill: &LoadedSkill) -> String {
     body
 }
 
-/// The `skill` tool implementation.
-struct SkillTool {
-    catalog: Arc<SkillCatalog>,
+/// The `skill` tool implementation: the model's one door into the
+/// catalogue (list in the prompt, load on call).
+pub struct SkillTool {
+    /// The catalogue the tool serves from.
+    pub catalog: Arc<SkillCatalog>,
+}
+
+impl std::fmt::Debug for SkillTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkillTool").finish_non_exhaustive()
+    }
 }
 
 impl ToolImpl for SkillTool {
@@ -459,84 +461,6 @@ fn invalid(reason: &str) -> ToolOutcome {
         content: vec![ContentBlock::Text {
             text: reason.to_owned(),
         }],
-    }
-}
-
-/// Cordis plugin registering the `skill` tool over a workspace root.
-/// Resolve after `tools`.
-#[derive(Debug, Clone)]
-pub struct SkillPlugin {
-    root: PathBuf,
-    catalog: Option<Arc<SkillCatalog>>,
-}
-
-/// Prepared input: the sealed catalogue.
-pub struct SkillInput {
-    catalog: Arc<SkillCatalog>,
-}
-
-impl std::fmt::Debug for SkillInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SkillInput").finish_non_exhaustive()
-    }
-}
-
-impl SkillPlugin {
-    /// Discover skills under `<root>/.prax/skills` and the platform
-    /// user home.
-    #[must_use]
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-            catalog: None,
-        }
-    }
-
-    /// Share an EXTERNALLY-CONSTRUCTED catalogue: the composition root
-    /// keeps the same handle the plugin applies, so it can feed the
-    /// driver a live summaries view (and rescan) while the plugin
-    /// registers the tools. Without this the catalogue would be sealed
-    /// inside the plugin and the model would never see skill names.
-    #[must_use]
-    pub fn with_catalog(root: impl Into<PathBuf>, catalog: Arc<SkillCatalog>) -> Self {
-        Self {
-            root: root.into(),
-            catalog: Some(catalog),
-        }
-    }
-}
-
-impl Plugin for SkillPlugin {
-    type Config = ();
-    type Input = SkillInput;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = SkillPluginError;
-
-    fn prepare(&self, (): ()) -> Result<SkillInput, std::convert::Infallible> {
-        let catalog = self
-            .catalog
-            .clone()
-            .unwrap_or_else(|| Arc::new(SkillCatalog::new(self.root.clone())));
-        Ok(SkillInput { catalog })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; registration is synchronous"
-    )]
-    async fn apply(&self, ctx: Context, input: &SkillInput) -> Result<(), Self::ApplyError> {
-        let registry = ctx.try_service::<ToolRegistrySlot>().map_err(|error| {
-            SkillPluginError(format!(
-                "skills register into the tool registry; spawn `tools` first: {error}"
-            ))
-        })?;
-        registry
-            .registry
-            .register(Arc::new(SkillTool {
-                catalog: Arc::clone(&input.catalog),
-            }))
-            .map_err(|error| SkillPluginError(error.to_string()))?;
-        Ok(())
     }
 }
 

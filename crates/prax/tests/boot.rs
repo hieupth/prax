@@ -2184,3 +2184,40 @@ async fn a_failed_boot_leaves_the_data_dir_usable_for_the_next_boot() {
     stack.teardown.shutdown();
     drop(squatter);
 }
+
+/// A serve boot WITHOUT the trust seam answers `POST /v1/trust` with
+/// the CAUSE named: the configuration home is missing, not some
+/// anonymous missing wiring — the operator can act on the message
+/// alone (set `HOME` or `XDG_CONFIG_HOME`, or boot with `PRAX_TRUST=1`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_serve_boot_without_a_trust_seam_names_the_cause() {
+    let client = reqwest::Client::new();
+    let dir = boot_dir("trust-cause");
+    let stack = prax::boot_stack(&config(&dir, Posture::Serve, 0))
+        .await
+        .expect("serve boot");
+    let (base, teardown) = serve_gateway(stack);
+    let response = client
+        .post(format!("{base}/v1/trust"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("posts");
+    assert_eq!(
+        response.status().as_u16(),
+        400,
+        "the trust route refuses without a seam"
+    );
+    let body: serde_json::Value = response.json().await.expect("the refusal is json");
+    let refusal = body["error"].as_str().unwrap_or_default();
+    assert!(
+        refusal.contains("no configuration home"),
+        "the refusal names the cause: {refusal}"
+    );
+    assert!(
+        refusal.contains("PRAX_TRUST=1"),
+        "the refusal names the way out: {refusal}"
+    );
+    teardown.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
