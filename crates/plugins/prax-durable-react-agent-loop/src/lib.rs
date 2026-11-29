@@ -228,13 +228,15 @@ impl Plugin for ReactLoopPlugin {
                 .clone()
                 .unwrap_or_else(|| std::sync::Arc::new(|| true)),
         )
-        // The context rides with the driver so the TURN BOUNDARY can
-        // resolve the OPTIONAL post-turn compactor (`prax/compactor`)
-        // live — a compaction plugin that applies after this loop
-        // still resolves when the first turn settles. No context
-        // resolution happens here: hand-built rigs (no compaction
-        // plugin) keep the inert behavior.
-        .with_context(ctx.clone());
+        // MIGRATION(S8): the compactor still travels to the driver
+        // through its context publication; S8 has the composition root
+        // pass the driver the compactor directly and deletes this
+        // resolve. `None` keeps the hand-built rigs' inert boundary.
+        .with_compactor(
+            ctx.try_service::<prax_contract::session::CompactorSlot>()
+                .ok()
+                .map(|slot| Arc::clone(&slot.compactor)),
+        );
         let driver = Arc::new(driver);
         // The one driver under both contract seams; the unsized
         // coercions happen where these typed clones meet the slot's

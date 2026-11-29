@@ -9,17 +9,16 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use cordis_core::Context;
 use prax_compaction::compact::{CompactionPolicy, CompactionService};
 use prax_contract::error::{ProviderFailureCode, SafeString};
 use prax_contract::llm::{
-    ContentBlock, DEFAULT_TIMEOUT, FailureKind, FinishReason, LlmFailure, LlmRequest,
-    ModelClientService, ModelRoute, ProviderRequestId, RequestMessage, TokenUsage,
+    ContentBlock, DEFAULT_TIMEOUT, FailureKind, FinishReason, LlmFailure, LlmRequest, ModelRoute,
+    ProviderRequestId, RequestMessage, TokenUsage,
 };
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::{
-    AgentId, CompactionError, CompactionId, Compactor, CompactorSlot, SessionEventData,
-    SessionHandle, SessionStore, Summarizer,
+    AgentId, CompactionError, CompactionId, Compactor, SessionEventData, SessionHandle,
+    SessionStore, Summarizer,
 };
 use prax_contract::tool::{Generation, ToolExecutor, ToolRegistry};
 use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
@@ -121,29 +120,12 @@ impl Compactor for AlwaysFailingCompactor {
     }
 }
 
-/// A live context with `compactor` published under the CONTRACT slot —
-/// exactly the publication the compaction plugin makes. The seat is
-/// inert on drop (withdrawal is the explicit `remove()`), but the
-/// caller keeps it alive to make that fact local and visible.
-fn context_with(
-    compactor: Arc<dyn Compactor>,
-) -> (
-    Context,
-    cordis_core::service::ServicePublication<CompactorSlot>,
-) {
-    let context = Context::new();
-    let seat = context
-        .provide(Arc::new(CompactorSlot { compactor }))
-        .expect("the compactor seats under the slot");
-    (context, seat)
-}
-
 /// The driver rig: real store, empty registry (no tool step), scripted
-/// prompt, and an optional context — `None` is the hand-built rig the
-/// rest of this crate's tests use.
-fn driver_with_context(
+/// prompt, and an optional compactor — `None` is the hand-built rig
+/// the rest of this crate's tests use.
+fn driver_with_compactor(
     model: Arc<dyn ModelClient>,
-    context: Option<Context>,
+    compactor: Option<Arc<dyn Compactor>>,
 ) -> (Arc<dyn SessionStore>, SessionHandle, ReactDriver) {
     let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
     let handle = sessions.create(None, now_millis()).expect("session");
@@ -162,11 +144,8 @@ fn driver_with_context(
             model: "scripted".to_owned(),
         },
         BackoffPolicy::default(),
-    );
-    let driver = match context {
-        Some(context) => driver.with_context(context),
-        None => driver,
-    };
+    )
+    .with_compactor(compactor);
     (sessions, handle, driver)
 }
 
@@ -204,11 +183,10 @@ async fn a_turn_past_the_threshold_compacts_without_a_gateway() {
             min_events: 2,
         },
     );
-    let (context, _seat) = context_with(Arc::new(service));
     let model = Arc::new(ScriptedModel {
         responses: Mutex::new(vec![answer_with_usage(150, 50)]),
     });
-    let (sessions, handle, driver) = driver_with_context(model, Some(context));
+    let (sessions, handle, driver) = driver_with_compactor(model, Some(Arc::new(service)));
     let agent = AgentId(uuid::Uuid::new_v4());
 
     let report = driver
@@ -237,12 +215,11 @@ async fn below_the_threshold_no_marker_and_no_note() {
             min_events: 2,
         },
     );
-    let (context, _seat) = context_with(Arc::new(service));
     // 40 tokens — under the 100 threshold.
     let model = Arc::new(ScriptedModel {
         responses: Mutex::new(vec![answer_with_usage(30, 10)]),
     });
-    let (_sessions, handle, driver) = driver_with_context(model, Some(context));
+    let (_sessions, handle, driver) = driver_with_compactor(model, Some(Arc::new(service)));
 
     driver
         .run_turn(AgentId(uuid::Uuid::new_v4()), &handle.id(), "hello")
@@ -262,39 +239,21 @@ async fn below_the_threshold_no_marker_and_no_note() {
     );
 }
 
-/// No compactor in the stack — a hand-built driver with no context at
-/// all, and one wired to a context that never got the slot — behaves
-/// exactly as before: the turn settles with its report, no error, no
-/// marker, no note. The test harnesses without compaction stay
-/// untouched.
+/// No compactor wired into the driver — the hand-built rig's shape —
+/// behaves exactly as before: the turn settles with its report, no
+/// error, no marker, no note. The test harnesses without compaction
+/// stay untouched.
 #[tokio::test]
 async fn without_a_compactor_the_turn_reports_exactly_as_before() {
     let scripted = Arc::new(ScriptedModel {
         responses: Mutex::new(vec![answer_with_usage(150, 50)]),
     });
     let model: Arc<dyn ModelClient> = scripted;
-    // (a) no context at all (every pre-existing rig's shape).
-    let (_sessions, handle, driver) = driver_with_context(model, None);
+    let (_sessions, handle, driver) = driver_with_compactor(model, None);
     let report = driver
         .run_turn(AgentId(uuid::Uuid::new_v4()), &handle.id(), "hello")
         .await
         .expect("the turn settles");
-    assert_eq!(report.final_text, "settled answer");
-    let events = handle.events(None);
-    assert_eq!(compaction_markers(&events), 0);
-    assert_eq!(notes(&events), Vec::<&str>::new(), "no note expected");
-
-    // (b) a live context whose posture names no compactor — with its
-    // own scripted answer (the model is stateful per call).
-    let empty_context = Context::new();
-    let second: Arc<dyn ModelClient> = Arc::new(ScriptedModel {
-        responses: Mutex::new(vec![answer_with_usage(150, 50)]),
-    });
-    let (_sessions, handle, driver) = driver_with_context(second, Some(empty_context));
-    let report = driver
-        .run_turn(AgentId(uuid::Uuid::new_v4()), &handle.id(), "hello")
-        .await
-        .expect("the turn still settles without the slot");
     assert_eq!(report.final_text, "settled answer");
     let events = handle.events(None);
     assert_eq!(compaction_markers(&events), 0);
@@ -308,11 +267,11 @@ async fn without_a_compactor_the_turn_reports_exactly_as_before() {
 /// failure verbatim — with no turn-failed note beside it.
 #[tokio::test]
 async fn a_failing_compaction_names_the_failure_and_still_settles() {
-    let (context, _seat) = context_with(Arc::new(AlwaysFailingCompactor));
     let model = Arc::new(ScriptedModel {
         responses: Mutex::new(vec![answer_with_usage(150, 50)]),
     });
-    let (_sessions, handle, driver) = driver_with_context(model, Some(context));
+    let (_sessions, handle, driver) =
+        driver_with_compactor(model, Some(Arc::new(AlwaysFailingCompactor)));
 
     let report = driver
         .run_turn(AgentId(uuid::Uuid::new_v4()), &handle.id(), "hello")
@@ -367,15 +326,15 @@ impl ModelClient for RefusingModel {
     }
 }
 
-/// The production shape at this seam: a summarizer that resolves the
-/// model from the CONTEXT (exactly what the real `LlmSummarizer` in
-/// `prax` rides — that type is `pub(crate)` there and `prax` is no
+/// The production shape at this seam: a summarizer that holds the
+/// model client the boot wired (exactly what the real `LlmSummarizer`
+/// in `prax` rides — that type is `pub(crate)` there and `prax` is no
 /// dependency of this crate, so this rig carries the same seam) and
 /// FAILS the summary when the model refuses or answers nothing usable.
 /// The old seam could not express this: an unreachable model degraded
 /// to a placeholder sentence that compaction committed as the summary.
 struct ModelSeamSummary {
-    ctx: Context,
+    model: Arc<dyn ModelClient>,
     route: ModelRoute,
 }
 
@@ -385,12 +344,6 @@ impl Summarizer for ModelSeamSummary {
         _events: &'a [prax_contract::session::SessionEvent],
     ) -> Pin<Box<dyn Future<Output = Result<String, CompactionError>> + Send + 'a>> {
         Box::pin(async move {
-            let service = self
-                .ctx
-                .try_service::<ModelClientService>()
-                .map_err(|error| CompactionError::SummaryFailed {
-                    detail: format!("no model client on this stack: {error}"),
-                })?;
             let request = LlmRequest {
                 model_route: self.route.clone(),
                 messages: vec![RequestMessage::User {
@@ -403,7 +356,7 @@ impl Summarizer for ModelSeamSummary {
                 timeout: DEFAULT_TIMEOUT,
                 request_id: ProviderRequestId("compaction-test".to_owned()),
             };
-            let attempt = service.model.complete(&request).await.map_err(|failure| {
+            let attempt = self.model.complete(&request).await.map_err(|failure| {
                 CompactionError::SummaryFailed {
                     detail: format!("the model could not be reached: {failure}"),
                 }
@@ -437,19 +390,9 @@ impl Summarizer for ModelSeamSummary {
 /// appeared.
 #[tokio::test]
 async fn a_model_refusal_names_the_failure_and_still_settles() {
-    let context = Context::new();
-    let _model_seat = context
-        .provide(Arc::new(ModelClientService {
-            model: Arc::new(RefusingModel),
-            route: ModelRoute {
-                provider: "scripted".to_owned(),
-                model: "scripted".to_owned(),
-            },
-        }))
-        .expect("the summarizer's model seam seats");
     let service = CompactionService::new(
         Arc::new(ModelSeamSummary {
-            ctx: context.clone(),
+            model: Arc::new(RefusingModel),
             route: ModelRoute {
                 provider: "scripted".to_owned(),
                 model: "scripted".to_owned(),
@@ -460,16 +403,11 @@ async fn a_model_refusal_names_the_failure_and_still_settles() {
             min_events: 2,
         },
     );
-    let _compactor_seat = context
-        .provide(Arc::new(CompactorSlot {
-            compactor: Arc::new(service),
-        }))
-        .expect("the compactor seats under the CONTRACT slot");
 
     let model = Arc::new(ScriptedModel {
         responses: Mutex::new(vec![answer_with_usage(150, 50)]),
     });
-    let (_sessions, handle, driver) = driver_with_context(model, Some(context));
+    let (_sessions, handle, driver) = driver_with_compactor(model, Some(Arc::new(service)));
 
     let report = driver
         .run_turn(AgentId(uuid::Uuid::new_v4()), &handle.id(), "hello")

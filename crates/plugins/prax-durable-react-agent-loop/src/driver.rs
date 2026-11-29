@@ -30,7 +30,7 @@ use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::llm::ModelRoute;
 use prax_contract::prompt::{SkillSummary, SystemPrompt};
 use prax_contract::session::{AgentId, SessionId};
-use prax_contract::session::{SessionError, SessionStore};
+use prax_contract::session::{Compactor, SessionError, SessionStore};
 use prax_contract::tool::{CancellationToken, ToolExecutor, ToolRegistry};
 use prax_contract::turn::TurnDriver;
 
@@ -140,13 +140,11 @@ pub struct ReactDriver {
     /// consults it only while trusted, so an untrusted session reads
     /// nothing from the workspace at all.
     workspace_instructions: std::sync::OnceLock<Option<String>>,
-    /// The Cordis context the turn boundary resolves the OPTIONAL
-    /// post-turn compactor through (`prax/compactor`, the contract
-    /// [`CompactorSlot`]). Resolved at the boundary, not here — a
-    /// compaction plugin that applies after the loop still resolves.
-    /// `None` = a rig built by hand (`new` alone): the turn boundary
-    /// never consults a compactor and behaves exactly as before.
-    context: Option<cordis_core::Context>,
+    /// The OPTIONAL post-turn compactor the turn boundary consults
+    /// (the contract [`Compactor`] seam). `None` = a rig built by hand
+    /// (`new` alone): the turn boundary never consults a compactor and
+    /// behaves exactly as before.
+    compactor: Option<Arc<dyn Compactor>>,
 }
 
 impl std::fmt::Debug for ReactDriver {
@@ -186,7 +184,7 @@ impl ReactDriver {
             available_skills: None,
             prompt_trust: None,
             workspace_instructions: std::sync::OnceLock::new(),
-            context: None,
+            compactor: None,
         }
     }
 
@@ -222,14 +220,12 @@ impl ReactDriver {
         self
     }
 
-    /// Wire the Cordis context the turn boundary resolves the OPTIONAL
-    /// post-turn compactor through. The assembling plugin passes its
-    /// own apply context; hand-built rigs skip this and keep the
-    /// pre-compaction behavior at the boundary — no slot lookup, no
-    /// marker, no note.
+    /// Wire the OPTIONAL post-turn compactor the turn boundary
+    /// consults. Hand-built rigs skip this and keep the pre-compaction
+    /// behavior at the boundary — no compactor, no marker, no note.
     #[must_use]
-    pub fn with_context(mut self, context: cordis_core::Context) -> Self {
-        self.context = Some(context);
+    pub fn with_compactor(mut self, compactor: Option<Arc<dyn Compactor>>) -> Self {
+        self.compactor = compactor;
         self
     }
 }

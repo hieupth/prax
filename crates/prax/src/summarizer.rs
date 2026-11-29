@@ -136,12 +136,11 @@ impl Summarizer for LlmSummarizer {
 mod tests {
     use super::*;
     use crate::config::route_config;
-    use cordis_core::Context;
     use prax_compaction::compact::{CompactionPolicy, CompactionService};
     use prax_contract::error::{ProviderFailureCode, SafeString};
     use prax_contract::llm::{AssembledAttempt, FailureKind, FinishReason, LlmFailure, TokenUsage};
     use prax_contract::prompt::SystemPrompt;
-    use prax_contract::session::{AgentId, CompactionError, CompactorSlot, SessionStore};
+    use prax_contract::session::{AgentId, CompactionError, SessionStore};
     use prax_contract::tool::{ToolExecutor, ToolRegistry};
     use prax_durable_react_agent_loop::driver::{BackoffPolicy, ModelClient, ReactDriver};
     use prax_sessions::core::{InMemorySink, SessionCore, now_millis};
@@ -413,9 +412,6 @@ mod tests {
             Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
         let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
 
-        // MIGRATION(S2): the compactor still reaches the driver through
-        // a seated slot; S2 passes it to the driver directly.
-        let context = Context::new();
         let summarizer = LlmSummarizer {
             model: Arc::clone(&model),
             route: route_config().model_route(),
@@ -427,11 +423,6 @@ mod tests {
                 min_events: 2,
             },
         );
-        let _compactor_seat = context
-            .provide(Arc::new(CompactorSlot {
-                compactor: Arc::new(service),
-            }))
-            .expect("the compactor seats under the contract slot");
 
         let driver = ReactDriver::new(
             Arc::clone(&sessions),
@@ -442,7 +433,7 @@ mod tests {
             route_config().model_route(),
             BackoffPolicy::default(),
         )
-        .with_context(context);
+        .with_compactor(Some(Arc::new(service)));
 
         let report = driver
             .run_turn(AgentId(uuid::Uuid::new_v4()), &handle.id(), "hello")

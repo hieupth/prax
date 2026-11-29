@@ -1342,15 +1342,7 @@ fn state_rig(
         BackoffPolicy::default(),
     );
     if let Some(compactor) = compaction {
-        // Publication is generation-owned: it persists with the root
-        // fiber, so the guard need not outlive the spawned turn.
-        let context = cordis_core::Context::new();
-        let _seat = context
-            .provide(Arc::new(prax_contract::session::CompactorSlot {
-                compactor,
-            }))
-            .expect("the compactor seats under the slot");
-        driver = driver.with_context(context);
+        driver = driver.with_compactor(Some(compactor));
     }
     let driver = Arc::new(driver);
 

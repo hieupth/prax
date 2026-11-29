@@ -11,8 +11,7 @@ use std::sync::Arc;
 use cordis_core::{Context, Plugin};
 use prax_agent_registry::AgentRegistryPlugin;
 use prax_approval::ApprovalPlugin;
-use prax_compaction::CompactionPlugin;
-use prax_compaction::compact::CompactionPolicy;
+use prax_compaction::compact::{CompactionPolicy, CompactionService};
 use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::llm::{ModelClient, ModelClientService};
 use prax_contract::terminal::{TerminalExecutor, TerminalExecutorService};
@@ -839,22 +838,26 @@ async fn assemble(
             .map_err(|_| "boot failed: mcp-manager: the manager did not publish".to_owned())?;
         down.push("mcp-manager", move || manager.release());
 
-        // compaction: publishes the compactor in EVERY posture — the
-        // loop's turn-boundary maintenance resolves it in every boot,
-        // the TUI's `/compact` and the gateway's manual route too. The
-        // summarizer rides the same model route the agent loop drives,
-        // which every boot publishes — the `llm` step above, or a
-        // caller's model override.
+        // compaction: built in EVERY posture — the loop's turn-boundary
+        // maintenance consults it in every boot, the TUI's `/compact`
+        // and the gateway's manual route too. The summarizer rides the
+        // same model route the agent loop drives, which every boot
+        // publishes — the `llm` step above, or a caller's model override.
         let summarizer = LlmSummarizer {
             model: Arc::clone(&model),
             route: model_route,
         };
-        apply_plugin(
-            &ctx,
-            CompactionPlugin::new(Arc::new(summarizer), CompactionPolicy::default()),
-            "compaction",
-        )
-        .await?;
+        let compactor: Arc<dyn prax_contract::session::Compactor> = Arc::new(
+            CompactionService::new(Arc::new(summarizer), CompactionPolicy::default()),
+        );
+        // MIGRATION(S8): the agent-loop plugin's apply still resolves the
+        // compactor from the context at its own apply; S8 hands the
+        // driver the compactor directly and deletes this seat.
+        let _compactor_publication = ctx
+            .provide(Arc::new(prax_contract::session::CompactorSlot {
+                compactor: Arc::clone(&compactor),
+            }))
+            .map_err(|error| format!("boot failed: compaction: {error}"))?;
 
         // gateway (serve posture only): the runtime mode switch, the
         // live-posture read, and — when the boot carries the seam — the
@@ -1057,6 +1060,9 @@ async fn assemble(
         .try_service::<prax_contract::sandbox::SandboxPreflightSlot>()
         .ok()
         .map(|slot| Arc::clone(&slot.preflight));
+    // MIGRATION(S8): the compaction step seats the compactor for the
+    // agent-loop plugin; the stack's handle reads the same seat until
+    // S8 wires the driver directly.
     let compactor = ctx
         .try_service::<prax_contract::session::CompactorSlot>()
         .ok()

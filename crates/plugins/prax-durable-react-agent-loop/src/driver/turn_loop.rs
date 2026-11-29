@@ -615,26 +615,21 @@ impl ReactDriver {
 
     /// Post-turn context maintenance, at the boundary every surface
     /// shares: when the just-settled turn leaves the session past the
-    /// configured threshold, the compactor published under the contract
-    /// slot (`prax/compactor`) compacts here — BEFORE the turn is
-    /// reported, so the TUI, the one-shot CLI, child turns, and the
-    /// gateway all see the marker without carrying a trigger of their
-    /// own. The threshold policy is the compactor's own (`should_compact`
-    /// reads the configured threshold); the loop never names a number.
-    /// Absence is inert: no wired context (a hand-built rig) or no
-    /// compaction plugin in the posture behaves exactly as before — no
-    /// error, no note, no marker. A failed compaction never fails the
-    /// turn that just succeeded: it is named durably as a
+    /// configured threshold, the compactor the boot wired compacts
+    /// here — BEFORE the turn is reported, so the TUI, the one-shot
+    /// CLI, child turns, and the gateway all see the marker without
+    /// carrying a trigger of their own. The threshold policy is the
+    /// compactor's own (`should_compact` reads the configured
+    /// threshold); the loop never names a number. Absence is inert: a
+    /// hand-built rig without a compactor behaves exactly as before —
+    /// no error, no note, no marker. A failed compaction never fails
+    /// the turn that just succeeded: it is named durably as a
     /// `SystemMessage` note, so a persistently failing compactor cannot
     /// drive the session into invisible context-length failures.
     async fn auto_compact_after_turn(&self, handle: &SessionHandle) {
-        let Some(context) = self.context.as_ref() else {
+        let Some(compactor) = self.compactor.as_ref() else {
             return;
         };
-        let Ok(slot) = context.try_service::<prax_contract::session::CompactorSlot>() else {
-            return;
-        };
-        let compactor = &slot.compactor;
         if !compactor.should_compact(handle) {
             return;
         }
