@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Risk, Verdict};
 use prax_contract::auth::{CommandId, PrincipalId};
-use prax_contract::session::{Admission, AdmittedCommand, AgentRegistry, RegistryError};
+use prax_contract::session::{
+    Admission, AdmittedCommand, AgentEntry, AgentRegistry, RegistryError,
+};
 use prax_contract::session::{AgentId, CompactionError, CompactionId, Compactor, SessionId};
 use prax_contract::session::{DerivedSurface, SessionEventData, SurfaceOp};
 use prax_contract::session::{SessionError, SessionStore, now_millis};
@@ -337,6 +339,24 @@ impl GatewayState {
     pub fn create_agent(&self) -> Result<AgentId, GatewayError> {
         let entry = self.agents.create(self.principal.clone(), now_millis())?;
         Ok(entry.id)
+    }
+
+    /// Bind a NEW agent to an EXISTING durable session (the
+    /// `POST /v1/sessions/{id}/agents` route): the reopened
+    /// conversation's door. The registry opens the session — an
+    /// unknown one is [`GatewayError::Session`] with the store's own
+    /// [`SessionError::UnknownSession`], which the wire maps to the
+    /// session-addressed 404.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayError::Session`] when the session is unknown or the
+    /// store refuses, [`GatewayError::UnknownAgent`] when the registry
+    /// cannot bind.
+    pub fn create_agent_for(&self, session: &SessionId) -> Result<AgentEntry, GatewayError> {
+        Ok(self
+            .agents
+            .create_for(self.principal.clone(), now_millis(), session)?)
     }
 
     /// Submit a user message idempotently; when first-admitted, spawn the

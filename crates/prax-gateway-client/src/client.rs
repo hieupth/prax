@@ -251,6 +251,27 @@ impl GatewayClient {
         Ok(body.agent_id)
     }
 
+    /// Bind a NEW agent to an EXISTING durable session (the reopen
+    /// path's door: `POST /v1/sessions/{id}/agents`); returns the
+    /// agent id — turns admitted through it append to THAT session. An
+    /// unknown session is [`GatewayError::Api`] with the gateway's 404.
+    ///
+    /// # Errors
+    ///
+    /// See [`GatewayClient::send_json`].
+    pub async fn create_agent_for(&self, session: &str) -> Result<String, GatewayError> {
+        let body: AgentIdBody = self
+            .send_json(
+                self.request(
+                    reqwest::Method::POST,
+                    &format!("/v1/sessions/{session}/agents"),
+                )
+                .json(&json!({})),
+            )
+            .await?;
+        Ok(body.agent_id)
+    }
+
     /// Whether the agent is mid-turn, and which session it drives.
     ///
     /// # Errors

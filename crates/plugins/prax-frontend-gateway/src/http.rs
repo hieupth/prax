@@ -36,6 +36,7 @@ pub fn router(state: Arc<GatewayState>) -> GatewayRouter {
     let auth_token = state.token.clone();
     let protected = Router::new()
         .route("/v1/sessions", get(list_sessions).post(create_session))
+        .route("/v1/sessions/{id}/agents", post(bind_agent_to_session))
         .route("/v1/agents", post(create_agent))
         .route("/v1/agents/{id}/status", get(agent_status))
         .route("/v1/agents/{id}/messages", post(submit_message))
@@ -174,6 +175,24 @@ async fn create_agent(
 ) -> Result<Json<serde_json::Value>, GatewayApiError> {
     let agent = state.create_agent()?;
     Ok(Json(json!({ "agent_id": agent.0 })))
+}
+
+/// Bind a NEW agent to an EXISTING durable session
+/// (`POST /v1/sessions/{id}/agents`): the reopened conversation's
+/// door — turns admitted through the bound agent append to THAT
+/// session. `200` answers what `POST /v1/agents` answers plus the
+/// session it bound to; `404` when the session is unknown to the
+/// store (the session-addressed path owns that status).
+async fn bind_agent_to_session(
+    State(state): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+    Json(_body): Json<Empty>,
+) -> Result<Json<serde_json::Value>, GatewayApiError> {
+    let session = parse_session(&id)?;
+    let entry = state.create_agent_for(&session)?;
+    Ok(Json(
+        json!({ "agent_id": entry.id.0, "session_id": entry.session.0 }),
+    ))
 }
 
 async fn agent_status(

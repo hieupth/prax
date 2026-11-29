@@ -158,6 +158,34 @@ async fn create_routes_read_the_id_fields() {
     }
 }
 
+/// RED (reopen-bind): `create_agent_for` posts to the session-addressed
+/// bind route and reads the agent id back.
+#[tokio::test]
+async fn create_agent_for_posts_the_bind_route_and_reads_the_agent() {
+    let mock = MockGateway::start(vec![ScriptedResponse::json(
+        200,
+        r#"{"agent_id":"a-9","session_id":"s-1"}"#,
+    )])
+    .await;
+    let client = GatewayClient::at_loopback(mock.addr.port(), None);
+
+    let agent = client
+        .create_agent_for("s-1")
+        .await
+        .expect("the agent binds");
+    assert_eq!(agent, "a-9", "the agent id is read");
+    let requests = mock.requests();
+    assert_eq!(requests[0].method, "POST", "binding posts");
+    assert_eq!(
+        requests[0].target, "/v1/sessions/s-1/agents",
+        "the session-addressed bind route"
+    );
+    assert_eq!(
+        requests[0].body, "{}",
+        "the handler needs an empty object body"
+    );
+}
+
 /// `agent_status` reads busy and the session the agent drives.
 #[tokio::test]
 async fn agent_status_reads_busy_and_session() {

@@ -13,6 +13,7 @@
 //! |---|---|
 //! | [`GatewayClient::create_session`] | `POST /v1/sessions` |
 //! | [`GatewayClient::create_agent`] | `POST /v1/agents` |
+//! | [`GatewayClient::create_agent_for`] | `POST /v1/sessions/{id}/agents` |
 //! | [`GatewayClient::agent_status`] | `GET /v1/agents/{id}/status` |
 //! | [`GatewayClient::submit_message`] | `POST /v1/agents/{id}/messages` |
 //! | [`GatewayClient::cancel_turn`] | `POST /v1/agents/{id}/cancel` |

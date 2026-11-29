@@ -1188,6 +1188,26 @@ pub trait AgentRegistry: Send + Sync {
         Err(RegistryError::UnknownAgent)
     }
 
+    /// Bind a NEW agent to an EXISTING durable session — the reopen
+    /// path's need: turns are admitted per agent, and a frontend that
+    /// reopened a session must be able to continue it, so the bound
+    /// entry's canonical session is `session` itself. The default
+    /// refuses: a registry that cannot bind names no agent (the way
+    /// [`AgentRegistry::agent_for`]'s default does).
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Session`] when `session` is unknown to the
+    /// store or the store refuses.
+    fn create_for(
+        &self,
+        _principal: PrincipalId,
+        _now: Timestamp,
+        _session: &SessionId,
+    ) -> Result<AgentEntry, RegistryError> {
+        Err(RegistryError::UnknownAgent)
+    }
+
     /// Admit a command, at most once per
     /// `(principal, agent, command_id)`. A replay returns
     /// [`Admission::Duplicate`] and queues nothing — a reconnecting

@@ -89,3 +89,49 @@ fn unknown_agents_are_refused() {
         Err(RegistryError::UnknownAgent)
     ));
 }
+
+/// RED (reopen-bind): `create_for` binds a NEW agent to an EXISTING
+/// durable session — the reopened conversation's turns must append
+/// THERE, not to a minted one. Red on the default: it refuses.
+#[test]
+fn create_for_binds_an_agent_to_an_existing_session() {
+    let store: Arc<dyn prax_contract::session::SessionStore> =
+        Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let session = store
+        .create(None, now_millis())
+        .expect("the durable session exists");
+    let registry = AgentRegistryService::new(Arc::clone(&store));
+
+    let bound = registry
+        .create_for(
+            PrincipalId("operator".to_owned()),
+            now_millis(),
+            &session.id(),
+        )
+        .expect("the agent binds");
+    assert_eq!(
+        bound.session,
+        session.id(),
+        "the agent's canonical session is the EXISTING one"
+    );
+    let looked_up = registry.get(&bound.id).expect("the agent registers");
+    assert_eq!(looked_up.session, session.id(), "the lookup agrees");
+}
+
+/// RED (reopen-bind): an unknown session is refused, not bound to a
+/// minted stand-in.
+#[test]
+fn create_for_refuses_an_unknown_session() {
+    let registry = registry();
+    let unknown = prax_contract::session::SessionId(uuid::Uuid::new_v4());
+    let error = registry
+        .create_for(PrincipalId("operator".to_owned()), now_millis(), &unknown)
+        .expect_err("an unknown session cannot bind");
+    assert!(
+        matches!(
+            error,
+            RegistryError::Session(prax_contract::session::SessionError::UnknownSession)
+        ),
+        "the refusal is the store's unknown-session: {error}"
+    );
+}

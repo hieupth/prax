@@ -71,6 +71,44 @@ impl AgentRegistryService {
         Ok(entry)
     }
 
+    /// Bind a NEW agent to an EXISTING durable session: the store must
+    /// already know the session (it is opened, never minted), and the
+    /// entry maps the agent to it — a reopened conversation's turns
+    /// append THERE.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Session`] when the session is unknown to the
+    /// store or the store refuses.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registry lock is poisoned.
+    pub fn create_for(
+        &self,
+        principal: PrincipalId,
+        // The trait's symmetry with `create`; a bind mints no session,
+        // so nothing here stamps it.
+        _now: prax_contract::session::Timestamp,
+        session: &SessionId,
+    ) -> Result<AgentEntry, RegistryError> {
+        // The session must exist: opening it is both the existence
+        // check and the refusal shape (`UnknownSession` rides through
+        // `RegistryError::Session`).
+        let handle = self.session_core.open(session)?;
+        let entry = AgentEntry {
+            id: AgentId(uuid::Uuid::new_v4()),
+            principal,
+            session: handle.id(),
+        };
+        self.agents
+            .lock()
+            .expect("registry lock poisoned")
+            .agents
+            .insert(entry.id.0.to_string(), entry.clone());
+        Ok(entry)
+    }
+
     /// Look one agent up.
     ///
     /// # Errors
@@ -173,6 +211,15 @@ impl prax_contract::session::AgentRegistry for AgentRegistryService {
             .find(|entry| &entry.session == session)
             .map(|entry| entry.id.clone())
             .ok_or(RegistryError::UnknownAgent)
+    }
+
+    fn create_for(
+        &self,
+        principal: PrincipalId,
+        now: prax_contract::session::Timestamp,
+        session: &SessionId,
+    ) -> Result<AgentEntry, RegistryError> {
+        self.create_for(principal, now, session)
     }
 
     fn submit(&self, command: AdmittedCommand) -> Result<Admission, RegistryError> {

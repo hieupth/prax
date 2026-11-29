@@ -2444,3 +2444,242 @@ async fn sse_replays_every_event_kind_the_tui_consumes() {
         "cancellation settles as the interrupted reason: {end}"
     );
 }
+
+/// RED (reopen-bind): `POST /v1/sessions/{id}/agents` binds a NEW
+/// agent to an EXISTING durable session — the reopened conversation's
+/// door. The body names both ids; status names the session; an unknown
+/// session is the session-addressed 404; and a turn submitted through
+/// the bound agent appends to THAT session — no second session ever
+/// appears in the listing.
+#[tokio::test]
+async fn bind_agent_route_attaches_to_the_existing_session() {
+    let counting = Arc::new(CountingStore::default());
+    // The unsizing to the trait object happens at the typed binding.
+    let counted = std::sync::Arc::<CountingStore>::clone(&counting);
+    let store: Arc<dyn SessionStore> = counted;
+    let (base, state) = spawn_gateway_with(
+        Arc::new(EchoModel),
+        PolicyMode::AllowBash,
+        GatewayFixtures {
+            store: Some(store),
+            ..GatewayFixtures::default()
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // An existing durable session.
+    let (_, created) = post_json(
+        &client,
+        &format!("{base}/v1/sessions"),
+        serde_json::json!({}),
+    )
+    .await;
+    let session = created["session_id"].as_str().expect("id").to_owned();
+
+    // Bind: 200 with BOTH ids.
+    let (status, body) = post_json(
+        &client,
+        &format!("{base}/v1/sessions/{session}/agents"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "the bind answers 200: {body}");
+    let agent_id = body["agent_id"].as_str().expect("the agent id").to_owned();
+    assert_eq!(
+        body["session_id"].as_str(),
+        Some(session.as_str()),
+        "the bind names the bound session: {body}"
+    );
+
+    // The status route resolves the bound session for frontends.
+    let status_body = client
+        .get(format!("{base}/v1/agents/{agent_id}/status"))
+        .send()
+        .await
+        .expect("gets")
+        .json::<serde_json::Value>()
+        .await
+        .expect("json");
+    assert_eq!(
+        status_body["session_id"].as_str(),
+        Some(session.as_str()),
+        "the bound agent drives THAT session: {status_body}"
+    );
+
+    // An unknown session is the session-addressed 404.
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let (status, _) = post_json(
+        &client,
+        &format!("{base}/v1/sessions/{unknown}/agents"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 404, "an unknown session is the client's 404");
+
+    // A turn through the bound agent appends to THAT session's log.
+    let (status, receipt) = post_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_id}/messages"),
+        serde_json::json!({ "command_id": uuid::Uuid::new_v4().to_string(), "text": "ping" }),
+    )
+    .await;
+    assert_eq!(status, 200, "the turn admits: {receipt}");
+    wait_until_idle(&client, &base, &agent_id).await;
+
+    let opened = state
+        .sessions
+        .open(&prax_contract::session::SessionId(
+            uuid::Uuid::parse_str(&session).expect("the session id"),
+        ))
+        .expect("the bound session opens");
+    let turns = opened
+        .events(None)
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.data,
+                prax_contract::session::SessionEventData::TurnStart { .. }
+            )
+        })
+        .count();
+    assert_eq!(turns, 1, "the bound agent's turn landed in THAT log");
+
+    // No second session was minted: the only `create` on the store is
+    // the session the test made — the bind and the turn minted nothing
+    // (the in-memory sink lists nothing, so the mint is proven at the
+    // source; the real jsonl listing is the E2E's assertion).
+    assert_eq!(
+        counting.creates.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the bind minted no second session"
+    );
+}
+
+/// A store that counts its `create` calls: the bind route's
+/// "minted nothing" proof reads the counter (the in-memory sink has no
+/// durable listing to count instead).
+struct CountingStore {
+    inner: Arc<dyn SessionStore>,
+    creates: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for CountingStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(prax_sessions::core::SessionCore::new(Arc::new(
+                prax_sessions::core::InMemorySink::new(),
+            ))),
+            creates: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl SessionStore for CountingStore {
+    fn create(
+        &self,
+        parent: Option<prax_contract::session::SessionId>,
+        now: prax_contract::session::Timestamp,
+    ) -> Result<prax_contract::session::SessionHandle, prax_contract::session::SessionError> {
+        self.creates
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.create(parent, now)
+    }
+
+    fn create_with_id(
+        &self,
+        id: prax_contract::session::SessionId,
+        parent: Option<prax_contract::session::SessionId>,
+        now: prax_contract::session::Timestamp,
+    ) -> Result<prax_contract::session::SessionHandle, prax_contract::session::SessionError> {
+        self.inner.create_with_id(id, parent, now)
+    }
+
+    fn open(
+        &self,
+        id: &prax_contract::session::SessionId,
+    ) -> Result<prax_contract::session::SessionHandle, prax_contract::session::SessionError> {
+        self.inner.open(id)
+    }
+}
+
+/// The bind route's freebie, pinned: a turn submitted through a BOUND
+/// agent gets the same crash self-heal — the stranded predecessor
+/// resumes first, then the new ask runs as its own turn, all in the
+/// BOUND session (the bind mints no session of its own to heal
+/// instead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_through_a_bound_agent_self_heals_an_open_predecessor() {
+    let model = Arc::new(ScriptedTextModel {
+        responses: Mutex::new(vec!["fresh answer", "resumed!"]),
+    });
+    // The state rig, but the session exists FIRST and the agent binds
+    // to it (the route under test's shape).
+    let sessions: Arc<dyn SessionStore> = Arc::new(SessionCore::new(Arc::new(InMemorySink::new())));
+    let agents = Arc::new(AgentRegistryService::new(Arc::clone(&sessions)));
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
+    let executor: Arc<dyn ToolExecutor> =
+        Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+    let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
+    let driver = Arc::new(ReactDriver::new(
+        Arc::clone(&sessions),
+        registry,
+        executor,
+        prompt,
+        model,
+        ModelRoute {
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+        },
+        BackoffPolicy::default(),
+    ));
+    let state = Arc::new(GatewayState::new(sessions, agents, driver, None));
+
+    let session = state.create_session().expect("the durable session mints");
+    // The crash shape: turn 1 opened, never closed.
+    state
+        .sessions
+        .open(&session)
+        .expect("opens")
+        .append(
+            vec![
+                prax_contract::session::SessionEventData::TurnStart {
+                    turn: prax_contract::session::TurnId(1),
+                },
+                prax_contract::session::SessionEventData::StepStart {
+                    turn: prax_contract::session::TurnId(1),
+                    step: prax_contract::session::StepId(1),
+                },
+            ],
+            prax_sessions::core::now_millis(),
+        )
+        .expect("crash-shaped log");
+    // The bind under test.
+    let bound = state.create_agent_for(&session).expect("binds");
+    assert_eq!(
+        bound.session, session,
+        "the bound agent drives THAT session"
+    );
+
+    let command = prax_contract::auth::CommandId(uuid::Uuid::new_v4().to_string());
+    let admitted = state
+        .submit_message(&bound.id, command, "the next ask".to_owned())
+        .expect("admits");
+    assert!(admitted, "first admission spawns the self-healing turn");
+
+    wait_for_turn_ends(&state, &session, 2).await;
+    let events = state.sessions.open(&session).expect("opens").events(None);
+    let (starts, ends) = count_turn_brackets(&events);
+    assert_eq!(
+        starts, ends,
+        "no nested open brackets — every turn/start closed: {starts} starts vs {ends} ends"
+    );
+    assert!(
+        turn_completed(&events, 1),
+        "the stranded turn was resumed to completion through the bound agent"
+    );
+    assert!(
+        turn_completed(&events, 2),
+        "the new ask ran as its own turn in the bound session"
+    );
+}
