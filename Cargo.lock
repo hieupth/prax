@@ -1190,6 +1190,7 @@ dependencies = [
  "cordis-core",
  "prax-approval",
  "prax-builtin-tools",
+ "prax-compaction",
  "prax-contract",
  "prax-llm-openai-provider",
  "prax-permission-policy",

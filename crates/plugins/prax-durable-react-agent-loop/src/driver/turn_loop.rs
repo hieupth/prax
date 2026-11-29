@@ -10,8 +10,9 @@ use prax_contract::llm::{
 };
 use prax_contract::orchestration::ChildTurnLimits;
 use prax_contract::prompt::{PromptRequest, SkillSummary};
-use prax_contract::session::{AgentId, SessionEventData, SessionId, StepId, TurnId};
+use prax_contract::session::{AgentId, DerivedSurface, SessionEventData, SessionId, SurfaceOp};
 use prax_contract::session::{SessionHandle, now_millis};
+use prax_contract::session::{StepId, TurnId};
 use prax_contract::tool::{CancellationToken, ToolSnapshot};
 
 use super::{DriverError, ReactDriver, TurnEvent, TurnReport, TurnSink, session_failure};
@@ -592,7 +593,15 @@ impl ReactDriver {
                         .map_err(|error| session_failure(&error))?;
                 }
                 FinishReason::Stop => {
-                    return Self::finish_stop(handle, turn, step, steps, &attempt, sink, usage);
+                    let report =
+                        Self::finish_stop(handle, turn, step, steps, &attempt, sink, usage)?;
+                    // The turn settled normally — the boundary where
+                    // post-turn context maintenance belongs. Only this
+                    // close auto-compacts: an interrupted, step-budget,
+                    // or fatal close leaves the session for the
+                    // operator to see, not for a summary to replace.
+                    self.auto_compact_after_turn(handle).await;
+                    return Ok(report);
                 }
                 fatal => {
                     return Self::close_on_unexpected_finish(
@@ -600,6 +609,36 @@ impl ReactDriver {
                     );
                 }
             }
+        }
+    }
+
+    /// Post-turn context maintenance, at the boundary every surface
+    /// shares: when the just-settled turn leaves the session past the
+    /// configured threshold, the compactor published under the contract
+    /// slot (`prax/compactor`) compacts here — BEFORE the turn is
+    /// reported, so the TUI, the one-shot CLI, child turns, and the
+    /// gateway all see the marker without carrying a trigger of their
+    /// own. The threshold policy is the compactor's own (`should_compact`
+    /// reads the configured threshold); the loop never names a number.
+    /// Absence is inert: no wired context (a hand-built rig) or no
+    /// compaction plugin in the posture behaves exactly as before — no
+    /// error, no note, no marker. A failed compaction never fails the
+    /// turn that just succeeded: it is named durably as a
+    /// `SystemMessage` note, so a persistently failing compactor cannot
+    /// drive the session into invisible context-length failures.
+    async fn auto_compact_after_turn(&self, handle: &SessionHandle) {
+        let Some(context) = self.context.as_ref() else {
+            return;
+        };
+        let Ok(slot) = context.try_service::<prax_contract::session::CompactorSlot>() else {
+            return;
+        };
+        let compactor = &slot.compactor;
+        if !compactor.should_compact(handle) {
+            return;
+        }
+        if let Err(error) = compactor.compact(handle).await {
+            ledger_compaction_note(handle, &format!("compaction failed: {error}"));
         }
     }
 
@@ -618,8 +657,9 @@ impl ReactDriver {
     /// server errors (`Other`) and transport closes retry too, on the
     /// tighter [`TRANSIENT_MAX_ATTEMPTS`] budget (see
     /// [`retry_budget`] for the asymmetry); context overflow and fatal
-    /// kinds surface immediately — compacting is a later plugin's job,
-    /// never blind retry. The token rides the chunk loop: firing
+    /// kinds surface immediately — never blind retry (compaction runs
+    /// at the turn boundary, not inside this retry loop). The token
+    /// rides the chunk loop: firing
     /// mid-stream drops the model future (stop consuming — the
     /// fragments were lossy by design) and the backoff sleep never
     /// outlives a cancel.
@@ -760,6 +800,34 @@ impl ReactDriver {
             None => Vec::new(),
         }
     }
+}
+
+/// Ledger one durable `SystemMessage` note on the session
+/// (best-effort): the note names a failed auto-compaction to the
+/// operator on EVERY surface — the log is the truth, and every
+/// frontend replays it — never a turn failure.
+fn ledger_compaction_note(handle: &SessionHandle, message: &str) {
+    let note = SessionEventData::SystemMessage {
+        message: message.to_owned(),
+        surface: DerivedSurface {
+            op: SurfaceOp::Append,
+        },
+    };
+    if let Err(failure) = handle.append(vec![note], now_millis()) {
+        compaction_note_warning(&format!(
+            "agent-loop: cannot ledger the compaction-failure note: {failure}"
+        ));
+    }
+}
+
+/// Operator-facing warning when even the note is refused: an
+/// unnameable compaction failure must not also be silent.
+#[expect(
+    clippy::print_stderr,
+    reason = "an unnameable compaction failure must warn, never be silent"
+)]
+fn compaction_note_warning(message: &str) {
+    eprintln!("{message}");
 }
 
 /// Cut a registry snapshot down to the delegation's allowed tool names

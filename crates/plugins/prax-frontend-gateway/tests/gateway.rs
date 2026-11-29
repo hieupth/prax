@@ -1246,7 +1246,11 @@ impl ModelClient for ScriptedTextModel {
 /// A state-level rig without HTTP: enough wiring to drive
 /// `submit_message`'s spawned turn task — the crash self-heal and
 /// post-turn compaction paths — with an optional compaction service.
-/// Returns the state, one admitted agent, and that agent's session.
+/// The compactor, when given, is mounted under the CONTRACT slot in
+/// the DRIVER's context: the trigger lives in the loop's turn
+/// boundary now, exactly as the boot's compaction plugin publishes
+/// it. Returns the state, one admitted agent, and that agent's
+/// session.
 fn state_rig(
     model: Arc<dyn ModelClient>,
     compaction: Option<Arc<dyn prax_contract::session::Compactor>>,
@@ -1262,7 +1266,7 @@ fn state_rig(
     let executor: Arc<dyn ToolExecutor> =
         Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
     let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
-    let driver = Arc::new(ReactDriver::new(
+    let mut driver = ReactDriver::new(
         Arc::clone(&sessions),
         Arc::clone(&registry),
         executor,
@@ -1273,14 +1277,21 @@ fn state_rig(
             model: "test".to_owned(),
         },
         BackoffPolicy::default(),
-    ));
+    );
+    if let Some(compactor) = compaction {
+        // Publication is generation-owned: it persists with the root
+        // fiber, so the guard need not outlive the spawned turn.
+        let context = cordis_core::Context::new();
+        let _seat = context
+            .provide(Arc::new(prax_contract::session::CompactorSlot {
+                compactor,
+            }))
+            .expect("the compactor seats under the slot");
+        driver = driver.with_context(context);
+    }
+    let driver = Arc::new(driver);
 
-    let state = GatewayState::new(sessions, agents, driver, None);
-    let state = match compaction {
-        Some(service) => state.with_compaction(service),
-        None => state,
-    };
-    let state = Arc::new(state);
+    let state = Arc::new(GatewayState::new(sessions, agents, driver, None));
     let agent = state.create_agent().expect("agent");
     let session = state.agent_session(&agent).expect("agent session");
     (state, agent, session)

@@ -24,7 +24,9 @@
 //! 1. [`compact`] — `CompactionService`, thresholds, the marker,
 //!    the summary seam
 //! 2. this module — the Cordis wiring: the engine published under the
-//!    CONTRACT slot `prax/compactor`, which the gateway resolves
+//!    CONTRACT slot `prax/compactor`, which the agent loop resolves at
+//!    the turn boundary (auto-compaction) and a frontend resolves for
+//!    manual `/compact`
 //!
 //! The compaction-aware projection fold lives in ONE place:
 //! `prax_sessions::projection::fold` — on a marker it drops the
@@ -57,8 +59,8 @@ pub struct CompactionPluginError(pub String);
 /// Cordis plugin publishing the compactor under the `prax/compactor`
 /// slot. The host owns the model route, so it supplies the summarizer
 /// (and the trigger policy) by constructor; the plugin seals the engine
-/// before admission and publishes it. Resolve it **before** the gateway:
-/// the gateway's apply resolves the slot.
+/// before admission and publishes it. The agent loop's driver resolves
+/// the slot LIVE at the turn boundary, so spawn order does not matter.
 #[derive(Clone)]
 pub struct CompactionPlugin {
     summarizer: Arc<dyn Summarizer>,

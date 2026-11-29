@@ -342,13 +342,15 @@ impl Plugin for CountingCompactionPlugin {
     }
 }
 
-/// The gateway resolves its compactor through the CONTRACT slot
-/// (`prax/compactor`): a serve boot spawns the compaction plugin BEFORE
-/// the gateway, and a single-plugin swap of `compaction` reaches the
-/// real gateway's post-turn maintenance — the counting fake sees the
-/// check the gateway makes once a turn settles. Red on the
-/// constructor-injected wiring by construction: no slot existed, and the
-/// gateway took whatever the composition root handed it.
+/// The stack's post-turn maintenance resolves its compactor through
+/// the CONTRACT slot (`prax/compactor`): a single-plugin swap of
+/// `compaction` reaches the real stack's post-turn maintenance — the
+/// counting fake sees the check the agent loop makes once a turn
+/// settles (the trigger lives in the loop's turn boundary now, and
+/// the fake answers `false`, so the TUI-style `/compact` seam stays
+/// the only caller of `compact`). Red on the constructor-injected
+/// wiring by construction: no slot existed, and the loop would have
+/// taken whatever the composition root handed it.
 #[tokio::test]
 async fn serve_boot_hands_the_gateway_the_compactor_published_under_the_slot() {
     let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));

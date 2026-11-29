@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision, Risk};
 use prax_contract::auth::{CommandId, PrincipalId};
-use prax_contract::session::{Admission, AdmittedCommand, AgentRegistry, Compactor, RegistryError};
+use prax_contract::session::{Admission, AdmittedCommand, AgentRegistry, RegistryError};
 use prax_contract::session::{AgentId, SessionId};
 use prax_contract::session::{DerivedSurface, SessionEventData, SurfaceOp};
 use prax_contract::session::{SessionError, SessionStore, now_millis};
@@ -123,9 +123,6 @@ pub struct GatewayState {
     pub principal: PrincipalId,
     pending: Mutex<BTreeMap<String, PendingBridge>>,
     notices: tokio::sync::broadcast::Sender<ApprovalNotice>,
-    /// Post-turn context compaction (None until attached) — the
-    /// CONTRACT seam.
-    compaction: Option<Arc<dyn Compactor>>,
     /// The runtime permission-mode switch (None until attached): the
     /// `POST /v1/mode` route forwards mode names to it.
     mode_switch: Option<Arc<ModeSwitch>>,
@@ -173,7 +170,6 @@ impl GatewayState {
             principal: PrincipalId("operator".to_owned()),
             pending: Mutex::new(BTreeMap::new()),
             notices,
-            compaction: None,
             mode_switch: None,
         }
     }
@@ -349,24 +345,10 @@ impl GatewayState {
                     "the failed-turn",
                 );
             }
-            // Maintenance: compact when the session crossed the token
-            // threshold (best-effort — never fails anything user-facing).
-            // A failure is still NAMED durably: a persistently failing
-            // compaction would otherwise drive the session into
-            // context-length failures nobody can see.
-            if let Some(compaction) = gateway.compaction.as_ref()
-                && let Ok(handle) = gateway.sessions.open(&session)
-                && compaction.should_compact(&handle)
-                && let Err(error) = compaction.compact(&handle).await
-            {
-                warn_operator(&format!("gateway: compaction failed: {error}"));
-                ledger_session_note(
-                    gateway.sessions.as_ref(),
-                    &session,
-                    &format!("compaction failed: {error}"),
-                    "the compaction-failure",
-                );
-            }
+            // Post-turn compaction is the AGENT LOOP's turn boundary
+            // job now: the driver compacts (and names a failure
+            // durably) before the turn is reported, so every surface
+            // compacts alike. Triggering here too would compact twice.
         });
         Ok(true)
     }
@@ -513,8 +495,7 @@ fn warn_operator(message: &str) {
 /// Ledger one durable `SystemMessage` note on a session (best-effort):
 /// the model and every frontend see why something failed even when no
 /// operator watches stderr. `note_kind` names the note in the warnings
-/// ("the failed-turn", "the compaction-failure") so a refusal is still
-/// diagnosable.
+/// ("the failed-turn") so a refusal is still diagnosable.
 fn ledger_session_note(
     sessions: &dyn SessionStore,
     session: &SessionId,
@@ -544,13 +525,6 @@ fn ledger_session_note(
 }
 
 impl GatewayState {
-    /// Attach post-turn compaction (maintenance — never fatal).
-    #[must_use]
-    pub fn with_compaction(mut self, service: Arc<dyn Compactor>) -> Self {
-        self.compaction = Some(service);
-        self
-    }
-
     /// Attach the runtime permission-mode switch the composition root
     /// composed. Without one, `POST /v1/mode` honestly refuses: this
     /// gateway cannot switch modes.

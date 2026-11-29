@@ -1237,13 +1237,13 @@ impl cordis_core::Service for AgentRegistrySlot {
 // ---------------------------------------------------------------------------
 // The compactor seam
 //
-// Post-turn context maintenance as the gateway calls it: decide whether a
-// session crossed the threshold, and compact it now. The compaction plugin
-// implements the trait over its engine (summaries come from the
-// [`Summarizer`] seam above) and publishes it under `prax/compactor`
-// through [`CompactorSlot`]; the gateway resolves that slot and names no
-// compaction crate — an alternative strategy drops in without a gateway
-// edit.
+// Post-turn context maintenance as the agent loop's turn boundary calls
+// it: decide whether a session crossed the threshold, and compact it
+// now. The compaction plugin implements the trait over its engine
+// (summaries come from the [`Summarizer`] seam above) and publishes it
+// under `prax/compactor` through [`CompactorSlot`]; the loop resolves
+// that slot at the boundary and names no compaction crate — an
+// alternative strategy drops in without a loop edit.
 // ---------------------------------------------------------------------------
 
 /// Compaction failure.
@@ -1262,11 +1262,11 @@ pub enum CompactionError {
     TooShort,
 }
 
-/// The compactor seam: a frontend's post-turn maintenance checks and
-/// compacts a session through this interface. The compaction plugin
-/// implements it over its engine and publishes it as a
-/// [`CompactorSlot`]; a frontend resolves the slot and names no
-/// compaction crate.
+/// The compactor seam: post-turn maintenance (the agent loop's turn
+/// boundary) and a frontend's manual compaction check and compact a
+/// session through this interface. The compaction plugin implements it
+/// over its engine and publishes it as a [`CompactorSlot`]; a consumer
+/// resolves the slot and names no compaction crate.
 pub trait Compactor: Send + Sync {
     /// Whether the session has crossed the compaction threshold.
     fn should_compact(&self, session: &SessionHandle) -> bool;
@@ -1289,8 +1289,9 @@ pub trait Compactor: Send + Sync {
 
 /// The publishable wrapper for a [`Compactor`] under the `prax/compactor`
 /// slot (a trait object cannot carry the cordis `Service::NAME`; this
-/// newtype does). The compaction plugin publishes it; the gateway
-/// resolves it and sees only the trait.
+/// newtype does). The compaction plugin publishes it; consumers (the
+/// agent loop's turn boundary, a frontend's `/compact`) resolve it and
+/// see only the trait.
 pub struct CompactorSlot {
     /// The compactor implementation.
     pub compactor: Arc<dyn Compactor>,

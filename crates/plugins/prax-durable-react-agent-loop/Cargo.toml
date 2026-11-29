@@ -18,6 +18,10 @@ uuid = { workspace = true }
 # The concrete store is a test fixture only — production resolves the
 # contract `SessionStoreSlot`.
 prax-sessions = { workspace = true }
+# The real compaction engine, for the auto-compaction tests: the loop
+# resolves the compactor through the CONTRACT slot, and the tests mount
+# the real engine under it.
+prax-compaction = { workspace = true }
 prax-llm-openai-provider = { workspace = true }
 prax-approval = { workspace = true }
 prax-permission-policy = { workspace = true }

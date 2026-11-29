@@ -105,9 +105,10 @@ impl CompactionService {
     }
 }
 
-/// The same engine through the CONTRACT seam: the gateway's post-turn
-/// maintenance checks and compacts through `Compactor` and never names
-/// this crate. Both methods forward to their inherent siblings (inherent
+/// The same engine through the CONTRACT seam: the agent loop's
+/// turn-boundary maintenance (and a frontend's manual `/compact`)
+/// checks and compacts through `Compactor` and never names this
+/// crate. Both methods forward to their inherent siblings (inherent
 /// methods win name resolution, so the forwarding cannot recurse).
 impl prax_contract::session::Compactor for CompactionService {
     fn should_compact(&self, session: &SessionHandle) -> bool {

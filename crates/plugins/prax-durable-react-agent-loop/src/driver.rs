@@ -140,6 +140,13 @@ pub struct ReactDriver {
     /// consults it only while trusted, so an untrusted session reads
     /// nothing from the workspace at all.
     workspace_instructions: std::sync::OnceLock<Option<String>>,
+    /// The Cordis context the turn boundary resolves the OPTIONAL
+    /// post-turn compactor through (`prax/compactor`, the contract
+    /// [`CompactorSlot`]). Resolved at the boundary, not here — a
+    /// compaction plugin that applies after the loop still resolves.
+    /// `None` = a rig built by hand (`new` alone): the turn boundary
+    /// never consults a compactor and behaves exactly as before.
+    context: Option<cordis_core::Context>,
 }
 
 impl std::fmt::Debug for ReactDriver {
@@ -179,6 +186,7 @@ impl ReactDriver {
             available_skills: None,
             prompt_trust: None,
             workspace_instructions: std::sync::OnceLock::new(),
+            context: None,
         }
     }
 
@@ -211,6 +219,17 @@ impl ReactDriver {
     #[must_use]
     pub fn with_prompt_trust(mut self, source: PromptTrustSource) -> Self {
         self.prompt_trust = Some(source);
+        self
+    }
+
+    /// Wire the Cordis context the turn boundary resolves the OPTIONAL
+    /// post-turn compactor through. The assembling plugin passes its
+    /// own apply context; hand-built rigs skip this and keep the
+    /// pre-compaction behavior at the boundary — no slot lookup, no
+    /// marker, no note.
+    #[must_use]
+    pub fn with_context(mut self, context: cordis_core::Context) -> Self {
+        self.context = Some(context);
         self
     }
 }

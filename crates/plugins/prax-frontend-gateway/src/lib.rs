@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use cordis_core::{Context, Plugin};
 use prax_contract::approval::ApprovalLedgerSlot;
-use prax_contract::session::{AgentRegistrySlot, CompactorSlot, SessionStoreSlot};
+use prax_contract::session::{AgentRegistrySlot, SessionStoreSlot};
 
 use crate::http::GatewayRouter;
 use crate::state::GatewayState;
@@ -168,12 +168,10 @@ impl Plugin for GatewayPlugin {
             Arc::clone(&driver_slot.driver),
             self.token.clone(),
         );
-        // Post-turn compaction is optional maintenance: attach the
-        // compactor when the posture published one (`prax/compactor`),
-        // never name the compaction plugin.
-        if let Ok(compaction) = ctx.try_service::<CompactorSlot>() {
-            state = state.with_compaction(Arc::clone(&compaction.compactor));
-        }
+        // Post-turn compaction rides the AGENT LOOP's turn boundary:
+        // the driver resolves the compactor (`prax/compactor`) itself
+        // and names a failure durably — this gateway carries no second
+        // trigger, or every served turn would compact twice.
         // The mode switch is the composition root's data: attach it when
         // the boot wired one, so `POST /v1/mode` reaches the live policy
         // without this plugin ever naming the policy engine.

@@ -1175,12 +1175,12 @@ mod tests {
 
     use prax_agent_registry::registry::AgentRegistryService;
     use prax_contract::llm::{
-        AssembledAttempt, ContentBlock, FinishReason, ModelClient, ModelRoute,
+        AssembledAttempt, ContentBlock, FinishReason, ModelClient, ModelRoute, TokenUsage,
     };
     use prax_contract::orchestration::ChildTurnRunner;
     use prax_contract::prompt::SystemPrompt;
     use prax_contract::session::{
-        CompactionError, CompactionId, Compactor, SessionHandle, SessionStore,
+        CompactionError, CompactionId, Compactor, SessionHandle, SessionId, SessionStore,
     };
     use prax_contract::tool::{ToolExecutor, ToolRegistry};
     use prax_durable_react_agent_loop::driver::{BackoffPolicy, ReactDriver};
@@ -1623,6 +1623,92 @@ mod tests {
             outcome.contains("too short"),
             "/compact reached the real compactor through the slot: {outcome}"
         );
+        backend.shutdown_test_stack().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// THE user-visible auto-compaction fix: through the REAL TUI boot
+    /// (the production wiring, scripted model), a turn that leaves the
+    /// session past the configured threshold commits a `Compaction`
+    /// marker WITHOUT the user typing `/compact` — the loop's own turn
+    /// boundary does it. Red on the old tree: only the gateway's
+    /// post-turn hook ever compacted, and this boot has no gateway.
+    /// One turn stays under the compactor's log-length minimum, so the
+    /// marker waits for the second turn: the threshold policy decides,
+    /// never the loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tui_turn_past_the_threshold_auto_compacts() {
+        let root = boot_dir("tui-auto-compact");
+        let workspace = root.join("workspace");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        // Each turn reports 26k tokens — over the default 24,576
+        // threshold — but the log-length minimum (8 events) only
+        // clears on the second turn. The third reply is the
+        // summarizer's: the boot's compactor rides the same scripted
+        // model route, and the rig refuses an empty script.
+        let heavy = || {
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::Text {
+                    text: "settled answer".to_owned(),
+                }],
+                finish: FinishReason::Stop,
+                usage: Some(TokenUsage {
+                    input: 20_000,
+                    output: 6_000,
+                    ..TokenUsage::default()
+                }),
+                chunks: Vec::new(),
+            })
+        };
+        let summary_reply = || {
+            Ok(AssembledAttempt {
+                content: vec![ContentBlock::Text {
+                    text: "summary: the work so far".to_owned(),
+                }],
+                finish: FinishReason::Stop,
+                usage: None,
+                chunks: Vec::new(),
+            })
+        };
+        let mut backend = boot_scripted(workspace, data, vec![heavy(), heavy(), summary_reply()])
+            .await
+            .expect("the stack boots");
+        let session = backend.new_session().expect("session mints");
+        let markers = |backend: &LocalBackend, session: &SessionId| -> usize {
+            backend
+                .sessions
+                .open(session)
+                .expect("opens")
+                .events(None)
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        &event.data,
+                        prax_contract::session::SessionEventData::Compaction { .. }
+                    )
+                })
+                .count()
+        };
+
+        backend
+            .run_turn(&session, "first", &mut |_block| {})
+            .expect("the first turn settles");
+        assert_eq!(
+            markers(&backend, &session),
+            0,
+            "one turn is under the log-length minimum — no marker yet"
+        );
+
+        backend
+            .run_turn(&session, "second", &mut |_block| {})
+            .expect("the second turn settles");
+        assert_eq!(
+            markers(&backend, &session),
+            1,
+            "the second turn's boundary compacts — no /compact was typed"
+        );
+
         backend.shutdown_test_stack().await;
         let _ = std::fs::remove_dir_all(&root);
     }

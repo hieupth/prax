@@ -924,12 +924,13 @@ fn build_registry(
         registry.register_plugin("llm", llm_plugin(route, fallback_model()));
     }
     // The compaction plugin publishes `prax/compactor` in EVERY posture:
-    // the gateway's post-turn maintenance resolves it in serve boots,
-    // the TUI's `/compact` resolves it in gateway-less boots (round 5:
-    // it used to register only behind the gateway flag, which left the
-    // TUI's command dead at boot). The summarizer rides the same model
-    // route the agent loop drives, which every boot publishes — the
-    // `llm` entry above, or a caller's model override.
+    // the agent loop's turn-boundary maintenance resolves it in every
+    // boot (auto-compaction), the TUI's `/compact` resolves it too
+    // (round 5: the plugin used to register only behind the gateway
+    // flag, which left the TUI's command dead at boot). The summarizer
+    // rides the same model route the agent loop drives, which every
+    // boot publishes — the `llm` entry above, or a caller's model
+    // override.
     let summarizer = LlmSummarizer {
         ctx: ctx.clone(),
         route: route_config.model_route(),
