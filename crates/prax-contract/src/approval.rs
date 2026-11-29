@@ -40,7 +40,7 @@ use uuid::Uuid;
 /// What a human (or an authorized client acting for one) may decide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Decision {
+pub enum Verdict {
     /// Permit this exact operation once.
     AllowOnce,
     /// Reject it.
@@ -138,7 +138,7 @@ pub trait ApprovalLedger: Send + Sync {
         &self,
         session: &SessionId,
         approval: &ApprovalId,
-        decision: Decision,
+        decision: Verdict,
         now: Timestamp,
     ) -> Result<DecisionOutcome, String>;
 
@@ -244,7 +244,7 @@ pub struct ApprovalAsk {
 /// gateway rounds the request to a human.
 pub trait ApprovalDecider: Send + Sync {
     /// Decide one pending ask from what the asking tool disclosed.
-    fn decide(&self, ask: &ApprovalAsk) -> Decision;
+    fn decide(&self, ask: &ApprovalAsk) -> Verdict;
 }
 
 /// The publishable wrapper for an [`ApprovalDecider`] under the
@@ -327,7 +327,7 @@ mod tests {
             &self,
             _session: &SessionId,
             _approval: &ApprovalId,
-            _decision: Decision,
+            _decision: Verdict,
             _now: Timestamp,
         ) -> Result<DecisionOutcome, String> {
             Ok(DecisionOutcome::Decided {
@@ -373,7 +373,7 @@ mod tests {
                 .decide(
                     &session,
                     &pending.approval,
-                    Decision::AllowOnce,
+                    Verdict::AllowOnce,
                     Timestamp(1_001)
                 )
                 .expect("the fake decides through the seam"),
@@ -447,5 +447,21 @@ mod tests {
         // reads `"high"` and not a Rust variant name.
         assert_eq!(serde_json::to_value(Risk::High).unwrap(), "high");
         assert_eq!(Risk::default(), Risk::Low, "no warning is the default");
+    }
+
+    /// The human verdict's durable shape is byte-stable: the verdict
+    /// type itself carries no serde derives and never serialises, and
+    /// what it settles into the session log is the outcome vocabulary
+    /// below — wire.rs embeds `serde_json::to_value` of it verbatim.
+    #[test]
+    fn the_verdicts_durable_outcome_vocabulary_stays_byte_identical() {
+        assert_eq!(
+            serde_json::to_value(ApprovalOutcome::AllowedOnce).unwrap(),
+            "AllowedOnce"
+        );
+        assert_eq!(
+            serde_json::to_value(ApprovalOutcome::Rejected).unwrap(),
+            "Rejected"
+        );
     }
 }

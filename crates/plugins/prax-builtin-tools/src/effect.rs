@@ -15,8 +15,8 @@
 use std::sync::{Arc, Mutex};
 
 use prax_contract::approval::{
-    ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, ApprovalRequest,
-    Decision as ApprovalDecision, Recheck, Risk,
+    ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, ApprovalRequest, Recheck, Risk,
+    Verdict,
 };
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::{EffectStatus, Error, PolicyRef, Receipt};
@@ -25,7 +25,7 @@ use prax_contract::llm::ContentBlock;
 use prax_contract::session::{
     AgentId, FileSnapshot, OperationId, SessionId, Timestamp, now_millis,
 };
-use prax_contract::tool::{Decision as PolicyDecision, NamespacedName, ToolOutcome, VerdictPolicy};
+use prax_contract::tool::{Decision, NamespacedName, ToolOutcome, VerdictPolicy};
 
 /// One opened ledger transaction: the intent is durable; the dispatch
 /// marker and the one settlement are still owed. `policy` names the
@@ -287,11 +287,11 @@ pub(crate) fn round_ask_to_decider(
         risk: ask.risk,
     });
     let decision = match asked {
-        ApprovalDecision::AllowOnce => ApprovalDecision::AllowOnce,
-        _ => ApprovalDecision::Reject,
+        Verdict::AllowOnce => Verdict::AllowOnce,
+        _ => Verdict::Reject,
     };
     let recorded = approval.decide(session, &pending.approval, decision, now_millis());
-    if recorded.is_err() || decision != ApprovalDecision::AllowOnce {
+    if recorded.is_err() || decision != Verdict::AllowOnce {
         return None;
     }
     Some(pending.approval)
@@ -421,13 +421,13 @@ impl GuardChain {
         &self,
         session: &SessionId,
         tool: &NamespacedName,
-        decision: &PolicyDecision,
+        decision: &Decision,
         ask: AskSpec,
     ) -> Result<Option<ApprovalId>, Box<ToolOutcome>> {
         let sealed = self.policy.seal(decision.clone());
         let approval = match decision {
-            PolicyDecision::Deny { reason } => return Err(Box::new(refused(reason))),
-            PolicyDecision::Ask { reason } => match self.ask(session, reason, ask) {
+            Decision::Deny { reason } => return Err(Box::new(refused(reason))),
+            Decision::Ask { reason } => match self.ask(session, reason, ask) {
                 Some(approval) => Some(approval),
                 None => {
                     return Err(Box::new(refused(&format!(
@@ -435,7 +435,7 @@ impl GuardChain {
                     ))));
                 }
             },
-            PolicyDecision::Allow => None,
+            Decision::Allow => None,
             _ => return Err(Box::new(refused("policy verdict of an unknown kind"))),
         };
         if !self.policy.still_current(&sealed) {

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use prax_approval::approval::{
-    ApprovalError, ApprovalRequest, ApprovalService, Decision, DecisionOutcome, Recheck,
+    ApprovalError, ApprovalRequest, ApprovalService, DecisionOutcome, Recheck, Verdict,
 };
 use prax_contract::auth::PrincipalId;
 use prax_contract::session::broadcast;
@@ -70,12 +70,12 @@ fn racing_deciders_produce_exactly_one_decision() {
         .decide(
             &session,
             &pending.approval,
-            Decision::AllowOnce,
+            Verdict::AllowOnce,
             now_millis(),
         )
         .expect("first decides");
     let second = service
-        .decide(&session, &pending.approval, Decision::Reject, now_millis())
+        .decide(&session, &pending.approval, Verdict::Reject, now_millis())
         .expect("second is contained");
     assert!(matches!(
         first,
@@ -104,7 +104,7 @@ fn expiry_is_deny_even_for_an_allow() {
         .decide(
             &session,
             &pending.approval,
-            Decision::AllowOnce,
+            Verdict::AllowOnce,
             Timestamp(5_000),
         )
         .expect("decides");
@@ -130,7 +130,7 @@ fn recheck_binds_the_exact_payload() {
         .decide(
             &session,
             &pending.approval,
-            Decision::AllowOnce,
+            Verdict::AllowOnce,
             now_millis(),
         )
         .expect("allows");
@@ -202,7 +202,7 @@ fn a_refused_audit_append_leaves_the_request_answerable() {
         .decide(
             &session,
             &pending.approval,
-            Decision::AllowOnce,
+            Verdict::AllowOnce,
             now_millis(),
         )
         .expect_err("the refused append surfaces");
@@ -229,7 +229,7 @@ fn a_refused_audit_append_leaves_the_request_answerable() {
         .decide(
             &session,
             &pending.approval,
-            Decision::AllowOnce,
+            Verdict::AllowOnce,
             now_millis(),
         )
         .expect("the retry decides");
@@ -260,7 +260,7 @@ fn decisions_survive_a_service_restart() {
         .decide(
             &session,
             &allowed.approval,
-            Decision::AllowOnce,
+            Verdict::AllowOnce,
             now_millis(),
         )
         .expect("allows");
@@ -268,7 +268,7 @@ fn decisions_survive_a_service_restart() {
         .request(&session, request("deny-me", 60_000), now_millis())
         .expect("records");
     service
-        .decide(&session, &rejected.approval, Decision::Reject, now_millis())
+        .decide(&session, &rejected.approval, Verdict::Reject, now_millis())
         .expect("rejects");
 
     // The restart: a brand-new service over the SAME session store.
@@ -290,7 +290,7 @@ fn decisions_survive_a_service_restart() {
         .decide(
             &session,
             &allowed.approval,
-            Decision::AllowOnce,
+            Verdict::AllowOnce,
             now_millis(),
         )
         .expect("contained");
@@ -325,7 +325,7 @@ fn decisions_survive_a_service_restart() {
         .decide(
             &session,
             &pending.approval,
-            Decision::AllowOnce,
+            Verdict::AllowOnce,
             now_millis(),
         )
         .expect("decides");
@@ -502,7 +502,7 @@ fn the_service_rides_the_contract_seam_over_a_foreign_store() {
         .decide(
             &session,
             &pending.approval,
-            Decision::AllowOnce,
+            Verdict::AllowOnce,
             now_millis(),
         )
         .expect("decides into the foreign store");
@@ -549,7 +549,7 @@ fn the_service_rides_the_contract_seam_over_a_foreign_store() {
         "the durable allow authorizes dispatch after a restart"
     );
     let again = restarted
-        .decide(&session, &pending.approval, Decision::Reject, now_millis())
+        .decide(&session, &pending.approval, Verdict::Reject, now_millis())
         .expect("contained");
     assert!(
         matches!(

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use prax_approval::approval::ApprovalService;
 use prax_builtin_tools::{Always, RunTool};
-use prax_contract::approval::Decision as ApprovalDecision;
+use prax_contract::approval::Verdict;
 use prax_contract::llm::{ContentBlock, FinishReason, LlmFailure, LlmRequest, ModelRoute};
 use prax_contract::prompt::SystemPrompt;
 use prax_contract::session::SessionStore;
@@ -99,7 +99,7 @@ fn rig(model: Arc<dyn ModelClient>) -> (Arc<ReactDriver>, Arc<dyn SessionStore>,
         Arc::new(ApprovalService::new(Arc::clone(&sessions))),
         Arc::clone(&checkpoint),
     ));
-    run.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    run.attach_decider(Arc::new(Always(Verdict::AllowOnce)));
     let run_impl: Arc<dyn prax_tools::registry::ToolImpl> = run;
     registry.register(run_impl).expect("run registers");
 

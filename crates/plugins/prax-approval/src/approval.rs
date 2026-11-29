@@ -26,7 +26,7 @@ pub enum ApprovalError {
 /// pending handle, the decision outcome, and the recheck verdict);
 /// re-exported so existing paths keep working.
 pub use prax_contract::approval::{
-    ApprovalRequest, Decision, DecisionOutcome, PendingApproval, Recheck,
+    ApprovalRequest, DecisionOutcome, PendingApproval, Recheck, Verdict,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,7 +211,7 @@ impl ApprovalService {
         &self,
         session: &SessionId,
         approval: &ApprovalId,
-        decision: Decision,
+        decision: Verdict,
         now: Timestamp,
     ) -> Result<DecisionOutcome, ApprovalError> {
         let mut records = self.records_for(session);
@@ -229,7 +229,7 @@ impl ApprovalService {
             ApprovalOutcome::Unavailable
         } else {
             match decision {
-                Decision::AllowOnce => ApprovalOutcome::AllowedOnce,
+                Verdict::AllowOnce => ApprovalOutcome::AllowedOnce,
                 // Reject and any future kind deny — deny-by-default is
                 // the service's whole posture.
                 _ => ApprovalOutcome::Rejected,
@@ -306,7 +306,7 @@ impl prax_contract::approval::ApprovalLedger for ApprovalService {
         &self,
         session: &SessionId,
         approval: &ApprovalId,
-        decision: Decision,
+        decision: Verdict,
         now: Timestamp,
     ) -> Result<DecisionOutcome, String> {
         self.decide(session, approval, decision, now)

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision, Risk};
+use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Risk, Verdict};
 use prax_contract::auth::{CommandId, PrincipalId};
 use prax_contract::session::{Admission, AdmittedCommand, AgentRegistry, RegistryError};
 use prax_contract::session::{AgentId, SessionId};
@@ -426,7 +426,7 @@ impl std::fmt::Debug for HumanDecider {
 }
 
 impl ApprovalDecider for HumanDecider {
-    fn decide(&self, ask: &ApprovalAsk) -> ApprovalDecision {
+    fn decide(&self, ask: &ApprovalAsk) -> Verdict {
         let approval = uuid::Uuid::new_v4().to_string();
         let ttl = approval_bridge_timeout();
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
@@ -461,8 +461,8 @@ impl ApprovalDecider for HumanDecider {
         // Blocks the executor thread until answered, rejected by a turn
         // cancel, or timed out; timeout is deny either way.
         match reply_rx.recv_timeout(ttl) {
-            Ok(ApprovalAnswer::Allow) => ApprovalDecision::AllowOnce,
-            Ok(ApprovalAnswer::Reject) => ApprovalDecision::Reject,
+            Ok(ApprovalAnswer::Allow) => Verdict::AllowOnce,
+            Ok(ApprovalAnswer::Reject) => Verdict::Reject,
             // The answer window closed with nobody answering — including
             // the sender side being gone (a concurrent `respond` already
             // removed the entry). The ask is durably denied, so the
@@ -474,7 +474,7 @@ impl ApprovalDecider for HumanDecider {
                     .lock()
                     .expect("approval bridge lock poisoned")
                     .remove(&approval_id);
-                ApprovalDecision::Reject
+                Verdict::Reject
             }
         }
     }

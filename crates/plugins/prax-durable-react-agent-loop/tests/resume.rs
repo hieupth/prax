@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use prax_approval::approval::ApprovalService;
 use prax_builtin_tools::{Always, RunTool};
-use prax_contract::approval::Decision as ApprovalDecision;
+use prax_contract::approval::Verdict;
 use prax_contract::auth::PrincipalId;
 use prax_contract::error::PolicyRef;
 use prax_contract::llm::{
@@ -93,7 +93,7 @@ fn rig_over(
         Arc::new(ApprovalService::new(Arc::clone(&sessions))),
         Arc::clone(&checkpoint),
     ));
-    run.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    run.attach_decider(Arc::new(Always(Verdict::AllowOnce)));
     let run_impl: Arc<dyn prax_tools::registry::ToolImpl> = run;
     registry.register(run_impl).expect("run registers");
 

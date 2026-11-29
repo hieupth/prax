@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use prax_contract::approval::{
-    ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, Decision as ApprovalDecision,
-    Recheck, Risk,
+    ApprovalAsk, ApprovalDecider, ApprovalId, ApprovalLedger, Recheck, Risk, Verdict,
 };
 use prax_contract::background::BackgroundRegistry;
 use prax_contract::error::{CancelCause, EffectStatus, Error, PolicyRef, Receipt};
@@ -54,7 +53,7 @@ enum DispatchMode {
 }
 
 /// A decider that always answers one way (tests, operator presets).
-pub struct Always(pub ApprovalDecision);
+pub struct Always(pub Verdict);
 
 impl std::fmt::Debug for Always {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -63,7 +62,7 @@ impl std::fmt::Debug for Always {
 }
 
 impl ApprovalDecider for Always {
-    fn decide(&self, _ask: &ApprovalAsk) -> ApprovalDecision {
+    fn decide(&self, _ask: &ApprovalAsk) -> Verdict {
         self.0
     }
 }
@@ -894,9 +893,9 @@ mod tests {
     struct SlowAllow;
 
     impl ApprovalDecider for SlowAllow {
-        fn decide(&self, _ask: &ApprovalAsk) -> ApprovalDecision {
+        fn decide(&self, _ask: &ApprovalAsk) -> Verdict {
             std::thread::sleep(Duration::from_millis(5));
-            ApprovalDecision::AllowOnce
+            Verdict::AllowOnce
         }
     }
 
@@ -1075,7 +1074,7 @@ mod tests {
             &self,
             _session: &SessionId,
             _approval: &ApprovalId,
-            _decision: ApprovalDecision,
+            _decision: Verdict,
             _now: Timestamp,
         ) -> Result<DecisionOutcome, String> {
             Ok(DecisionOutcome::Decided {
@@ -1130,7 +1129,7 @@ mod tests {
             Arc::clone(&ledger),
             Arc::new(CheckpointPolicyService::new(sessions)),
         );
-        tool.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+        tool.attach_decider(Arc::new(Always(Verdict::AllowOnce)));
         let outcome = tool.invoke_ctx(
             &ToolContext {
                 session: SessionId(session.0),
@@ -1155,9 +1154,9 @@ mod tests {
     struct RecordingDecider(Arc<Mutex<Option<ApprovalAsk>>>);
 
     impl ApprovalDecider for RecordingDecider {
-        fn decide(&self, ask: &ApprovalAsk) -> ApprovalDecision {
+        fn decide(&self, ask: &ApprovalAsk) -> Verdict {
             *self.0.lock().expect("recording decider lock poisoned") = Some(ask.clone());
-            ApprovalDecision::Reject
+            Verdict::Reject
         }
     }
 

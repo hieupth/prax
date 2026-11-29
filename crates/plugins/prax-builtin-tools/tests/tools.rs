@@ -10,7 +10,7 @@ use prax_approval::approval::ApprovalService;
 use prax_builtin_tools::{
     Always, FindTool, RunTool, SearchTool, ViewTool, WorkspaceRoot, WriteTool,
 };
-use prax_contract::approval::Decision as ApprovalDecision;
+use prax_contract::approval::Verdict;
 use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Risk};
 use prax_contract::error::Error;
 use prax_contract::sandbox::{EnforcementReport, SandboxError, SandboxMode, SandboxPreflight};
@@ -379,7 +379,7 @@ fn run_ask_with_decider_allow_once_executes() {
     let rig = rig();
     let executor = stub(0, "built\n");
     let tool = run_with(&rig, Effect::Ask, Arc::clone(&executor));
-    tool.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    tool.attach_decider(Arc::new(Always(Verdict::AllowOnce)));
     let outcome = tool
         .invoke_with_session(
             &run_ctx(&rig.session),
@@ -502,12 +502,12 @@ fn run_rejects_malformed_and_over_ceiling_timeouts_with_feedback() {
 struct Capture(Arc<Mutex<Option<String>>>);
 
 impl ApprovalDecider for Capture {
-    fn decide(&self, ask: &ApprovalAsk) -> ApprovalDecision {
+    fn decide(&self, ask: &ApprovalAsk) -> Verdict {
         self.0
             .lock()
             .expect("capture lock poisoned")
             .replace(ask.operation_hash.clone());
-        ApprovalDecision::Reject
+        Verdict::Reject
     }
 }
 
@@ -555,12 +555,12 @@ fn run_operation_hash_is_a_stable_published_digest() {
 struct CaptureRisk(Arc<Mutex<Option<Risk>>>);
 
 impl ApprovalDecider for CaptureRisk {
-    fn decide(&self, ask: &ApprovalAsk) -> ApprovalDecision {
+    fn decide(&self, ask: &ApprovalAsk) -> Verdict {
         self.0
             .lock()
             .expect("capture lock poisoned")
             .replace(ask.risk);
-        ApprovalDecision::Reject
+        Verdict::Reject
     }
 }
 

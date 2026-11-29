@@ -30,7 +30,7 @@
 //!
 //! ```
 //! use prax_approval::approval::{
-//!     ApprovalRequest, ApprovalService, Decision, DecisionOutcome, Recheck,
+//!     ApprovalRequest, ApprovalService, DecisionOutcome, Recheck, Verdict,
 //! };
 //! use prax_contract::approval::{ApprovalId};
 //! use prax_contract::auth::{PrincipalId};
@@ -57,7 +57,7 @@
 //! // A human allows it once; the dispatch recheck must still match the
 //! // exact payload and the clock.
 //! let outcome = service
-//!     .decide(&session.id(), &pending.approval, Decision::AllowOnce, now_millis())
+//!     .decide(&session.id(), &pending.approval, Verdict::AllowOnce, now_millis())
 //!     .expect("first decision wins");
 //! assert!(matches!(outcome, DecisionOutcome::Decided { .. }));
 //! assert_eq!(

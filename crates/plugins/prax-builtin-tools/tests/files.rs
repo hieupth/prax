@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use prax_approval::approval::ApprovalService;
 use prax_builtin_tools::{Always, EditTool, ReadTool, ViewTool, WorkspaceRoot, WriteTool};
-use prax_contract::approval::Decision as ApprovalDecision;
+use prax_contract::approval::Verdict;
 use prax_contract::error::{EffectStatus, Error};
 use prax_contract::llm::ContentBlock;
 use prax_contract::session::{OperationEvent, SessionEventData, SessionId, SessionStore};
@@ -1040,7 +1040,7 @@ fn an_allowonce_answer_lets_the_write_run() {
         Arc::new(ApprovalService::new(Arc::clone(&rig.sessions))),
         Arc::clone(&rig.checkpoint),
     );
-    write.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    write.attach_decider(Arc::new(Always(Verdict::AllowOnce)));
     let outcome = call(
         &write,
         &rig,
@@ -1068,7 +1068,7 @@ fn a_reject_answer_refuses_the_write() {
         Arc::new(ApprovalService::new(Arc::clone(&rig.sessions))),
         Arc::clone(&rig.checkpoint),
     );
-    write.attach_decider(Arc::new(Always(ApprovalDecision::Reject)));
+    write.attach_decider(Arc::new(Always(Verdict::Reject)));
     let outcome = call(
         &write,
         &rig,
@@ -1121,7 +1121,7 @@ fn an_ask_verdict_gates_the_edit() {
         "the refused edit mutated nothing"
     );
 
-    edit.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    edit.attach_decider(Arc::new(Always(Verdict::AllowOnce)));
     let outcome = call_edit(
         &edit,
         &rig,

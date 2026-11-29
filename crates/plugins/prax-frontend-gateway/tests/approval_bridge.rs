@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use axum::serve;
 use futures_util::StreamExt;
-use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision};
+use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Verdict};
 use prax_contract::auth::PrincipalId;
 use prax_contract::session::{
     Admission, AdmittedCommand, AgentEntry, AgentId, AgentRegistry, AssistantDelta, OperationId,
@@ -158,7 +158,7 @@ async fn expired_and_timed_out_bridges_leave_the_pending_view() {
         .expect("the bridge thread reports its decision");
     assert_eq!(
         decision,
-        Decision::Reject,
+        Verdict::Reject,
         "an unanswered window is a denial"
     );
     assert!(

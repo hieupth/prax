@@ -11,8 +11,8 @@ use std::time::Duration;
 use cordis_core::Plugin;
 use prax_builtin_tools::{Always, BuiltinToolsPlugin, RunTool, WorkspaceRoot, WriteTool};
 use prax_contract::approval::{
-    ApprovalId, ApprovalLedger, ApprovalLedgerSlot, ApprovalRequest, Decision as ApprovalDecision,
-    DecisionOutcome, PendingApproval, Recheck,
+    ApprovalId, ApprovalLedger, ApprovalLedgerSlot, ApprovalRequest, DecisionOutcome,
+    PendingApproval, Recheck, Verdict,
 };
 use prax_contract::auth::PrincipalId;
 use prax_contract::background::{
@@ -29,8 +29,8 @@ use prax_contract::terminal::{
     TerminalExecutor, TerminalExecutorService, TerminalFailure, TerminalOutput,
 };
 use prax_contract::tool::{
-    Decision as PolicyDecision, NamespacedName, SealedDecision, ToolContext, ToolImpl, ToolOutcome,
-    ToolRegistrySlot, VerdictPolicy, VerdictPolicySlot,
+    Decision, NamespacedName, SealedDecision, ToolContext, ToolImpl, ToolOutcome, ToolRegistrySlot,
+    VerdictPolicy, VerdictPolicySlot,
 };
 use prax_tools::registry::ToolRegistryService;
 
@@ -111,11 +111,11 @@ impl FlippingPolicy {
 }
 
 impl VerdictPolicy for FlippingPolicy {
-    fn decide(&self, _tool: &NamespacedName) -> PolicyDecision {
-        PolicyDecision::Allow
+    fn decide(&self, _tool: &NamespacedName) -> Decision {
+        Decision::Allow
     }
 
-    fn seal(&self, decision: PolicyDecision) -> SealedDecision {
+    fn seal(&self, decision: Decision) -> SealedDecision {
         SealedDecision {
             decision,
             policy_revision: 1,
@@ -133,13 +133,13 @@ impl VerdictPolicy for FlippingPolicy {
 struct AskingPolicy;
 
 impl VerdictPolicy for AskingPolicy {
-    fn decide(&self, tool: &NamespacedName) -> PolicyDecision {
-        PolicyDecision::Ask {
+    fn decide(&self, tool: &NamespacedName) -> Decision {
+        Decision::Ask {
             reason: format!("`{tool}` requires approval"),
         }
     }
 
-    fn seal(&self, decision: PolicyDecision) -> SealedDecision {
+    fn seal(&self, decision: Decision) -> SealedDecision {
         SealedDecision {
             decision,
             policy_revision: 1,
@@ -194,7 +194,7 @@ impl ApprovalLedger for ScriptedApproval {
         &self,
         _session: &SessionId,
         _approval: &ApprovalId,
-        decision: ApprovalDecision,
+        decision: Verdict,
         _now: Timestamp,
     ) -> Result<DecisionOutcome, String> {
         self.steps
@@ -637,7 +637,7 @@ fn an_approval_ledger_fake_carries_an_ask_verdict_to_dispatch() {
         Arc::clone(&approval),
         Arc::clone(&ledger),
     );
-    run.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    run.attach_decider(Arc::new(Always(Verdict::AllowOnce)));
     let outcome = run
         .invoke_with_session(
             &tool_ctx(),
@@ -674,7 +674,7 @@ fn an_approval_ledger_fake_that_no_longer_allows_refuses_the_dispatch() {
         ScriptedApproval::answering(Recheck::Deny),
         Arc::clone(&ledger),
     );
-    run.attach_decider(Arc::new(Always(ApprovalDecision::AllowOnce)));
+    run.attach_decider(Arc::new(Always(Verdict::AllowOnce)));
     let outcome = run
         .invoke_with_session(&tool_ctx(), &serde_json::json!({ "command": "rm -rf /" }))
         .expect("run handles sessions");

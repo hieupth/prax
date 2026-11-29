@@ -5,7 +5,7 @@
 
 use prax_user_sim::rig;
 
-use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Decision as ApprovalDecision};
+use prax_contract::approval::{ApprovalAsk, ApprovalDecider, Verdict};
 use prax_contract::llm::FinishReason;
 use prax_contract::tool::ToolOutcome;
 use prax_contract::turn::TurnDriverSlot;
@@ -177,9 +177,7 @@ async fn uc3_approval_reject_records_once() {
             Arc::clone(&sim.sessions),
         )),
     );
-    run.attach_decider(Arc::new(prax_builtin_tools::Always(
-        ApprovalDecision::Reject,
-    )));
+    run.attach_decider(Arc::new(prax_builtin_tools::Always(Verdict::Reject)));
     let outcome = run
         .invoke_with_session(
             &ctx_for(&sim.session),
@@ -2685,9 +2683,9 @@ impl std::fmt::Debug for RecordingAllow {
 }
 
 impl ApprovalDecider for RecordingAllow {
-    fn decide(&self, _ask: &ApprovalAsk) -> ApprovalDecision {
+    fn decide(&self, _ask: &ApprovalAsk) -> Verdict {
         *self.asks.lock().expect("ask count lock poisoned") += 1;
-        ApprovalDecision::AllowOnce
+        Verdict::AllowOnce
     }
 }
 
@@ -2704,12 +2702,12 @@ impl std::fmt::Debug for RecordingReject {
 }
 
 impl ApprovalDecider for RecordingReject {
-    fn decide(&self, ask: &ApprovalAsk) -> ApprovalDecision {
+    fn decide(&self, ask: &ApprovalAsk) -> Verdict {
         self.seen
             .lock()
             .expect("seen asks lock poisoned")
             .push(ask.summary.clone());
-        ApprovalDecision::Reject
+        Verdict::Reject
     }
 }
 
