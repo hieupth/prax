@@ -98,6 +98,7 @@ prax-orchestration = { path = "crates/plugins/prax-orchestration" }
 prax-tool-subagent-control = { path = "crates/plugins/prax-tool-subagent-control" }
 prax-frontend-gateway = { path = "crates/plugins/prax-frontend-gateway" }
 prax-gateway-client = { path = "crates/prax-gateway-client" }
+prax-tui = { path = "crates/prax-tui" }
 prax = { path = "crates/prax" }
 ratatui = "0.29"
 crossterm = "0.28"

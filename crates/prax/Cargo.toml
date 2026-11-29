@@ -23,6 +23,7 @@ prax-skill = { workspace = true }
 prax-sandbox-linux = { workspace = true }
 prax-frontend-gateway = { workspace = true }
 axum = { workspace = true }
+prax-tui = { workspace = true }
 toml = "0.8"
 uuid = { workspace = true }
 prax-approval = { workspace = true }
@@ -38,6 +39,7 @@ nix = { workspace = true }
 [dev-dependencies]
 reqwest = { workspace = true }
 tokio-util = { workspace = true }
+prax-gateway-client = { workspace = true }
 
 [lints]
 workspace = true

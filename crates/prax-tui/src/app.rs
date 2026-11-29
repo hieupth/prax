@@ -1969,7 +1969,7 @@ mod tests {
 // ---------- WORKSPACE TRUST (pd6-trust) ----------
 
 /// A backend that tracks its trusted state, seeded to the restricted
-/// boot posture — the shape the real `LocalBackend` presents before
+/// posture — the shape the real gateway backend presents before
 /// `/trust`.
 #[cfg(test)]
 struct TrustBackend(std::sync::Mutex<bool>);

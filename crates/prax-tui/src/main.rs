@@ -1,9 +1,11 @@
-//! prax-tui — the binary: interactive (crossterm) or scripted
-//! (`--test-script`).
+//! prax-tui — the standalone binary: a thin shell over the gateway
+//! client. It attaches to a RUNNING gateway — the endpoint comes from
+//! the same environment the server reads (`PRAX_PORT`, default 7481;
+//! `PRAX_GATEWAY_TOKEN`) — and adds no flag beyond the resume flags.
 //!
 //! ```text
-//! prax-tui                          interactive over the real stack
-//! prax-tui --continue               reopen the most recent session
+//! prax-tui                          interactive against the gateway
+//! prax-tui --continue               reopen the most recently modified session
 //! prax-tui --resume <session-id>    reopen exactly that session
 //! prax-tui --test-script <file>     headless scripted run (fake backend)
 //! ```
@@ -16,16 +18,22 @@
 
 use prax_tui::app::App;
 use prax_tui::backend::ChatBackend;
-use prax_tui::events::{CrosstermEvents, EventSource, KeyEvent, ScriptedEvents, TermEvent};
+use prax_tui::events::EventSource as _;
+use prax_tui::events::{KeyEvent, ScriptedEvents, TermEvent};
+use prax_tui::gateway::Resume;
+use prax_tui::run_against;
 
 // A CLI's own stdout is its face; printing is the point.
+
+/// The default gateway port — the same default the server resolves.
+const DEFAULT_PORT: u16 = 7481;
 
 /// Where the conversation starts.
 enum Start {
     /// No flag: a fresh conversation.
     Fresh,
-    /// `--continue`: reopen the most recently modified session log in
-    /// the data dir.
+    /// `--continue`: reopen the most recently modified session on the
+    /// gateway.
     Continue,
     /// `--resume <id>`: reopen exactly that session.
     Resume(prax_contract::session::SessionId),
@@ -55,7 +63,17 @@ fn main() {
             _ => usage(),
         }
     }
-    let code = match run(script, start) {
+    let port = std::env::var("PRAX_PORT")
+        .ok()
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
+    let token = std::env::var("PRAX_GATEWAY_TOKEN").ok();
+    let resume = match start {
+        Start::Fresh => Resume::Fresh,
+        Start::Continue => Resume::Continue,
+        Start::Resume(id) => Resume::Session(id),
+    };
+    let code = match run(script, port, token, resume) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("prax-tui: {error}");
@@ -71,7 +89,7 @@ fn usage() -> ! {
 }
 
 /// The scripted backend used by --test-script: replies with one canned
-/// tool call + final text per turn, no API, no boot.
+/// tool call + final text per turn, no gateway, no attach.
 struct FakeBackend {
     turn: std::sync::atomic::AtomicUsize,
 }
@@ -112,127 +130,27 @@ impl ChatBackend for FakeBackend {
     }
 }
 
-fn run(script: Option<String>, start: Start) -> Result<(), String> {
+fn run(
+    script: Option<String>,
+    port: u16,
+    token: Option<String>,
+    resume: Resume,
+) -> Result<(), String> {
     let dir = std::env::current_dir()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "prax".to_owned());
 
     match script {
-        None => interactive(dir, start),
+        None => run_against(port, token, resume),
         Some(path) => {
-            if !matches!(start, Start::Fresh) {
+            if !matches!(resume, Resume::Fresh) {
                 return Err("--test-script runs a fresh scripted conversation; \
                             drop --continue/--resume"
                     .to_owned());
             }
             scripted(dir, &path)
         }
-    }
-}
-
-/// The session id the start flag names: the most recently modified log
-/// for `--continue` (the JSONL backend's `<data_dir>/sessions` layout —
-/// the same directory the boot wires), the given id for `--resume`.
-fn start_session(
-    start: Start,
-    data_dir: &std::path::Path,
-) -> Result<prax_contract::session::SessionId, String> {
-    match start {
-        Start::Fresh => Err("no session to open without --continue/--resume".to_owned()),
-        Start::Continue => prax_sessions::list_recent_sessions(&data_dir.join("sessions"))
-            .into_iter()
-            .next()
-            .map(|(id, _)| id)
-            .ok_or_else(|| "no previous session to continue".to_owned()),
-        Start::Resume(session) => Ok(session),
-    }
-}
-
-fn interactive(dir: String, start: Start) -> Result<(), String> {
-    let workspace = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    let data_dir = std::env::var("PRAX_DATA_DIR").map_or_else(
-        |_| std::path::PathBuf::from("/tmp/prax-data"),
-        std::path::PathBuf::from,
-    );
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let backend = rt.block_on(prax_tui::backend::LocalBackend::boot(
-        workspace,
-        data_dir.clone(),
-    ))?;
-    // The status line's model label is the boot's own resolved route
-    // name (fx4-tui-fixes).
-    let mut app = App::new(dir, backend.label());
-    // The resume flags land BEFORE the first frame: the transcript
-    // opens already showing the persisted conversation, and the
-    // reopened id is the conversation (the next turn appends to it).
-    if !matches!(start, Start::Fresh) {
-        let session = start_session(start, &data_dir)?;
-        let replayed = rt.block_on(backend.reopen(&session))?;
-        app.replay_history(replayed.blocks, replayed.turns);
-        app.status.todo = replayed.todo;
-    }
-    // The turn worker owns turn execution off the UI thread; the event
-    // loop drains its Block updates on ticks, so frames keep drawing
-    // while a turn runs.
-    let backend: std::sync::Arc<dyn ChatBackend> = std::sync::Arc::new(backend);
-    let worker = prax_tui::app::TurnWorker::spawn(backend);
-    let (link, mut join) = worker.split();
-    app.attach_turns(link);
-    let mut events = CrosstermEvents::new();
-
-    crossterm::terminal::enable_raw_mode().map_err(|e| e.to_string())?;
-    let _guard = RawModeGuard;
-    // INPUT AFFORDANCES (p0b-input-affordances): mouse capture (the
-    // wheel scrolls the transcript) and bracketed paste (multi-line
-    // paste reaches the input). Best-effort: a terminal that refuses
-    // them still works, just without wheel/paste. Undone in the
-    // guard's Drop.
-    let _ = crossterm::execute!(
-        std::io::stdout(),
-        crossterm::event::EnableMouseCapture,
-        crossterm::event::EnableBracketedPaste,
-    );
-    let mut terminal = ratatui::init();
-
-    loop {
-        terminal
-            .draw(|f| prax_tui::render::draw(f, &mut app))
-            .map_err(|e| e.to_string())?;
-        if app.quit {
-            break;
-        }
-        let event = events.next_event();
-        app.on_event(event);
-    }
-    ratatui::restore();
-    // Best-effort cancel, then release the request sender (the worker
-    // exits its loop) and wait for the turn to settle.
-    if app.mode == prax_tui::Mode::Working
-        && let Some(link) = &app.turns
-    {
-        link.cancel();
-    }
-    drop(app);
-    join.join();
-    Ok(())
-}
-
-/// Restore cooked mode on any exit path.
-struct RawModeGuard;
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        // INPUT AFFORDANCES (p0b-input-affordances): undo the enables
-        // above, best-effort, before raw mode goes.
-        let _ = crossterm::execute!(
-            std::io::stdout(),
-            crossterm::event::DisableBracketedPaste,
-            crossterm::event::DisableMouseCapture,
-        );
-        let _ = crossterm::terminal::disable_raw_mode();
     }
 }
 

@@ -4,6 +4,8 @@
 //! prax                      serve: full stack + gateway HTTP+SSE on 7481
 //! prax --tui                the TUI over the gateway: full stack, gateway on
 //!                           an ephemeral loopback port, bearer-gated
+//! prax --tui --continue     the same, reopening the most recent session
+//! prax --tui --resume ID    the same, reopening exactly that session
 //! prax --turn "..."         one headless agent turn (no gateway)
 //! prax --turn "..." --output-format json
 //!                           the same turn as one JSON report object on stdout
@@ -58,19 +60,24 @@ enum Mode {
 }
 
 /// One parsed invocation: the posture, its prompt (one-shot modes
-/// only), and the report format.
+/// only), the report format, and where the TUI conversation starts.
 struct Invocation {
     mode: Mode,
     prompt: Option<String>,
     format: print::OutputFormat,
+    resume: prax_tui::Resume,
 }
 
-/// The usage text; documents the surface flags and both one-shot flags.
-const USAGE: &str = "usage: prax [--tui | --headless] [--turn \"message\" | -p \"message\"] \
-[--output-format text|json]\n\
+/// The usage text; documents the surface flags, the TUI's resume
+/// flags, and both one-shot flags.
+const USAGE: &str = "usage: prax [--tui [--continue | --resume ID] | --headless] \
+[--turn \"message\" | -p \"message\"] [--output-format text|json]\n\
                      prax                          serve: full stack + gateway HTTP+SSE\n\
   --tui                the TUI over the gateway: full stack, gateway on an\n\
                        ephemeral loopback port (bearer-gated)\n\
+                       ephemeral loopback port (bearer-gated)\n\
+  --continue           with --tui: reopen the most recently modified session\n\
+  --resume ID          with --tui: reopen exactly that session\n\
   --headless           the stack with no UI: the gateway only — what bare\n\
                        `prax` does, made explicit\n\
   --turn TEXT          one headless agent turn (no gateway)\n\
@@ -99,19 +106,24 @@ fn main() {
 
 /// Parse the CLI flags. The surface flags (`--tui`, `--headless`) and
 /// both one-shot flags are mutually exclusive, in either argument
-/// order; `--output-format` applies to the one-shot modes.
+/// order; `--output-format` applies to the one-shot modes; the TUI's
+/// resume flags (`--continue`, `--resume ID`) are valid ONLY together
+/// with `--tui`, at most one of them.
 ///
 /// # Errors
 ///
 /// Unknown flags, missing values, a value for `--output-format` that
-/// [`print::OutputFormat::parse`] refuses, or two surface/one-shot
-/// flags given together — the usage text rides along for the caller to
-/// print.
+/// [`print::OutputFormat::parse`] refuses, two surface/one-shot flags
+/// given together, a resume flag without `--tui`, both resume flags,
+/// or a `--resume` value that is not a session id (a uuid) — the
+/// usage text rides along for the caller to print.
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation, String> {
     const ONE_SURFACE: &str = "only one of --tui / --headless / --turn / --print may be given";
+    const ONE_RESUME: &str = "only one of --continue / --resume may be given";
     let mut mode = Mode::Serve;
     let mut prompt: Option<String> = None;
     let mut format = print::OutputFormat::default();
+    let mut resume: Option<prax_tui::Resume> = None;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -124,6 +136,26 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation, String> 
                 } else {
                     Mode::Headless
                 };
+            }
+            "--continue" => {
+                if resume.is_some() {
+                    return Err(ONE_RESUME.to_owned());
+                }
+                resume = Some(prax_tui::Resume::Continue);
+            }
+            "--resume" => {
+                if resume.is_some() {
+                    return Err(ONE_RESUME.to_owned());
+                }
+                let Some(id) = args.next() else {
+                    return Err("--resume needs a session id (a uuid)".to_owned());
+                };
+                let parsed = id
+                    .parse::<uuid::Uuid>()
+                    .map_err(|error| format!("--resume needs a session id (a uuid): {error}"))?;
+                resume = Some(prax_tui::Resume::Session(
+                    prax::contract::session::SessionId(parsed),
+                ));
             }
             "--turn" | "-p" | "--print" => {
                 if mode != Mode::Serve || prompt.is_some() {
@@ -148,10 +180,16 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation, String> 
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
+    // The resume flags are the TUI's alone: anywhere else they are a
+    // usage error, like the other misuse.
+    if resume.is_some() && mode != Mode::Tui {
+        return Err("--continue / --resume are only valid together with --tui".to_owned());
+    }
     Ok(Invocation {
         mode,
         prompt,
         format,
+        resume: resume.unwrap_or(prax_tui::Resume::Fresh),
     })
 }
 
@@ -270,7 +308,7 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
                 .map_err(|error| format!("shutdown failed: {error:?}"))?;
             println!("teardown ok");
         }
-        Mode::Tui => run_tui_stack(stack, tui_token).await?,
+        Mode::Tui => run_tui_stack(stack, tui_token, invocation.resume).await?,
         Mode::Turn | Mode::Print => {
             let prompt = invocation.prompt.expect("one-shot modes carry a prompt");
             note(&format!(
@@ -300,58 +338,52 @@ fn generate_gateway_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// The single door the TUI event loop runs through — the hook part 2b
-/// replaces. The boot has already done everything a gateway client
-/// needs: the gateway answers on `http://127.0.0.1:{port}` and `token`
-/// is the bearer credential it demands (minted by this binary when the
-/// operator configured none). Part 2b plugs in here: build
-/// `prax_gateway_client::GatewayClient::at_loopback(port,
-/// Some(token.to_owned()))`, back the TUI crate's `ChatBackend` with it
-/// (HTTP for calls, SSE for events), and run the event loop — this
-/// binary gains no other UI path. Until that lands there is no client
-/// to run, so the honest answer is this error: never a silent
-/// fall-through to another UI, never a panic.
-fn run_tui_against_gateway(port: u16, token: &str) -> Result<(), String> {
-    let _ = (port, token);
-    Err(
-        "the gateway-speaking TUI client lands in part 2b — `prax --tui` \
-         cannot attach a TUI yet (the hook to replace is \
-         crates/prax/src/main.rs `run_tui_against_gateway`)"
-            .to_owned(),
-    )
+/// The single door the TUI event loop runs through: the gateway-
+/// speaking client from the prax-tui crate. The boot has already done
+/// everything a gateway client needs — the gateway answers on
+/// `http://127.0.0.1:{port}` and `token` is the bearer credential it
+/// demands (minted by this binary when the operator configured none) —
+/// so the hook is one call into the TUI lib's blocking entry, with
+/// `resume` carrying the `--continue` / `--resume <id>` start. This
+/// binary gains no other UI path.
+fn run_tui_against_gateway(port: u16, token: &str, resume: prax_tui::Resume) -> Result<(), String> {
+    prax_tui::run_against(port, Some(token.to_owned()), resume)
 }
 
 /// The `--tui` surface over a booted stack: the gateway (already bound
 /// to its ephemeral loopback port by the boot) serves for as long as
 /// the TUI event loop runs — the TUI reaches the agent ONLY over this
 /// HTTP+SSE face — and the loop itself runs through the one hook, off
-/// the async workers (a blocking terminal app). When the loop returns,
-/// the server stops and the stack tears down; nothing is left
-/// half-running on an error path.
+/// the async workers (a blocking terminal app). The terminal is the
+/// TUI's: nothing is printed to stdout or stderr while it runs. When
+/// the loop returns — quit key, error, gateway death — the server
+/// stops and the stack tears down; nothing is left half-running on an
+/// error path.
 ///
 /// # Errors
 ///
-/// The TUI hook's refusal (part 2b's client is pending) or a failed
-/// server/shutdown — human-readable.
-async fn run_tui_stack(stack: prax::BootedStack, token: Option<String>) -> Result<(), String> {
+/// The TUI's own failure (an unreachable gateway is impossible here —
+/// the listener is in-process — but a refused attach, a failed
+/// replay, or a failed draw surface as one readable line) or a failed
+/// shutdown — human-readable.
+async fn run_tui_stack(
+    stack: prax::BootedStack,
+    token: Option<String>,
+    resume: prax_tui::Resume,
+) -> Result<(), String> {
     let addr = stack.addr.expect("tui mode binds a listener");
     let listener = stack.listener.expect("tui mode has a listener");
     let app = stack.app.expect("tui mode assembles a router");
     // `--tui` always boots a bearer token — minted in `boot_inputs`
     // when the operator configured none.
     let token = token.expect("tui mode boots a bearer token");
-    println!(
-        "boot ok: {} plugins; gateway on http://{addr} (token auth: on)",
-        stack.host.roster().len()
-    );
     let server = tokio::spawn(async move {
         axum::serve(listener, app)
             .await
             .map_err(|error| format!("gateway stopped: {error}"))
     });
-    // Part 2b fills the hook with the gateway client; until then it
-    // refuses honestly.
-    let tui = tokio::task::spawn_blocking(move || run_tui_against_gateway(addr.port(), &token));
+    let tui =
+        tokio::task::spawn_blocking(move || run_tui_against_gateway(addr.port(), &token, resume));
     let outcome = match tui.await {
         Ok(result) => result,
         Err(error) => Err(format!("the TUI task failed: {error:?}")),
@@ -363,7 +395,6 @@ async fn run_tui_stack(stack: prax::BootedStack, token: Option<String>) -> Resul
         .shutdown()
         .await
         .map_err(|error| format!("shutdown failed: {error:?}"))?;
-    println!("teardown ok");
     outcome?;
     Ok(())
 }
@@ -453,10 +484,7 @@ mod tests {
         TokenUsage,
     };
 
-    use super::{
-        FileConfig, Mode, OneShotOutput, USAGE, boot_inputs, parse_args, run_one_shot,
-        run_tui_against_gateway,
-    };
+    use super::{FileConfig, Mode, OneShotOutput, USAGE, boot_inputs, parse_args, run_one_shot};
 
     fn args(values: &[&str]) -> impl Iterator<Item = String> {
         values.iter().map(|value| (*value).to_owned())
@@ -601,21 +629,72 @@ mod tests {
         );
     }
 
-    /// The TUI hook (part 2b's plug point) refuses honestly until part
-    /// 2b lands: no panic, no silent fall-through, the error names both
-    /// the part and the hook to replace.
+    /// The TUI resume flags parse only together with `--tui`: both
+    /// forms land in the invocation, a bare uuid is demanded, one
+    /// resume flag at a time is allowed, and anywhere else (`--turn`,
+    /// bare `prax`) they are a usage error. Red on part 2a's parser:
+    /// the flags did not exist (unknown-argument refusals).
     #[test]
-    fn the_tui_hook_refuses_until_part_2b() {
-        let error = run_tui_against_gateway(34567, "some-bearer")
-            .expect_err("the hook refuses while part 2b is pending");
+    fn the_tui_resume_flags_parse_only_with_tui() {
+        use prax::contract::session::SessionId;
+        let fresh = parse_args(args(&["--tui"])).expect("parses");
         assert!(
-            error.contains("part 2b"),
-            "the refusal names the part that lands the client: {error}"
+            matches!(fresh.resume, prax_tui::Resume::Fresh),
+            "`--tui` alone starts a fresh conversation"
         );
+
+        let continued = parse_args(args(&["--tui", "--continue"])).expect("parses");
+        assert_eq!(continued.mode, Mode::Tui);
         assert!(
-            error.contains("run_tui_against_gateway"),
-            "the refusal names the hook to replace: {error}"
+            matches!(continued.resume, prax_tui::Resume::Continue),
+            "`--tui --continue` resolves to the most recent session"
         );
+
+        let id = uuid::Uuid::new_v4();
+        let resumed = parse_args(args(&["--resume", &id.to_string(), "--tui"])).expect("parses");
+        assert!(
+            matches!(resumed.resume, prax_tui::Resume::Session(sid) if sid == SessionId(id)),
+            "`--resume ID` names that session, in either argument order"
+        );
+
+        let double = parse_args(args(&["--tui", "--continue", "--resume", &id.to_string()]))
+            .err()
+            .expect("both resume flags are refused");
+        assert!(
+            double.contains("only one"),
+            "the refusal names the rule: {double}"
+        );
+
+        let bad_id = parse_args(args(&["--tui", "--resume", "not-a-uuid"]))
+            .err()
+            .expect("a non-uuid resume is refused");
+        assert!(
+            bad_id.contains("uuid"),
+            "the refusal names the uuid demand: {bad_id}"
+        );
+
+        let missing_id = parse_args(args(&["--tui", "--resume"]))
+            .err()
+            .expect("a resume without a value is refused");
+        assert!(
+            missing_id.contains("--resume"),
+            "the refusal names the flag"
+        );
+
+        for orphan in [
+            vec!["--continue"],
+            vec!["--resume", &id.to_string()],
+            vec!["--turn", "hi", "--continue"],
+            vec!["--headless", "--resume", &id.to_string()],
+        ] {
+            let error = parse_args(args(&orphan))
+                .err()
+                .expect("a resume flag without --tui is refused");
+            assert!(
+                error.contains("--tui"),
+                "the refusal names the --tui pairing: {error} for {orphan:?}"
+            );
+        }
     }
 
     // ---------- the one-shot faces (round 5) ----------

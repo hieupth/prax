@@ -8,34 +8,24 @@ publish.workspace = true
 
 [dependencies]
 tokio = { workspace = true }
-cordis-core = { workspace = true }
-prax = { workspace = true }
+# The frontend gateway is the ONLY door to the agent: HTTP for the
+# commands, SSE for the event stream. The engine crates (prax,
+# prax-core, prax-sessions, cordis-core) are gone from this crate —
+# the wire is the whole surface.
+prax-gateway-client = { workspace = true }
 prax-contract = { workspace = true }
-prax-core = { workspace = true }
+futures-util = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 unicode-width = { workspace = true }
 uuid = { workspace = true }
 serde_json = { workspace = true }
-# The session LISTING helper (`--continue` = the latest log by mtime):
-# the contract `SessionStore` deliberately has no listing (it names no
-# filesystem), so this one filesystem-facing helper reaches out of the
-# sessions crate. The store itself still resolves through the contract
-# `SessionStoreSlot` — never this crate's concrete core.
-prax-sessions = { workspace = true }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
-# The mode-switch tests seat a `LivePolicy` into the backend context
-# (the same service the boot publishes) and read verdicts off it.
-prax-permission-policy = { workspace = true }
-# Concrete fixtures for the LocalBackend test rigs — production resolves
-# the contract seams (the driver through the `TurnDriver` slot, the
-# registry through the `AgentRegistry` slot).
-prax-agent-registry = { workspace = true }
-prax-durable-react-agent-loop = { workspace = true }
-prax-system-prompt = { workspace = true }
-prax-tools = { workspace = true }
+# The mock gateway the GatewayBackend tests script the wire through.
+axum = { workspace = true }
+serde = { workspace = true }
 
 [lints]
 workspace = true
