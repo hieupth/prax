@@ -23,7 +23,7 @@
 //! 2. `modes` — the shipped permission modes: one posture per mode name
 //!    ([`serve_policy`], [`plan_policy`], …) plus [`KNOWN_MODES`]
 //! 3. this module — [`LivePolicy`], the runtime-switchable engine the
-//!    shipped stack publishes, and `PermissionPlugin`: the Cordis wiring
+//!    composition root constructs and hands to every seam
 //!
 //! # Quick tour
 //!
@@ -64,9 +64,6 @@ pub use modes::{
 
 use std::sync::{Arc, RwLock};
 
-use cordis_core::{Context, Plugin};
-use prax_contract::service::PermissionPolicy as PermissionPolicyName;
-
 use crate::policy::Policy;
 
 /// The gate vocabulary for a decision: the executor seam is
@@ -103,10 +100,6 @@ impl std::fmt::Debug for PermissionPolicyService {
             .field("rules", &self.policy.rule_count())
             .finish_non_exhaustive()
     }
-}
-
-impl cordis_core::Service for PermissionPolicyService {
-    const NAME: &'static str = <PermissionPolicyName as cordis_core::Service>::NAME;
 }
 
 /// The same policy seen through the executor's contract seam: every
@@ -158,10 +151,6 @@ impl std::fmt::Debug for LivePolicy {
             .field("command_prefixes", &self.command_prefixes.len())
             .finish_non_exhaustive()
     }
-}
-
-impl cordis_core::Service for LivePolicy {
-    const NAME: &'static str = <PermissionPolicyName as cordis_core::Service>::NAME;
 }
 
 impl LivePolicy {
@@ -831,101 +820,6 @@ impl prax_contract::tool::VerdictPolicy for LivePolicy {
 
     fn still_current(&self, sealed: &crate::policy::SealedDecision) -> bool {
         self.current().still_current(sealed)
-    }
-}
-
-/// Failure while publishing the service.
-#[derive(Debug, thiserror::Error)]
-#[error("permission plugin failed: {0}")]
-pub struct PermissionPluginError(pub String);
-
-/// Cordis plugin publishing the live policy (composed by the host from
-/// the boot posture and the operator's `prax.toml [policy]` rows;
-/// runtime MODE switching is the one sanctioned mutation — the host
-/// swaps through [`LivePolicy::swap`] — rule editing stays absent).
-#[derive(Debug, Clone)]
-pub struct PermissionPlugin {
-    policy: Arc<LivePolicy>,
-}
-
-/// Prepared input: the live policy every seam will share.
-#[derive(Debug)]
-pub struct PermissionInput {
-    policy: Arc<LivePolicy>,
-}
-
-impl PermissionPlugin {
-    /// Publish `policy` as the live policy, no allowlisted commands.
-    #[must_use]
-    pub fn new(policy: Policy) -> Self {
-        Self::new_with_command_prefixes(policy, Vec::new())
-    }
-
-    /// The same, with the boot's command-prefix allowlist (see
-    /// [`LivePolicy::with_command_prefixes`]).
-    #[must_use]
-    pub fn new_with_command_prefixes(policy: Policy, command_prefixes: Vec<String>) -> Self {
-        Self {
-            policy: Arc::new(LivePolicy::with_command_prefixes(policy, command_prefixes)),
-        }
-    }
-
-    /// The live policy handle. The host clones this BEFORE boot to wire
-    /// the gateway's mode switch: swapping it switches every seam the
-    /// plugin publishes, because they all share this one instance.
-    #[must_use]
-    pub fn live_policy(&self) -> Arc<LivePolicy> {
-        Arc::clone(&self.policy)
-    }
-}
-
-impl Plugin for PermissionPlugin {
-    type Config = ();
-    type Input = PermissionInput;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = PermissionPluginError;
-
-    fn prepare(&self, (): ()) -> Result<PermissionInput, std::convert::Infallible> {
-        Ok(PermissionInput {
-            policy: Arc::clone(&self.policy),
-        })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
-    )]
-    async fn apply(&self, ctx: Context, input: &PermissionInput) -> Result<(), Self::ApplyError> {
-        // ONE live instance behind every seam: the concrete service
-        // slot, the executor's gate, the self-gated tools' verdict
-        // policy, and the delegation ceiling — a runtime mode swap
-        // reaches all of them through this single `Arc`.
-        let live = Arc::clone(&input.policy);
-        let _publication = ctx
-            .provide(Arc::clone(&live))
-            .map_err(|error| PermissionPluginError(error.to_string()))?;
-        // The executor-facing seam: the tool executor resolves THIS slot
-        // (optional) so every dispatched call passes the policy boundary
-        // without the executor depending on this crate.
-        let gate_dyn = Arc::clone(&live);
-        let gate_dyn: Arc<dyn prax_contract::tool::PolicyGate> = gate_dyn;
-        let gate = prax_contract::tool::PolicyGateService { gate: gate_dyn };
-        let _gate_publication = ctx
-            .provide(Arc::new(gate))
-            .map_err(|error| PermissionPluginError(error.to_string()))?;
-        // The self-gated tools' seam (`prax/verdict-policy`) sits beside
-        // the concrete service exactly like the gate: the built-in
-        // command tool resolves `VerdictPolicySlot` and sees only the
-        // trait. Move-and-coerce: `Arc::clone` would infer T before the
-        // unsizing coercion and fail to typecheck.
-        let verdicts = Arc::clone(&live);
-        let verdicts: Arc<dyn prax_contract::tool::VerdictPolicy> = verdicts;
-        let _verdict_publication = ctx
-            .provide(Arc::new(prax_contract::tool::VerdictPolicySlot {
-                policy: verdicts,
-            }))
-            .map_err(|error| PermissionPluginError(error.to_string()))?;
-        Ok(())
     }
 }
 

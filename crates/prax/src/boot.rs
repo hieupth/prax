@@ -29,7 +29,6 @@ use prax_mcp_manager::McpManagerPlugin;
 use prax_mcp_manager::McpManagerService;
 use prax_mcp_manager::ServerSpec;
 use prax_permission_policy::LivePolicy;
-use prax_permission_policy::PermissionPlugin;
 use prax_permission_policy::policy::Rule;
 use prax_sessions::core::SessionPersistenceService;
 use prax_sessions::{CheckpointPolicyPlugin, PersistencePlugin, SessionPlugin};
@@ -620,6 +619,31 @@ async fn assemble(
     // where the pre-flight refused them. `Some(engine)` seals the
     // ONE confined-executor argv the terminal step publishes.
     let bwrap = sandbox_preflight(config, sandbox)?;
+    // The permission engine the boot builds ONCE and hands to every
+    // seam: the executor's gate, the self-gated tools' verdicts, the
+    // gateway's mode/trust switches — one `Arc`, so a runtime swap
+    // reaches all of them. `boot_policy` composes the resolved initial
+    // mode with the operator's file rules; an UNTRUSTED launch
+    // directory (absent from the operator-level trust store,
+    // `PRAX_TRUST` not `1`) boots the restricted posture instead, with
+    // the file rules withheld. The composition every mode/trust seam
+    // shares (the operator's RAW file rules — kept even when an
+    // untrusted boot withheld them, the post-trust switches reload
+    // them — the gateway posture, the trust read) is the second
+    // boot-owned handle.
+    let live_policy = Arc::new(LivePolicy::with_command_prefixes(
+        boot_policy(
+            policy.trust(),
+            resolved_initial_mode(config, policy),
+            &policy.file_rules,
+        ),
+        policy.command_prefixes.clone(),
+    ));
+    let composition = Arc::new(crate::policy::ModeComposition::new(
+        policy.file_rules.clone(),
+        config.gateway,
+        policy.trusted,
+    ));
     let ctx = Context::new();
     let mut down = Teardown::default();
 
@@ -653,36 +677,27 @@ async fn assemble(
         apply_plugin(&ctx, SystemPromptPlugin::default(), "system-prompt").await?;
         apply_plugin(&ctx, ToolsPlugin, "tools").await?;
 
-        // permission-policy: the engine boots from the resolved initial
-        // mode with the operator's file rules layered first, and
-        // carries the command-prefix allowlist. An UNTRUSTED launch
-        // directory (absent from the operator-level trust store,
-        // `PRAX_TRUST` not `1`) boots the restricted posture instead —
-        // `boot_policy` handles both. The plugin keeps the live handle:
-        // the gateway's mode switch swaps THIS policy at runtime.
-        let initial = boot_policy(
-            policy.trust(),
-            resolved_initial_mode(config, policy),
-            &policy.file_rules,
-        );
-        let permission =
-            PermissionPlugin::new_with_command_prefixes(initial, policy.command_prefixes.clone());
-        let live_policy: Arc<LivePolicy> = permission.live_policy();
-        apply_plugin(&ctx, permission, "permission-policy").await?;
-        // The composition every mode/trust seam shares: the operator's
-        // RAW file rules (kept even when an untrusted boot withheld
-        // them — the post-trust switches reload them), the boot's
-        // gateway posture, and the trust read. Published in the context
-        // so the gateway closures and `switch_mode`/`trust_session`
-        // resolve the SAME instance — a switch can never land on a bare
-        // mode posture nor lift the gate.
-        let composition = Arc::new(crate::policy::ModeComposition::new(
-            policy.file_rules.clone(),
-            config.gateway,
-            policy.trusted,
-        ));
-        let _composition_publication = ctx
-            .provide(Arc::clone(&composition))
+        // permission-policy: the engine is built above and carried by
+        // the boot itself; no publication is needed for it. Its bridges
+        // still travel through the context for the consumers that have
+        // not converted.
+        // MIGRATION(S6/S9b): the executor resolves this gate per batch
+        // until S6 wires it at construction; the orchestration plugin's
+        // apply resolves it (optionally) until S9b — the publication
+        // dies with the later of the two.
+        let gate = Arc::clone(&live_policy);
+        let gate: Arc<dyn prax_contract::tool::PolicyGate> = gate;
+        let _gate_publication = ctx
+            .provide(Arc::new(prax_contract::tool::PolicyGateService { gate }))
+            .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
+        // MIGRATION(S10): the builtin tools' apply still resolves the
+        // verdict slot; S10 hands them the trait directly.
+        let verdicts = Arc::clone(&live_policy);
+        let verdicts: Arc<dyn prax_contract::tool::VerdictPolicy> = verdicts;
+        let _verdict_publication = ctx
+            .provide(Arc::new(prax_contract::tool::VerdictPolicySlot {
+                policy: verdicts,
+            }))
             .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
 
         // tool-executor: the operator's hooks ride the executor
@@ -1007,10 +1022,10 @@ async fn assemble(
                 .map_err(|error| format!("bound address unreadable: {error}"))?;
             bound = (Some(addr), Some(app), Some(listener));
         }
-        Ok::<_, String>(bound)
+        Ok::<_, String>((bound, Arc::clone(&live_policy), Arc::clone(&composition)))
     }
     .await;
-    let (addr, app, listener) = match wired {
+    let ((addr, app, listener), live_policy, composition) = match wired {
         Ok(bound) => bound,
         Err(error) => {
             // The half-built stack releases in reverse before the error
@@ -1071,14 +1086,6 @@ async fn assemble(
     let terminal = ctx
         .try_service::<prax_contract::terminal::TerminalExecutorService>()
         .map_err(|error| format!("boot failed: terminal: {error}"))?;
-    // MIGRATION(S3): the permission plugin dies and these are the boot's
-    // own locals, handed out directly.
-    let live_policy = ctx
-        .try_service::<prax_permission_policy::LivePolicy>()
-        .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
-    let composition = ctx
-        .try_service::<crate::policy::ModeComposition>()
-        .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
     // MIGRATION(S9a): the mcp-manager plugin dies and the manager is
     // constructed directly.
     let manager = ctx
