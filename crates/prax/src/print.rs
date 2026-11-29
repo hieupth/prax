@@ -215,7 +215,7 @@ mod tests {
         );
         assert_eq!(parsed["usage"]["output"], 5, "completion tokens: {printed}");
 
-        stack.host.shutdown().await.expect("clean teardown");
+        stack.teardown.shutdown();
     }
 
     /// Text mode prints the bare final text — nothing else on stdout.
@@ -240,7 +240,7 @@ mod tests {
             "text mode prints exactly the final text"
         );
 
-        stack.host.shutdown().await.expect("clean teardown");
+        stack.teardown.shutdown();
     }
 
     /// A provider that reported no usage serializes as `"usage": null`

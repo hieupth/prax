@@ -85,7 +85,7 @@ pub async fn run_one(scenario: Scenario, base: &Path) -> Result<ScenarioResult, 
         .map_err(|e| format!("turn {} failed: {e:?}", index + 1))?;
         final_text = report.final_text;
     }
-    stack.host.shutdown().await?;
+    stack.teardown.shutdown();
 
     let failures = (scenario.assert)(&dir, &final_text);
     Ok(ScenarioResult {

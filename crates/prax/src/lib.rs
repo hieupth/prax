@@ -3,9 +3,10 @@
 //!
 //! # What this crate is
 //!
-//! - [`boot_stack`]: the single assembly point — plugin registry, trusted
-//!   profile, readiness probes, post-boot tool mounting (builtin tools,
-//!   skill, orchestration), and (when asked) the gateway HTTP listener
+//! - [`boot_stack`]: the single assembly point — every service
+//!   constructed and published in one fail-closed step order, the
+//!   post-boot tool mounting (builtin tools, skill, orchestration),
+//!   and (when asked) the gateway HTTP listener
 //! - [`BootStackBuilder`]: the same assembly with the override point
 //!   rigs and embedders need (a caller-supplied model seam); `boot_stack`
 //!   is its defaults

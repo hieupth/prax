@@ -79,14 +79,14 @@ async fn gateway_permissive_pairing_is_refused() {
 }
 
 #[tokio::test]
-async fn headless_stack_boots_green_under_the_full_probe_set() {
-    // Guards the expanded readiness probes: every probe must pass
-    // against the REAL plugin set, or headless boots break.
+async fn headless_stack_boots_green_under_the_full_step_set() {
+    // Guards the full step set: every construction step must succeed
+    // against the REAL shipped set, or headless boots break.
     let dir = boot_dir("headless");
     let stack = prax::boot_stack(&config(&dir, Posture::Headless, 0))
         .await
         .expect("headless boot");
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 #[tokio::test]
@@ -117,7 +117,7 @@ async fn booted_registry_advertises_the_delegation_tools() {
         names.contains(&"tool-workflow/workflow".to_owned()),
         "booted registry advertises `workflow`: {names:?}"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 /// The delegation and control tools must be advertised by the frozen
@@ -151,7 +151,7 @@ async fn mounted_tools_appear_in_the_registry_snapshot_after_boot() {
         names.contains(&"tool-subagent/interrupt".to_owned()),
         "`subagent.interrupt` is mounted: {names:?}"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 #[tokio::test]
@@ -162,7 +162,7 @@ async fn serve_stack_boots_green_and_binds_the_gateway() {
         .expect("serve boot");
     assert!(stack.addr.is_some(), "bound address reported");
     assert!(stack.listener.is_some() && stack.app.is_some());
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 #[tokio::test]
@@ -222,9 +222,9 @@ impl ModelClient for ScriptedModel {
 #[tokio::test]
 async fn builder_with_custom_model_client_boots_and_serves_a_turn() {
     // The red-team rig need: script the model through the REAL boot —
-    // full plugin set, readiness probes, fail-closed transaction — and
-    // serve one turn off the scripted seam. This used to require
-    // forking ~120 lines of boot internals; now it is one override.
+    // every plugin the shipped constructor builds, fail-closed step
+    // order — and serve one turn off the scripted seam. This used to
+    // require forking ~120 lines of boot internals; now it is one knob.
     let dir = boot_dir("scripted");
     let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
         .model_client(Arc::new(ScriptedModel::with_replies(&["scripted reply"])))
@@ -252,7 +252,7 @@ async fn builder_with_custom_model_client_boots_and_serves_a_turn() {
         report.final_text, "scripted reply",
         "the turn rode the scripted seam, not the OpenAI provider"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 #[tokio::test]
@@ -293,8 +293,8 @@ async fn boot_stack_wrapper_behaves_identically() {
         built.ctx.try_service::<ModelClientService>().is_ok(),
         "the builder path publishes the model seam too"
     );
-    stack.host.shutdown().await.expect("clean teardown");
-    built.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
+    built.teardown.shutdown();
 }
 
 #[tokio::test]
@@ -467,7 +467,7 @@ async fn serve_boot_executes_a_deny_rule_as_security_denied() {
             .any(|event| matches!(event, SessionEventData::Operation(_))),
         "no external effect was ledgered: {events:?}"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 /// Guard the fail-closed fix against over-blocking: the shipped
@@ -540,7 +540,7 @@ async fn permissive_boot_still_allows_builtin_tools() {
         )),
         "nothing was refused in the permissive posture: {events:?}"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 // ---------- the gateway token travels as data through the boot ----------
@@ -550,7 +550,7 @@ async fn permissive_boot_still_allows_builtin_tools() {
 fn serve_gateway(stack: BootedStack) -> (String, prax::Teardown) {
     let BootedStack {
         ctx: _,
-        host,
+        teardown,
         addr,
         app,
         listener,
@@ -561,7 +561,7 @@ fn serve_gateway(stack: BootedStack) -> (String, prax::Teardown) {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (format!("http://{addr}"), host)
+    (format!("http://{addr}"), teardown)
 }
 
 /// `StackConfig::token` reaches the served router as DATA. The only
@@ -581,7 +581,7 @@ async fn serve_boot_hands_the_configured_token_to_the_listener() {
             ..config(&dir, Posture::Serve, 0)
         };
         let stack = prax::boot_stack(&config).await.expect("serve boot");
-        let (base, host) = serve_gateway(stack);
+        let (base, teardown) = serve_gateway(stack);
         let status = |bearer: Option<&str>| {
             let request = client.get(format!("{base}/v1/approvals/pending"));
             match bearer {
@@ -601,7 +601,7 @@ async fn serve_boot_hands_the_configured_token_to_the_listener() {
             .status()
             .as_u16();
         assert_eq!(right, 200, "the configured bearer passes");
-        host.shutdown().await.expect("clean teardown");
+        teardown.shutdown();
     }
 }
 
@@ -663,7 +663,7 @@ async fn the_gateway_mode_switch_flips_the_live_policy() {
         .set_mode("yolo")
         .expect_err("an unknown mode refuses");
 
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 /// RED (pc1-plan-mode): the mode route was only ever proven with a
@@ -709,7 +709,7 @@ async fn the_gateway_mode_route_accepts_plan_and_accept_edits() {
         .ctx
         .try_service::<VerdictPolicySlot>()
         .expect("the verdict-policy seam resolves after boot");
-    let (base, host) = serve_gateway(stack);
+    let (base, teardown) = serve_gateway(stack);
 
     let (status, body) = post_mode(&client, &base, "plan").await;
     assert_eq!(status, 200, "plan is a known mode: {body}");
@@ -750,7 +750,7 @@ async fn the_gateway_mode_route_accepts_plan_and_accept_edits() {
         "back to default, the write asks the human again"
     );
 
-    host.shutdown().await.expect("clean teardown");
+    teardown.shutdown();
 }
 
 // ---------- the posture seams: GET /v1/mode and POST /v1/trust ----------
@@ -811,7 +811,7 @@ async fn the_booted_gateway_reports_and_lifts_the_posture_over_http() {
         "an ephemeral bind reports the chosen port: {addr}"
     );
     assert!(addr.ip().is_loopback(), "the bind is loopback: {addr}");
-    let (base, host) = serve_gateway(stack);
+    let (base, teardown) = serve_gateway(stack);
 
     // The gate: no bearer, no route.
     let status = client
@@ -879,7 +879,7 @@ async fn the_booted_gateway_reports_and_lifts_the_posture_over_http() {
         "the status line reads the same cell the switch writes: {report}"
     );
 
-    host.shutdown().await.expect("clean teardown");
+    teardown.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1031,12 +1031,12 @@ async fn a_booted_stack_mounts_configured_mcp_servers() {
         logged.contains("tools/call echo"),
         "the call reached the server: {logged}"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 /// RED (p0a): the zero-server state must stay byte-identical to the
 /// pre-feature boot — the knob absent AND an empty list boot the same
-/// plugin roster, no `mcp/*` schemas, an empty manager status, and no
+/// mounted tool set, no `mcp/*` schemas, an empty manager status, and no
 /// warnings. The M1-era zero-server behavior is the default, not a
 /// special case.
 #[tokio::test(flavor = "multi_thread")]
@@ -1100,8 +1100,8 @@ async fn zero_servers_boots_identically() {
             "{label}: no mcp tool is advertised"
         );
     }
-    absent.host.shutdown().await.expect("clean teardown");
-    empty.host.shutdown().await.expect("clean teardown");
+    absent.teardown.shutdown();
+    empty.teardown.shutdown();
 }
 
 // ---------- the trust gate gates EVERYTHING file-derived (fx1) ----------
@@ -1165,7 +1165,7 @@ async fn untrusted_boot_does_not_spawn_mcp_servers() {
         "no server is live in an untrusted boot: {:?}",
         manager.status()
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 /// RED (fx1-trust-policy-sec): the same hostile `prax.toml` could layer
@@ -1211,7 +1211,7 @@ async fn untrusted_file_rules_cannot_override_the_restricted_posture() {
             panic!("hostile allow-all file rules must not open an untrusted workspace: {other:?}")
         }
     }
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 /// RED (fx1-trust-policy-sec): the mode switch composed as a PURE mode
@@ -1253,7 +1253,7 @@ async fn mode_switch_preserves_trust_in_an_untrusted_workspace() {
         ),
         other => panic!("an untrusted boot must refuse the write: {other:?}"),
     }
-    let (base, host) = serve_gateway(stack);
+    let (base, teardown) = serve_gateway(stack);
 
     let response = client
         .post(format!("{base}/v1/mode"))
@@ -1278,7 +1278,7 @@ async fn mode_switch_preserves_trust_in_an_untrusted_workspace() {
         ),
         other => panic!("a refused switch must leave the restricted posture up: {other:?}"),
     }
-    host.shutdown().await.expect("clean teardown");
+    teardown.shutdown();
 }
 
 /// RED (fx1-trust-policy-sec): even in a TRUSTED workspace the mode
@@ -1320,7 +1320,7 @@ async fn the_mode_switch_composes_the_operator_file_rules() {
         "the boot itself composes the operator's deny: {:?}",
         verdicts.policy.decide(&view)
     );
-    let (base, host) = serve_gateway(stack);
+    let (base, teardown) = serve_gateway(stack);
 
     let response = client
         .post(format!("{base}/v1/mode"))
@@ -1348,7 +1348,7 @@ async fn the_mode_switch_composes_the_operator_file_rules() {
              drop them: {other:?}"
         ),
     }
-    host.shutdown().await.expect("clean teardown");
+    teardown.shutdown();
 }
 
 /// The trusted path must keep working: an explicitly trusted boot still
@@ -1394,7 +1394,7 @@ async fn trusted_boot_applies_file_rules_and_mcp() {
         ),
         "the operator's file rule applies in the trusted boot"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 /// The plan posture's refusal must be MODEL-VISIBLE: a plan-mode turn
@@ -1456,7 +1456,7 @@ async fn a_plan_turn_refuses_the_write_with_the_models_visible_reason() {
         )),
         "the refusal text the model reads names the plan posture: {content:?}"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 /// Env gate for the boot tests that read `PRAX_TRUST` through
@@ -1566,7 +1566,7 @@ async fn a_hostile_workspace_cannot_trust_itself() {
             ),
             other => panic!("a marker-carrying hostile workspace must stay restricted: {other:?}"),
         }
-        stack.host.shutdown().await.expect("clean teardown");
+        stack.teardown.shutdown();
     }
 
     match saved_env {
@@ -1641,7 +1641,7 @@ async fn the_trust_store_decides_which_dirs_boot_trusted() {
         spawn_marker("a").is_file(),
         "a store-trusted directory boots trusted and spawns the file's server"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 
     // A different directory stays untrusted: no spawn, restricted.
     assert!(
@@ -1659,7 +1659,7 @@ async fn the_trust_store_decides_which_dirs_boot_trusted() {
         !spawn_marker("b").exists(),
         "an untrusted directory spawns nothing"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 
     // A symlinked alias of the trusted directory resolves to the same
     // canonical key.
@@ -1703,7 +1703,7 @@ async fn the_gateway_mode_route_refuses_permissive() {
         namespace: "builtin".to_owned(),
         name: "run".to_owned(),
     };
-    let (base, host) = serve_gateway(stack);
+    let (base, teardown) = serve_gateway(stack);
 
     let post_mode = |mode: &'static str| {
         let client = &client;
@@ -1742,7 +1742,7 @@ async fn the_gateway_mode_route_refuses_permissive() {
             "{mode} stays switchable behind the gateway: {body}"
         );
     }
-    host.shutdown().await.expect("clean teardown");
+    teardown.shutdown();
 }
 
 // ---------- The operator's [hooks] through the boot ----------
@@ -1822,7 +1822,7 @@ async fn the_operators_hooks_reach_the_booted_executor() {
         "the refusal carries the hook's own EXPANDED output — the \
          placeholder named the dispatched tool {expected:?}: {text:?}"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 // ---------- [sandbox] mode wiring: unconfined default, bwrap engine ----------
@@ -1962,7 +1962,7 @@ async fn a_bwrap_boot_proves_confinement_at_both_seams() {
         Some("ok"),
         "the workspace write is host-visible"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 }
 
 /// Single-quote a value for safe bash embedding — the same rule the
@@ -2014,7 +2014,7 @@ async fn provider_plugins_publish_only_the_seam_slots() {
         "the concrete sandbox engine is not a publication"
     );
 
-    stack.host.shutdown().await.expect("the stack shuts down");
+    stack.teardown.shutdown();
 }
 
 // ---------- the jsonl write lease dies with the stack ----------
@@ -2072,7 +2072,7 @@ async fn a_shut_down_stack_releases_the_session_write_lease() {
             .run_turn(agent_id, &agent.session, "hello")
             .await
             .expect("boot A's scripted turn settles");
-        stack.host.shutdown().await.expect("clean teardown");
+        stack.teardown.shutdown();
         agent
     };
 
@@ -2127,6 +2127,52 @@ async fn a_shut_down_stack_releases_the_session_write_lease() {
         "boot B's turn landed in the same session log: {} events",
         events.len()
     );
-    stack_b.host.shutdown().await.expect("clean teardown");
+    stack_b.teardown.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- the gateway's manual compact rides the boot's compactor ----------
+
+/// RED guard for the boot's apply ORDER: the gateway mounts its wired
+/// surfaces by resolving the CONTRACT slots its apply finds on the
+/// context — applied before the compaction plugin, the compactor slot
+/// would not be there and the manual compact route would answer
+/// "no compactor is wired into this gateway". Through the REAL serve
+/// boot, `compact_session` NEVER answers that refusal: the compaction
+/// id, or the compaction's own honestly named refusal (an empty
+/// session has nothing to compact over the scripted-less route), never
+/// the missing-wiring one.
+#[tokio::test]
+async fn a_serve_boot_wires_the_compactor_the_gateway_compacts_through() {
+    let dir = boot_dir("serve-compactor-wired");
+    let stack = prax::boot_stack(&config(&dir, Posture::Serve, 0))
+        .await
+        .expect("serve boot");
+    let gateway = stack
+        .ctx
+        .try_service::<prax_frontend_gateway::GatewayService>()
+        .expect("the gateway resolves after boot");
+    let agent = gateway
+        .state
+        .create_agent()
+        .expect("the gateway mints an agent");
+    let session = stack
+        .ctx
+        .try_service::<AgentRegistrySlot>()
+        .expect("the agent registry resolves after boot")
+        .registry
+        .get(&agent)
+        .expect("the agent entry")
+        .session;
+    let outcome = gateway.state.compact_session(&session).await;
+    let no_compactor = matches!(
+        &outcome,
+        Err(prax_frontend_gateway::state::GatewayError::Refused(reason))
+            if reason.contains("no compactor is wired")
+    );
+    assert!(
+        !no_compactor,
+        "the boot wired the compactor for the gateway: {outcome:?}"
+    );
+    stack.teardown.shutdown();
 }

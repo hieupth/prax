@@ -300,11 +300,7 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
             axum::serve(listener, app)
                 .await
                 .map_err(|error| format!("gateway stopped: {error}"))?;
-            stack
-                .host
-                .shutdown()
-                .await
-                .map_err(|error| format!("shutdown failed: {error}"))?;
+            stack.teardown.shutdown();
             println!("teardown ok");
         }
         Mode::Tui => run_tui_stack(stack, tui_token, invocation.resume).await?,
@@ -315,11 +311,7 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
                 OneShotOutput::Printed => {}
                 OneShotOutput::Report(rendered) => println!("{rendered}"),
             }
-            stack
-                .host
-                .shutdown()
-                .await
-                .map_err(|error| format!("shutdown failed: {error}"))?;
+            stack.teardown.shutdown();
             note("teardown ok");
         }
     }
@@ -386,11 +378,7 @@ async fn run_tui_stack(
     };
     server.abort();
     let _ = server.await;
-    stack
-        .host
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown failed: {error}"))?;
+    stack.teardown.shutdown();
     outcome?;
     Ok(())
 }
@@ -783,7 +771,7 @@ mod tests {
             parsed["usage"]["output"], 5,
             "completion tokens travel: {rendered}"
         );
-        stack.host.shutdown().await.expect("clean teardown");
+        stack.teardown.shutdown();
     }
 
     /// Text `--turn` keeps today's behavior: the printed face — its
@@ -803,6 +791,6 @@ mod tests {
             matches!(outcome, OneShotOutput::Printed),
             "text --turn narrates on stdout"
         );
-        stack.host.shutdown().await.expect("clean teardown");
+        stack.teardown.shutdown();
     }
 }

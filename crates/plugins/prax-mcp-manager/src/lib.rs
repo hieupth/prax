@@ -257,9 +257,15 @@ enum McpFailure {
 /// the runtime handle the synchronous tool path blocks on.
 #[derive(Debug)]
 struct ServerConnection {
-    /// The stdio pipes and child, serialized: one request in flight at
-    /// a time per server (responses are matched by id; a skipped line
-    /// is a notification or a stale answer from an earlier call).
+    /// The child, under its OWN lock — deliberately not the io lock: a
+    /// tool call in flight holds io for the whole round-trip, and the
+    /// shutdown kill must not wait on (or skip because of) it. The
+    /// pipes are taken out of the child at spawn, so only kill and
+    /// reap need this handle. `Some` until the teardown takes it.
+    child: std::sync::Mutex<Option<tokio::process::Child>>,
+    /// The stdio pipes, serialized: one request in flight at a time per
+    /// server (responses are matched by id; a skipped line is a
+    /// notification or a stale answer from an earlier call).
     io: tokio::sync::Mutex<ConnectionIo>,
     /// The runtime captured at configure time; `invoke` runs on the
     /// executor's plain threads and blocks on this handle.
@@ -272,30 +278,9 @@ struct ServerConnection {
 struct ConnectionIo {
     stdin: tokio::process::ChildStdin,
     stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
-    /// Kept for the teardown: the boot's shutdown list kills this child
-    /// outright (the registered MCP tools hold connection clones past
-    /// the manager's own release, so only a bare drop could not reach
-    /// it), and `kill_on_drop` is the backstop when the connection's
-    /// last clone goes.
-    child: tokio::process::Child,
 }
 
 impl ServerConnection {
-    /// Kill the child behind this connection — `start_kill` is
-    /// synchronous and does not wait for the exit. The boot's shutdown
-    /// list runs this for every live server, because the registered
-    /// MCP tools hold this connection (and its `kill_on_drop` child)
-    /// in the tool registry past the manager's own release: dropping
-    /// alone cannot reap the server while a registered tool exists.
-    /// Best-effort: a connection whose io lock is held by an in-flight
-    /// request skips its kill (the request's own completion drops the
-    /// guard, and the process exits with the stack either way).
-    fn kill_child(&self) {
-        if let Ok(mut io) = self.io.try_lock() {
-            let _ = io.child.start_kill();
-        }
-    }
-
     /// One JSON-RPC request/response round-trip: send, then read
     /// lines until the response with this id arrives (notifications
     /// and stale answers are skipped).
@@ -534,10 +519,10 @@ async fn start_server(
         McpFailure::Connection("the server spawned without a usable stdout".to_owned())
     })?;
     let connection = std::sync::Arc::new(ServerConnection {
+        child: std::sync::Mutex::new(Some(child)),
         io: tokio::sync::Mutex::new(ConnectionIo {
             stdin,
             stdout: tokio::io::BufReader::new(stdout).lines(),
-            child,
         }),
         runtime: tokio::runtime::Handle::current(),
         next_id: AtomicU64::new(1),
@@ -699,9 +684,11 @@ impl McpManagerService {
     }
 
     /// Release every live server connection: each connection's child is
-    /// killed outright (the registered MCP tools hold connection clones
-    /// in the tool registry, so a bare drop cannot reap the server
-    /// while any tool is mounted), and the servers leave the manager.
+    /// killed UNCONDITIONALLY — its own lock, never the io lock a tool
+    /// call in flight holds — and reaped on the captured runtime (the
+    /// registered MCP tools hold connection clones in the tool
+    /// registry, so a bare drop could neither reach the child nor reap
+    /// it while any tool is mounted). The servers leave the manager.
     /// The boot's shutdown list runs this at the ordered teardown
     /// point, where fiber disposal (which used to withdraw the
     /// publication) no longer exists.
@@ -713,17 +700,27 @@ impl McpManagerService {
         let mut state = self.state.lock().expect("mcp manager state lock");
         for server in state.servers.drain(..) {
             let connection = server.connection;
-            connection.kill_child();
-            // The SIGKILLed child is reaped by the wait below: the
-            // connection (and its `Child`) can outlive this release
-            // inside the tool registry's clones, and tokio only reaps
-            // children it waits on or drops — without the wait the
-            // server lingers a zombie for the process's lifetime.
-            let runtime = connection.runtime.clone();
-            runtime.spawn(async move {
-                let mut io = connection.io.lock().await;
-                let _ = io.child.wait().await;
-            });
+            // The kill is UNCONDITIONAL and does not touch the io lock:
+            // a tool call in flight holds io for the whole round-trip,
+            // and the server must die anyway. The pipes left the child
+            // at spawn, so only kill and reap need the child handle —
+            // taken out here, killed, and reaped on the captured
+            // runtime (tokio reaps children it waits on or drops; an
+            // un-waited SIGKILLed child would linger a zombie for the
+            // process's lifetime). `kill_on_drop` stays the backstop
+            // for a child that somehow was never taken.
+            let taken = connection
+                .child
+                .lock()
+                .expect("server child lock poisoned")
+                .take();
+            if let Some(mut child) = taken {
+                let _ = child.start_kill();
+                let runtime = connection.runtime.clone();
+                runtime.spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
         }
     }
 

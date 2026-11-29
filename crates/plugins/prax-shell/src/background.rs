@@ -132,7 +132,8 @@ impl BackgroundTaskRegistry {
     /// reaper threads are the last writers; release never panics.
     ///
     /// The boot's shutdown list runs this at the ordered teardown
-    /// point; the `Drop` then finds an empty registry and does nothing.
+    /// point; the `Drop` runs the same sweep again over a registry
+    /// whose task entries remain (already marked `Killed`).
     pub fn release(&self) {
         let Ok(state) = self.tasks.lock() else {
             return;

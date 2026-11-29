@@ -92,14 +92,14 @@ async fn boot_served_stack(
     });
     // The caller only owns the host (for the shutdown) and the served
     // address; the listener and router moved into the serve task.
-    (stack.host, server, addr)
+    (stack.teardown, server, addr)
 }
 
 /// Stop a served stack: no leftover listener, no leftover task.
-async fn stop_served_stack(host: prax::Teardown, server: tokio::task::JoinHandle<()>) {
+async fn stop_served_stack(teardown: prax::Teardown, server: tokio::task::JoinHandle<()>) {
     server.abort();
     let _ = server.await;
-    host.shutdown().await.expect("the stack tears down cleanly");
+    teardown.shutdown();
 }
 
 /// One streamed turn through `backend`, bounded so a broken pump fails
@@ -222,7 +222,7 @@ impl ModelClient for FinalTextModel {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_real_stack_serves_the_tui_over_the_gateway() {
     let dir = boot_dir("journey");
-    let (host, server, addr) =
+    let (teardown, server, addr) =
         boot_served_stack(&dir, Arc::new(TodoThenText), BootTrust::Restricted).await;
 
     // Attach: the first frame's status-line facts are the gateway's
@@ -336,7 +336,7 @@ async fn the_real_stack_serves_the_tui_over_the_gateway() {
     // re-attach never exercised.
     // The first stack is fully torn down before the second boots: the
     // jsonl write leases go with it.
-    stop_served_stack(host, server).await;
+    stop_served_stack(teardown, server).await;
 
     let (host_two, server_two, addr_two) = boot_served_stack(
         &dir,

@@ -99,7 +99,7 @@ type TeardownStep = (&'static str, Arc<dyn Fn() + Send + Sync>);
 /// order; [`Teardown::shutdown`] runs them in reverse. A failed boot
 /// releases what it built before the error escapes; a lived-in stack
 /// releases in the order its construction established.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Teardown {
     steps: Vec<TeardownStep>,
 }
@@ -113,29 +113,11 @@ impl Teardown {
     /// Tear down deterministically: run every step in reverse insertion
     /// order — the last thing built releases first. The steps are
     /// best-effort releases (a missing directory, an already-dead
-    /// child), so a clean teardown reports nothing.
-    ///
-    /// # Errors
-    ///
-    /// Never today: the release steps cannot fail loudly. The `Result`
-    /// keeps every `shutdown()` call site's handling unchanged.
-    // The release steps are synchronous closures; the async signature
-    // keeps every `shutdown()` call site unchanged.
-    #[expect(
-        clippy::unused_async,
-        reason = "see the next attribute: the async signature is the \
-                  call-site contract"
-    )]
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the release steps are synchronous closures; the async \
-                  signature keeps every shutdown call site unchanged"
-    )]
-    pub async fn shutdown(self) -> Result<(), String> {
+    /// child): they cannot fail loudly, so neither does the shutdown.
+    pub fn shutdown(self) {
         for (_, step) in self.steps.iter().rev() {
             step();
         }
-        Ok(())
     }
 }
 
@@ -147,7 +129,7 @@ impl std::fmt::Debug for Teardown {
     }
 }
 
-/// A fully booted stack. `shutdown()` the host when done; when
+/// A fully booted stack. `teardown.shutdown()` when done; when
 /// [`StackConfig::gateway`] was set, serve `app` on `listener`.
 #[expect(
     missing_debug_implementations,
@@ -157,7 +139,7 @@ pub struct BootedStack {
     /// The live boot context — resolve services from it.
     pub ctx: Context,
     /// The ordered teardown list; `shutdown()` releases in reverse.
-    pub host: Teardown,
+    pub teardown: Teardown,
     /// Where the gateway answers (serve mode only).
     pub addr: Option<std::net::SocketAddr>,
     /// The assembled gateway router (serve mode only).
@@ -309,9 +291,9 @@ impl Default for SandboxConfig {
 ///   absent.
 ///
 /// `build` validates the SAME invariants as [`boot_stack`] (the
-/// refused gateway+permissive pairing, the readiness probes —
-/// fail-closed, before anything spawns) and lands in the SAME
-/// fail-closed boot transaction.
+/// refused gateway+permissive pairing; every fallible step `?` with
+/// the releases registered as they are built) and lands in the SAME
+/// fail-closed constructor.
 pub struct BootStackBuilder {
     /// What to boot.
     config: StackConfig,
@@ -423,10 +405,10 @@ impl BootStackBuilder {
     }
 
     /// Replace the model seam the agent loop resolves — the red-team
-    /// rig's need: script the model through the REAL boot (full plugin
-    /// set, readiness probes, fail-closed transaction) and serve turns
-    /// off the script, or bind a different provider for an embedded
-    /// build. `prax/llm` still publishes the provider service over the
+    /// rig's need: script the model through the REAL boot (every plugin
+    /// the shipped constructor builds, fail-closed step order) and
+    /// serve turns off the script, or bind a different provider for an
+    /// embedded build. `prax/llm` still publishes the provider service over the
     /// same routes (informational — no core consumer resolves it); only
     /// the `prax/model-client` slot — the loop's ONLY view of a model —
     /// carries `model`, together with the same default route the
@@ -444,8 +426,8 @@ impl BootStackBuilder {
     ///
     /// Any refused boot or wiring step, exactly as [`boot_stack`]: the
     /// gateway+permissive posture (via the flag or the initial mode),
-    /// boot/readiness failures, and (serve mode) bind failures —
-    /// startup problems are operator-facing.
+    /// a step failure (`boot failed: <step>: …`), and (serve mode) bind
+    /// failures — startup problems are operator-facing.
     ///
     /// # Panics
     ///
@@ -592,7 +574,7 @@ async fn assemble(
     // The sandbox mode is selected BEFORE anything is constructed, so
     // the refusals (a `bwrap` boot whose binary is absent, an unknown
     // mode name) keep firing before the first publication — exactly
-    // where the registry build refused them. `Some(engine)` seals the
+    // where the pre-flight refused them. `Some(engine)` seals the
     // ONE confined-executor argv the terminal step publishes.
     let bwrap = sandbox_preflight(config, sandbox)?;
     let ctx = Context::new();
@@ -613,10 +595,13 @@ async fn assemble(
             "persistence",
         )
         .await?;
-        if let Ok(persistence) = ctx.try_service::<SessionPersistenceService>() {
+        let persistence = ctx
+            .try_service::<SessionPersistenceService>()
+            .map_err(|_| "boot failed: persistence: the sink did not publish".to_owned())?;
+        down.push("persistence", {
             let sink = Arc::clone(&persistence.sink);
-            down.push("persistence", move || sink.release());
-        }
+            move || sink.release()
+        });
 
         // session, prompt, tools.
         apply_plugin(&ctx, SessionPlugin::new(), "session").await?;
@@ -653,7 +638,7 @@ async fn assemble(
         ));
         let _composition_publication = ctx
             .provide(Arc::clone(&composition))
-            .map_err(|error| format!("mode composition unavailable: {error}"))?;
+            .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
 
         // tool-executor: the operator's hooks ride the executor
         // publication (empty = the hook-less executor the boot always
@@ -704,7 +689,7 @@ async fn assemble(
                 );
                 let _publication = ctx
                     .provide(Arc::new(TerminalExecutorService { executor }))
-                    .map_err(|error| format!("terminal publication failed: {error}"))?;
+                    .map_err(|error| format!("boot failed: terminal: {error}"))?;
                 (shell, None)
             }
         };
@@ -735,13 +720,13 @@ async fn assemble(
                     .map_err(|failure| format!("boot failed: llm prepare: {}", failure.message))?;
                 let _llm_publication = ctx
                     .provide(Arc::new(service))
-                    .map_err(|error| format!("llm publication failed: {error}"))?;
+                    .map_err(|error| format!("boot failed: llm: {error}"))?;
                 let _model_publication = ctx
                     .provide(Arc::new(ModelClientService {
                         model: Arc::clone(model),
                         route: model_route.clone(),
                     }))
-                    .map_err(|error| format!("model publication failed: {error}"))?;
+                    .map_err(|error| format!("boot failed: llm: {error}"))?;
             }
         }
 
@@ -802,9 +787,10 @@ async fn assemble(
             "mcp-manager",
         )
         .await?;
-        if let Ok(manager) = ctx.try_service::<McpManagerService>() {
-            down.push("mcp-manager", move || manager.release());
-        }
+        let manager = ctx
+            .try_service::<McpManagerService>()
+            .map_err(|_| "boot failed: mcp-manager: the manager did not publish".to_owned())?;
+        down.push("mcp-manager", move || manager.release());
 
         // compaction: publishes the compactor in EVERY posture — the
         // loop's turn-boundary maintenance resolves it in every boot,
@@ -962,15 +948,16 @@ async fn assemble(
     let (addr, app, listener) = match wired {
         Ok(bound) => bound,
         Err(error) => {
-            if let Err(teardown) = down.shutdown().await {
-                return Err(format!("{error}; boot rollback also failed: {teardown}"));
-            }
+            // The half-built stack releases in reverse before the error
+            // escapes — the teardown steps are best-effort and cannot
+            // fail loudly.
+            down.shutdown();
             return Err(error);
         }
     };
     Ok(BootedStack {
         ctx,
-        host: down,
+        teardown: down,
         addr,
         app,
         listener,
@@ -1009,7 +996,8 @@ where
 /// `unconfined` is the default boot; `bwrap` refuses loudly when the
 /// bubblewrap binary is absent and otherwise seals the engine config —
 /// the ONE argv the terminal composition confines with; an unknown
-/// mode name refuses. The refusal strings are the registry build's.
+/// mode name refuses; the strings are unchanged from the registry
+/// build they replaced.
 ///
 /// # Errors
 ///
@@ -1200,7 +1188,7 @@ mod tests {
             ),
             other => panic!("an untrusted boot must refuse the write: {other:?}"),
         }
-        stack.host.shutdown().await.expect("the stack shuts down");
+        stack.teardown.shutdown();
 
         // Trusted (the `Default`, and the posture a second boot over a
         // `/trust`ed workspace computes): unrestricted, as before.
@@ -1217,7 +1205,7 @@ mod tests {
             "a trusted boot keeps the permissive posture: {:?}",
             live.current().decide(&write)
         );
-        stack.host.shutdown().await.expect("the stack shuts down");
+        stack.teardown.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

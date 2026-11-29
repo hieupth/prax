@@ -184,7 +184,7 @@ async fn a_shut_down_stack_kills_the_mcp_server_process() {
         .expect("the pid");
     let proc_entry = PathBuf::from(format!("/proc/{pid}"));
     assert!(proc_entry.exists(), "the server is alive before shutdown");
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while proc_entry.exists() {
         assert!(
@@ -265,7 +265,7 @@ async fn a_shut_down_stack_sweeps_running_background_tasks() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
     // The sweep killed the sleeper inside shutdown(): wait past the
     // command's own runtime — a survivor would complete it and write
     // the marker.
@@ -332,10 +332,121 @@ async fn a_shut_down_stack_removes_the_terminal_state_dir() {
     );
     let state_dir = created.remove(0);
     assert!(state_dir.is_dir(), "the state dir exists before shutdown");
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
     assert!(
         !state_dir.exists(),
         "the terminal state dir outlived the stack: {}",
         state_dir.display()
+    );
+}
+
+// ---------- a busy MCP server dies with the stack ----------
+
+/// The fake server with a delaying tools/call: the pid write (as
+/// always) plus an echo that answers only after
+/// `PRAX_FAKE_MCP_TOOL_DELAY` seconds — long enough that a direct
+/// invoke is IN FLIGHT (holding the connection's io lock) when the
+/// stack shuts down.
+const BUSY_SERVER_SCRIPT: &str = r#"
+log="${PRAX_FAKE_MCP_CALL_LOG}"
+printf '%s\n' "$$" > "${PRAX_FAKE_MCP_PID_FILE}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1.0.0"}}}\n' "$id" ;;
+    *'"initialized"'*) ;;
+    *'"method":"tools/list"'*)
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo the text argument back verbatim","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*)
+      env sleep "${PRAX_FAKE_MCP_TOOL_DELAY:-0}"
+      text=$(printf '%s' "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
+      env printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$id" "$text" ;;
+  esac
+done
+"#;
+
+/// RED guard for the kill's UNCONDITIONALITY: the child lives under its
+/// OWN lock precisely because a tool call in flight holds the io lock
+/// for the whole round-trip — a kill that tried to take io (or skipped
+/// on contention) would strand a busy server past shutdown. The fake
+/// delays its tools/call answer, a direct invoke parks in flight, and
+/// the stack shuts down under it: the server pid is gone within the
+/// deadline, and the parked call fails honestly.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shut_down_stack_kills_a_busy_mcp_server() {
+    let _gate = SERIAL.lock().await;
+    let dir = boot_dir("mcp-busy-shutdown");
+    let pid_file = dir.join("server.pid");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PRAX_FAKE_MCP_PID_FILE".to_owned(),
+        pid_file.display().to_string(),
+    );
+    env.insert("PRAX_FAKE_MCP_TOOL_DELAY".to_owned(), "12".to_owned());
+    let stack = BootStackBuilder::new(config(&dir))
+        .with_mcp_servers(vec![prax_mcp_manager::ServerSpec {
+            name: "demo".to_owned(),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), BUSY_SERVER_SCRIPT.to_owned()],
+            env,
+            inherit_env: false,
+        }])
+        .build()
+        .await
+        .expect("the boot spawns the configured server");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !pid_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the fake server never wrote its pid"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("the pid file")
+        .trim()
+        .parse()
+        .expect("the pid");
+    let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+    assert!(proc_entry.exists(), "the server is alive before the call");
+    let registry = {
+        let slot = stack
+            .ctx
+            .try_service::<prax::contract::tool::ToolRegistrySlot>()
+            .expect("registry slot resolves after boot");
+        std::sync::Arc::clone(&slot.registry)
+    };
+    let snapshot = registry.snapshot();
+    let echo = registry
+        .resolve(&snapshot, "mcp/demo/echo")
+        .expect("the server's tool mounted");
+    // The call parks in flight on a plain thread: invoke is sync and
+    // blocks this thread for the whole (delayed) round-trip.
+    let parked = std::thread::spawn(move || {
+        format!(
+            "{:?}",
+            echo.implementation
+                .invoke(serde_json::json!({ "text": "busy" }))
+        )
+    });
+    // The request is written and the io lock is held for the delayed
+    // answer long before the sleep ends.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    stack.teardown.shutdown();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while proc_entry.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a BUSY MCP server outlived the stack: pid {pid}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let outcome_text = parked
+        .join()
+        .unwrap_or_else(|panic| format!("the parked call panicked: {panic:?}"));
+    assert!(
+        outcome_text.starts_with("Failed {"),
+        "the parked call fails honestly once the server is gone: {outcome_text}"
     );
 }

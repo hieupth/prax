@@ -1158,7 +1158,7 @@ async fn uc14_boot_builder_override_serves_a_scripted_turn_and_ledgers_it() {
         log.display()
     );
 
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
 
     // Restart proof: a fresh core over the same directory replays the
     // turn — the ledger recorded it, not just the live memory.
@@ -1641,7 +1641,7 @@ async fn uc16_policy_modes_gate_the_real_tools() {
     );
 
     human.abort();
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1828,7 +1828,7 @@ async fn uc17_command_allowlist_runs_only_the_allowlisted_line() {
     );
 
     human.abort();
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2441,7 +2441,7 @@ async fn uc21_session_resume_appends_to_the_same_log() {
         "the follow-up's prompt is in the same log"
     );
 
-    second.host.shutdown().await.expect("clean teardown");
+    second.teardown.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2634,11 +2634,14 @@ fn answer_bridge(
     tokio::spawn(async move {
         loop {
             for notice in state.pending_approvals() {
-                if state.respond(&notice.approval, answer) {
-                    seen.lock()
-                        .expect("seen asks lock poisoned")
-                        .push(notice.summary);
-                }
+                // Record BEFORE answering: `respond` unblocks the ask's
+                // turn, and the use case may assert its recorded asks
+                // the moment the turn settles — a push after respond
+                // would race that assertion.
+                seen.lock()
+                    .expect("seen asks lock poisoned")
+                    .push(notice.summary);
+                state.respond(&notice.approval, answer);
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }

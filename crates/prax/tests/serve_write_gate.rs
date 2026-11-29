@@ -236,7 +236,7 @@ async fn serve_boot_gates_an_unanswered_write_closed_and_an_answered_one_through
         "approved",
         "the human-approved payload is what landed"
     );
-    stack.host.shutdown().await.expect("clean teardown");
+    stack.teardown.shutdown();
     // SAFETY: see the set_var note above — the override is removed so
     // the process-wide default is restored for anything after this test.
     unsafe { std::env::remove_var(BRIDGE_TTL_SECS) };
