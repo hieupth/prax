@@ -13,16 +13,14 @@
 //! invocations with context carried between them. A real PTY layer can
 //! land behind the same seam without changing callers.
 //!
-//! The plugin publishes its engine behind the CONTRACT terminal seam
-//! (`prax/terminal-executor`) and nothing else: plugins that run
-//! commands resolve that slot, never this crate — plugins never depend
-//! on plugins. The engine's concrete type is not a service, so an
-//! engine that publishes only the seam is a complete provider.
+//! The composition root adapts the engine onto the CONTRACT terminal
+//! seam (`prax/terminal-executor`); command tools take the trait and
+//! never learn this crate's concrete engine exists.
 //!
 //! # Reading order
 //!
 //! 1. `terminal` — `TerminalService::run`, `TerminalOutcome`
-//! 2. this module — the Cordis wiring
+//! 2. this module — the contract adapter
 //!
 //! # Quick tour
 //!
@@ -51,69 +49,9 @@
 //! cargo clippy -p prax-terminal-linux --all-targets -- -D warnings
 //! ```
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use cordis_core::{Context, Plugin};
-
 use crate::terminal::TerminalService;
-
-/// Failure while publishing the service.
-#[derive(Debug, thiserror::Error)]
-#[error("terminal plugin failed: {0}")]
-pub struct TerminalPluginError(pub String);
-
-/// Cordis plugin publishing the terminal engine behind the seam.
-#[derive(Debug, Clone, Default)]
-pub struct TerminalPlugin {
-    /// Where fresh agent contexts start; `None` means `$HOME`.
-    default_cwd: Option<PathBuf>,
-}
-
-/// Prepared input: the sealed service and the background-task registry
-/// built over it.
-#[derive(Debug)]
-pub struct TerminalInput {
-    service: Arc<TerminalService>,
-    background: Arc<crate::background::BackgroundTaskRegistry>,
-}
-
-impl TerminalInput {
-    /// The sealed engine behind this publication. The composition root
-    /// reads it for its teardown list (the state directory's ordered
-    /// release); the publication itself stays the contract seam.
-    #[must_use]
-    pub fn service(&self) -> &Arc<TerminalService> {
-        &self.service
-    }
-
-    /// The background-task registry built over the sealed engine, for
-    /// the composition root's teardown list (the ordered sweep of
-    /// running task trees). `None`-shaped at the seam: a composition
-    /// without this input simply publishes no background slot.
-    #[must_use]
-    pub fn background(&self) -> &Arc<crate::background::BackgroundTaskRegistry> {
-        &self.background
-    }
-}
-
-impl TerminalPlugin {
-    /// Publish with the default output bound (256 KiB); fresh agent
-    /// contexts start in `$HOME`.
-    #[must_use]
-    pub fn new() -> Self {
-        Self { default_cwd: None }
-    }
-
-    /// Publish with fresh agent contexts starting in `default_cwd` —
-    /// the workspace baseline a coding agent expects.
-    #[must_use]
-    pub fn with_default_cwd(default_cwd: impl Into<PathBuf>) -> Self {
-        Self {
-            default_cwd: Some(default_cwd.into()),
-        }
-    }
-}
 
 /// The concrete engine wearing the contract seam: a thin
 /// adapter that puts [`TerminalService`] behind the
@@ -181,61 +119,5 @@ fn adapt(
             }
             TerminalError::Wait(detail) => TerminalFailure::Wait(detail),
         }),
-    }
-}
-
-impl Plugin for TerminalPlugin {
-    type Config = ();
-    type Input = TerminalInput;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = TerminalPluginError;
-
-    fn prepare(&self, (): ()) -> Result<TerminalInput, std::convert::Infallible> {
-        let service = Arc::new(match &self.default_cwd {
-            Some(cwd) => TerminalService::with_default_cwd(cwd.clone()),
-            None => TerminalService::default(),
-        });
-        let background = Arc::new(crate::background::BackgroundTaskRegistry::new(Arc::clone(
-            &service,
-        )));
-        Ok(TerminalInput {
-            service,
-            background,
-        })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
-    )]
-    async fn apply(&self, ctx: Context, input: &TerminalInput) -> Result<(), Self::ApplyError> {
-        // The contract seam, and nothing else: command plugins resolve
-        // THIS, so another engine behind the same seam
-        // swaps in without touching them.
-        let executor = prax_contract::terminal::TerminalExecutorService {
-            executor: Arc::new(ConcreteTerminalExecutor {
-                engine: Arc::clone(&input.service),
-            }),
-        };
-        let _contract_slot = ctx
-            .provide(Arc::new(executor))
-            .map_err(|error| TerminalPluginError(error.to_string()))?;
-        // The tracked background-task registry, published beside the
-        // executor under its own seam: builtin/run backgrounds through
-        // it, builtin/task_output reads and stops tasks through it.
-        // Consumers resolve the slot OPTIONALLY — a stack without this
-        // publication (the bwrap terminal composition, an alternative
-        // engine) simply has no background execution, and the tools
-        // say so instead of failing the boot.
-        // Move-and-coerce: `Arc::clone` would infer T before the
-        // unsizing coercion and fail to typecheck.
-        let concrete: Arc<crate::background::BackgroundTaskRegistry> =
-            Arc::clone(input.background());
-        let registry: Arc<dyn prax_contract::background::BackgroundRegistry> = concrete;
-        let background = prax_contract::background::BackgroundRegistrySlot { registry };
-        let _background_slot = ctx
-            .provide(Arc::new(background))
-            .map_err(|error| TerminalPluginError(error.to_string()))?;
-        Ok(())
     }
 }

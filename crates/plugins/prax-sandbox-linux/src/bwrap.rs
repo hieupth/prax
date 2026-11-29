@@ -55,8 +55,6 @@ use prax_contract::session::AgentId;
 use prax_contract::terminal::{TerminalExecutor, TerminalFailure, TerminalOutput};
 use prax_contract::tool::CancellationToken;
 
-use crate::SandboxPluginError;
-
 /// The canonical bubblewrap binary this engine probes.
 pub const BWRAP_BIN: &str = "/usr/bin/bwrap";
 
@@ -209,10 +207,6 @@ impl std::fmt::Debug for BwrapSandboxService {
             .field("argv", &self.argv)
             .finish()
     }
-}
-
-impl cordis_core::Service for BwrapSandboxService {
-    const NAME: &'static str = <prax_contract::service::Sandbox as cordis_core::Service>::NAME;
 }
 
 impl BwrapSandboxService {
@@ -433,74 +427,6 @@ impl TerminalExecutor for BwrapExecutor {
     }
 }
 
-/// The cordis plugin publishing the bubblewrap engine. Selection
-/// happens at prepare: a machine without the binary refuses here, and
-/// the boot fails loudly, never downgrades.
-#[derive(Clone, Debug)]
-pub struct BwrapSandboxPlugin {
-    /// The engine posture this plugin publishes.
-    config: BwrapConfig,
-}
-
-/// Prepared input: the sealed engine.
-#[derive(Debug)]
-pub struct BwrapSandboxInput {
-    /// The selected engine.
-    pub service: Arc<BwrapSandboxService>,
-}
-
-/// Failure while selecting the engine at prepare.
-#[derive(Debug, thiserror::Error)]
-#[error("bubblewrap sandbox plugin failed: {0}")]
-pub struct BwrapSandboxPluginError(pub BwrapSelectError);
-
-impl BwrapSandboxPlugin {
-    /// Publish the bubblewrap engine for `config`.
-    #[must_use]
-    pub fn new(config: BwrapConfig) -> Self {
-        Self { config }
-    }
-}
-
-impl cordis_core::Plugin for BwrapSandboxPlugin {
-    type Config = ();
-    type Input = BwrapSandboxInput;
-    type PrepareError = BwrapSandboxPluginError;
-    type ApplyError = SandboxPluginError;
-
-    fn prepare(&self, (): ()) -> Result<BwrapSandboxInput, Self::PrepareError> {
-        let service =
-            BwrapSandboxService::select(self.config.clone()).map_err(BwrapSandboxPluginError)?;
-        Ok(BwrapSandboxInput {
-            service: Arc::new(service),
-        })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
-    )]
-    async fn apply(
-        &self,
-        ctx: cordis_core::Context,
-        input: &BwrapSandboxInput,
-    ) -> Result<(), Self::ApplyError> {
-        // Seam-only publication, exactly like the unconfined sibling:
-        // the slot carries the legacy rendezvous `prax/sandbox`; the
-        // concrete engine is not a publication. Move-and-coerce,
-        // because `Arc::clone` would infer T before the unsizing
-        // coercion and fail to typecheck.
-        let preflight = Arc::clone(&input.service);
-        let preflight: Arc<dyn SandboxPreflight> = preflight;
-        let _preflight_publication = ctx
-            .provide(Arc::new(prax_contract::sandbox::SandboxPreflightSlot {
-                preflight,
-            }))
-            .map_err(|error| SandboxPluginError(error.to_string()))?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,16 +467,17 @@ mod tests {
         let config = config_with(absent_path());
         let error = BwrapSandboxService::select(config.clone())
             .expect_err("an absent binary refuses selection");
-        let BwrapSelectError::BinaryAbsent { path } = error else {
+        let BwrapSelectError::BinaryAbsent { path } = &error else {
             panic!("the refusal names the binary: {error:?}");
         };
-        assert_eq!(path, config.bwrap_path, "the refusal names the probed path");
+        assert_eq!(
+            path, &config.bwrap_path,
+            "the refusal names the probed path"
+        );
 
-        let plugin_error = cordis_core::Plugin::prepare(&BwrapSandboxPlugin::new(config), ())
-            .expect_err("an absent binary refuses the plugin's prepare");
         assert!(
-            plugin_error.to_string().contains("is absent"),
-            "the prepare refusal is loud and names the problem: {plugin_error}"
+            error.to_string().contains("is absent"),
+            "the selection refusal is loud and names the problem: {error}"
         );
     }
 

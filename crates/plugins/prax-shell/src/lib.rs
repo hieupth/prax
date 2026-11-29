@@ -5,9 +5,9 @@
 //!
 //! The engine only: persistent per-agent bash state (cwd and exports
 //! survive across commands), process-group reaping on timeout, bounded
-//! output. [`terminal_plugin`] publishes it behind the contract
-//! `prax/terminal-executor` seam, and only there — command tools
-//! (`builtin/run`) resolve the seam and never name this crate, so a
+//! output. [`terminal_plugin`] adapts it onto the contract
+//! `prax/terminal-executor` trait, and only there — command tools
+//! (`builtin/run`) take the trait and never name this crate, so a
 //! sandbox or PTY engine can replace this one without touching a
 //! consumer.
 //!
@@ -18,8 +18,8 @@
 //! [`background`] is the tracked background-task registry beside the
 //! engine: long-running commands (dev servers, watchers) spawn with a
 //! task id, stream a bounded output tail, and stop on demand — the
-//! contract `prax/background-registry` seam, published beside the
-//! terminal-executor slot.
+//! contract `prax/background-registry` trait, carried beside the
+//! terminal executor.
 //!
 //! # How to check this crate
 //!

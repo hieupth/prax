@@ -1264,7 +1264,6 @@ dependencies = [
 name = "prax-permission-policy"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-contract",
  "thiserror",
 ]
@@ -1273,7 +1272,6 @@ dependencies = [
 name = "prax-sandbox-linux"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-contract",
  "serde",
  "serde_json",
@@ -1309,7 +1307,6 @@ name = "prax-shell"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "cordis-core",
  "nix",
  "prax-contract",
  "thiserror",

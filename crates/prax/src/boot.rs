@@ -33,7 +33,6 @@ use prax_permission_policy::policy::Rule;
 use prax_sessions::core::SessionPersistenceService;
 use prax_sessions::{CheckpointPolicyPlugin, PersistencePlugin, SessionPlugin};
 use prax_shell::terminal::TerminalService;
-use prax_shell::terminal_plugin::TerminalPlugin;
 use prax_skill::SkillPlugin;
 use prax_system_prompt::SystemPromptPlugin;
 use prax_tools::Hooks;
@@ -719,19 +718,32 @@ async fn assemble(
         // in `bwrap` mode, the confined executor wrapping the shell
         // engine, so the SAME argv the sandbox evidence records
         // confines the execution (receipt and enforcement cannot
-        // drift).
+        // drift). Both compositions construct the engine directly.
         let (terminal_service, background) = match &bwrap {
             None => {
-                let terminal = TerminalPlugin::with_default_cwd(&config.workspace);
-                let input = terminal
-                    .prepare(())
-                    .map_err(|error| format!("boot failed: terminal prepare: {error:?}"))?;
-                let shell = Arc::clone(input.service());
-                let background = Arc::clone(input.background());
-                terminal
-                    .apply(ctx.clone(), &input)
-                    .await
-                    .map_err(|error| format!("boot failed: terminal: {error:?}"))?;
+                let shell = Arc::new(TerminalService::with_default_cwd(config.workspace.clone()));
+                let background = Arc::new(prax_shell::background::BackgroundTaskRegistry::new(
+                    Arc::clone(&shell),
+                ));
+                // MIGRATION(S10): the builtin tools' apply resolves the
+                // executor seam; S10 takes the trait directly.
+                let _executor_publication = ctx
+                    .provide(Arc::new(prax_contract::terminal::TerminalExecutorService {
+                        executor: Arc::new(prax_shell::terminal_plugin::ConcreteTerminalExecutor {
+                            engine: Arc::clone(&shell),
+                        }),
+                    }))
+                    .map_err(|error| format!("boot failed: terminal: {error}"))?;
+                // MIGRATION(S10): the builtin tools resolve the
+                // background registry (`run_in_background`,
+                // `task_output`); S10 takes the trait directly.
+                let registry = Arc::clone(&background);
+                let registry: Arc<dyn prax_contract::background::BackgroundRegistry> = registry;
+                let _background_publication = ctx
+                    .provide(Arc::new(
+                        prax_contract::background::BackgroundRegistrySlot { registry },
+                    ))
+                    .map_err(|error| format!("boot failed: terminal: {error}"))?;
                 (shell, Some(background))
             }
             Some(engine) => {
@@ -747,6 +759,8 @@ async fn assemble(
                 let executor: Arc<dyn TerminalExecutor> = Arc::new(
                     prax_sandbox_linux::BwrapExecutor::new(inner, service.argv().to_vec()),
                 );
+                // MIGRATION(S10): as above — the builtin tools resolve
+                // the executor seam until S10.
                 let _publication = ctx
                     .provide(Arc::new(TerminalExecutorService { executor }))
                     .map_err(|error| format!("boot failed: terminal: {error}"))?;
@@ -839,28 +853,25 @@ async fn assemble(
             .with_compactor(Some(Arc::clone(&compactor)));
         apply_plugin(&ctx, agent_loop, "agent-loop").await?;
 
-        // sandbox: `unconfined` publishes the honest-unconfined engine;
-        // `bwrap` publishes the bubblewrap engine — preflight evidence
-        // PROVES confinement (the argv sealed in the pre-flight is the
-        // one the terminal composition confines with).
-        match &bwrap {
-            None => {
-                apply_plugin(
-                    &ctx,
-                    prax_sandbox_linux::SandboxPlugin::unconfined_by_operator(),
-                    "sandbox",
-                )
-                .await?;
-            }
-            Some(engine) => {
-                apply_plugin(
-                    &ctx,
-                    prax_sandbox_linux::BwrapSandboxPlugin::new(engine.clone()),
-                    "sandbox",
-                )
-                .await?;
-            }
-        }
+        // sandbox: the preflight the command tool consults before every
+        // dispatch — `unconfined` reports honestly, `bwrap` PROVES
+        // confinement (the argv the terminal composition sealed above
+        // is the one this engine confines with). Both engines are
+        // constructed directly.
+        let preflight: Arc<dyn prax_contract::sandbox::SandboxPreflight> = match &bwrap {
+            None => Arc::new(prax_sandbox_linux::SandboxService::unconfined_by_operator()),
+            Some(engine) => Arc::new(
+                prax_sandbox_linux::BwrapSandboxService::select(engine.clone())
+                    .map_err(|error| format!("boot failed: sandbox: {error:?}"))?,
+            ),
+        };
+        // MIGRATION(S10): the builtin tools' apply resolves the seat;
+        // S10 takes the trait directly.
+        let _preflight_publication = ctx
+            .provide(Arc::new(prax_contract::sandbox::SandboxPreflightSlot {
+                preflight,
+            }))
+            .map_err(|error| format!("boot failed: sandbox: {error}"))?;
 
         // mcp-manager: each configured server spawns and handshakes in
         // this apply; one that fails to start is dropped with a printed

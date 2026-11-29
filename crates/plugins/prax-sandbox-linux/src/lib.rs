@@ -55,11 +55,11 @@ pub use prax_contract::sandbox::{EnforcementReport, SandboxError, SandboxMode};
 pub mod bwrap;
 
 pub use bwrap::{
-    BWRAP_BIN, BwrapConfig, BwrapExecutor, BwrapSandboxInput, BwrapSandboxPlugin,
-    BwrapSandboxPluginError, BwrapSandboxService, BwrapSelectError, SandboxEngine, bwrap_argv,
+    BWRAP_BIN, BwrapConfig, BwrapExecutor, BwrapSandboxService, BwrapSelectError, SandboxEngine,
+    bwrap_argv,
 };
 
-/// The sandbox service (`prax/sandbox`). Constructed by the plugin from
+/// The sandbox service (`prax/sandbox`). Constructed from
 /// the operator's explicit unconfined opt-in.
 pub struct SandboxService {
     operator_opted_in: bool,
@@ -71,10 +71,6 @@ impl std::fmt::Debug for SandboxService {
             .field("operator_opted_in", &self.operator_opted_in)
             .finish()
     }
-}
-
-impl cordis_core::Service for SandboxService {
-    const NAME: &'static str = <prax_contract::service::Sandbox as cordis_core::Service>::NAME;
 }
 
 impl SandboxService {
@@ -162,70 +158,6 @@ impl SandboxService {
 impl prax_contract::sandbox::SandboxPreflight for SandboxService {
     fn preflight_command(&self, command: &str) -> Result<EnforcementReport, SandboxError> {
         self.preflight_command(command)
-    }
-}
-
-/// Cordis plugin publishing the sandbox service over the operator's
-/// explicit unconfined opt-in.
-#[derive(Debug, Clone, Default)]
-pub struct SandboxPlugin {
-    _private: (),
-}
-
-/// Prepared input: the sealed service.
-#[derive(Debug)]
-pub struct SandboxInput {
-    service: std::sync::Arc<SandboxService>,
-}
-
-/// Failure while publishing the service.
-#[derive(Debug, thiserror::Error)]
-#[error("sandbox plugin failed: {0}")]
-pub struct SandboxPluginError(pub String);
-
-impl SandboxPlugin {
-    /// Publish the operator-opted-in unconfined sandbox.
-    #[must_use]
-    pub fn unconfined_by_operator() -> Self {
-        Self::default()
-    }
-}
-
-impl cordis_core::Plugin for SandboxPlugin {
-    type Config = ();
-    type Input = SandboxInput;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = SandboxPluginError;
-
-    fn prepare(&self, (): ()) -> Result<SandboxInput, std::convert::Infallible> {
-        Ok(SandboxInput {
-            service: std::sync::Arc::new(SandboxService::unconfined_by_operator()),
-        })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
-    )]
-    async fn apply(
-        &self,
-        ctx: cordis_core::Context,
-        input: &SandboxInput,
-    ) -> Result<(), Self::ApplyError> {
-        // Seam-only publication: the slot carries the legacy rendezvous
-        // `prax/sandbox` (its `Service::NAME` derives from the contract
-        // `Sandbox` marker); the concrete engine is not a publication —
-        // the command tool resolves `SandboxPreflightSlot` and sees
-        // only the trait. Move-and-coerce: `Arc::clone` would
-        // infer T before the unsizing coercion and fail to typecheck.
-        let preflight = std::sync::Arc::clone(&input.service);
-        let preflight: std::sync::Arc<dyn prax_contract::sandbox::SandboxPreflight> = preflight;
-        let _preflight_publication = ctx
-            .provide(std::sync::Arc::new(
-                prax_contract::sandbox::SandboxPreflightSlot { preflight },
-            ))
-            .map_err(|error| SandboxPluginError(error.to_string()))?;
-        Ok(())
     }
 }
 

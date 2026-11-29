@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 base64 = { workspace = true }
-cordis-core = { workspace = true }
 nix = { workspace = true, features = ["user"] }
 prax-contract = { workspace = true }
 thiserror = { workspace = true }
