@@ -1219,7 +1219,6 @@ dependencies = [
 name = "prax-llm-openai-provider"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-contract",
  "reqwest",
  "serde",

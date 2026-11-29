@@ -48,13 +48,13 @@
 //!
 //! # Fallback model
 //!
-//! [`LlmPlugin::with_fallback_model`] composes a [`FallbackModelClient`]
-//! over the primary and a derived fallback service and publishes it
-//! under the SAME `prax/model-client` slot: when the primary route
-//! fails fatally (auth refused, unknown model), the request runs once
-//! more on the fallback model at the same endpoint. The composition root
-//! wires it from `[llm] fallback_model` in `prax.toml`; no fallback
-//! configured publishes today's bare streaming client.
+//! [`build`] composes a [`FallbackModelClient`] over the primary and a
+//! derived fallback service and hands it out as the model seam: when
+//! the primary route fails fatally (auth refused, unknown model), the
+//! request runs once more on the fallback model at the same endpoint.
+//! The composition root wires it from `[llm] fallback_model` in
+//! `prax.toml`; no fallback configured builds today's bare streaming
+//! client.
 //!
 //! # Quick tour
 //!
@@ -109,137 +109,79 @@ pub mod sse;
 
 use std::sync::Arc;
 
-use cordis_core::{Context, Plugin};
-use prax_contract::error::SafeString;
-use prax_contract::llm::{FailureKind, LlmFailure, ModelClient};
-use prax_contract::service::{Llm as LlmName, ModelClient as ModelClientName};
+use prax_contract::error::{ProviderFailureCode, SafeString};
+use prax_contract::llm::{FailureKind, LlmFailure, ModelClient, ModelRoute};
 
 use crate::routes::{RouteConfig, Routes};
 use crate::service::LlmService;
 
-/// Failure while preparing or publishing the service.
-#[derive(Debug, thiserror::Error)]
-#[error("llm plugin failed: {0}")]
-pub struct LlmPluginError(pub String);
-
-/// Cordis plugin publishing the Llm service over a routes table, with an
-/// optional fallback model behind the same model seam.
-#[derive(Debug, Clone)]
-pub struct LlmPlugin {
-    routes: Routes,
-    fallback_model: Option<String>,
+/// The provider wired over `routes`: the wire client, the model seam
+/// every consumer rides, and the default route requests carry. The
+/// composition root's constructor.
+pub struct LlmStack {
+    /// The POST/SSE transport (its routes resolve by name per request).
+    pub service: Arc<LlmService>,
+    /// The model seam: bare streaming, or the fallback composition when
+    /// a fallback model was configured.
+    pub model: Arc<dyn ModelClient>,
+    /// The default route requests carry (the FIRST route's model
+    /// route); requests may name any route in the table.
+    pub route: ModelRoute,
 }
 
-/// Prepared input: the built services, sealed before admission.
-pub struct LlmInput {
-    service: Arc<LlmService>,
-    /// The fallback service over the derived fallback route plus the
-    /// fallback model id it resolves — the id the wrapper stamps onto
-    /// the fallback attempt's request — when
-    /// [`LlmPlugin::with_fallback_model`] configured one.
-    fallback: Option<(Arc<LlmService>, String)>,
-}
-
-impl std::fmt::Debug for LlmInput {
+impl std::fmt::Debug for LlmStack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LlmInput").finish_non_exhaustive()
+        // The route names provider and model; the clients are opaque.
+        f.debug_struct("LlmStack")
+            .field("route", &self.route)
+            .finish_non_exhaustive()
     }
 }
 
-impl LlmPlugin {
-    /// Publish the service over `routes`.
-    #[must_use]
-    pub fn new(routes: Routes) -> Self {
-        Self {
-            routes,
-            fallback_model: None,
+/// Build the provider over `routes`, with the operator's optional
+/// `[llm] fallback_model` (see the crate doc): the fallback route
+/// derives from the FIRST route — same endpoint, same key environment
+/// variable, the fallback model id.
+///
+/// # Errors
+///
+/// [`LlmFailure`] when the routes table cannot build a service (or a
+/// fallback was configured against an empty table) — the boot refuses
+/// with the message verbatim.
+pub fn build(routes: Routes, fallback_model: Option<String>) -> Result<LlmStack, LlmFailure> {
+    let route = routes
+        .resolve(routes.names().first().copied().unwrap_or_default())
+        .map_or(
+            ModelRoute {
+                provider: "unrouted".to_owned(),
+                model: "unrouted".to_owned(),
+            },
+            routes::RouteConfig::model_route,
+        );
+    let fallback = match fallback_model {
+        Some(model) => {
+            Some(derived_fallback_service(&routes, &model).map(|service| (service, model))?)
         }
-    }
-
-    /// Retry once through a fallback model when the primary route fails
-    /// fatally (authentication refused, unknown model — see
-    /// [`FallbackModelClient`]). The fallback route derives from the
-    /// FIRST route of the table: same endpoint, same key environment
-    /// variable, the fallback model id. The composition publishes under
-    /// the same `prax/model-client` slot, so the loop (and every other
-    /// consumer of the seam) needs no changes.
-    #[must_use]
-    pub fn with_fallback_model(mut self, model: String) -> Self {
-        self.fallback_model = Some(model);
-        self
-    }
-}
-
-impl Plugin for LlmPlugin {
-    type Config = ();
-    type Input = LlmInput;
-    type PrepareError = LlmPluginError;
-    type ApplyError = LlmPluginError;
-
-    fn prepare(&self, (): ()) -> Result<LlmInput, Self::PrepareError> {
-        let service = LlmService::new(self.routes.clone())
-            .map_err(|failure| LlmPluginError(failure.message))?;
-        let fallback = self
-            .fallback_model
-            .as_ref()
-            .map(|model| {
-                derived_fallback_service(&self.routes, model)
-                    .map(|service| (Arc::new(service), model.clone()))
-            })
-            .transpose()?;
-        Ok(LlmInput {
-            service: Arc::new(service),
-            fallback,
-        })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; publication is synchronous"
-    )]
-    async fn apply(&self, ctx: Context, input: &LlmInput) -> Result<(), Self::ApplyError> {
-        let _publication = ctx
-            .provide(Arc::clone(&input.service))
-            .map_err(|error| LlmPluginError(error.to_string()))?;
-        // The agent loop's ONLY view of this provider: the contract-typed
-        // model seam over the same service. A future provider crate
-        // publishes its own `prax/model-client` and the loop never
-        // changes.
-        // The default route travels WITH the slot: the provider resolves
-        // routes by name inside each request, so a caller that does not
-        // know the table must not invent a name.
-        let route = self
-            .routes
-            .resolve(self.routes.names().first().copied().unwrap_or_default())
-            .map_or(
-                prax_contract::llm::ModelRoute {
-                    provider: "unrouted".to_owned(),
-                    model: "unrouted".to_owned(),
-                },
-                routes::RouteConfig::model_route,
-            );
-        let model: Arc<dyn ModelClient> = match &input.fallback {
-            None => Arc::new(StreamingModelClient {
-                service: Arc::clone(&input.service),
+        None => None,
+    };
+    let service = Arc::new(LlmService::new(routes).map_err(start_failure_to_llm)?);
+    let model: Arc<dyn ModelClient> = match fallback {
+        None => Arc::new(StreamingModelClient {
+            service: Arc::clone(&service),
+        }),
+        Some((fallback, fallback_model)) => Arc::new(FallbackModelClient::new(
+            Arc::new(StreamingModelClient {
+                service: Arc::clone(&service),
             }),
-            Some((fallback, fallback_model)) => Arc::new(FallbackModelClient::new(
-                Arc::new(StreamingModelClient {
-                    service: Arc::clone(&input.service),
-                }),
-                Arc::new(StreamingModelClient {
-                    service: Arc::clone(fallback),
-                }),
-                fallback_model.clone(),
-            )),
-        };
-        let _model_publication = ctx
-            .provide(Arc::new(prax_contract::llm::ModelClientService {
-                model,
-                route,
-            }))
-            .map_err(|error| LlmPluginError(error.to_string()))?;
-        Ok(())
-    }
+            Arc::new(StreamingModelClient { service: fallback }),
+            fallback_model,
+        )),
+    };
+    Ok(LlmStack {
+        service,
+        model,
+        route,
+    })
 }
 
 /// The fallback service over the fallback route derived from the table's
@@ -251,25 +193,31 @@ impl Plugin for LlmPlugin {
 ///
 /// # Errors
 ///
-/// [`LlmPluginError`] when the routes table is empty (there is no
+/// [`LlmFailure`] when the routes table is empty (there is no
 /// primary route to derive from) or the HTTP client cannot be built.
-fn derived_fallback_service(routes: &Routes, model: &str) -> Result<LlmService, LlmPluginError> {
+fn derived_fallback_service(routes: &Routes, model: &str) -> Result<Arc<LlmService>, LlmFailure> {
     let primary = routes
         .resolve(routes.names().first().copied().unwrap_or_default())
-        .ok_or_else(|| {
-            LlmPluginError(
+        .ok_or_else(|| LlmFailure {
+            message: SafeString(
                 "a fallback model was configured but the routes table has no primary route"
                     .to_owned(),
-            )
+            ),
+            code: ProviderFailureCode("no-primary-route".to_owned()),
+            kind: FailureKind::InvalidRequest,
+            status: None,
+            provider_request_id: None,
+            retry_after: None,
         })?;
-    LlmService::new(Routes::new(vec![RouteConfig {
+    let service = LlmService::new(Routes::new(vec![RouteConfig {
         name: primary.name.clone(),
         base_url: primary.base_url.clone(),
         api_key_env: primary.api_key_env.clone(),
         model: model.to_owned(),
         flavor: primary.flavor,
     }]))
-    .map_err(|failure| LlmPluginError(failure.message))
+    .map_err(start_failure_to_llm)?;
+    Ok(Arc::new(service))
 }
 
 /// The fallback composition on the model seam: the primary client first;
@@ -491,11 +439,6 @@ impl ModelClient for StreamingModelClient {
         })
     }
 }
-
-const _: () = {
-    let _ = <LlmName as cordis_core::Service>::NAME;
-    let _ = <ModelClientName as cordis_core::Service>::NAME;
-};
 
 /// A start failure IS a typed LLM failure (same normalization the
 /// stream path already uses) — the loop only ever sees `LlmFailure`.

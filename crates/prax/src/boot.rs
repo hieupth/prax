@@ -11,7 +11,7 @@ use std::sync::Arc;
 use cordis_core::{Context, Plugin};
 use prax_compaction::compact::{CompactionPolicy, CompactionService};
 use prax_contract::auth::{PrincipalId, WorkspaceId};
-use prax_contract::llm::{ModelClient, ModelClientService};
+use prax_contract::llm::ModelClient;
 use prax_contract::terminal::{TerminalExecutor, TerminalExecutorService};
 use prax_contract::tool::ToolRegistrySlot;
 use prax_contract::turn::TurnDriverSlot;
@@ -20,9 +20,7 @@ use prax_durable_react_agent_loop::driver::BackoffPolicy;
 use prax_frontend_gateway::http::router;
 use prax_frontend_gateway::state::{ModeStatus, ModeStatusRead, ModeSwitch};
 use prax_frontend_gateway::{GatewayPlugin, GatewayService};
-use prax_llm_openai_provider::LlmPlugin;
 use prax_llm_openai_provider::routes::Routes;
-use prax_llm_openai_provider::service::LlmService;
 use prax_mcp_manager::McpManagerPlugin;
 use prax_mcp_manager::McpManagerService;
 use prax_mcp_manager::ServerSpec;
@@ -830,38 +828,32 @@ async fn assemble(
             down.push("background", move || registry.release());
         }
 
-        // llm: the provider publishes `prax/llm` AND `prax/model-client`
-        // in one apply. With a caller-supplied model seam, the same pair
-        // over the same routes carries the caller's client in the seam
-        // (the provider resolves routes by name inside each request;
-        // the caller cannot invent one).
-        let route_config = route_config();
-        let route = Routes::new(vec![route_config.clone()]);
-        match model {
-            None => apply_plugin(&ctx, llm_plugin(route, fallback_model()), "llm").await?,
-            Some(model) => {
-                let service = LlmService::new(route)
-                    .map_err(|failure| format!("boot failed: llm prepare: {}", failure.message))?;
-                let _llm_publication = ctx
-                    .provide(Arc::new(service))
-                    .map_err(|error| format!("boot failed: llm: {error}"))?;
-                let _model_publication = ctx
-                    .provide(Arc::new(ModelClientService {
-                        model: Arc::clone(model),
-                        route: route_config.model_route(),
-                    }))
-                    .map_err(|error| format!("boot failed: llm: {error}"))?;
+        // llm: the provider is built directly (routes validated at
+        // build; the boot refuses with the message verbatim). With a
+        // caller-supplied model seam, the caller's client replaces the
+        // seam — the routes stay the provider's own, which resolve by
+        // name inside each request.
+        // MIGRATION(S8): the model still travels to the loop's apply
+        // through this seat; S8 hands the driver the model directly and
+        // deletes it (no other reader exists — the summarizer already
+        // holds the client).
+        let (model, model_route) = match model {
+            None => {
+                let llm = prax_llm_openai_provider::build(
+                    Routes::new(vec![route_config()]),
+                    fallback_model(),
+                )
+                .map_err(|failure| format!("boot failed: llm prepare: {}", failure.message))?;
+                (llm.model, llm.route)
             }
-        }
-        // The model handle the summarizer (and the booted stack) ride:
-        // the seam the llm step published, with the route it carries.
-        // MIGRATION(S7): the llm plugin dies and the model client is
-        // constructed directly above.
-        let model_service = ctx
-            .try_service::<prax_contract::llm::ModelClientService>()
+            Some(model) => (Arc::clone(model), route_config().model_route()),
+        };
+        let _model_publication = ctx
+            .provide(Arc::new(prax_contract::llm::ModelClientService {
+                model: Arc::clone(&model),
+                route: model_route.clone(),
+            }))
             .map_err(|error| format!("boot failed: llm: {error}"))?;
-        let model = Arc::clone(&model_service.model);
-        let model_route = model_service.route.clone();
 
         // agent-loop: the stack's REAL identity — the principal every
         // admission runs under and the configured workspace directory.
@@ -976,7 +968,7 @@ async fn assemble(
             let mode_status: Arc<ModeStatusRead> = {
                 let composition = Arc::clone(&composition);
                 let tracked = Arc::clone(&tracked);
-                let route = route_config.name.clone();
+                let route = route_config().name;
                 Arc::new(move || ModeStatus {
                     mode: tracked.lock().expect("tracked mode cell poisoned").clone(),
                     trusted: composition.is_trusted(),
@@ -1287,52 +1279,9 @@ fn emit_boot_warnings(warnings: &[String]) {
     }
 }
 
-/// The `llm` plugin over the resolved route table, with the operator's
-/// configured `[llm] fallback_model` behind the model seam when one is
-/// set: the published `prax/model-client` becomes the retrying
-/// `FallbackModelClient` (same endpoint, the fallback model id — see
-/// the provider crate). `None` is the normal single-route boot. The
-/// caller-supplied model override (`ModelOverrideLlmPlugin`) keeps its
-/// own seam untouched — a caller-supplied model owns its fallback.
-fn llm_plugin(routes: Routes, fallback: Option<String>) -> LlmPlugin {
-    match fallback {
-        Some(model) => LlmPlugin::new(routes).with_fallback_model(model),
-        None => LlmPlugin::new(routes),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// RED (Wave D composition gap): `[llm] fallback_model` parsed and
-    /// the provider wire-tested the retry chain at its own seam, but
-    /// the boot registered `LlmPlugin::new` WITHOUT the configured
-    /// fallback — the feature was dead at the only composition root.
-    /// The wiring must hand a configured fallback to the plugin (the
-    /// plugin then publishes the retrying `FallbackModelClient` under
-    /// `prax/model-client`; the provider's own wire tests prove that
-    /// behavior) and leave the plugin untouched when none is set.
-    #[test]
-    fn a_configured_fallback_model_reaches_the_llm_plugin() {
-        let routes = Routes::new(vec![prax_llm_openai_provider::routes::RouteConfig {
-            name: "boot-test".to_owned(),
-            base_url: "http://127.0.0.1:9".to_owned(),
-            api_key_env: "PRAX_BOOT_TEST_KEY".to_owned(),
-            model: "boot-test-model".to_owned(),
-            flavor: prax_llm_openai_provider::routes::Flavor::OpenAi,
-        }]);
-        let wired = llm_plugin(routes.clone(), Some("glm-4.6".to_owned()));
-        assert!(
-            format!("{wired:?}").contains(r#"fallback_model: Some("glm-4.6")"#),
-            "the boot wires the configured fallback into the llm plugin: {wired:?}"
-        );
-        let plain = llm_plugin(routes, None);
-        assert!(
-            format!("{plain:?}").contains("fallback_model: None"),
-            "no configured fallback is the normal single-route boot: {plain:?}"
-        );
-    }
 
     /// The posture invariant extends to the mode knob: a serve boot
     /// whose INITIAL mode is permissive is the same refused

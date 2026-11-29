@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use cordis_core::Plugin as _;
 use prax_contract::llm::ProviderRequestId;
 use prax_contract::llm::{
     ContentBlock, FailureKind, FinishReason, LlmChunk, LlmRequest, ModelRoute, RequestMessage,
@@ -554,40 +553,33 @@ async fn zero_timeout_is_an_explicit_contract_violation() {
 // today's behavior.
 // ---------------------------------------------------------------------------
 
-/// The plugin prepared and applied over a fresh context: the resolved
-/// `prax/model-client` slot is the test's client under test.
-async fn applied_plugin_model(
-    plugin: prax_llm_openai_provider::LlmPlugin,
+/// The built stack's model seam, as the slot-shaped client the tests
+/// drive.
+fn model_service(
+    stack: prax_llm_openai_provider::LlmStack,
 ) -> std::sync::Arc<prax_contract::llm::ModelClientService> {
-    let input = plugin.prepare(()).expect("plugin prepares");
-    let ctx = cordis_core::Context::new();
-    plugin
-        .apply(ctx.clone(), &input)
-        .await
-        .expect("plugin applies");
-    ctx.try_service::<prax_contract::llm::ModelClientService>()
-        .expect("the model slot is published")
+    std::sync::Arc::new(prax_contract::llm::ModelClientService {
+        model: stack.model,
+        route: stack.route,
+    })
 }
 
 fn plugin_for(
     primary: SocketAddr,
     fallback: Option<String>,
     env: &str,
-) -> prax_llm_openai_provider::LlmPlugin {
+) -> prax_llm_openai_provider::LlmStack {
     // SAFETY: each test serializes on its own runtime; no other thread
     // reads this test's environment variable concurrently.
     unsafe { std::env::set_var(env, "test-key") };
-    let plugin = prax_llm_openai_provider::LlmPlugin::new(Routes::new(vec![RouteConfig {
+    let routes = Routes::new(vec![RouteConfig {
         name: "mock".to_owned(),
         base_url: format!("http://{primary}"),
         api_key_env: env.to_owned(),
         model: "mock-model".to_owned(),
         flavor: Flavor::OpenAi,
-    }]));
-    match fallback {
-        Some(model) => plugin.with_fallback_model(model),
-        None => plugin,
-    }
+    }]);
+    prax_llm_openai_provider::build(routes, fallback).expect("the provider builds")
 }
 
 const HAPPY_STREAM: &str = concat!(
@@ -634,7 +626,7 @@ async fn fatal_primary_failure_retries_once_through_the_fallback_model() {
         Some("mock-fallback".to_owned()),
         "PRAX_TEST_LLM_KEY_FB1",
     );
-    let slot = applied_plugin_model(plugin).await;
+    let slot = model_service(plugin);
 
     // The composition publishes under the SAME slot: the resolved model
     // completes the request the primary refused.
@@ -678,7 +670,7 @@ async fn retryable_primary_failure_never_reaches_the_fallback() {
         Some("mock-fallback".to_owned()),
         "PRAX_TEST_LLM_KEY_FB2",
     );
-    let slot = applied_plugin_model(plugin).await;
+    let slot = model_service(plugin);
 
     let failure = prax_contract::llm::ModelClient::complete(slot.model.as_ref(), &request())
         .await
@@ -717,7 +709,7 @@ async fn healthy_primary_never_touches_the_fallback() {
         Some("mock-fallback".to_owned()),
         "PRAX_TEST_LLM_KEY_FB3",
     );
-    let slot = applied_plugin_model(plugin).await;
+    let slot = model_service(plugin);
 
     let attempt = prax_contract::llm::ModelClient::complete(slot.model.as_ref(), &request())
         .await
@@ -746,7 +738,7 @@ async fn double_fatal_failure_surfaces_the_fallbacks_failure() {
         Some("mock-fallback".to_owned()),
         "PRAX_TEST_LLM_KEY_FB4",
     );
-    let slot = applied_plugin_model(plugin).await;
+    let slot = model_service(plugin);
 
     let failure = prax_contract::llm::ModelClient::complete(slot.model.as_ref(), &request())
         .await
@@ -778,7 +770,7 @@ async fn no_fallback_configured_keeps_todays_single_route_behavior() {
     // primary failure is final.
     let (endpoint, served) = spawn_model_router(vec![NOT_FOUND_MODEL]).await;
     let plugin = plugin_for(endpoint, None, "PRAX_TEST_LLM_KEY_FB5");
-    let slot = applied_plugin_model(plugin).await;
+    let slot = model_service(plugin);
 
     let failure = prax_contract::llm::ModelClient::complete(slot.model.as_ref(), &request())
         .await

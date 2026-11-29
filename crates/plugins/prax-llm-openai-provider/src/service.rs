@@ -26,10 +26,6 @@ impl std::fmt::Debug for LlmService {
     }
 }
 
-impl cordis_core::Service for LlmService {
-    const NAME: &'static str = <prax_contract::service::Llm as cordis_core::Service>::NAME;
-}
-
 impl LlmService {
     /// Build the service over a routes table.
     ///
