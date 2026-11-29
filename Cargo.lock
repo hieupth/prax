@@ -1156,7 +1156,6 @@ dependencies = [
 name = "prax-durable-react-agent-loop"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-approval",
  "prax-builtin-tools",
  "prax-compaction",
@@ -1324,7 +1323,6 @@ dependencies = [
 name = "prax-system-prompt"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-contract",
  "serde_json",
  "thiserror",

@@ -24,10 +24,6 @@ impl std::fmt::Debug for SystemPromptService {
     }
 }
 
-impl cordis_core::Service for SystemPromptService {
-    const NAME: &'static str = <prax_contract::service::SystemPrompt as cordis_core::Service>::NAME;
-}
-
 /// The concrete assembler AS the contract seam: the loop assembles
 /// prompts through `prax_contract::prompt::SystemPrompt`, so it never
 /// names this type (the plugin publishes the `SystemPromptSlot` wrapper

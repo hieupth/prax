@@ -14,9 +14,7 @@ use prax_contract::auth::{PrincipalId, WorkspaceId};
 use prax_contract::llm::ModelClient;
 use prax_contract::terminal::{TerminalExecutor, TerminalExecutorService};
 use prax_contract::tool::ToolRegistrySlot;
-use prax_contract::turn::TurnDriverSlot;
-use prax_durable_react_agent_loop::ReactLoopPlugin;
-use prax_durable_react_agent_loop::driver::BackoffPolicy;
+use prax_durable_react_agent_loop::driver::{BackoffPolicy, ReactDriver};
 use prax_frontend_gateway::http::router;
 use prax_frontend_gateway::state::{ModeStatus, ModeStatusRead, ModeSwitch};
 use prax_frontend_gateway::{GatewayPlugin, GatewayService};
@@ -28,7 +26,6 @@ use prax_permission_policy::LivePolicy;
 use prax_permission_policy::policy::Rule;
 use prax_shell::terminal::TerminalService;
 use prax_skill::SkillPlugin;
-use prax_system_prompt::SystemPromptPlugin;
 use prax_tools::Hooks;
 
 use crate::config::{fallback_model, route_config};
@@ -685,12 +682,80 @@ async fn assemble(
         };
         Arc::new(service)
     };
+    // The model seam: the provider built over the operator's route
+    // table (routes validated here; the boot refuses with the message
+    // verbatim), or the caller-supplied client — which replaces only
+    // the seam; the routes stay the provider's own, resolved by name
+    // inside each request.
+    let (model, model_route) = match model {
+        None => {
+            let llm = prax_llm_openai_provider::build(
+                Routes::new(vec![route_config()]),
+                fallback_model(),
+            )
+            .map_err(|failure| format!("boot failed: llm prepare: {}", failure.message))?;
+            (llm.model, llm.route)
+        }
+        Some(model) => (Arc::clone(model), route_config().model_route()),
+    };
+    // The per-step prompt assembler (the plugin default's name).
+    let prompt: Arc<dyn prax_contract::prompt::SystemPrompt> = Arc::new(
+        prax_system_prompt::prompt::SystemPromptService::new("Prax".to_owned()),
+    );
+    // The compactor is built BEFORE the driver that consumes it: the
+    // driver carries it as a constructor argument, so the wiring cannot
+    // silently miss. It serves every posture — the loop's turn-boundary
+    // maintenance consults it in every boot, the TUI's `/compact` and
+    // the gateway's manual route too. The summarizer rides the same
+    // model route the agent loop drives.
+    let summarizer = LlmSummarizer {
+        model: Arc::clone(&model),
+        route: model_route.clone(),
+    };
+    let compactor: Arc<dyn prax_contract::session::Compactor> = Arc::new(CompactionService::new(
+        Arc::new(summarizer),
+        CompactionPolicy::default(),
+    ));
+    // The agent brain: one driver under two contract seams — frontends
+    // drive whole turns through `TurnDriver`, the composition root
+    // hands `ChildTurnRunner` to orchestration. The identity the prompt
+    // presents, the live skill summaries, the trust gate, and the
+    // post-turn compactor are wired here, where the boot owns them.
+    let prompt_trust = composition.trust_source();
+    // The concrete driver: coerced to each seam where it is handed out
+    // (the stack field, the gateway seat, orchestration's runner).
+    let driver = Arc::new(
+        ReactDriver::new(
+            Arc::clone(&sessions),
+            Arc::clone(&registry),
+            Arc::clone(&executor),
+            Arc::clone(&prompt),
+            Arc::clone(&model),
+            model_route.clone(),
+            BackoffPolicy::default(),
+        )
+        .with_identity(
+            PrincipalId("operator".to_owned()),
+            WorkspaceId(config.workspace.display().to_string()),
+        )
+        .with_available_skills({
+            let skill_catalog = Arc::clone(skill_catalog);
+            Arc::new(move || {
+                skill_catalog.rescan();
+                skill_catalog.summaries()
+            })
+        })
+        .with_prompt_trust(Arc::new(move || {
+            prompt_trust.load(std::sync::atomic::Ordering::SeqCst)
+        }))
+        .with_compactor(Some(Arc::clone(&compactor))),
+    );
 
     // The fail-closed core: any `?` below releases what was built so
     // far before the error escapes — a half-booted stack never leaks.
     let wired = async {
-        // prompt. The tools are built above; their seats follow.
-        apply_plugin(&ctx, SystemPromptPlugin::default(), "system-prompt").await?;
+        // The seats the unconverted consumers resolve; the built
+        // handles follow right after.
         // MIGRATION(S10): the builtin tools' apply resolves the
         // registry (it registers into it); S10 takes the trait.
         // MIGRATION(S9a/S9b): the mcp mount, the skill plugin, the
@@ -741,6 +806,24 @@ async fn assemble(
                 registry: Arc::clone(&agents),
             }))
             .map_err(|error| format!("boot failed: agent-registry: {error}"))?;
+        // MIGRATION(S9a): the gateway's apply is this seat's only
+        // remaining reader (frontends hold `BootedStack.driver`
+        // directly since S1); S9a builds the gateway state with the
+        // driver and deletes the seat.
+        let _driver_publication = ctx
+            .provide(Arc::new(prax_contract::turn::TurnDriverSlot {
+                driver: {
+                    let seat = Arc::clone(&driver);
+                    let seat: Arc<dyn prax_contract::turn::TurnDriver> = seat;
+                    seat
+                },
+                runner: {
+                    let seat = Arc::clone(&driver);
+                    let seat: Arc<dyn prax_contract::orchestration::ChildTurnRunner> = seat;
+                    seat
+                },
+            }))
+            .map_err(|error| format!("boot failed: agent-loop: {error}"))?;
 
         // permission-policy: the engine is built above and carried by
         // the boot itself; no publication is needed for it. One bridge
@@ -828,73 +911,15 @@ async fn assemble(
             down.push("background", move || registry.release());
         }
 
-        // llm: the provider is built directly (routes validated at
-        // build; the boot refuses with the message verbatim). With a
-        // caller-supplied model seam, the caller's client replaces the
-        // seam — the routes stay the provider's own, which resolve by
-        // name inside each request.
-        // MIGRATION(S8): the model still travels to the loop's apply
-        // through this seat; S8 hands the driver the model directly and
-        // deletes it (no other reader exists — the summarizer already
-        // holds the client).
-        let (model, model_route) = match model {
-            None => {
-                let llm = prax_llm_openai_provider::build(
-                    Routes::new(vec![route_config()]),
-                    fallback_model(),
-                )
-                .map_err(|failure| format!("boot failed: llm prepare: {}", failure.message))?;
-                (llm.model, llm.route)
-            }
-            Some(model) => (Arc::clone(model), route_config().model_route()),
-        };
+        // MIGRATION(S8): the loop's apply is this seat's only reader;
+        // S8 hands the driver the model directly and deletes it (the
+        // summarizer already holds the client).
         let _model_publication = ctx
             .provide(Arc::new(prax_contract::llm::ModelClientService {
                 model: Arc::clone(&model),
                 route: model_route.clone(),
             }))
             .map_err(|error| format!("boot failed: llm: {error}"))?;
-
-        // agent-loop: the stack's REAL identity — the principal every
-        // admission runs under and the configured workspace directory.
-        // The file-derived prompt inputs (workspace instructions, the
-        // skill catalogue) gate on the composition's live trust flag —
-        // re-read at every step, so an untrusted boot injects nothing
-        // the workspace controls and both blocks appear from the first
-        // step after /trust.
-        let prompt_trust = composition.trust_source();
-        // The compactor is built BEFORE the loop that consumes it: the
-        // driver carries it as a constructor argument, so the wiring
-        // cannot silently miss. It serves every posture — the loop's
-        // turn-boundary maintenance consults it in every boot, the
-        // TUI's `/compact` and the gateway's manual route too. The
-        // summarizer rides the same model route the agent loop drives,
-        // which the `llm` step above published (or the caller's model
-        // override carries).
-        let summarizer = LlmSummarizer {
-            model: Arc::clone(&model),
-            route: model_route,
-        };
-        let compactor: Arc<dyn prax_contract::session::Compactor> = Arc::new(
-            CompactionService::new(Arc::new(summarizer), CompactionPolicy::default()),
-        );
-        let agent_loop = ReactLoopPlugin::new(BackoffPolicy::default())
-            .with_identity(
-                PrincipalId("operator".to_owned()),
-                WorkspaceId(config.workspace.display().to_string()),
-            )
-            .with_available_skills({
-                let skill_catalog = Arc::clone(skill_catalog);
-                Arc::new(move || {
-                    skill_catalog.rescan();
-                    skill_catalog.summaries()
-                })
-            })
-            .with_prompt_trust(Arc::new(move || {
-                prompt_trust.load(std::sync::atomic::Ordering::SeqCst)
-            }))
-            .with_compactor(Some(Arc::clone(&compactor)));
-        apply_plugin(&ctx, agent_loop, "agent-loop").await?;
 
         // sandbox: the preflight the command tool consults before every
         // dispatch — `unconfined` reports honestly, `bwrap` PROVES
@@ -1008,12 +1033,11 @@ async fn assemble(
         // Post-boot mounting, in order: the builtin tools (after the
         // gateway, when present, so the decider bridge resolves), then
         // skill, then the MCP tools, then the orchestration plugin
-        // built over the live driver.
-        // MIGRATION(S8): the agent-loop plugin dies; the driver (and
-        // its runner half) come from the constructed driver directly.
-        let driver = ctx
-            .try_service::<TurnDriverSlot>()
-            .map_err(|error| format!("boot failed: agent-loop: {error}"))?;
+        // built over the live driver. MIGRATION(S9a): the gateway's
+        // apply still resolves the driver slot — the one seat this
+        // step keeps; S9a builds the gateway state directly.
+        let child_runner = Arc::clone(&driver);
+        let child_runner: Arc<dyn prax_contract::orchestration::ChildTurnRunner> = child_runner;
 
         let builtin = prax_builtin_tools::BuiltinToolsPlugin::new(config.workspace.clone());
         let builtin_input = builtin
@@ -1035,8 +1059,7 @@ async fn assemble(
 
         // The delegation tools bind the policy gate themselves — the
         // plugin resolves `prax/policy-gate` from this context.
-        let orchestration =
-            prax_orchestration::OrchestrationPlugin::new(Arc::clone(&driver.runner));
+        let orchestration = prax_orchestration::OrchestrationPlugin::new(Arc::clone(&child_runner));
         let orchestration_input = orchestration
             .prepare(())
             .expect("orchestration prepare is infallible");
@@ -1095,11 +1118,6 @@ async fn assemble(
     // that needed it built nothing to hand over. Every read is
     // interim: the MIGRATION tag names the stage whose constructor
     // replaces it.
-    // MIGRATION(S8): the agent-loop plugin dies and the driver is
-    // constructed directly.
-    let driver = ctx
-        .try_service::<prax_contract::turn::TurnDriverSlot>()
-        .map_err(|error| format!("boot failed: agent-loop: {error}"))?;
     // MIGRATION(S10): the builtin tools are the slot's last reader;
     // S10 hands them the trait and the stack reads the live policy
     // directly.
@@ -1152,7 +1170,11 @@ async fn assemble(
     Ok(BootedStack {
         sessions,
         agents,
-        driver: Arc::clone(&driver.driver),
+        driver: {
+            let d = Arc::clone(&driver);
+            let d: Arc<dyn prax_contract::turn::TurnDriver> = d;
+            d
+        },
         registry,
         executor,
         verdicts: Arc::clone(&verdicts.policy),

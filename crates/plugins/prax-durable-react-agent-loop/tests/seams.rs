@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use cordis_core::Service;
 use prax_contract::error::Error;
 use prax_contract::llm::{
     AssembledAttempt, ContentBlock, FinishReason, LlmRequest, ModelClient, ModelRoute,
@@ -218,22 +217,6 @@ async fn the_driver_runs_entirely_over_the_contract_seams() {
         .filter(|event| matches!(event.data, SessionEventData::TurnEnd { .. }))
         .collect();
     assert_eq!(closes.len(), 1, "the turn closed exactly once");
-}
-
-#[test]
-fn the_slots_publish_under_the_catalogue_names() {
-    assert_eq!(
-        <prax_contract::tool::ToolRegistrySlot as Service>::NAME,
-        "prax/tool-registry"
-    );
-    assert_eq!(
-        <prax_contract::tool::ToolExecutorSlot as Service>::NAME,
-        "prax/tool-executor"
-    );
-    assert_eq!(
-        <prax_contract::prompt::SystemPromptSlot as Service>::NAME,
-        "prax/system-prompt"
-    );
 }
 
 /// A prompt seam that records every request, so a test can inspect the
