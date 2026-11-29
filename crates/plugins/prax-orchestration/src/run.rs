@@ -42,10 +42,6 @@ impl std::fmt::Debug for WorkflowService {
     }
 }
 
-impl cordis_core::Service for WorkflowService {
-    const NAME: &'static str = "prax/workflow-engine";
-}
-
 impl WorkflowService {
     /// Build over the session store.
     #[must_use]

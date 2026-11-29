@@ -290,53 +290,38 @@ impl Sim {
     }
 
     /// Mount the real delegation stack the way the boot's composition
-    /// root does, with ONE deliberate divergence: the orchestration
-    /// plugin registers the `task` tool over the REAL subagent manager
-    /// (its in-process child executor runs children on THIS sim's
-    /// driver) and publishes the manager's interrupt seam; the control
-    /// plugin registers the owner tools (`subagent.interrupt`) that
-    /// resolve that seam. Unlike the boot (its context publishes
-    /// `prax/policy-gate` from the shipped policy), this mount's context
-    /// publishes no policy gate, so the orchestration plugin binds no
-    /// delegation gate: seating the sim's own posture policy would
-    /// refuse every delegation (that policy allows only `builtin/*`),
-    /// and these use cases exercise delegation routing and interrupts,
-    /// not permission bounding. Delegation use cases call this once
-    /// after [`Sim::new`].
+    /// root does, with ONE deliberate divergence: the delegation mount
+    /// registers the `task` tool over the REAL subagent manager (its
+    /// in-process child executor runs children on THIS sim's driver)
+    /// and returns the manager whose interrupt seam the control mount
+    /// receives. Unlike the boot (which wires its live policy as the
+    /// delegation gate), this mount passes NO gate: seating the sim's
+    /// own posture policy would refuse every delegation (that policy
+    /// allows only `builtin/*`), and these use cases exercise
+    /// delegation routing and interrupts, not permission bounding.
+    /// Delegation use cases call this once after [`Sim::new`].
     ///
     /// # Panics
     ///
-    /// Panics if a plugin's apply refuses — a mount failure here is a
-    /// rig wiring bug, not a scenario outcome.
-    pub async fn mount_delegation(&self) {
-        let ctx = cordis_core::Context::new();
+    /// Panics if a mount refuses — a mount failure here is a rig
+    /// wiring bug, not a scenario outcome.
+    pub fn mount_delegation(&self) {
         let registry = Arc::clone(&self.registry);
-        let registry: Arc<dyn ToolRegistry> = registry;
-        let _seat_registry = ctx
-            .provide(Arc::new(ToolRegistrySlot { registry }))
-            .expect("provide registry for delegation");
-        let _seat_sessions = ctx
-            .provide(Arc::new(SessionStoreSlot {
-                store: Arc::clone(&self.sessions),
-            }))
-            .expect("provide session store for delegation");
+        let manager = prax_orchestration::mount(
+            registry.as_ref(),
+            Arc::clone(&self.sessions),
+            {
+                let runner = Arc::clone(&self.driver);
+                let runner: Arc<dyn ChildTurnRunner> = runner;
+                runner
+            },
+            None,
+        )
+        .expect("delegation mount");
 
-        let runner = Arc::clone(&self.driver);
-        let runner: Arc<dyn ChildTurnRunner> = runner;
-        let orchestration = prax_orchestration::OrchestrationPlugin::new(runner);
-        let orchestration_input = orchestration
-            .prepare(())
-            .expect("infallible orchestration prepare");
-        orchestration
-            .apply(ctx.clone(), &orchestration_input)
-            .await
-            .expect("orchestration mount");
-
-        let control = prax_tool_subagent_control::ControlToolsPlugin;
-        let control_input = control.prepare(()).expect("infallible control prepare");
-        control
-            .apply(ctx, &control_input)
-            .await
+        let interrupt = Arc::clone(&manager);
+        let interrupt: Arc<dyn prax_contract::orchestration::SubagentInterrupt> = interrupt;
+        prax_tool_subagent_control::mount(registry.as_ref(), Arc::clone(&self.sessions), interrupt)
             .expect("subagent control tools mount");
     }
 }

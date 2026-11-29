@@ -7,7 +7,6 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
-cordis-core = { workspace = true }
 prax-contract = { workspace = true }
 # The in-process child executor drives the shared ReAct driver.
 serde = { workspace = true }

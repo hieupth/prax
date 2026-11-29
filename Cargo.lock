@@ -1244,7 +1244,6 @@ dependencies = [
 name = "prax-orchestration"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-contract",
  "prax-sessions",
  "prax-tools",
@@ -1331,7 +1330,6 @@ dependencies = [
 name = "prax-tool-subagent-control"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "prax-contract",
  "prax-orchestration",
  "prax-sessions",

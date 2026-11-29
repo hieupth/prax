@@ -889,7 +889,7 @@ async fn uc12_write_records_the_full_ledger_chain() {
 #[tokio::test(flavor = "multi_thread")]
 async fn uc13_owner_interrupt_flips_the_child_and_the_parent_sees_it() {
     let sim = rig::Sim::new("uc13-owner").await;
-    sim.mount_delegation().await;
+    sim.mount_delegation();
 
     // The handshake: the child's command writes the marker the moment it
     // starts, then loops until the flag appears — so when the marker

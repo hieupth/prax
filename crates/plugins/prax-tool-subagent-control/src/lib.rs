@@ -32,13 +32,12 @@
 
 use std::sync::Arc;
 
-use cordis_core::{Context, Plugin};
 use prax_contract::orchestration::{ActivationId, InterruptReport, SubagentInterrupt};
 use prax_contract::session::{AgentId, SessionEventData, SessionId, SubagentEvent};
-use prax_contract::session::{SessionError, SessionStore, SessionStoreSlot};
+use prax_contract::session::{SessionError, SessionStore};
 use prax_contract::tool::ToolContext;
 use prax_contract::tool::{ToolDefinition, ToolImpl};
-use prax_contract::tool::{ToolOutcome, ToolRegistrySlot};
+use prax_contract::tool::{ToolOutcome, ToolRegistry};
 
 /// One activation's visible status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,70 +324,32 @@ fn forbidden() -> ToolOutcome {
     }
 }
 
-/// Failure while registering the control tools.
+/// Failure while registering the control tools (a name conflict in
+/// the registry).
 #[derive(Debug, thiserror::Error)]
-#[error("subagent control plugin failed: {0}")]
+#[error("subagent control mount failed: {0}")]
 pub struct ControlToolsError(pub String);
 
-/// Cordis plugin registering the control tools (`tool-subagent/list`,
-/// `tool-subagent/interrupt`). Apply after the orchestration plugin:
-/// the manager arrives through the CONTRACT `SubagentManagerSlot` it
-/// publishes, so this crate never names the orchestration plugin's
-/// concrete types.
-#[derive(Debug, Clone, Default)]
-pub struct ControlToolsPlugin;
-
-/// Prepared input: nothing to seal (services resolve live).
-#[derive(Debug, Default)]
-pub struct ControlToolsInput;
-
-impl Plugin for ControlToolsPlugin {
-    type Config = ();
-    type Input = ControlToolsInput;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = ControlToolsError;
-
-    fn prepare(&self, (): ()) -> Result<ControlToolsInput, std::convert::Infallible> {
-        Ok(ControlToolsInput)
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Cordis `Plugin::apply` is async; registration is synchronous"
-    )]
-    async fn apply(
-        &self,
-        ctx: Context,
-        _input: &ControlToolsInput,
-    ) -> Result<(), Self::ApplyError> {
-        let missing = |what: &str| {
-            ControlToolsError(format!(
-                "subagent control needs {what}; apply its plugin first"
-            ))
-        };
-        let registry = ctx
-            .try_service::<ToolRegistrySlot>()
-            .map_err(|_| missing("a tool registry"))?;
-        let manager = ctx
-            .try_service::<prax_contract::orchestration::SubagentManagerSlot>()
-            .map_err(|_| missing("the subagent manager (prax/subagent-manager)"))?;
-        let sessions = ctx
-            .try_service::<SessionStoreSlot>()
-            .map_err(|_| missing("a session store"))?;
-        // The registry seam is the CONTRACT trait: whatever
-        // implementation the host mounted under `prax/tool-registry`
-        // receives the tools.
-        let registry = Arc::clone(&registry.registry);
-        let board = Arc::new(ControlBoard::new(Arc::clone(&sessions.store)));
-        registry
-            .register(Arc::new(ListTool::new(Arc::clone(&board))))
-            .map_err(|error| ControlToolsError(error.to_string()))?;
-        registry
-            .register(Arc::new(InterruptTool::new(
-                board,
-                Arc::clone(&manager.interrupt),
-            )))
-            .map_err(|error| ControlToolsError(error.to_string()))?;
-        Ok(())
-    }
+/// Mount the control tools into `registry` over the manager's
+/// interrupt seam and the session store: `tool-subagent/list` reads
+/// the durable ledger, `tool-subagent/interrupt` drives the CONTRACT
+/// [`SubagentInterrupt`] seam — ownership denials come from the
+/// manager, never re-derived here.
+///
+/// # Errors
+///
+/// The registry's registration refusal, verbatim.
+pub fn mount(
+    registry: &dyn ToolRegistry,
+    sessions: Arc<dyn SessionStore>,
+    interrupt: Arc<dyn SubagentInterrupt>,
+) -> Result<(), ControlToolsError> {
+    let board = Arc::new(ControlBoard::new(sessions));
+    registry
+        .register(Arc::new(ListTool::new(Arc::clone(&board))))
+        .map_err(|error| ControlToolsError(error.to_string()))?;
+    registry
+        .register(Arc::new(InterruptTool::new(board, interrupt)))
+        .map_err(|error| ControlToolsError(error.to_string()))?;
+    Ok(())
 }

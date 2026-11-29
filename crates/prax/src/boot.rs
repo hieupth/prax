@@ -1037,27 +1037,24 @@ async fn assemble(
 
         mount_mcp(&manager, registry.as_ref())?;
 
-        // The delegation tools bind the policy gate themselves — the
-        // plugin resolves `prax/policy-gate` from this context.
-        let orchestration = prax_orchestration::OrchestrationPlugin::new(Arc::clone(&child_runner));
-        let orchestration_input = orchestration
-            .prepare(())
-            .expect("orchestration prepare is infallible");
-        orchestration
-            .apply(ctx.clone(), &orchestration_input)
-            .await
-            .map_err(|error| format!("orchestration failed: {error:?}"))?;
-
-        // The control tools resolve the manager's interrupt seam from
-        // the slot the orchestration plugin publishes — apply AFTER it.
-        let control = prax_tool_subagent_control::ControlToolsPlugin;
-        let control_input = control
-            .prepare(())
-            .expect("control tools prepare is infallible");
-        control
-            .apply(ctx.clone(), &control_input)
-            .await
-            .map_err(|error| format!("subagent control tools failed: {error:?}"))?;
+        // The delegation surface: the manager + both tools, gated by
+        // the SAME live policy the executor resolves — handed in, so
+        // the wiring cannot silently miss. The manager's interrupt
+        // seam goes straight to the control tools; the seat between
+        // the two is gone.
+        let gate = Arc::clone(&live_policy);
+        let gate: Arc<dyn prax_contract::tool::PolicyGate> = gate;
+        let manager = prax_orchestration::mount(
+            registry.as_ref(),
+            Arc::clone(&sessions),
+            Arc::clone(&child_runner),
+            Some(&gate),
+        )
+        .map_err(|error| format!("orchestration failed: {error}"))?;
+        let interrupt = Arc::clone(&manager);
+        let interrupt: Arc<dyn prax_contract::orchestration::SubagentInterrupt> = interrupt;
+        prax_tool_subagent_control::mount(registry.as_ref(), Arc::clone(&sessions), interrupt)
+            .map_err(|error| format!("subagent control tools failed: {error}"))?;
 
         let mut bound: (
             Option<std::net::SocketAddr>,
