@@ -1,20 +1,25 @@
-//! `prax` — the CLI: one binary, two postures.
+//! `prax` — the CLI: one binary, three surfaces.
 //!
 //! ```text
 //! prax                      serve: full stack + gateway HTTP+SSE on 7481
+//! prax --tui                the TUI over the gateway: full stack, gateway on
+//!                           an ephemeral loopback port, bearer-gated
 //! prax --turn "..."         one headless agent turn (no gateway)
 //! prax --turn "..." --output-format json
 //!                           the same turn as one JSON report object on stdout
 //! prax -p "..."             one-shot turn; stdout carries only the result
 //! prax -p "..." --output-format json
 //!                           the same, as one JSON object over the report
+//! prax --headless           the stack with no UI: the gateway only — what
+//!                           bare `prax` does, made explicit
 //! ```
 //!
-//! Serve posture: `builtin/run` asks the human behind the gateway;
-//! headless: everything ships allowed. Config from `prax.toml` + env
-//! (`PRAX_LLM_*`, `PRAX_PORT`, `PRAX_GATEWAY_TOKEN`, `PRAX_WORKSPACE`,
-//! `PRAX_DATA_DIR`, `PRAX_MODE`); the model key is read at request
-//! time from the route's env var (`GLM_API_KEY` by default).
+//! Serve and `--tui` posture: `builtin/run` asks the human behind the
+//! gateway; headless: everything ships allowed. Config from `prax.toml`
+//! and env (`PRAX_LLM_*`, `PRAX_PORT`, `PRAX_GATEWAY_TOKEN`,
+//! `PRAX_WORKSPACE`, `PRAX_DATA_DIR`, `PRAX_MODE`); the model key is
+//! read at request time from the route's env var (`GLM_API_KEY` by
+//! default).
 
 // A CLI's own stdout/stderr is its face; printing is the point.
 #![expect(clippy::print_stdout, reason = "this binary prints on purpose")]
@@ -25,7 +30,8 @@ mod print;
 use std::time::Duration;
 
 use prax::{
-    BootStackBuilder, PolicyConfig, SandboxConfig, StackConfig, load_config, workspace_trusted,
+    BootStackBuilder, FileConfig, PolicyConfig, SandboxConfig, StackConfig, TrustSeam, load_config,
+    trust_store_path, workspace_trusted,
 };
 
 /// How long one `--turn`/`--print` may take before we give up on it.
@@ -36,6 +42,14 @@ pub(crate) const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 enum Mode {
     /// Serve posture (no prompt given).
     Serve,
+    /// The TUI surface (`--tui`): the full stack with the gateway on an
+    /// ephemeral loopback port, the TUI event loop attached over
+    /// HTTP + SSE.
+    Tui,
+    /// The explicit no-UI name of the serve surface (`--headless`):
+    /// what bare `prax` runs, spelled out — the gateway stays on the
+    /// configured port with the ask posture, and no TUI attaches.
+    Headless,
     /// One headless turn, human-facing narration (`--turn`).
     Turn,
     /// One headless turn, stdout carries only the result
@@ -51,9 +65,14 @@ struct Invocation {
     format: print::OutputFormat,
 }
 
-/// The usage text; documents both one-shot flags.
-const USAGE: &str = "usage: prax [--turn \"message\" | -p \"message\"] [--output-format text|json]\n\
+/// The usage text; documents the surface flags and both one-shot flags.
+const USAGE: &str = "usage: prax [--tui | --headless] [--turn \"message\" | -p \"message\"] \
+[--output-format text|json]\n\
                      prax                          serve: full stack + gateway HTTP+SSE\n\
+  --tui                the TUI over the gateway: full stack, gateway on an\n\
+                       ephemeral loopback port (bearer-gated)\n\
+  --headless           the stack with no UI: the gateway only — what bare\n\
+                       `prax` does, made explicit\n\
   --turn TEXT          one headless agent turn (no gateway)\n\
   -p, --print TEXT     one-shot turn; stdout carries only the result\n\
   --output-format FMT  text (default) or json — one JSON object over the\n\
@@ -78,24 +97,37 @@ fn main() {
     std::process::exit(code);
 }
 
-/// Parse the CLI flags. Both one-shot flags take exactly one prompt;
-/// `--output-format` applies to the one-shot modes.
+/// Parse the CLI flags. The surface flags (`--tui`, `--headless`) and
+/// both one-shot flags are mutually exclusive, in either argument
+/// order; `--output-format` applies to the one-shot modes.
 ///
 /// # Errors
 ///
-/// Unknown flags, missing values, or a value for `--output-format`
-/// that [`print::OutputFormat::parse`] refuses — the usage text rides
-/// along for the caller to print.
+/// Unknown flags, missing values, a value for `--output-format` that
+/// [`print::OutputFormat::parse`] refuses, or two surface/one-shot
+/// flags given together — the usage text rides along for the caller to
+/// print.
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation, String> {
+    const ONE_SURFACE: &str = "only one of --tui / --headless / --turn / --print may be given";
     let mut mode = Mode::Serve;
     let mut prompt: Option<String> = None;
     let mut format = print::OutputFormat::default();
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--tui" | "--headless" => {
+                if mode != Mode::Serve {
+                    return Err(ONE_SURFACE.to_owned());
+                }
+                mode = if arg == "--tui" {
+                    Mode::Tui
+                } else {
+                    Mode::Headless
+                };
+            }
             "--turn" | "-p" | "--print" => {
                 if mode != Mode::Serve || prompt.is_some() {
-                    return Err("only one of --turn / --print may be given".to_owned());
+                    return Err(ONE_SURFACE.to_owned());
                 }
                 let Some(text) = args.next() else {
                     return Err(format!("{arg} needs a prompt argument"));
@@ -123,9 +155,37 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation, String> 
     })
 }
 
+/// The boot inputs for one invocation: the one-shot modes (`--turn`,
+/// `-p`) are the headless boots — no listener, permissive — while every
+/// surface mode (`prax` bare, `--headless`, `--tui`) pairs the gateway
+/// with the ask policy (the gateway+permissive pairing is refused at
+/// boot). The serve surfaces keep the operator's configured port and
+/// token; `--tui` alone binds an EPHEMERAL loopback port (the TUI
+/// learns the chosen port from the boot in-process) and mints a token
+/// when the operator configured none — its listener is never open, and
+/// the value never reaches stdout, argv, or the environment.
+fn boot_inputs(invocation: &Invocation, file: &FileConfig) -> StackConfig {
+    let serve_posture = !matches!(invocation.mode, Mode::Turn | Mode::Print);
+    StackConfig {
+        gateway: serve_posture,
+        permissive: !serve_posture,
+        workspace: file.workspace.clone(),
+        data_dir: file.data_dir.clone(),
+        port: if invocation.mode == Mode::Tui {
+            0
+        } else {
+            file.port
+        },
+        token: if invocation.mode == Mode::Tui {
+            Some(file.token.clone().unwrap_or_else(generate_gateway_token))
+        } else {
+            file.token.clone()
+        },
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn prax_run(invocation: Invocation) -> Result<(), String> {
-    let headless = invocation.mode != Mode::Serve;
     let file = load_config()?;
     let token_configured = file.token.is_some();
     // The TRUST KEY is the launch directory — where `prax.toml` was
@@ -134,14 +194,12 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
     // the file names: a value read out of the very file being gated
     // must not choose the trust decision (fx1).
     let launch_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let stack_config = StackConfig {
-        gateway: !headless,
-        permissive: headless,
-        workspace: file.workspace.clone(),
-        data_dir: file.data_dir.clone(),
-        port: file.port,
-        token: file.token,
-    };
+    let stack_config = boot_inputs(&invocation, &file);
+    // The `--tui` bearer token: the caller owns what it passed in, so
+    // it is cloned out of the config before the builder consumes it and
+    // handed to the TUI hook — the exact credential the gateway
+    // demands.
+    let tui_token = stack_config.token.clone();
     // The operator's policy knobs flow from the config load into the
     // boot: the initial permission mode, the `[policy]` rule rows, and
     // the command-prefix allowlist (the load refuses an unknown mode or
@@ -151,12 +209,19 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
     // `[sandbox]` confinement mode. An untrusted LAUNCH directory
     // (absent from the operator-level trust store, `PRAX_TRUST` not
     // `1`) withholds all of the file-derived knobs and boots restricted.
+    // The trust seam rides along so the gateway's `POST /v1/trust`
+    // persists into the operator-level store through the same flow the
+    // TUI uses.
     let stack = BootStackBuilder::new(stack_config)
         .with_policy_config(PolicyConfig {
             initial_mode: file.mode.clone(),
             file_rules: file.policy_rules.clone(),
             command_prefixes: file.command_prefixes.clone(),
             trusted: workspace_trusted(&launch_dir),
+        })
+        .with_trust_seam(TrustSeam {
+            store: trust_store_path(None),
+            launch_dir: launch_dir.clone(),
         })
         .with_mcp_servers(file.mcp_servers)
         .with_hooks(file.hooks)
@@ -182,7 +247,10 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
     };
 
     match invocation.mode {
-        Mode::Serve => {
+        // The serve surface — bare `prax`, or `--headless` spelling the
+        // same thing explicitly: the gateway on the configured port,
+        // the ask posture, the operator watching; no TUI attaches.
+        Mode::Serve | Mode::Headless => {
             let addr = stack.addr.expect("serve mode binds a listener");
             let listener = stack.listener.expect("serve mode has a listener");
             let app = stack.app.expect("serve mode assembles a router");
@@ -202,6 +270,7 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
                 .map_err(|error| format!("shutdown failed: {error:?}"))?;
             println!("teardown ok");
         }
+        Mode::Tui => run_tui_stack(stack, tui_token).await?,
         Mode::Turn | Mode::Print => {
             let prompt = invocation.prompt.expect("one-shot modes carry a prompt");
             note(&format!(
@@ -220,6 +289,82 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
             note("teardown ok");
         }
     }
+    Ok(())
+}
+
+/// A fresh loopback bearer token for `--tui` when the operator
+/// configured none: 128 bits of uuid randomness, hex-encoded. The value
+/// stays in-process — handed to the gateway as boot data and to the TUI
+/// hook, never printed, never passed through argv or the environment.
+fn generate_gateway_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// The single door the TUI event loop runs through — the hook part 2b
+/// replaces. The boot has already done everything a gateway client
+/// needs: the gateway answers on `http://127.0.0.1:{port}` and `token`
+/// is the bearer credential it demands (minted by this binary when the
+/// operator configured none). Part 2b plugs in here: build
+/// `prax_gateway_client::GatewayClient::at_loopback(port,
+/// Some(token.to_owned()))`, back the TUI crate's `ChatBackend` with it
+/// (HTTP for calls, SSE for events), and run the event loop — this
+/// binary gains no other UI path. Until that lands there is no client
+/// to run, so the honest answer is this error: never a silent
+/// fall-through to another UI, never a panic.
+fn run_tui_against_gateway(port: u16, token: &str) -> Result<(), String> {
+    let _ = (port, token);
+    Err(
+        "the gateway-speaking TUI client lands in part 2b — `prax --tui` \
+         cannot attach a TUI yet (the hook to replace is \
+         crates/prax/src/main.rs `run_tui_against_gateway`)"
+            .to_owned(),
+    )
+}
+
+/// The `--tui` surface over a booted stack: the gateway (already bound
+/// to its ephemeral loopback port by the boot) serves for as long as
+/// the TUI event loop runs — the TUI reaches the agent ONLY over this
+/// HTTP+SSE face — and the loop itself runs through the one hook, off
+/// the async workers (a blocking terminal app). When the loop returns,
+/// the server stops and the stack tears down; nothing is left
+/// half-running on an error path.
+///
+/// # Errors
+///
+/// The TUI hook's refusal (part 2b's client is pending) or a failed
+/// server/shutdown — human-readable.
+async fn run_tui_stack(stack: prax::BootedStack, token: Option<String>) -> Result<(), String> {
+    let addr = stack.addr.expect("tui mode binds a listener");
+    let listener = stack.listener.expect("tui mode has a listener");
+    let app = stack.app.expect("tui mode assembles a router");
+    // `--tui` always boots a bearer token — minted in `boot_inputs`
+    // when the operator configured none.
+    let token = token.expect("tui mode boots a bearer token");
+    println!(
+        "boot ok: {} plugins; gateway on http://{addr} (token auth: on)",
+        stack.host.roster().len()
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .map_err(|error| format!("gateway stopped: {error}"))
+    });
+    // Part 2b fills the hook with the gateway client; until then it
+    // refuses honestly.
+    let tui = tokio::task::spawn_blocking(move || run_tui_against_gateway(addr.port(), &token));
+    let outcome = match tui.await {
+        Ok(result) => result,
+        Err(error) => Err(format!("the TUI task failed: {error:?}")),
+    };
+    server.abort();
+    let _ = server.await;
+    stack
+        .host
+        .shutdown()
+        .await
+        .map_err(|error| format!("shutdown failed: {error:?}"))?;
+    println!("teardown ok");
+    outcome?;
     Ok(())
 }
 
@@ -308,7 +453,10 @@ mod tests {
         TokenUsage,
     };
 
-    use super::{Mode, OneShotOutput, USAGE, parse_args, run_one_shot};
+    use super::{
+        FileConfig, Mode, OneShotOutput, USAGE, boot_inputs, parse_args, run_one_shot,
+        run_tui_against_gateway,
+    };
 
     fn args(values: &[&str]) -> impl Iterator<Item = String> {
         values.iter().map(|value| (*value).to_owned())
@@ -361,8 +509,8 @@ mod tests {
         );
     }
 
-    /// The usage text names both new flags — the operator-facing
-    /// contract of this task.
+    /// The usage text names the surface flags and both one-shot flags —
+    /// the operator-facing contract of this task.
     #[test]
     fn usage_documents_both_flags() {
         assert!(USAGE.contains("--print"), "usage names --print: {USAGE}");
@@ -371,6 +519,103 @@ mod tests {
             "usage names --output-format: {USAGE}"
         );
         assert!(USAGE.contains("--turn"), "usage keeps --turn: {USAGE}");
+        assert!(USAGE.contains("--tui"), "usage names --tui: {USAGE}");
+        assert!(
+            USAGE.contains("--headless"),
+            "usage names --headless: {USAGE}"
+        );
+    }
+
+    /// RED (p2a): the surface flags did not parse. `--tui` parses into
+    /// the TUI mode, `--headless` into the explicit headless one, and
+    /// the surface/one-shot flags stay mutually exclusive in either
+    /// argument order; bare `prax` still means serve.
+    #[test]
+    fn tui_and_headless_parse_and_stay_exclusive() {
+        let invocation = parse_args(args(&["--tui"])).expect("--tui parses");
+        assert_eq!(invocation.mode, Mode::Tui);
+        assert!(invocation.prompt.is_none());
+
+        let invocation = parse_args(args(&["--headless"])).expect("--headless parses");
+        assert_eq!(invocation.mode, Mode::Headless);
+        assert!(invocation.prompt.is_none());
+
+        for pair in [
+            &["--tui", "--turn", "x"][..],
+            &["--turn", "x", "--tui"][..],
+            &["--tui", "-p", "x"][..],
+            &["--headless", "--turn", "x"][..],
+            &["--turn", "x", "--headless"][..],
+            &["--headless", "--tui"][..],
+            &["--tui", "--headless"][..],
+        ] {
+            assert!(
+                parse_args(args(pair)).is_err(),
+                "the surface and one-shot flags are mutually exclusive: {pair:?}"
+            );
+        }
+
+        // Bare prax still means serve — the default is pinned.
+        assert_eq!(parse_args(args(&[])).expect("parses").mode, Mode::Serve);
+    }
+
+    /// RED (p2a, corrected): `--headless` first refused as "no job" —
+    /// but the owner's rule is that it RUNS: it is the explicit name of
+    /// the no-UI surface, so its boot inputs must be exactly bare
+    /// `prax`'s — the gateway on the configured port, the configured
+    /// token, the ask posture. One function builds both, and the pin
+    /// compares the four posture-bearing fields.
+    #[test]
+    fn headless_boot_inputs_equal_serves() {
+        let file = FileConfig {
+            port: 7481,
+            token: Some("cfg-token".to_owned()),
+            workspace: PathBuf::from("/ws"),
+            data_dir: PathBuf::from("/data"),
+            mode: None,
+            policy_rules: Vec::new(),
+            command_prefixes: Vec::new(),
+            mcp_servers: Vec::new(),
+            sandbox_mode: "unconfined".to_owned(),
+            sandbox_share_net: false,
+            hooks: prax_tools::Hooks::default(),
+        };
+        let parsed = |flags: &[&str]| parse_args(args(flags)).expect("the invocation parses");
+        let serve = boot_inputs(&parsed(&[]), &file);
+        let headless = boot_inputs(&parsed(&["--headless"]), &file);
+        assert_eq!(
+            serve.gateway, headless.gateway,
+            "`--headless` boots the same gateway flag as bare `prax`"
+        );
+        assert_eq!(
+            serve.permissive, headless.permissive,
+            "`--headless` boots the same posture as bare `prax`"
+        );
+        assert_eq!(
+            serve.port, headless.port,
+            "`--headless` keeps the configured port, like bare `prax`"
+        );
+        assert_eq!(
+            serve.token, headless.token,
+            "`--headless` keeps the configured token, like bare `prax`"
+        );
+    }
+
+    /// The TUI hook (part 2b's plug point) refuses honestly until part
+    /// 2b lands: no panic, no silent fall-through, the error names both
+    /// the part and the hook to replace.
+    #[test]
+    fn the_tui_hook_refuses_until_part_2b() {
+        let error = run_tui_against_gateway(34567, "some-bearer")
+            .expect_err("the hook refuses while part 2b is pending");
+        assert!(
+            error.contains("part 2b"),
+            "the refusal names the part that lands the client: {error}"
+        );
+        assert!(
+            error.contains("run_tui_against_gateway"),
+            "the refusal names the hook to replace: {error}"
+        );
     }
 
     // ---------- the one-shot faces (round 5) ----------

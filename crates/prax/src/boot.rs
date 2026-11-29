@@ -34,6 +34,7 @@ use prax_core::resolver::PluginRegistry;
 use prax_durable_react_agent_loop::ReactLoopPlugin;
 use prax_durable_react_agent_loop::driver::BackoffPolicy;
 use prax_frontend_gateway::http::router;
+use prax_frontend_gateway::state::{ModeStatus, ModeStatusRead, ModeSwitch};
 use prax_frontend_gateway::{GatewayPlugin, GatewayService};
 use prax_llm_openai_provider::routes::Routes;
 use prax_llm_openai_provider::service::LlmService;
@@ -166,6 +167,25 @@ pub struct PolicyConfig {
     pub trusted: bool,
 }
 
+/// The trust-write seam the gateway's `POST /v1/trust` lifts through:
+/// where the operator-level trust store lives and which directory is
+/// this boot's LAUNCH directory — the same directory
+/// [`PolicyConfig::trusted`] was computed from (the trust key is never
+/// a root read out of the gated file). The route hands both to
+/// [`trust_session`](crate::policy::trust_session), the same
+/// persist-then-lift flow the TUI's `/trust` runs. Handed in through
+/// [`BootStackBuilder::with_trust_seam`]; absent, the route honestly
+/// refuses — the pre-seam behavior every boot without one keeps.
+#[derive(Clone, Debug)]
+pub struct TrustSeam {
+    /// The operator-level trust store ([`crate::config::
+    /// trust_store_path`]'s shape: `<config home>/prax/trusted.toml`;
+    /// tests hand an isolated path).
+    pub store: PathBuf,
+    /// The launch directory — the trust key the record stores.
+    pub launch_dir: PathBuf,
+}
+
 impl Default for PolicyConfig {
     /// The trusted default: boots that never heard of the trust gate
     /// keep today's behavior bit for bit.
@@ -279,6 +299,9 @@ pub struct BootStackBuilder {
     sandbox: SandboxConfig,
     /// The caller-supplied model seam, if any.
     model: Option<Arc<dyn ModelClient>>,
+    /// The gateway's trust-write seam (see [`TrustSeam`]); `None` — the
+    /// default — leaves `POST /v1/trust` honestly refusing.
+    trust_seam: Option<TrustSeam>,
     /// Pending single-plugin swaps, keyed by registry key (a repeated
     /// key keeps the last one).
     overrides: BTreeMap<String, PluginOverride>,
@@ -296,6 +319,7 @@ impl std::fmt::Debug for BootStackBuilder {
             )
             .field("sandbox", &self.sandbox)
             .field("model_client", &self.model.is_some())
+            .field("trust_seam", &self.trust_seam.is_some())
             .field(
                 "plugin_overrides",
                 &self.overrides.keys().collect::<Vec<_>>(),
@@ -316,6 +340,7 @@ impl BootStackBuilder {
             hooks: Hooks::default(),
             sandbox: SandboxConfig::default(),
             model: None,
+            trust_seam: None,
             overrides: BTreeMap::new(),
         }
     }
@@ -362,6 +387,17 @@ impl BootStackBuilder {
     #[must_use]
     pub fn with_policy_config(mut self, policy: PolicyConfig) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Carry the gateway's trust-write seam into the boot (see
+    /// [`TrustSeam`]): `POST /v1/trust` persists the operator-level
+    /// record for this launch directory into this store, through the
+    /// same flow the TUI's `/trust` runs. Without it the route honestly
+    /// refuses — the pre-seam behavior every boot without one keeps.
+    #[must_use]
+    pub fn with_trust_seam(mut self, seam: TrustSeam) -> Self {
+        self.trust_seam = Some(seam);
         self
     }
 
@@ -454,6 +490,7 @@ impl BootStackBuilder {
             &hooks,
             &self.sandbox,
             self.model.as_ref(),
+            self.trust_seam.as_ref(),
             &self.overrides,
             &skill_catalog,
         )
@@ -556,6 +593,7 @@ async fn assemble(
     hooks: &Hooks,
     sandbox: &SandboxConfig,
     model: Option<&Arc<dyn ModelClient>>,
+    trust_seam: Option<&TrustSeam>,
     overrides: &BTreeMap<String, PluginOverride>,
     skill_catalog: &Arc<prax_skill::SkillCatalog>,
 ) -> Result<BootedStack, String> {
@@ -569,6 +607,7 @@ async fn assemble(
         sandbox,
         &ctx,
         model,
+        trust_seam,
         overrides,
         skill_catalog,
     )?;
@@ -852,6 +891,7 @@ fn build_registry(
     sandbox: &SandboxConfig,
     ctx: &Context,
     model: Option<&Arc<dyn ModelClient>>,
+    trust_seam: Option<&TrustSeam>,
     overrides: &BTreeMap<String, PluginOverride>,
     skill_catalog: &Arc<prax_skill::SkillCatalog>,
 ) -> Result<PluginRegistry, String> {
@@ -969,9 +1009,13 @@ fn build_registry(
     if config.gateway {
         wire_gateway(
             &mut registry,
+            ctx,
             config,
+            policy,
             &live_policy,
-            Arc::clone(&composition),
+            &composition,
+            trust_seam,
+            &route_config.name,
         );
     }
     // Single-plugin swaps apply AFTER the defaults, validated
@@ -990,28 +1034,93 @@ fn build_registry(
     Ok(registry)
 }
 
-/// The serve-mode-only wiring: the gateway with the runtime mode switch
-/// through the boot's [`ModeComposition`](crate::policy::ModeComposition)
-/// — the operator's file rules first, then the mode posture, with the
-/// trust gate holding in an untrusted workspace (its refusal is the
-/// route's 400). Unknown names are the route's 400 too, never a silent
-/// no-op. (Compaction is not wired here: it boots in every posture —
-/// see `build_registry`.)
+/// The tracked mode label for a boot whose workspace nobody trusted:
+/// the RESTRICTED posture, until `/trust` swaps the live policy to the
+/// trust posture. Deliberately not in [`KNOWN_MODES`] — it names the
+/// boot's trust posture, not a switchable mode.
+const RESTRICTED_MODE_LABEL: &str = "restricted";
+
+/// The serve-mode-only wiring: the gateway with the runtime mode
+/// switch, the live-posture read, and (when the boot carries the seam)
+/// the trust lift, all over the boot's
+/// [`ModeComposition`](crate::policy::ModeComposition) — the operator's
+/// file rules first, then the mode posture, with the trust gate holding
+/// in an untrusted workspace (its refusal is the route's 400). Unknown
+/// names are the route's 400 too, never a silent no-op. The three seams
+/// share ONE tracked mode-name cell, so `GET /v1/mode` can never
+/// disagree with what the routes installed; it starts at the boot's
+/// honest posture — the resolved initial mode, or the restricted
+/// posture in an untrusted workspace. (Compaction is not wired here:
+/// it boots in every posture — see `build_registry`.)
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each parameter is one boot fact a gateway seam consumes; \
+              grouping them would hide which fact feeds which seam"
+)]
 fn wire_gateway(
     registry: &mut PluginRegistry,
+    ctx: &Context,
     config: &StackConfig,
+    policy: &PolicyConfig,
     live_policy: &Arc<LivePolicy>,
-    composition: Arc<crate::policy::ModeComposition>,
+    composition: &Arc<crate::policy::ModeComposition>,
+    trust_seam: Option<&TrustSeam>,
+    route_name: &str,
 ) {
+    let boot_mode = if policy.trusted {
+        resolved_initial_mode(config, policy).to_owned()
+    } else {
+        RESTRICTED_MODE_LABEL.to_owned()
+    };
+    // The tracked mode name: the one cell the mode switch writes, the
+    // trust lift writes, and the status read reads (the same
+    // single-cell shape the TUI's status line tracks).
+    let tracked = Arc::new(std::sync::Mutex::new(boot_mode));
     let switch_live = Arc::clone(live_policy);
-    let mode_switch = Arc::new(move |mode: &str| {
-        composition.switch(&switch_live, mode)?;
-        Ok(())
-    });
-    registry.register_plugin(
-        "gateway",
-        GatewayPlugin::new(config.token.clone()).with_mode_switch(mode_switch),
-    );
+    let mode_switch: Arc<ModeSwitch> = {
+        let composition = Arc::clone(composition);
+        let tracked = Arc::clone(&tracked);
+        Arc::new(move |mode: &str| {
+            composition.switch(&switch_live, mode)?;
+            mode.clone_into(&mut tracked.lock().expect("tracked mode cell poisoned"));
+            Ok(())
+        })
+    };
+    let mode_status: Arc<ModeStatusRead> = {
+        let composition = Arc::clone(composition);
+        let tracked = Arc::clone(&tracked);
+        let route = route_name.to_owned();
+        Arc::new(move || ModeStatus {
+            mode: tracked.lock().expect("tracked mode cell poisoned").clone(),
+            trusted: composition.is_trusted(),
+            model: route.clone(),
+        })
+    };
+    let plugin = GatewayPlugin::new(config.token.clone())
+        .with_mode_switch(mode_switch)
+        .with_mode_status(mode_status);
+    // The trust lift exists only when the boot carries its seam — the
+    // store path and the launch directory are boot facts, so a boot
+    // without them keeps the route's honest 400.
+    let plugin = match trust_seam {
+        Some(seam) => {
+            let ctx = ctx.clone();
+            let store = seam.store.clone();
+            let launch_dir = seam.launch_dir.clone();
+            let tracked = Arc::clone(&tracked);
+            plugin.with_trust_switch(Arc::new(move || {
+                // `trust_session` is the ONE /trust flow: persist the
+                // operator-level record FIRST (a failed write refuses
+                // and the session stays restricted), then lift the live
+                // policy through the boot's composition.
+                let posture = crate::policy::trust_session(&ctx, &store, &launch_dir)?;
+                posture.clone_into(&mut tracked.lock().expect("tracked mode cell poisoned"));
+                Ok(posture)
+            }))
+        }
+        None => plugin,
+    };
+    registry.register_plugin("gateway", plugin);
 }
 
 /// The boot's sandbox wiring, by the operator's selected mode

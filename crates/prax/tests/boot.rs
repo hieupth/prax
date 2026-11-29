@@ -1504,6 +1504,136 @@ async fn the_gateway_mode_route_accepts_plan_and_accept_edits() {
     host.shutdown().await.expect("clean teardown");
 }
 
+// ---------- the posture seams: GET /v1/mode and POST /v1/trust ----------
+
+/// The status report the bearer-authenticated `GET /v1/mode` answers.
+async fn mode_report(client: &reqwest::Client, base: &str) -> serde_json::Value {
+    let response = client
+        .get(format!("{base}/v1/mode"))
+        .bearer_auth("seams-token")
+        .send()
+        .await
+        .expect("gets");
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "the bearer-authenticated report answers"
+    );
+    response.json().await.expect("the report is json")
+}
+
+/// RED (p2a-composition-seams): the gateway's status and trust routes
+/// had no composition wiring — `GET /v1/mode` and `POST /v1/trust`
+/// answered 400 in every real boot, so no frontend could render a
+/// status line or lift the trust gate. Through the REAL serve boot and
+/// listener: an untrusted boot reports the restricted posture honestly
+/// (`mode`, `trusted`, the resolved model route), a bearer-less request
+/// is 401, `POST /v1/trust` persists the operator-level record FIRST
+/// (fail-closed) and then lifts the live policy to the gateway's trust
+/// posture, the report says so, and `POST /v1/mode` keeps the tracked
+/// name current after a switch.
+#[tokio::test]
+async fn the_booted_gateway_reports_and_lifts_the_posture_over_http() {
+    use prax::{PolicyConfig, TrustSeam, is_trusted, route_config};
+
+    let client = reqwest::Client::new();
+    let dir = boot_dir("posture-seams");
+    // The trust seam under test: an operator-level store INSIDE the
+    // boot dir, the launch directory the boot keys trust on.
+    let store = dir.join("operator-store").join("prax").join("trusted.toml");
+    let stack = BootStackBuilder::new(StackConfig {
+        token: Some("seams-token".to_owned()),
+        ..config(&dir, Posture::Serve, 0)
+    })
+    .with_policy_config(PolicyConfig {
+        trusted: false,
+        ..PolicyConfig::default()
+    })
+    .with_trust_seam(TrustSeam {
+        store: store.clone(),
+        launch_dir: dir.clone(),
+    })
+    .build()
+    .await
+    .expect("serve boot");
+    let addr = stack.addr.expect("serve mode reports its address");
+    assert!(
+        addr.port() > 0,
+        "an ephemeral bind reports the chosen port: {addr}"
+    );
+    assert!(addr.ip().is_loopback(), "the bind is loopback: {addr}");
+    let (base, host) = serve_gateway(stack);
+
+    // The gate: no bearer, no route.
+    let status = client
+        .get(format!("{base}/v1/mode"))
+        .send()
+        .await
+        .expect("gets")
+        .status()
+        .as_u16();
+    assert_eq!(status, 401, "a bearer-less status read is refused");
+
+    // The untrusted truth: restricted, untrusted, the resolved route.
+    let report = mode_report(&client, &base).await;
+    assert_eq!(
+        report["mode"], "restricted",
+        "an untrusted boot reports the restricted posture: {report}"
+    );
+    assert_eq!(report["trusted"], false, "the trust fact travels: {report}");
+    assert_eq!(
+        report["model"],
+        serde_json::to_value(route_config().name).expect("the route name is a string"),
+        "the model label is the resolved route's name: {report}"
+    );
+
+    // The lift: the record persists first, then the policy follows.
+    let lifted = client
+        .post(format!("{base}/v1/trust"))
+        .bearer_auth("seams-token")
+        .send()
+        .await
+        .expect("posts");
+    assert_eq!(lifted.status().as_u16(), 200, "the lift answers");
+    let lifted: serde_json::Value = lifted.json().await.expect("the lift is json");
+    assert_eq!(lifted["trusted"], true, "the lift travels: {lifted}");
+    assert_eq!(
+        lifted["posture"], "default",
+        "behind a gateway the trust posture is `default`: {lifted}"
+    );
+    assert!(
+        is_trusted(&store, &dir),
+        "the trust record persisted before the lift: {}",
+        std::fs::read_to_string(&store).unwrap_or_default()
+    );
+
+    // The report follows the lift.
+    let report = mode_report(&client, &base).await;
+    assert_eq!(report["trusted"], true, "the lift is reported: {report}");
+    assert_eq!(
+        report["mode"], "default",
+        "the tracked name follows the lift: {report}"
+    );
+
+    // A switch keeps the tracked name current.
+    let switched = client
+        .post(format!("{base}/v1/mode"))
+        .bearer_auth("seams-token")
+        .json(&serde_json::json!({ "mode": "plan" }))
+        .send()
+        .await
+        .expect("posts");
+    assert_eq!(switched.status().as_u16(), 200, "plan is a known mode");
+    let report = mode_report(&client, &base).await;
+    assert_eq!(
+        report["mode"], "plan",
+        "the status line reads the same cell the switch writes: {report}"
+    );
+
+    host.shutdown().await.expect("clean teardown");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------- MCP stdio servers from the trusted profile ----------
 
 /// The scripted stdio MCP server the boot tests spawn (`sh -c`, the
