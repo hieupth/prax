@@ -328,7 +328,18 @@ fn data_from_wire(
             surface: serde_json::from_value(surface).map_err(|error| bad(error.to_string()))?,
         },
         tag::COMPACTION => compaction_event(&data)?,
-        tag::TODO_STATE => family_event::<crate::session::TodoList>(&data, "Todo", None)?,
+        tag::TODO_STATE => family_event::<crate::session::TodoList>(
+            &data,
+            "Todo",
+            // The family's documented flat shape: `payload_of` writes the
+            // bare `TodoList` (`{"items": [...]}`), and `TodoList` being a
+            // struct can never parse the externally-tagged shape an
+            // unwrapped key would take — so the flat form is the one
+            // recoverable read.
+            Some(|data: &serde_json::Value| {
+                serde_json::from_value::<crate::session::TodoList>(data.clone()).ok()
+            }),
+        )?,
         tag::FILE_REWOUND => {
             family_event::<crate::session::OperationEvent>(&data, "Rewound", None)?
         }
@@ -722,6 +733,38 @@ mod tests {
             from_line(&to_line(&committed).expect("serializes")).expect("reads back"),
             committed,
         );
+    }
+
+    /// The todo tag round-trips: the wire's written shape (the bare
+    /// `TodoList`, `{"items": [...]}`) reads back as the same event —
+    /// the family codec's flat recovery. Red on the old read path: the
+    /// single-key check refused the bare shape ("tag and variant must
+    /// agree") and the wrapped shape could never deserialize a struct,
+    /// so no todo line any writer produced could ever be read.
+    #[test]
+    fn a_todo_line_round_trips() {
+        let todo = SessionEvent {
+            seq: SessionSeq(11),
+            time: crate::session::Timestamp(0),
+            data: SessionEventData::Todo(crate::session::TodoList {
+                items: vec![
+                    crate::session::TodoItem {
+                        content: "một".to_owned(),
+                        status: crate::session::TodoStatus::Completed,
+                    },
+                    crate::session::TodoItem {
+                        content: "hai".to_owned(),
+                        status: crate::session::TodoStatus::Pending,
+                    },
+                ],
+            }),
+        };
+        let line = to_line(&todo).expect("serializes");
+        assert!(
+            line.contains("\"items\""),
+            "the written shape is the bare list: {line}"
+        );
+        assert_eq!(from_line(&line).expect("reads back"), todo);
     }
 
     #[test]
