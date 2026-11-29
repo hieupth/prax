@@ -26,10 +26,13 @@ members = [
     "crates/prax-scenarios",
     "crates/prax-user-sim",
 ]
-# The product crates. `prax-user-sim` and `prax-scenarios` are test
-# tooling and stay workspace members without being part of the default
-# build: `cargo build` / `cargo test` at the root no longer touch them,
-# they run only when named (`cargo test -p prax-user-sim`).
+# Two build modes (see .cargo/config.toml for the aliases):
+#   ship — the product crates below, the `default-members`: a bare
+#          `cargo build` / `check` / `clippy` at the root, or `cargo ship`.
+#          The test tooling (`prax-user-sim`, `prax-scenarios`) is not
+#          compiled.
+#   dev  — every workspace member, test tooling included: `cargo dev`
+#          (= `cargo test --workspace`).
 default-members = [
     "crates/prax",
     "crates/prax-core",

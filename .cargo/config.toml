@@ -1,0 +1,18 @@
+# Two build modes.
+#
+#   ship build — the product crates only (the `default-members` of the
+#                workspace, 22 crates): any bare `cargo build` / `check`
+#                / `clippy` at the root, or `cargo ship` to be explicit.
+#                The test tooling (`prax-user-sim`, `prax-scenarios`)
+#                is not compiled.
+#   dev build  — every workspace member, test tooling included
+#                (`--workspace`, 24 crates): `cargo dev`. What a
+#                developer runs before pushing.
+#
+# Cargo resolves an alias from any directory inside the workspace.
+
+[alias]
+# The product crates only.
+ship = ["check"]
+# Everything, the test tooling included.
+dev = ["test", "--workspace", "--no-fail-fast"]
