@@ -69,13 +69,14 @@ fn timeout_kills_the_process_group() {
     let terminal = Arc::new(TerminalService::default());
     let agent = agent();
     let started = std::time::Instant::now();
-    // A unique marker keeps the count OURS: a bare `sleep 30` matches
-    // every unrelated watcher on the host (verified: 21 live matches
-    // made this check fail on a clean kill).
+    // A fixed marker keeps the count OURS: a bare `sleep 30` matches
+    // every unrelated watcher on the host. The marker travels in ARGV
+    // of two real background jobs — never after a `#`, which would
+    // comment the `&` (and the whole job) out of the command.
     let outcome = terminal
         .run(
             &agent,
-            "sleep 30 # gkQ7Z & sleep 30 # gkQ7Z",
+            "bash -c 'sleep 30 # gkQ7Z' & bash -c 'sleep 30 # gkQ7Z' & wait",
             Duration::from_millis(300),
         )
         .expect("spawn works");
@@ -84,17 +85,36 @@ fn timeout_kills_the_process_group() {
         started.elapsed() < Duration::from_secs(5),
         "must not wait out the sleeps"
     );
-    // The orphaned `sleep 30 &` must be gone with the group.
-    let check = terminal
-        .run(
-            &agent,
-            // Regex avoids matching the checker's own command line.
-            "pgrep -c -f 'gkQ7[Z]' || true",
-            Duration::from_secs(5),
-        )
-        .expect("check runs");
-    let count: String = check.output.trim().lines().next().unwrap_or("1").to_owned();
-    assert_eq!(count, "0", "no stragglers survived the group kill");
+    // The background jobs must be gone with the group. A killed
+    // process can stay visible to pgrep for a moment while its death
+    // is scheduled under load, so the count is observed over a bounded
+    // window; a process still matching after it is a real straggler.
+    let count = |terminal: &Arc<TerminalService>, agent: &AgentId| -> String {
+        terminal
+            .run(
+                agent,
+                // Regex avoids matching the checker's own command line.
+                "pgrep -c -f 'gkQ7[Z]' || true",
+                Duration::from_secs(5),
+            )
+            .expect("check runs")
+            .output
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("1")
+            .to_owned()
+    };
+    let mut last = count(&terminal, &agent);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while last != "0" && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        last = count(&terminal, &agent);
+    }
+    assert_eq!(
+        last, "0",
+        "no stragglers survived the group kill (count stayed at {last})"
+    );
 }
 
 #[test]
@@ -383,37 +403,6 @@ fn stat_state(pid: u32) -> Option<char> {
 fn cmdline_contains(pid: u32, marker: &str) -> bool {
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(marker))
-}
-
-/// The pid of the LAST-forked live (non-zombie) process whose cmdline
-/// carries `marker` — captured BEFORE a kill pass can reap the entry
-/// away. The LAST match matters: the engine's wrapper bash carries the
-/// marker in its own argv too, and it is forked first, so the escaper
-/// under test always has the higher pid.
-fn live_pid_with_marker(marker: &str) -> Option<u32> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return None;
-    };
-    let mut found = None;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        if stat_state(pid) == Some('Z') {
-            continue;
-        }
-        if cmdline_contains(pid, marker) {
-            found = Some(found.map_or(pid, |previous: u32| previous.max(pid)));
-        }
-    }
-    found
 }
 
 /// Round 3 (i): the old 128-ENTRY capture cap counted the WHOLE
@@ -924,34 +913,25 @@ fn a_tree_killed_escapee_is_reaped_not_left_a_lingering_zombie() {
     let terminal = Arc::new(TerminalService::default());
     let agent_id = agent();
     let marker = format!("PRAX_ZOMB_{}", uuid::Uuid::new_v4().simple());
-    // The leader sleeps 100 ms before its clean exit, so the escaper is
-    // up and its pid observable before the kill pass runs.
-    let command = format!("setsid bash -c '{marker}=1; sleep 30; sleep 30' {marker}X & sleep 0.1");
-    let observed: Arc<std::sync::Mutex<Option<u32>>> = Arc::default();
-    std::thread::scope(|scope| {
-        let observed = Arc::clone(&observed);
-        let runner = scope.spawn(move || {
-            let _ = terminal.run(&agent_id, &command, Duration::from_secs(10));
-        });
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "never observed the escaper alive before the kill"
-            );
-            if let Some(pid) = live_pid_with_marker(&marker) {
-                *observed.lock().expect("observed lock poisoned") = Some(pid);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        runner.join().expect("the run thread");
-    });
-    let pid = observed
-        .lock()
-        .expect("observed lock poisoned")
-        .take()
-        .expect("the escaper pid was observed");
+    let pid_file = format!("/tmp/{marker}.pid");
+    // The escaper writes its OWN pid to a file as its first action, and
+    // the leader exits only once that file exists — so the escaper has
+    // identified itself while its parent still lives, before it can
+    // ever be an orphan a kill pass could sweep. No polling race.
+    let command = format!(
+        "setsid bash -c '{marker}=1; printf %s \"$$\" > {pid_file}; sleep 30; sleep 30' \
+         {marker}X & while [ ! -s {pid_file} ]; do sleep 0.05; done"
+    );
+    let outcome = terminal
+        .run(&agent_id, &command, Duration::from_secs(10))
+        .expect("the leader runs");
+    assert_eq!(outcome.exit_code, Some(0), "the leader exits cleanly");
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap_or_else(|error| panic!("the escaper never wrote its pid file {pid_file}: {error}"))
+        .trim()
+        .parse()
+        .expect("the escaper's pid file holds its pid");
+    let _ = std::fs::remove_file(&pid_file);
     // The killed escapee must be reaped: /proc/<pid> disappears, never
     // lingering in state Z (pre-fix: killed by the session-leader rule,
     // then adopted by prax as a zombie nobody reaps).

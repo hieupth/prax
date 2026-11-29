@@ -91,6 +91,9 @@ pub const OUTPUT_BOUND_BYTES: usize = 256 * 1024;
 ///    kill pass — this is what catches the worker whose `setsid`-ed
 ///    parent already exited.
 ///
+///    The design assumes one engine per process: the live-leader book
+///    and the orphan sweep are process-wide.
+///
 /// Every individual signal is verified against the target's /proc start
 /// time first, so a pid recycled between the snapshot and the kill
 /// receives nothing; and everything a pass kills it also REAPS (each
