@@ -2058,3 +2058,87 @@ async fn a_serve_boot_wires_the_compactor_the_gateway_compacts_through() {
     );
     stack.teardown.shutdown();
 }
+
+// ---------- auto-compaction through the REAL boot ----------
+
+/// A summarizer for the post-hoc threshold probe: never called (the
+/// boot already compacted; this instance only re-reads the surface).
+struct NoSummary;
+
+impl prax_contract::session::Summarizer for NoSummary {
+    fn summarize<'a>(
+        &'a self,
+        _events: &'a [prax::contract::session::SessionEvent],
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<String, prax::contract::session::CompactionError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { Err(prax::contract::session::CompactionError::UnsafeBoundary) })
+    }
+}
+
+/// THE pin the gateway-less tree lost: through the REAL boot — the
+/// builder's own wiring, no compactor handed in anywhere — a session
+/// driven past the compaction threshold compacts at the turn boundary.
+/// The marker lands in the session log, and the surface afterwards is
+/// under the threshold again (the marker retired the tokens it
+/// summarized).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_boot_compacts_at_the_turn_boundary() {
+    let dir = boot_dir("boot-auto-compact");
+    let big_usage = || AssembledAttempt {
+        content: vec![ContentBlock::Text {
+            text: "settled answer".to_owned(),
+        }],
+        finish: FinishReason::Stop,
+        usage: Some(prax::contract::llm::TokenUsage {
+            input: 30_000,
+            output: 500,
+            ..prax::contract::llm::TokenUsage::default()
+        }),
+        chunks: Vec::new(),
+    };
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .model_client(Arc::new(ScriptedAttempts::with(vec![
+            big_usage(),
+            big_usage(),
+        ])))
+        .build()
+        .await
+        .expect("headless boot");
+    let agent = stack
+        .agents
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    let handle = stack.sessions.open(&agent.session).expect("open the log");
+    for turn in 0..3 {
+        stack
+            .driver
+            .run_turn(agent.id.clone(), &agent.session, &format!("turn {turn}"))
+            .await
+            .expect("one scripted turn");
+    }
+
+    let events = handle.events(None);
+    let markers = events
+        .iter()
+        .filter(|event| matches!(event.data, SessionEventData::Compaction { .. }))
+        .count();
+    assert_eq!(
+        markers, 1,
+        "the real boot compacted at the boundary: {events:?}"
+    );
+    let still_over = prax_compaction::compact::CompactionService::new(
+        Arc::new(NoSummary),
+        prax_compaction::compact::CompactionPolicy::default(),
+    )
+    .should_compact(&handle);
+    assert!(
+        !still_over,
+        "the committed marker retired the tokens it summarized"
+    );
+    stack.teardown.shutdown();
+}

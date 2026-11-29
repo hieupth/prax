@@ -477,7 +477,7 @@ async fn session_events_json(
 
 /// Compact one session now (`POST /v1/sessions/{id}/compact`): the
 /// operator's manual compaction through the contract compactor seam —
-/// the same `CompactorSlot` the agent loop's turn boundary resolves.
+/// the same compactor the agent loop's turn boundary consults.
 /// `200` carries the compaction id (the marker event — the log is never
 /// rewritten); `400` names the refusal (no compactor wired, nothing to
 /// compact, an unsafe boundary, a failed summary); the store's own

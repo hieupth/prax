@@ -163,12 +163,15 @@ pub struct BootedStack {
     pub model: Arc<dyn prax_contract::llm::ModelClient>,
     /// The terminal engine the command tools dispatch through.
     pub terminal: Arc<dyn prax_contract::terminal::TerminalExecutor>,
-    /// The sandbox preflight, when the posture mounts one.
+    /// The sandbox preflight — `Some` in every boot posture (the
+    /// unconfined engine reports honestly, the bwrap engine proves
+    /// confinement); `Option` because hand-built stacks may carry none.
     pub preflight: Option<Arc<dyn prax_contract::sandbox::SandboxPreflight>>,
     /// The tracked background-task registry, when the terminal
     /// composition mounts one (the bwrap engine does not).
     pub background: Option<Arc<dyn prax_contract::background::BackgroundRegistry>>,
-    /// The post-turn compactor, when the posture mounts one.
+    /// The post-turn compactor — `Some` in every boot posture; `Option`
+    /// because hand-built stacks may carry none.
     pub compactor: Option<Arc<dyn prax_contract::session::Compactor>>,
     /// The MCP connection manager (its warnings, status, and teardown).
     pub manager: Arc<prax_mcp_manager::McpManagerService>,
@@ -315,7 +318,7 @@ impl Default for SandboxConfig {
 ///   tests, a different provider for an embedded build — without
 ///   forking the boot. The provider wiring for `prax/llm` stays on the
 ///   same routes; only the seam the agent loop (and the compaction
-///   summarizer) resolve is replaced.
+///   summarizer) ride is replaced.
 /// - [`policy_config`](BootStackBuilder::with_policy_config): carry
 ///   the operator's policy knobs into the boot (initial permission
 ///   mode, `prax.toml` rule rows, command-prefix allowlist). Absent,
@@ -635,6 +638,8 @@ async fn assemble(
             "persistence",
         )
         .await?;
+        // MIGRATION(S5): the persistence plugin dies and the sink is
+        // constructed directly (the plugin's only job is the open).
         let persistence = ctx
             .try_service::<SessionPersistenceService>()
             .map_err(|_| "boot failed: persistence: the sink did not publish".to_owned())?;
@@ -770,6 +775,8 @@ async fn assemble(
         }
         // The model handle the summarizer (and the booted stack) ride:
         // the seam the llm step published, with the route it carries.
+        // MIGRATION(S7): the llm plugin dies and the model client is
+        // constructed directly above.
         let model_service = ctx
             .try_service::<prax_contract::llm::ModelClientService>()
             .map_err(|error| format!("boot failed: llm: {error}"))?;
@@ -784,6 +791,21 @@ async fn assemble(
         // the workspace controls and both blocks appear from the first
         // step after /trust.
         let prompt_trust = composition.trust_source();
+        // The compactor is built BEFORE the loop that consumes it: the
+        // driver carries it as a constructor argument, so the wiring
+        // cannot silently miss. It serves every posture — the loop's
+        // turn-boundary maintenance consults it in every boot, the
+        // TUI's `/compact` and the gateway's manual route too. The
+        // summarizer rides the same model route the agent loop drives,
+        // which the `llm` step above published (or the caller's model
+        // override carries).
+        let summarizer = LlmSummarizer {
+            model: Arc::clone(&model),
+            route: model_route,
+        };
+        let compactor: Arc<dyn prax_contract::session::Compactor> = Arc::new(
+            CompactionService::new(Arc::new(summarizer), CompactionPolicy::default()),
+        );
         let agent_loop = ReactLoopPlugin::new(BackoffPolicy::default())
             .with_identity(
                 PrincipalId("operator".to_owned()),
@@ -798,7 +820,8 @@ async fn assemble(
             })
             .with_prompt_trust(Arc::new(move || {
                 prompt_trust.load(std::sync::atomic::Ordering::SeqCst)
-            }));
+            }))
+            .with_compactor(Some(Arc::clone(&compactor)));
         apply_plugin(&ctx, agent_loop, "agent-loop").await?;
 
         // sandbox: `unconfined` publishes the honest-unconfined engine;
@@ -833,26 +856,17 @@ async fn assemble(
             "mcp-manager",
         )
         .await?;
+        // MIGRATION(S9a): the mcp-manager plugin dies and the manager is
+        // constructed directly (this read only registers its release).
         let manager = ctx
             .try_service::<McpManagerService>()
             .map_err(|_| "boot failed: mcp-manager: the manager did not publish".to_owned())?;
         down.push("mcp-manager", move || manager.release());
 
-        // compaction: built in EVERY posture — the loop's turn-boundary
-        // maintenance consults it in every boot, the TUI's `/compact`
-        // and the gateway's manual route too. The summarizer rides the
-        // same model route the agent loop drives, which every boot
-        // publishes — the `llm` step above, or a caller's model override.
-        let summarizer = LlmSummarizer {
-            model: Arc::clone(&model),
-            route: model_route,
-        };
-        let compactor: Arc<dyn prax_contract::session::Compactor> = Arc::new(
-            CompactionService::new(Arc::new(summarizer), CompactionPolicy::default()),
-        );
-        // MIGRATION(S8): the agent-loop plugin's apply still resolves the
-        // compactor from the context at its own apply; S8 hands the
-        // driver the compactor directly and deletes this seat.
+        // MIGRATION(S9a): the same compactor the loop already carries,
+        // seated for the gateway plugin's apply — its manual compact
+        // route resolves the slot. S9a builds the gateway state in the
+        // composition root and deletes this seat.
         let _compactor_publication = ctx
             .provide(Arc::new(prax_contract::session::CompactorSlot {
                 compactor: Arc::clone(&compactor),
@@ -926,9 +940,11 @@ async fn assemble(
         // gateway, when present, so the decider bridge resolves), then
         // skill, then the MCP tools, then the orchestration plugin
         // built over the live driver.
+        // MIGRATION(S8): the agent-loop plugin dies; the driver (and
+        // its runner half) come from the constructed driver directly.
         let driver = ctx
             .try_service::<TurnDriverSlot>()
-            .map_err(|error| format!("driver unavailable: {error}"))?;
+            .map_err(|error| format!("boot failed: agent-loop: {error}"))?;
 
         let builtin = prax_builtin_tools::BuiltinToolsPlugin::new(config.workspace.clone());
         let builtin_input = builtin
@@ -977,9 +993,11 @@ async fn assemble(
             Option<tokio::net::TcpListener>,
         ) = (None, None, None);
         if config.gateway {
+            // MIGRATION(S9a): the gateway plugin dies and the state is
+            // constructed directly.
             let gateway = ctx
                 .try_service::<GatewayService>()
-                .map_err(|error| format!("gateway unavailable: {error}"))?;
+                .map_err(|error| format!("boot failed: gateway: {error}"))?;
             let app = router(Arc::clone(&gateway.state)).inner;
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port))
                 .await
@@ -1005,68 +1023,95 @@ async fn assemble(
     // The booted stack's handles: the services the steps above
     // constructed, taken out of the context once every publication
     // exists. A missing publication is a boot error here — the step
-    // that needed it built nothing to hand over.
+    // that needed it built nothing to hand over. Every read is
+    // interim: the MIGRATION tag names the stage whose constructor
+    // replaces it.
+    // MIGRATION(S5): the session plugin dies and the sink/store are
+    // constructed directly.
     let sessions = ctx
         .try_service::<prax_contract::session::SessionStoreSlot>()
         .map_err(|error| format!("boot failed: session: {error}"))?;
+    // MIGRATION(S5): the agent-registry plugin dies and the registry is
+    // constructed directly.
     let agents = ctx
         .try_service::<prax_contract::session::AgentRegistrySlot>()
         .map_err(|error| format!("boot failed: agent-registry: {error}"))?;
+    // MIGRATION(S8): the agent-loop plugin dies and the driver is
+    // constructed directly.
     let driver = ctx
         .try_service::<prax_contract::turn::TurnDriverSlot>()
-        .map_err(|error| format!("driver unavailable: {error}"))?;
+        .map_err(|error| format!("boot failed: agent-loop: {error}"))?;
+    // MIGRATION(S6): the tools plugin dies and the registry is
+    // constructed directly.
     let registry = ctx
         .try_service::<prax_contract::tool::ToolRegistrySlot>()
-        .map_err(|error| format!("tool registry unavailable: {error}"))?;
+        .map_err(|error| format!("boot failed: tools: {error}"))?;
+    // MIGRATION(S6): the tool-executor plugin dies and the executor is
+    // constructed directly.
     let executor = ctx
         .try_service::<prax_contract::tool::ToolExecutorSlot>()
         .map_err(|error| format!("boot failed: tool-executor: {error}"))?;
+    // MIGRATION(S3): the permission plugin dies; the live policy the
+    // boot builds IS the seam.
     let verdicts = ctx
         .try_service::<prax_contract::tool::VerdictPolicySlot>()
         .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
+    // MIGRATION(S5): the approval plugin dies and the ledger is
+    // constructed directly.
     let approvals = ctx
         .try_service::<prax_contract::approval::ApprovalLedgerSlot>()
         .map_err(|error| format!("boot failed: approval: {error}"))?;
+    // MIGRATION(S5): the checkpoint plugin dies and the ledger is
+    // constructed directly.
     let ledger = ctx
         .try_service::<prax_contract::ledger::EffectLedgerSlot>()
         .map_err(|error| format!("boot failed: checkpoint-policy: {error}"))?;
+    // MIGRATION(S4): the terminal plugin dies and the engine is
+    // constructed directly.
     let terminal = ctx
         .try_service::<prax_contract::terminal::TerminalExecutorService>()
         .map_err(|error| format!("boot failed: terminal: {error}"))?;
-    // The policy handles the switches mutate, straight from the
-    // publications the permission step made.
+    // MIGRATION(S3): the permission plugin dies and these are the boot's
+    // own locals, handed out directly.
     let live_policy = ctx
         .try_service::<prax_permission_policy::LivePolicy>()
         .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
     let composition = ctx
         .try_service::<crate::policy::ModeComposition>()
         .map_err(|error| format!("boot failed: permission-policy: {error}"))?;
+    // MIGRATION(S9a): the mcp-manager plugin dies and the manager is
+    // constructed directly.
     let manager = ctx
         .try_service::<prax_mcp_manager::McpManagerService>()
         .map_err(|error| format!("boot failed: mcp-manager: {error}"))?;
-    // The model handle the summarizer already rides (resolved beside the
-    // llm step above): the same publication, taken for the stack.
+    // MIGRATION(S7): the llm plugin dies and the model client is
+    // constructed directly.
     let model_service = ctx
         .try_service::<prax_contract::llm::ModelClientService>()
         .map_err(|error| format!("boot failed: llm: {error}"))?;
     let model = Arc::clone(&model_service.model);
     // The posture-conditional seams: absent where the composition
     // mounts nothing (bwrap ships no background door).
+    // MIGRATION(S4): the terminal plugin dies and the registry is
+    // constructed directly (None under bwrap, as today).
     let background = ctx
         .try_service::<prax_contract::background::BackgroundRegistrySlot>()
         .ok()
         .map(|slot| Arc::clone(&slot.registry));
+    // MIGRATION(S4): the sandbox plugins die and the engine is
+    // constructed directly.
     let preflight = ctx
         .try_service::<prax_contract::sandbox::SandboxPreflightSlot>()
         .ok()
         .map(|slot| Arc::clone(&slot.preflight));
-    // MIGRATION(S8): the compaction step seats the compactor for the
-    // agent-loop plugin; the stack's handle reads the same seat until
-    // S8 wires the driver directly.
+    // MIGRATION(S9a): reads the seat the gateway's compact route uses;
+    // S9a deletes the seat and hands the constructed compactor out.
     let compactor = ctx
         .try_service::<prax_contract::session::CompactorSlot>()
         .ok()
         .map(|slot| Arc::clone(&slot.compactor));
+    // MIGRATION(S9a): the gateway plugin dies and the state is
+    // constructed directly.
     let gateway = ctx
         .try_service::<GatewayService>()
         .ok()
@@ -1174,6 +1219,8 @@ fn sandbox_preflight(
 /// registration is a pure snapshot push — and a refusal fails the
 /// boot (fail-closed), never a silently missing tool.
 fn mount_mcp(ctx: &Context) -> Result<(), String> {
+    // MIGRATION(S9a): both reads die with their plugins — the manager
+    // and the registry are constructed directly by then.
     let manager = ctx
         .try_service::<McpManagerService>()
         .map_err(|error| format!("mcp manager unavailable: {error}"))?;
@@ -1310,10 +1357,7 @@ mod tests {
             .build()
             .await
             .expect("the untrusted headless boot");
-        let live = stack
-            .ctx
-            .try_service::<LivePolicy>()
-            .expect("the live policy publishes");
+        let live = &stack.live_policy;
         match live.current().decide(&write) {
             Decision::Deny { reason } => assert!(
                 reason.contains("untrusted workspace"),
@@ -1329,10 +1373,7 @@ mod tests {
             .build()
             .await
             .expect("the trusted headless boot");
-        let live = stack
-            .ctx
-            .try_service::<LivePolicy>()
-            .expect("the live policy publishes");
+        let live = &stack.live_policy;
         assert!(
             matches!(live.current().decide(&write), Decision::Allow),
             "a trusted boot keeps the permissive posture: {:?}",

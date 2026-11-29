@@ -1243,11 +1243,11 @@ impl cordis_core::Service for AgentRegistrySlot {
 //
 // Post-turn context maintenance as the agent loop's turn boundary calls
 // it: decide whether a session crossed the threshold, and compact it
-// now. The compaction plugin implements the trait over its engine
-// (summaries come from the [`Summarizer`] seam above) and publishes it
-// under `prax/compactor` through [`CompactorSlot`]; the loop resolves
-// that slot at the boundary and names no compaction crate — an
-// alternative strategy drops in without a loop edit.
+// now. The compaction engine implements the trait over its engine
+// (summaries come from the [`Summarizer`] seam above); the composition
+// root constructs it and hands it to the loop — which names no
+// compaction crate, so an alternative strategy drops in without a loop
+// edit.
 // ---------------------------------------------------------------------------
 
 /// Compaction failure.
@@ -1276,9 +1276,9 @@ pub enum CompactionError {
 
 /// The compactor seam: post-turn maintenance (the agent loop's turn
 /// boundary) and a frontend's manual compaction check and compact a
-/// session through this interface. The compaction plugin implements it
-/// over its engine and publishes it as a [`CompactorSlot`]; a consumer
-/// resolves the slot and names no compaction crate.
+/// session through this interface. The compaction engine implements it
+/// over its engine; the composition root constructs it and hands it to
+/// every consumer, which names no compaction crate.
 pub trait Compactor: Send + Sync {
     /// Whether the session has crossed the compaction threshold.
     fn should_compact(&self, session: &SessionHandle) -> bool;

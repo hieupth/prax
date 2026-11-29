@@ -18,11 +18,12 @@
 //! (compaction runs at the turn boundary, not inside the retry loop).
 //!
 //! A turn that settles normally also triggers post-turn context
-//! maintenance: the OPTIONAL compactor published under the contract
-//! slot `prax/compactor` compacts the session when it has crossed the
-//! configured threshold — before the turn is reported, so every
-//! surface (TUI, one-shot CLI, child turns, the gateway) compacts
-//! alike without carrying a trigger of its own.
+//! maintenance: the compactor the composition root wires (a
+//! constructor argument; `None` = the inert boundary hand-built rigs
+//! use) compacts the session when it has crossed the configured
+//! threshold — before the turn is reported, so every surface (TUI,
+//! one-shot CLI, child turns, the gateway) compacts alike without
+//! carrying a trigger of its own.
 //!
 //! The model itself is the contract `ModelClient` seam: production streams
 //! through `prax-llm-openai-provider`; tests script it (that is how
@@ -80,6 +81,9 @@ pub struct ReactLoopPlugin {
     /// The live trust fact the file-derived prompt inputs gate on (see
     /// the driver).
     prompt_trust: Option<PromptTrustSource>,
+    /// The OPTIONAL post-turn compactor the composition root wired
+    /// (see the driver). `None` = the inert boundary hand-built rigs use.
+    compactor: Option<Arc<dyn prax_contract::session::Compactor>>,
 }
 
 impl std::fmt::Debug for ReactLoopPlugin {
@@ -88,6 +92,7 @@ impl std::fmt::Debug for ReactLoopPlugin {
             .field("backoff", &self.backoff)
             .field("available_skills", &self.available_skills.is_some())
             .field("prompt_trust", &self.prompt_trust.is_some())
+            .field("compactor", &self.compactor.is_some())
             .field("identity", &self.identity)
             .finish()
     }
@@ -98,6 +103,7 @@ pub struct ReactLoopInput {
     backoff: BackoffPolicy,
     identity: PromptIdentity,
     prompt_trust: Option<PromptTrustSource>,
+    compactor: Option<Arc<dyn prax_contract::session::Compactor>>,
 }
 
 impl std::fmt::Debug for ReactLoopInput {
@@ -106,6 +112,7 @@ impl std::fmt::Debug for ReactLoopInput {
             .field("backoff", &self.backoff)
             .field("identity", &self.identity)
             .field("prompt_trust", &self.prompt_trust.is_some())
+            .field("compactor", &self.compactor.is_some())
             .finish()
     }
 }
@@ -121,6 +128,7 @@ impl ReactLoopPlugin {
             identity: PromptIdentity::default(),
             available_skills: None,
             prompt_trust: None,
+            compactor: None,
         }
     }
 
@@ -153,6 +161,19 @@ impl ReactLoopPlugin {
         self.prompt_trust = Some(source);
         self
     }
+
+    /// Wire the OPTIONAL post-turn compactor the turn boundary
+    /// consults. The composition root builds the compactor BEFORE this
+    /// plugin applies and hands it in; `None` keeps the inert boundary
+    /// hand-built rigs use — no compactor, no marker, no note.
+    #[must_use]
+    pub fn with_compactor(
+        mut self,
+        compactor: Option<Arc<dyn prax_contract::session::Compactor>>,
+    ) -> Self {
+        self.compactor = compactor;
+        self
+    }
 }
 
 impl Plugin for ReactLoopPlugin {
@@ -166,6 +187,7 @@ impl Plugin for ReactLoopPlugin {
             backoff: self.backoff.clone(),
             identity: self.identity.clone(),
             prompt_trust: self.prompt_trust.clone(),
+            compactor: self.compactor.clone(),
         })
     }
 
@@ -228,15 +250,10 @@ impl Plugin for ReactLoopPlugin {
                 .clone()
                 .unwrap_or_else(|| std::sync::Arc::new(|| true)),
         )
-        // MIGRATION(S8): the compactor still travels to the driver
-        // through its context publication; S8 has the composition root
-        // pass the driver the compactor directly and deletes this
-        // resolve. `None` keeps the hand-built rigs' inert boundary.
-        .with_compactor(
-            ctx.try_service::<prax_contract::session::CompactorSlot>()
-                .ok()
-                .map(|slot| Arc::clone(&slot.compactor)),
-        );
+        // The compactor the composition root wired rides the sealed
+        // input into the driver; `None` keeps the hand-built rigs'
+        // inert boundary.
+        .with_compactor(input.compactor.clone());
         let driver = Arc::new(driver);
         // The one driver under both contract seams; the unsized
         // coercions happen where these typed clones meet the slot's

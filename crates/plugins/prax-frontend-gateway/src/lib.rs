@@ -203,9 +203,8 @@ impl Plugin for GatewayPlugin {
         // boundary alone — a second trigger there would compact every
         // served turn twice. What this gateway mounts is the OPERATOR's
         // manual compact (`POST /v1/sessions/{id}/compact`) over the
-        // same CONTRACT compactor slot the loop resolves; a posture
-        // without the compaction plugin leaves the route refusing
-        // honestly.
+        // same CONTRACT compactor slot the loop carries; a boot that
+        // wired no compactor leaves the route refusing honestly.
         if let Ok(slot) = ctx.try_service::<prax_contract::session::CompactorSlot>() {
             state = state.with_compactor(Arc::clone(&slot.compactor));
         }
