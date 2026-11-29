@@ -2,7 +2,6 @@
 resolver = "3"
 members = [
     "crates/prax",
-    "crates/prax-core",
     "crates/prax-contract",
     "crates/plugins/prax-sessions",
     "crates/plugins/prax-system-prompt",
@@ -35,7 +34,6 @@ members = [
 #          (= `cargo test --workspace`).
 default-members = [
     "crates/prax",
-    "crates/prax-core",
     "crates/prax-contract",
     "crates/plugins/prax-sessions",
     "crates/plugins/prax-system-prompt",
@@ -68,8 +66,6 @@ publish = false
 [workspace.dependencies]
 # Cordis V3 pin: cordis-core and cordis-loader move in lockstep.
 cordis-core = "0.6.1"
-cordis-loader = "0.6.1"
-prax-core = { path = "crates/prax-core" }
 prax-contract = { path = "crates/prax-contract" }
 prax-sessions = { path = "crates/plugins/prax-sessions" }
 prax-system-prompt = { path = "crates/plugins/prax-system-prompt" }

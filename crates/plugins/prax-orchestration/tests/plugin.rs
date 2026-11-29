@@ -3,7 +3,6 @@
 //! apply closed.
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -18,14 +17,9 @@ use prax_contract::session::{
 use prax_contract::tool::{
     NamespacedName, ToolDefinition, ToolImpl, ToolOutcome, ToolRegistrySlot,
 };
-use prax_core::error::HostError;
-use prax_core::host::Host;
-use prax_core::profile::{ProviderSelection, TrustedProfile};
-use prax_core::resolver::PluginRegistry;
 use prax_orchestration::OrchestrationPlugin;
 use prax_orchestration::dag::{NodeSpec, WorkflowSpec};
 use prax_orchestration::run::WorkflowService;
-use prax_sessions::SessionPlugin;
 use prax_sessions::core::{InMemorySink, SessionCore};
 use prax_tools::registry::ToolRegistryService;
 
@@ -180,71 +174,6 @@ async fn a_refusing_registry_fails_the_apply() {
     assert!(
         !names.contains(&"tool-workflow/workflow".to_owned()),
         "the workflow tool must not mount behind the refusal: {names:?}"
-    );
-}
-
-/// The wired step under test: the real plugin applied inside the host
-/// transaction. The rig publishes no registry slot, so the apply
-/// refuses — the transaction must abort and roll the host back.
-#[derive(Clone)]
-struct MountProbe;
-
-impl Plugin for MountProbe {
-    type Config = ();
-    type Input = ();
-    type PrepareError = Infallible;
-    type ApplyError = prax_orchestration::OrchestrationPluginError;
-
-    fn prepare(&self, (): ()) -> Result<(), Infallible> {
-        Ok(())
-    }
-
-    async fn apply(
-        &self,
-        ctx: Context,
-        _input: &(),
-    ) -> Result<(), prax_orchestration::OrchestrationPluginError> {
-        let plugin = OrchestrationPlugin::new(Arc::new(ScriptedRunner));
-        let input = plugin
-            .prepare(())
-            .expect("orchestration prepare is infallible");
-        plugin.apply(ctx, &input).await
-    }
-}
-
-#[tokio::test]
-async fn a_failing_apply_shuts_the_host_down() {
-    // Mirrors the post-boot transaction tests: the session store spawns
-    // first, then the orchestration apply fails (no registry slot in
-    // this rig) — the boot must return Err and the rollback must
-    // withdraw the session store, so no half-booted stack leaks.
-    let ctx = Context::new();
-    let mut registry = PluginRegistry::new();
-    registry.register_plugin("session", SessionPlugin::volatile());
-    registry.register_plugin("orchestration-mount", MountProbe);
-    let profile = TrustedProfile {
-        required: vec!["prax/session-store"],
-        selections: vec![
-            ProviderSelection::new("prax/session-store", "session"),
-            ProviderSelection::new("prax/tool-registry", "orchestration-mount"),
-        ],
-    };
-    let error = Host::boot(
-        &ctx,
-        &profile,
-        &registry,
-        prax_core::contract::service::KNOWN_SERVICES,
-        vec![],
-    )
-    .await
-    .expect_err("a failing orchestration apply must abort the boot");
-    assert!(
-        matches!(error, HostError::Boot { .. }),
-        "the plugin error surfaces as a boot failure: {error:?}"
-    );
-    assert!(
-        ctx.try_service::<SessionStoreSlot>().is_err(),
-        "rollback withdraws the session store — the host was shut down"
     );
 }
 

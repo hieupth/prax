@@ -212,18 +212,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-loader"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30c032c4ed065beac247a058ed5ace34edc3c3cda2c5d9f3923a511a8513525a"
-dependencies = [
- "cordis-core",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1074,7 +1062,6 @@ dependencies = [
  "prax-builtin-tools",
  "prax-compaction",
  "prax-contract",
- "prax-core",
  "prax-durable-react-agent-loop",
  "prax-frontend-gateway",
  "prax-gateway-client",
@@ -1166,23 +1153,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
-]
-
-[[package]]
-name = "prax-core"
-version = "0.1.0"
-dependencies = [
- "cordis-core",
- "cordis-loader",
- "prax-agent-registry",
- "prax-approval",
- "prax-contract",
- "prax-sessions",
- "prax-system-prompt",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -1282,7 +1252,6 @@ version = "0.1.0"
 dependencies = [
  "cordis-core",
  "prax-contract",
- "prax-core",
  "prax-sessions",
  "prax-tools",
  "serde",

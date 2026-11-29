@@ -16,7 +16,7 @@
 //!   permission mode, `prax.toml` rule rows, the command-prefix
 //!   allowlist
 //! - [`load_config`]: `prax.toml` + environment overrides
-//! - the crate is also the facade: `prax::core` and `prax::contract`
+//! - the crate is also the facade: `prax::contract`
 //!
 //! # How to check this crate
 //!
@@ -41,4 +41,3 @@ pub use config::{
 };
 pub use policy::{ModeComposition, WorkspaceTrust, boot_policy, switch_mode, trust_session};
 pub use prax_contract as contract;
-pub use prax_core as core;
