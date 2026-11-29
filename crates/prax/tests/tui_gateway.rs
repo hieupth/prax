@@ -67,7 +67,7 @@ async fn boot_served_stack(
     model: Arc<dyn ModelClient>,
     trust: BootTrust,
 ) -> (
-    prax::core::host::Host,
+    prax::Teardown,
     tokio::task::JoinHandle<()>,
     std::net::SocketAddr,
 ) {
@@ -96,7 +96,7 @@ async fn boot_served_stack(
 }
 
 /// Stop a served stack: no leftover listener, no leftover task.
-async fn stop_served_stack(host: prax::core::host::Host, server: tokio::task::JoinHandle<()>) {
+async fn stop_served_stack(host: prax::Teardown, server: tokio::task::JoinHandle<()>) {
     server.abort();
     let _ = server.await;
     host.shutdown().await.expect("the stack tears down cleanly");
