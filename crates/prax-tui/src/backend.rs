@@ -335,7 +335,6 @@ impl LocalBackend {
         let config = prax::StackConfig {
             gateway: false,
             permissive: true,
-            selector: false,
             workspace: workspace.clone(),
             data_dir,
             port: 0,

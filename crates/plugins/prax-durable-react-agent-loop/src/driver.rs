@@ -21,7 +21,6 @@ pub use turn_loop::{BackoffPolicy, MAX_STEPS_PER_TURN, TRANSIENT_MAX_ATTEMPTS};
 /// Seams defined in the CONTRACT layer (plugins must never depend on
 /// plugins), re-exported so the driver's public API keeps its names.
 pub use prax_contract::llm::{AssembledAttempt, ModelClient};
-pub use prax_contract::tool::StepSelector;
 pub use prax_contract::turn::TurnError as DriverError;
 pub use prax_contract::turn::{TurnEvent, TurnReport};
 
@@ -117,9 +116,6 @@ pub struct ReactDriver {
     /// The identity every step's prompt presents (real values wired by
     /// the composition root; `unknown` until then).
     identity: PromptIdentity,
-    /// Optional per-step tool selector (None = the full set always —
-    /// the version-A behavior, byte-identical requests).
-    step_selector: Option<std::sync::Arc<dyn StepSelector>>,
     /// In-flight turns by agent: `cancel_turn` flips the agent's
     /// tokens, the drive loops observe them at step boundaries and
     /// between streamed chunks (CC-F-08 server side). A token exists
@@ -179,7 +175,6 @@ impl ReactDriver {
             turn_locks: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             backoff,
             identity: PromptIdentity::default(),
-            step_selector: None,
             cancellations: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             available_skills: None,
             prompt_trust: None,
@@ -197,14 +192,6 @@ impl ReactDriver {
             principal,
             workspace,
         };
-        self
-    }
-
-    /// Mount the per-step selector (version B). Unmounted, every step
-    /// advertises the full toolset — the frozen version-A behavior.
-    #[must_use]
-    pub fn with_step_selector(mut self, selector: std::sync::Arc<dyn StepSelector>) -> Self {
-        self.step_selector = Some(selector);
         self
     }
 

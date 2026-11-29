@@ -1105,7 +1105,6 @@ async fn uc14_boot_builder_override_serves_a_scripted_turn_and_ledgers_it() {
     let stack = prax::BootStackBuilder::new(prax::StackConfig {
         gateway: false,
         permissive: true,
-        selector: false,
         workspace: dir.join("workspace"),
         data_dir: dir.join("data"),
         port: 0,
@@ -2606,7 +2605,6 @@ async fn boot_over(
     let mut builder = prax::BootStackBuilder::new(prax::StackConfig {
         gateway: false,
         permissive: matches!(posture, BootPosture::Headless),
-        selector: false,
         workspace: root.join("workspace"),
         data_dir: root.join("data"),
         port: 0,

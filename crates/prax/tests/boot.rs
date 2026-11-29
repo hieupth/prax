@@ -61,7 +61,6 @@ fn config(dir: &Path, posture: Posture, port: u16) -> StackConfig {
     StackConfig {
         gateway,
         permissive,
-        selector: false,
         workspace: dir.to_path_buf(),
         data_dir: dir.join("data"),
         port,
@@ -77,7 +76,6 @@ async fn gateway_permissive_pairing_is_refused() {
     let config = StackConfig {
         gateway: true,
         permissive: true,
-        selector: false,
         workspace: dir.clone(),
         data_dir: dir.join("data"),
         port: 0,
@@ -494,7 +492,6 @@ async fn builder_refuses_the_gateway_permissive_pairing() {
     let Err(error) = BootStackBuilder::new(StackConfig {
         gateway: true,
         permissive: true,
-        selector: false,
         workspace: dir.clone(),
         data_dir: dir.join("data"),
         port: 0,
@@ -2654,7 +2651,6 @@ async fn a_shut_down_stack_releases_the_session_write_lease() {
     let make_config = || StackConfig {
         gateway: false,
         permissive: true,
-        selector: false,
         workspace: dir.clone(),
         data_dir: dir.join("data"),
         port: 0,

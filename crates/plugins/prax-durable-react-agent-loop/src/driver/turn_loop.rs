@@ -671,16 +671,12 @@ impl ReactDriver {
 
     /// Build one step's model request: frozen snapshot, assembled
     /// prompt, and history taken from the committed projection only.
-    /// A child turn's `allowed_tools` restriction cuts the snapshot
-    /// BEFORE the selector sees it — the restriction bounds everything
-    /// downstream (prompt list, request schemas, and the dispatch
-    /// snapshot this returns), and a selector degrade lands on the
-    /// restricted set, never on a disallowed tool. When a step selector
-    /// is mounted on top, BOTH the prompt's tool list and the request's
-    /// schemas show the selected subset — filtering only one side would
-    /// still leak the other to the model. The request routes to the
-    /// child turn's override when one was granted, else the driver's
-    /// own route.
+    /// A child turn's `allowed_tools` restriction cuts the snapshot —
+    /// the restriction bounds everything downstream (prompt list,
+    /// request schemas, and the dispatch snapshot this returns),
+    /// so no disallowed tool leaks to the model on either side. The
+    /// request routes to the child turn's override when one was
+    /// granted, else the driver's own route.
     fn step_request(
         &self,
         agent: AgentId,
@@ -691,24 +687,6 @@ impl ReactDriver {
     ) -> (ToolSnapshot, LlmRequest) {
         let snapshot =
             restrict_to_allowed(self.registry.snapshot(), limits.allowed_tools.as_deref());
-        let query = super::projection::last_user_query(handle);
-        let advertised = match &self.step_selector {
-            None => snapshot.clone(),
-            Some(selector) => match selector.advertise(&query, &snapshot) {
-                Ok(schemas) if schemas.is_empty() => {
-                    degrade_note("the selector returned nothing");
-                    snapshot.clone()
-                }
-                Ok(schemas) => ToolSnapshot {
-                    schemas,
-                    ..snapshot.clone()
-                },
-                Err(reason) => {
-                    degrade_note(&reason);
-                    snapshot.clone()
-                }
-            },
-        };
         // Prompt-input injection order is part of the seam contract
         // (documented on `PromptRequest`): the assembled system prompt
         // first, then the workspace instructions among the extra
@@ -736,15 +714,15 @@ impl ReactDriver {
                 extra_instructions,
                 available_skills: self.available_skill_summaries(),
             },
-            &advertised,
+            &snapshot,
         );
         let mut messages = vec![RequestMessage::System { text: prompt.text }];
         messages.extend(handle.projection().messages);
         let request = LlmRequest {
             model_route: limits.route.clone().unwrap_or_else(|| self.route.clone()),
             messages,
-            tool_schemas: advertised.schemas.clone(),
-            generation: advertised.generation,
+            tool_schemas: snapshot.schemas.clone(),
+            generation: snapshot.generation,
             timeout: prax_contract::llm::DEFAULT_TIMEOUT,
             request_id: ProviderRequestId(format!("turn-{turn:?}-step-{step:?}")),
         };
@@ -857,18 +835,6 @@ impl DeltaPublisher<'_> {
 /// Sleep seam so tests do not actually wait through backoffs.
 async fn tokio_sleep(duration: Duration) {
     tokio::time::sleep(duration).await;
-}
-
-/// Operator-facing degrade note — the contract is degrade-to-full WITH
-/// a visible warning, never silent. Stderr is the driver's only
-/// operator-facing channel; the workspace's CLI crates own their
-/// stdout faces.
-#[expect(
-    clippy::print_stderr,
-    reason = "degrade-to-full must warn, never be silent"
-)]
-fn degrade_note(reason: &str) {
-    eprintln!("step-selector degraded ({reason}); advertising the full set");
 }
 
 /// The workspace instructions file (the CLAUDE.md-equivalent this

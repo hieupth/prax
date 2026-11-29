@@ -67,9 +67,6 @@ pub struct ReactLoopPlugin {
     /// The identity the prompt presents (real values wired by the
     /// composition root; `unknown` until then).
     identity: PromptIdentity,
-    /// Optional per-step tool selector (None = always advertise the
-    /// full set: the frozen version-A behavior).
-    step_selector: Option<std::sync::Arc<dyn driver::StepSelector>>,
 
     /// Live skill summaries for the model prompt (see the driver).
     available_skills: Option<SkillSummarySource>,
@@ -85,7 +82,6 @@ impl std::fmt::Debug for ReactLoopPlugin {
             .field("available_skills", &self.available_skills.is_some())
             .field("prompt_trust", &self.prompt_trust.is_some())
             .field("identity", &self.identity)
-            .field("step_selector_mounted", &self.step_selector.is_some())
             .finish()
     }
 }
@@ -94,7 +90,6 @@ impl std::fmt::Debug for ReactLoopPlugin {
 pub struct ReactLoopInput {
     backoff: BackoffPolicy,
     identity: PromptIdentity,
-    step_selector: Option<std::sync::Arc<dyn driver::StepSelector>>,
     prompt_trust: Option<PromptTrustSource>,
 }
 
@@ -103,7 +98,6 @@ impl std::fmt::Debug for ReactLoopInput {
         f.debug_struct("ReactLoopInput")
             .field("backoff", &self.backoff)
             .field("identity", &self.identity)
-            .field("step_selector_mounted", &self.step_selector.is_some())
             .field("prompt_trust", &self.prompt_trust.is_some())
             .finish()
     }
@@ -118,7 +112,6 @@ impl ReactLoopPlugin {
         Self {
             backoff,
             identity: PromptIdentity::default(),
-            step_selector: None,
             available_skills: None,
             prompt_trust: None,
         }
@@ -133,16 +126,6 @@ impl ReactLoopPlugin {
             principal,
             workspace,
         };
-        self
-    }
-
-    /// Mount the per-step tool selector (version B's optimizer).
-    #[must_use]
-    pub fn with_step_selector(
-        mut self,
-        selector: std::sync::Arc<dyn driver::StepSelector>,
-    ) -> Self {
-        self.step_selector = Some(selector);
         self
     }
 
@@ -175,7 +158,6 @@ impl Plugin for ReactLoopPlugin {
         Ok(ReactLoopInput {
             backoff: self.backoff.clone(),
             identity: self.identity.clone(),
-            step_selector: self.step_selector.clone(),
             prompt_trust: self.prompt_trust.clone(),
         })
     }
@@ -239,10 +221,6 @@ impl Plugin for ReactLoopPlugin {
                 .clone()
                 .unwrap_or_else(|| std::sync::Arc::new(|| true)),
         );
-        let driver = match &input.step_selector {
-            Some(selector) => driver.with_step_selector(std::sync::Arc::clone(selector)),
-            None => driver,
-        };
         let driver = Arc::new(driver);
         // The one driver under both contract seams; the unsized
         // coercions happen where these typed clones meet the slot's

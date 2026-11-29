@@ -109,23 +109,3 @@ impl ReactDriver {
             .unwrap_or(StepId(1))
     }
 }
-
-/// The step's driving query for the selector seam: the last committed
-/// USER text (the whole projection, because mid-turn the latest user
-/// turn is the ask, while tool-result steps still work toward it).
-/// Empty string when nothing user-written committed yet.
-#[must_use]
-pub(super) fn last_user_query(handle: &SessionHandle) -> String {
-    let mut query = String::new();
-    for message in &handle.projection().messages {
-        if let RequestMessage::User { content } = message {
-            query.clear();
-            for block in content {
-                if let prax_contract::llm::ContentBlock::Text { text } = block {
-                    query.push_str(text);
-                }
-            }
-        }
-    }
-    query
-}

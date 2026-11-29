@@ -137,7 +137,6 @@ async fn prax_run(invocation: Invocation) -> Result<(), String> {
     let stack_config = StackConfig {
         gateway: !headless,
         permissive: headless,
-        selector: file.selector,
         workspace: file.workspace.clone(),
         data_dir: file.data_dir.clone(),
         port: file.port,
@@ -414,7 +413,6 @@ mod tests {
         prax::BootStackBuilder::new(prax::StackConfig {
             gateway: false,
             permissive: true,
-            selector: false,
             workspace,
             data_dir: dir.join("data"),
             port: 0,

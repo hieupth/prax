@@ -444,3 +444,43 @@ async fn allowed_tools_filter_what_the_child_sees_and_may_call() {
         "the refusal says what happened: {refusals:?}"
     );
 }
+
+/// With no restriction and no selector in the way, EVERY registry tool
+/// is advertised on every step — the loop never shrinks the set on its
+/// own. Complements the `allowed_tools` test above: that one pins the
+/// restricted cut, this one pins the unrestricted whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_registry_tool_is_advertised_when_unrestricted() {
+    let model = Arc::new(RecordingModel::scripted(vec![tool_call_attempt(
+        "fake/tool",
+    )]));
+    let seen = Arc::clone(&model);
+    let (driver, _sessions, session) = child_turn_rig(model);
+    let agent = prax_contract::session::AgentId(session.0);
+
+    driver
+        .run_child_turn(
+            agent,
+            &session,
+            "use the one fake tool",
+            ChildTurnLimits {
+                max_steps: 3,
+                allowed_tools: None,
+                route: None,
+            },
+        )
+        .expect("the child turn completes");
+
+    let seen = seen.seen();
+    assert!(!seen.is_empty(), "the model was consulted");
+    assert!(
+        seen.iter().all(|request| {
+            request.tools == vec!["fake/tool".to_owned(), "fake/secret".to_owned()]
+        }),
+        "the whole registry was advertised, in snapshot order, every \
+         step: {:?}",
+        seen.iter()
+            .map(|request| request.tools.clone())
+            .collect::<Vec<_>>()
+    );
+}

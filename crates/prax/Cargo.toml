@@ -21,7 +21,6 @@ prax-orchestration = { workspace = true }
 prax-tool-subagent-control = { workspace = true }
 prax-skill = { workspace = true }
 prax-sandbox-linux = { workspace = true }
-prax-tool-selector-cactus = { workspace = true }
 prax-frontend-gateway = { workspace = true }
 axum = { workspace = true }
 toml = "0.8"

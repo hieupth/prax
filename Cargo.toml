@@ -18,7 +18,6 @@ members = [
     "crates/plugins/prax-orchestration",
     "crates/plugins/prax-skill",
     "crates/plugins/prax-compaction",
-    "crates/plugins/prax-tool-selector-cactus",
     "crates/plugins/prax-mcp-manager",
     "crates/plugins/prax-sandbox-linux",
     "crates/plugins/prax-frontend-gateway",
@@ -51,7 +50,6 @@ default-members = [
     "crates/plugins/prax-orchestration",
     "crates/plugins/prax-skill",
     "crates/plugins/prax-compaction",
-    "crates/plugins/prax-tool-selector-cactus",
     "crates/plugins/prax-mcp-manager",
     "crates/plugins/prax-sandbox-linux",
     "crates/plugins/prax-frontend-gateway",
@@ -92,7 +90,6 @@ tokio-stream = { version = "0.1", default-features = false, features = ["sync"] 
 tower-http = { version = "0.6", default-features = false, features = ["cors"] }
 prax-sandbox-linux = { path = "crates/plugins/prax-sandbox-linux" }
 prax-mcp-manager = { path = "crates/plugins/prax-mcp-manager" }
-prax-tool-selector-cactus = { path = "crates/plugins/prax-tool-selector-cactus" }
 prax-compaction = { path = "crates/plugins/prax-compaction" }
 prax-skill = { path = "crates/plugins/prax-skill" }
 prax-orchestration = { path = "crates/plugins/prax-orchestration" }

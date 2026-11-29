@@ -73,8 +73,6 @@ pub struct StackConfig {
     /// auto-approves `builtin/run` is the posture the gateway exists
     /// to gate.
     pub permissive: bool,
-    /// Mount the heuristic step selector on the agent loop.
-    pub selector: bool,
     /// The agent's workspace: shell cwd baseline, skill tree, file
     /// tools, searches — everything confines to this root.
     pub workspace: PathBuf,
@@ -95,7 +93,6 @@ impl std::fmt::Debug for StackConfig {
         f.debug_struct("StackConfig")
             .field("gateway", &self.gateway)
             .field("permissive", &self.permissive)
-            .field("selector", &self.selector)
             .field("workspace", &self.workspace)
             .field("data_dir", &self.data_dir)
             .field("port", &self.port)
@@ -843,12 +840,6 @@ fn llm_plugin(routes: Routes, fallback: Option<String>) -> LlmPlugin {
               registers them in the order they arrive, and a wrapper \
               type would obscure that mapping"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the registry build is one linear, ordered wiring sequence \
-              (each plugin resolves its deps from the ones before it); \
-              splitting it would scatter that order across helpers"
-)]
 fn build_registry(
     config: &StackConfig,
     policy: &PolicyConfig,
@@ -954,7 +945,7 @@ fn build_registry(
     // every step, so an untrusted boot injects nothing the workspace
     // controls and both blocks appear from the first step after /trust.
     let prompt_trust = composition.trust_source();
-    let mut agent_loop = ReactLoopPlugin::new(BackoffPolicy::default())
+    let agent_loop = ReactLoopPlugin::new(BackoffPolicy::default())
         .with_identity(
             PrincipalId("operator".to_owned()),
             WorkspaceId(config.workspace.display().to_string()),
@@ -969,13 +960,6 @@ fn build_registry(
         .with_prompt_trust(Arc::new(move || {
             prompt_trust.load(std::sync::atomic::Ordering::SeqCst)
         }));
-    if config.selector {
-        agent_loop = agent_loop.with_step_selector(Arc::new(
-            prax_tool_selector_cactus::selector::ToolSelectorService::new(Some(Arc::new(
-                prax_tool_selector_cactus::selector::HeuristicSelector { floor: 3 },
-            ))),
-        ));
-    }
     registry.register_plugin("agent-loop", agent_loop);
     registry.register_plugin("mcp-manager", McpManagerPlugin::new(mcp_servers.to_vec()));
     if config.gateway {
@@ -1362,7 +1346,6 @@ mod tests {
         let config = StackConfig {
             gateway: true,
             permissive: false,
-            selector: false,
             workspace: PathBuf::from("/tmp/prax-mode-refusal"),
             data_dir: PathBuf::from("/tmp/prax-mode-refusal/data"),
             port: 0,
@@ -1399,7 +1382,6 @@ mod tests {
         let headless = |data: &str| StackConfig {
             gateway: false,
             permissive: true,
-            selector: false,
             workspace: root.clone(),
             data_dir: root.join(data),
             port: 0,

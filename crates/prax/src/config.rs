@@ -562,8 +562,9 @@ fn sandbox_config_from(table: Option<&toml::Table>) -> (SandboxSection, Vec<Stri
 }
 
 /// The whole file-backed config: `[llm]`, `[server]`, `[workspace]`,
-/// `[selector]`, `[policy]`, `[mcp]`, `[hooks]`, `[sandbox]` — every
-/// field with a default, env where noted.
+/// `[policy]`, `[mcp]`, `[hooks]`, `[sandbox]` — every field with a
+/// default, env where noted. A legacy `[selector]` section is ignored
+/// with a warning (the step selector was removed).
 #[derive(Clone)]
 pub struct FileConfig {
     /// Gateway port (env `PRAX_PORT` wins).
@@ -575,8 +576,6 @@ pub struct FileConfig {
     pub workspace: PathBuf,
     /// Data dir (env `PRAX_DATA_DIR` wins).
     pub data_dir: PathBuf,
-    /// Mount the heuristic step selector.
-    pub selector: bool,
     /// The initial permission mode (env `PRAX_MODE` wins over
     /// `prax.toml [policy] mode`); validated against the boot's mode
     /// vocabulary at load — `None` = the posture default.
@@ -619,7 +618,6 @@ impl std::fmt::Debug for FileConfig {
             .field("token", &self.token.is_some())
             .field("workspace", &self.workspace)
             .field("data_dir", &self.data_dir)
-            .field("selector", &self.selector)
             .field("mode", &self.mode)
             .field("policy_rules", &self.policy_rules.len())
             .field("command_prefixes", &self.command_prefixes.len())
@@ -696,9 +694,9 @@ pub fn load_config_at(root: &Path) -> Result<FileConfig, String> {
 /// Pure core of [`load_config`]: the file table, the env lookup, and
 /// the cwd fallback are handed in, so precedence (env beats file beats
 /// default) is testable. The workspace falls back to `cwd()` only when
-/// neither env nor file names one. Warnings (an unknown selector
-/// engine) come back to the caller instead of going to stderr, so the
-/// wrapper owns all output.
+/// neither env nor file names one. Warnings (a legacy `[selector]`
+/// section) come back to the caller instead of going to stderr, so
+/// the wrapper owns all output.
 ///
 /// # Errors
 ///
@@ -746,21 +744,17 @@ fn load_config_from(
         })
         .unwrap_or_else(|| PathBuf::from("/tmp/prax-data"));
     let mut warnings = Vec::new();
-    let selector = match section("selector")
-        .and_then(|s| s.get("engine"))
-        .and_then(|v| v.as_str())
-    {
-        None => false,
-        Some("heuristic") => true,
-        Some(engine) => {
-            warnings.push(format!(
-                "prax.toml [selector] engine = \"{engine}\" is not a \
-                 known engine (known: \"heuristic\"); step selection is \
-                 disabled"
-            ));
-            false
-        }
-    };
+    // The step selector was removed (one engine, no real
+    // configuration ever used it): a legacy `[selector]` section is
+    // ignored with a warning, never a broken boot — the same
+    // warn-and-skip contract the other non-security sections follow.
+    if section("selector").is_some() {
+        warnings.push(
+            "prax.toml [selector] is ignored: the step selector was \
+             removed; every step advertises the full tool set"
+                .to_owned(),
+        );
+    }
     let (policy, policy_warnings) = policy_config_from(table)?;
     warnings.extend(policy_warnings);
     let (mcp_servers, mcp_warnings) = mcp_config_from(table);
@@ -784,7 +778,6 @@ fn load_config_from(
             token,
             workspace,
             data_dir,
-            selector,
             mode,
             policy_rules: policy.rules,
             command_prefixes: policy.command_prefixes,
@@ -823,7 +816,7 @@ mod tests {
     fn env_beats_file_beats_default() {
         let config_table = table(
             "[server]\nport = 8000\ntoken = \"file-token\"\n\n[workspace]\n\
-             root = \"/ws\"\ndata_dir = \"/data\"\n\n[selector]\nengine = \"heuristic\"\n",
+             root = \"/ws\"\ndata_dir = \"/data\"\n",
         );
         let (file_only, warnings) = load_config_from(Some(&config_table), no_env, || {
             PathBuf::from("/cwd-fallback")
@@ -838,12 +831,8 @@ mod tests {
         assert_eq!(file_only.workspace, PathBuf::from("/ws"));
         assert_eq!(file_only.data_dir, PathBuf::from("/data"));
         assert!(
-            file_only.selector,
-            "engine = \"heuristic\" enables the selector"
-        );
-        assert!(
             warnings.is_empty(),
-            "a known engine produces no warning: {warnings:?}"
+            "a plain config warns nothing: {warnings:?}"
         );
 
         let (with_env, _) = load_config_from(
@@ -865,10 +854,6 @@ mod tests {
         );
         assert_eq!(with_env.workspace, PathBuf::from("/env-ws"));
         assert_eq!(with_env.data_dir, PathBuf::from("/env-data"));
-        assert!(
-            with_env.selector,
-            "the selector has no env override; the file still applies"
-        );
 
         // Neither file nor env: the defaults, and the workspace falls
         // back to the handed-in cwd.
@@ -883,26 +868,33 @@ mod tests {
             "the workspace falls back to the handed-in cwd"
         );
         assert_eq!(defaults.data_dir, PathBuf::from("/tmp/prax-data"));
-        assert!(!defaults.selector, "no engine configured: selector off");
         assert!(warnings.is_empty(), "an absent config warns nothing");
     }
 
+    /// Compatibility: the step selector was removed, so a legacy
+    /// `[selector]` section must never break the boot — it is ignored
+    /// with exactly one warning that says the selector is gone and the
+    /// full tool set is advertised. Whatever `engine` names (the old
+    /// known value or anything else), the treatment is the same.
     #[test]
-    fn an_unknown_selector_engine_warns_and_stays_disabled() {
-        let config_table = table("[selector]\nengine = \"oracle\"\n");
-        let (config, warnings) =
-            load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"))
-                .expect("the test config loads");
-        assert!(
-            !config.selector,
-            "an unknown engine never enables selection"
-        );
-        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
-        let warning = warnings.first().map(String::as_str).unwrap_or_default();
-        assert!(
-            warning.contains("oracle") && warning.contains("not a known engine"),
-            "the warning names the engine and the consequence: {warning}"
-        );
+    fn a_legacy_selector_section_is_ignored_with_a_warning() {
+        for config_table in [
+            table("[selector]\nengine = \"heuristic\"\n"),
+            table("[selector]\nengine = \"oracle\"\n"),
+        ] {
+            let (_, warnings) =
+                load_config_from(Some(&config_table), no_env, || PathBuf::from("/cwd"))
+                    .expect("a legacy [selector] section never refuses the boot");
+            assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+            let warning = warnings.first().map(String::as_str).unwrap_or_default();
+            assert!(
+                warning.contains("[selector]")
+                    && warning.contains("removed")
+                    && warning.contains("full tool set"),
+                "the warning names the section, the removal, and the \
+                 full-set behavior: {warning}"
+            );
+        }
     }
 
     #[test]
@@ -1005,7 +997,6 @@ mod tests {
             token: Some("top-secret-bearer".to_owned()),
             workspace: PathBuf::from("/ws"),
             data_dir: PathBuf::from("/data"),
-            selector: false,
             mode: None,
             policy_rules: Vec::new(),
             command_prefixes: Vec::new(),

@@ -10,7 +10,7 @@
 //!   points rigs and embedders need (a caller-supplied model seam, a
 //!   single-plugin swap); `boot_stack` is its defaults
 //! - [`StackConfig`]: what to boot — gateway on/off, policy posture,
-//!   selector on/off, workspace and data dirs, port, gateway token
+//!   workspace and data dirs, port, gateway token
 //! - [`PolicyConfig`]: the operator's policy knobs — the initial
 //!   permission mode, `prax.toml` rule rows, the command-prefix
 //!   allowlist

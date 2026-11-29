@@ -44,7 +44,6 @@ fn serve_config(dir: &Path) -> StackConfig {
     StackConfig {
         gateway: true,
         permissive: false,
-        selector: false,
         workspace: dir.to_path_buf(),
         data_dir: dir.join("data"),
         port: 0,

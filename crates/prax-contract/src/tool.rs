@@ -88,22 +88,6 @@ pub struct ToolSnapshot {
     pub schemas: Vec<ToolSchema>,
 }
 
-/// The per-step tool-advertisement seam, living in the CONTRACT layer
-/// so plugins never depend on plugins: the agent loop calls it, any
-/// selector engine implements it (heuristic, needle, ...), and an
-/// absent selector simply means "advertise the full set". An optimizer,
-/// never a guard — implementers that error are rejected by the caller,
-/// which then advertises the full set (the degrade contract).
-pub trait StepSelector: Send + Sync {
-    /// Pick the advertised subset for one step, given the step's
-    /// driving query and the frozen registry snapshot.
-    ///
-    /// # Errors
-    ///
-    /// "I cannot select" — the caller falls back to the full set.
-    fn advertise(&self, query: &str, snapshot: &ToolSnapshot) -> Result<Vec<ToolSchema>, String>;
-}
-
 /// How a call may be scheduled inside a batch (upstream scheduler: the first
 /// call's mode gates the batch; `Exclusive` runs alone as a barrier).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -137,7 +137,6 @@ mod tests {
         StackConfig {
             gateway: false,
             permissive: true,
-            selector: false,
             workspace: dir.to_path_buf(),
             data_dir: dir.join("data"),
             port: 0,

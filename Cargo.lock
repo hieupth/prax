@@ -1086,7 +1086,6 @@ dependencies = [
  "prax-shell",
  "prax-skill",
  "prax-system-prompt",
- "prax-tool-selector-cactus",
  "prax-tool-subagent-control",
  "prax-tools",
  "reqwest",
@@ -1353,14 +1352,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "uuid",
-]
-
-[[package]]
-name = "prax-tool-selector-cactus"
-version = "0.1.0"
-dependencies = [
- "prax-contract",
- "serde_json",
 ]
 
 [[package]]

@@ -42,9 +42,8 @@
 //!
 //! The pinned proof is the prefix test in [`service`] — two consecutive
 //! requests of one turn share a byte-identical prefix up to the newest
-//! entry. One caller-side caveat: the system text is byte-stable only
-//! while the advertised tool set is unchanged (a per-step selector
-//! rewrites the tools section inside the system prompt).
+//! entry, while the advertised tool set stays the same from step to
+//! step.
 //!
 //! # Fallback model
 //!
