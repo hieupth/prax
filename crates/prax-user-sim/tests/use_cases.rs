@@ -2267,7 +2267,7 @@ async fn uc21_session_resume_appends_to_the_same_log() {
         let registry: Arc<dyn prax_contract::tool::ToolRegistry> =
             Arc::new(prax_tools::registry::ToolRegistryService::new());
         let executor: Arc<dyn prax_contract::tool::ToolExecutor> = Arc::new(
-            prax_tools::executor::ToolExecutorService::new(Arc::clone(&registry), 2),
+            prax_tools::executor::ToolExecutorService::ungated(Arc::clone(&registry), 2),
         );
         let prompt: Arc<dyn prax_contract::prompt::SystemPrompt> = Arc::new(
             prax_system_prompt::prompt::SystemPromptService::new("sim".to_owned()),

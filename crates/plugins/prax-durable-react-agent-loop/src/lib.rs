@@ -212,6 +212,8 @@ impl Plugin for ReactLoopPlugin {
         let executor = ctx
             .try_service::<ToolExecutorSlot>()
             .map_err(|_| missing("a tool executor"))?;
+        // MIGRATION(S8): the composition root constructs the assembler
+        // and hands it to the driver directly; this lookup dies then.
         let prompt = ctx
             .try_service::<SystemPromptSlot>()
             .map_err(|_| missing("a system prompt service"))?;

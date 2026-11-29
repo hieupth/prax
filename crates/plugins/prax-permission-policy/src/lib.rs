@@ -2,7 +2,7 @@
 //!
 //! # What this crate is
 //!
-//! The permission plugin: every tool call is checked against an ordered
+//! The permission engine: every tool call is checked against an ordered
 //! rule list before dispatch, and again at dispatch time (the decision
 //! carries a fingerprint, so a policy change between "checked" and
 //! "dispatched" is caught instead of silently waved through). The default

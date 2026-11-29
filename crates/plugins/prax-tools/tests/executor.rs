@@ -104,7 +104,7 @@ fn results_come_back_in_model_order() {
         .register(Arc::new(SlowCounter(AtomicUsize::new(0))))
         .expect("registers");
     // Reverse-name workload: completion order != input order by timing.
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 4);
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 4);
     let mut batch = batch_with(&[("count", 0), ("count", 1), ("count", 2)]);
     batch.snapshot = registry.snapshot();
     let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
@@ -122,7 +122,7 @@ fn stale_snapshot_fails_the_whole_batch() {
     registry
         .register(Arc::new(SlowCounter(AtomicUsize::new(0))))
         .expect("registers");
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 2);
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 2);
     let mut batch = batch_with(&[("count", 0)]);
     batch.snapshot = prax_contract::tool::ToolSnapshot {
         generation: prax_contract::tool::Generation(999),
@@ -143,7 +143,7 @@ fn parallel_calls_all_run() {
     let counter = Arc::new(SlowCounter(AtomicUsize::new(0)));
     let registered: Arc<SlowCounter> = Arc::clone(&counter);
     registry.register(registered).expect("registers");
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 3);
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 3);
     let mut batch = batch_with(&[("count", 0), ("count", 1), ("count", 2), ("count", 3)]);
     batch.snapshot = registry.snapshot();
     let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
@@ -160,7 +160,7 @@ fn exclusive_tool_runs_alone() {
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let barrier = Arc::new(Barrier(AtomicUsize::new(0)));
     registry.register(barrier).expect("registers");
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 4);
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 4);
     let mut batch = batch_with(&[("solo", 0), ("solo", 1), ("solo", 2)]);
     batch.snapshot = registry.snapshot();
     let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
@@ -222,7 +222,7 @@ fn policy_deny_refuses_the_call_before_its_tool_runs() {
     let concrete: Arc<SlowCounter> = Arc::clone(&counter);
     let tool: Arc<dyn ToolImpl> = concrete;
     registry.register(tool).expect("registers");
-    let executor = ToolExecutorService::with_gate(
+    let executor = ToolExecutorService::new(
         Arc::clone(&registry),
         2,
         Arc::new(ScriptedGate(GateVerdict::Deny {
@@ -258,7 +258,7 @@ fn an_ask_verdict_refuses_tools_without_an_approval_path() {
     let concrete: Arc<SlowCounter> = Arc::clone(&counter);
     let tool: Arc<dyn ToolImpl> = concrete;
     registry.register(tool).expect("registers");
-    let executor = ToolExecutorService::with_gate(
+    let executor = ToolExecutorService::new(
         Arc::clone(&registry),
         2,
         Arc::new(ScriptedGate(GateVerdict::Ask)),
@@ -286,7 +286,7 @@ fn an_ask_verdict_passes_through_to_self_gated_tools() {
     let concrete: Arc<Gated> = Arc::clone(&gated);
     let tool: Arc<dyn ToolImpl> = concrete;
     registry.register(tool).expect("registers");
-    let executor = ToolExecutorService::with_gate(
+    let executor = ToolExecutorService::new(
         Arc::clone(&registry),
         2,
         Arc::new(ScriptedGate(GateVerdict::Ask)),
@@ -360,7 +360,7 @@ fn executor_passes_batch_cancellation_into_the_tool_context() {
     registry
         .register(Arc::new(ContextProbe))
         .expect("registers");
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 1);
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 1);
     let mut batch = batch_with(&[("probe", 0)]);
     batch.snapshot = registry.snapshot();
     let batch_token = batch.cancellation.clone();
@@ -449,7 +449,7 @@ impl ToolImpl for Echo {
 fn the_executor_runs_over_a_fake_contract_registry() {
     // No concrete registry: the executor is built straight over the
     // contract trait object.
-    let executor = ToolExecutorService::new(Arc::new(FakeSeamRegistry), 2);
+    let executor = ToolExecutorService::ungated(Arc::new(FakeSeamRegistry), 2);
     let mut batch = batch_with(&[("echo", 0)]);
     batch.snapshot = Arc::new(FakeSeamRegistry).snapshot();
     let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
@@ -493,7 +493,7 @@ impl ToolImpl for Panics {
 fn panicked_tool_content_names_the_panic() {
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     registry.register(Arc::new(Panics)).expect("registers");
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 2);
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 2);
     let mut batch = batch_with(&[("boom", 0)]);
     batch.snapshot = registry.snapshot();
     let settled = executor.execute(&batch, prax_contract::session::Timestamp(0));
@@ -556,7 +556,7 @@ fn exclusive_panicking_tool_settles_failed_and_siblings_continue() {
     registry
         .register(Arc::new(ExclusivePanics))
         .expect("registers");
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 4);
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 4);
     // The exclusive call first, then a sibling: the batch takes the
     // barrier path, and the sibling must still run AFTER the panic.
     let mut batch = batch_with(&[("boom-solo", 0), ("count", 1)]);
@@ -641,7 +641,7 @@ fn a_cancelled_batch_stops_dispatching_the_remaining_calls() {
         .expect("registers");
     // One worker: the calls dispatch one after another, so whether the
     // executor re-checks the token before each dispatch is observable.
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 1);
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 1);
     let mut batch = batch_with(&[("selfcancel", 0), ("selfcancel", 1), ("selfcancel", 2)]);
     batch.snapshot = registry.snapshot();
     batch.cancellation = token;
@@ -682,7 +682,7 @@ fn the_operators_pre_hook_veto_refuses_the_dispatch() {
     let concrete: Arc<SlowCounter> = Arc::clone(&counter);
     let tool: Arc<dyn ToolImpl> = concrete;
     registry.register(tool).expect("registers");
-    let executor = ToolExecutorService::with_gate(
+    let executor = ToolExecutorService::new(
         Arc::clone(&registry),
         2,
         Arc::new(ScriptedGate(GateVerdict::Allow)),

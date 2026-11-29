@@ -242,8 +242,10 @@ impl Sim {
         let model_client: Arc<dyn ModelClient> = model;
         let driver_registry = Arc::clone(&registry);
         let driver_registry: Arc<dyn ToolRegistry> = driver_registry;
-        let driver_executor: Arc<dyn ToolExecutor> =
-            Arc::new(ToolExecutorService::new(Arc::clone(&driver_registry), 2));
+        let driver_executor: Arc<dyn ToolExecutor> = Arc::new(ToolExecutorService::ungated(
+            Arc::clone(&driver_registry),
+            2,
+        ));
         let driver_prompt: Arc<dyn SystemPrompt> =
             Arc::new(SystemPromptService::new("sim".to_owned()));
         let driver = Arc::new(ReactDriver::new(

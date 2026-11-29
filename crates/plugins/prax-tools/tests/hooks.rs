@@ -99,7 +99,7 @@ fn pre_hook_refusal_blocks_the_tool_with_the_reason() {
     let registered: Arc<Counting> = Arc::clone(&counter);
     let registered: Arc<dyn ToolImpl> = registered;
     registry.register(registered).expect("registers");
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 2).with_hooks(Hooks {
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 2).with_hooks(Hooks {
         pre_tool: vec!["echo operator-veto; exit 3".to_owned()],
         post_tool: Vec::new(),
     });
@@ -141,7 +141,7 @@ fn post_hook_failure_does_not_change_the_settlement() {
     let registered: Arc<Counting> = Arc::clone(&counter);
     let registered: Arc<dyn ToolImpl> = registered;
     registry.register(registered).expect("registers");
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 2).with_hooks(Hooks {
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 2).with_hooks(Hooks {
         pre_tool: Vec::new(),
         post_tool: vec!["exit 4".to_owned()],
     });
@@ -179,7 +179,7 @@ fn hook_placeholders_expand_and_quoting_stays_inert() {
     let registered: Arc<Counting> = Arc::clone(&counter);
     let registered: Arc<dyn ToolImpl> = registered;
     registry.register(registered).expect("registers");
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 2).with_hooks(Hooks {
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 2).with_hooks(Hooks {
         pre_tool: Vec::new(),
         post_tool: vec![
             // {args_json} is the arguments JSON, single-quote-safe: the
@@ -226,7 +226,7 @@ fn a_hung_pre_hook_is_killed_at_the_budget_and_refuses() {
     let registered: Arc<Counting> = Arc::clone(&counter);
     let registered: Arc<dyn ToolImpl> = registered;
     registry.register(registered).expect("registers");
-    let executor = ToolExecutorService::new(Arc::clone(&registry), 2).with_hooks(Hooks {
+    let executor = ToolExecutorService::ungated(Arc::clone(&registry), 2).with_hooks(Hooks {
         pre_tool: vec!["sleep 30".to_owned()],
         post_tool: Vec::new(),
     });

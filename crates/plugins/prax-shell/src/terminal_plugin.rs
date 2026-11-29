@@ -2,7 +2,7 @@
 //!
 //! # What this crate is
 //!
-//! The terminal plugin: every agent gets its own shell context — working
+//! The terminal engine: every agent gets its own shell context — working
 //! directory and exported variables survive across commands — while each
 //! command runs in its **own process group** so a timeout reaps the whole
 //! tree, and output is bounded (256 KiB default) so one chatty command
@@ -55,9 +55,9 @@ use crate::terminal::TerminalService;
 
 /// The concrete engine wearing the contract seam: a thin
 /// adapter that puts [`TerminalService`] behind the
-/// `prax/terminal-executor` seam, translating the engine's outcome and
-/// error kinds into the contract vocabulary. Kept here, at publication,
-/// so consumers never learn the concrete type exists.
+/// `prax/terminal-executor` trait, translating the engine's outcome and
+/// error kinds into the contract vocabulary. The composition root
+/// builds this adapter; consumers only ever hold the trait object.
 pub struct ConcreteTerminalExecutor {
     /// The engine being adapted onto the contract seam.
     pub engine: Arc<TerminalService>,

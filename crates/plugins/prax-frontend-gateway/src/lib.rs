@@ -234,8 +234,11 @@ impl Plugin for GatewayPlugin {
         let state = Arc::new(state);
         // Route `ask` verdicts from the booted bash tool to humans.
         // The ask-verdict bridge publishes under the CONTRACT slot —
-        // the shell consumes it without either plugin importing the
-        // other.
+        // the builtin tools consume it without either plugin importing
+        // the other.
+        // MIGRATION(S9a): the builtin tools' apply is this seat's only
+        // reader; S9a builds the gateway state in the composition root
+        // and hands the decider to them directly.
         let _decider_publication = ctx
             .provide(Arc::new(prax_contract::approval::ApprovalDeciderService {
                 decider: state.decider_bridge(),

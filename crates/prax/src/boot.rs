@@ -680,7 +680,7 @@ async fn assemble(
     let executor: Arc<dyn prax_contract::tool::ToolExecutor> = {
         let gate = Arc::clone(&live_policy);
         let gate: Arc<dyn prax_contract::tool::PolicyGate> = gate;
-        let service = prax_tools::ToolExecutorService::with_gate(Arc::clone(&registry), 4, gate);
+        let service = prax_tools::ToolExecutorService::new(Arc::clone(&registry), 4, gate);
         let service = match operator_hooks {
             Some(ref hooks) => service.with_hooks(hooks.clone()),
             None => service,
@@ -745,13 +745,11 @@ async fn assemble(
             .map_err(|error| format!("boot failed: agent-registry: {error}"))?;
 
         // permission-policy: the engine is built above and carried by
-        // the boot itself; no publication is needed for it. Its bridges
-        // still travel through the context for the consumers that have
-        // not converted.
-        // MIGRATION(S6/S9b): the executor resolves this gate per batch
-        // until S6 wires it at construction; the orchestration plugin's
-        // apply resolves it (optionally) until S9b — the publication
-        // dies with the later of the two.
+        // the boot itself; no publication is needed for it. One bridge
+        // still travels through the context.
+        // MIGRATION(S9b): the orchestration plugin's apply resolves
+        // this gate (optionally) — the publication's LAST reader; S9b
+        // builds the manager with the gate directly and deletes it.
         let gate = Arc::clone(&live_policy);
         let gate: Arc<dyn prax_contract::tool::PolicyGate> = gate;
         let _gate_publication = ctx
@@ -1134,14 +1132,15 @@ async fn assemble(
     let model = Arc::clone(&model_service.model);
     // The posture-conditional seams: absent where the composition
     // mounts nothing (bwrap ships no background door).
-    // MIGRATION(S4): the terminal plugin dies and the registry is
-    // constructed directly (None under bwrap, as today).
+    // MIGRATION(S10): the builtin tools' apply resolves the seat (and
+    // this read takes the stack field) — S10 wires both directly
+    // (None under bwrap, as today).
     let background = ctx
         .try_service::<prax_contract::background::BackgroundRegistrySlot>()
         .ok()
         .map(|slot| Arc::clone(&slot.registry));
-    // MIGRATION(S4): the sandbox plugins die and the engine is
-    // constructed directly.
+    // MIGRATION(S10): the builtin tools' apply resolves the seat (and
+    // this read takes the stack field) — S10 wires both directly.
     let preflight = ctx
         .try_service::<prax_contract::sandbox::SandboxPreflightSlot>()
         .ok()

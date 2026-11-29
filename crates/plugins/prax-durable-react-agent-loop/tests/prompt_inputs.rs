@@ -66,7 +66,7 @@ fn rig(model: Arc<dyn ModelClient>) -> (ReactDriver, SessionId) {
     let session = sessions.create(None, now_millis()).expect("session").id();
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let executor: Arc<dyn ToolExecutor> =
-        Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+        Arc::new(ToolExecutorService::ungated(Arc::clone(&registry), 2));
     let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
     let driver = ReactDriver::new(
         sessions,

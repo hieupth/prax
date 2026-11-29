@@ -1,7 +1,7 @@
 //! prax-sessions — the event ledger: [`SessionCore`], the JSONL sink with
 //! its cross-process lease, the checkpoint effect ledger, and the wire
 //! codec. One crate because they share one aggregate (the session
-//! event log) and depend on nothing else in the plugin set.
+//! event log) and depend on nothing else in the workspace.
 //!
 //! # What this crate is
 //!

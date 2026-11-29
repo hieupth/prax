@@ -2142,3 +2142,45 @@ async fn a_real_boot_compacts_at_the_turn_boundary() {
     );
     stack.teardown.shutdown();
 }
+
+/// The FAIL path releases what it opened too: a boot that fails after
+/// the sink is open (the blocked bind fires last, after the whole step
+/// set and the post-boot mounting) must leave the data dir usable — a
+/// second boot over the same directory comes up green and lands a
+/// durable session there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_boot_leaves_the_data_dir_usable_for_the_next_boot() {
+    let dir = boot_dir("failed-boot-lease");
+    // Occupy a loopback port: the serve boot's bind — the LAST
+    // fallible step — refuses.
+    let squatter = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("squatter");
+    let port = squatter.local_addr().expect("addr").port();
+    let Err(error) = prax::boot_stack(&config(&dir, Posture::Serve, port)).await else {
+        panic!("the blocked bind must fail the boot");
+    };
+    assert!(error.contains("cannot bind"), "the bind refusal: {error}");
+
+    // A second boot over the SAME data dir comes up and lands a
+    // durable session in it.
+    let stack = BootStackBuilder::new(config(&dir, Posture::Headless, 0))
+        .model_client(Arc::new(ScriptedAttempts::with(Vec::new())))
+        .build()
+        .await
+        .expect("the second boot over the failed boot's data dir");
+    let agent = stack
+        .agents
+        .create(PrincipalId("operator".to_owned()), now_millis())
+        .expect("agent creation");
+    stack
+        .driver
+        .run_turn(agent.id.clone(), &agent.session, "hello")
+        .await
+        .expect("the second boot's scripted turn settles");
+    let log = dir
+        .join("data")
+        .join("sessions")
+        .join(format!("{}.jsonl", agent.session.0));
+    assert!(log.exists(), "the turn landed durably in the shared dir");
+    stack.teardown.shutdown();
+    drop(squatter);
+}

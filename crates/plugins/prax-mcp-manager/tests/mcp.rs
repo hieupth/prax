@@ -197,7 +197,7 @@ async fn an_mcp_tool_call_round_trips_through_the_gate() {
         vec![Rule::exact("mcp/demo/*", Effect::Allow)],
         Effect::Deny,
     )));
-    let executor = ToolExecutorService::with_gate(Arc::clone(&registry), 4, allow);
+    let executor = ToolExecutorService::new(Arc::clone(&registry), 4, allow);
     let settled = execute_one(
         &executor,
         registry.as_ref(),
@@ -233,7 +233,7 @@ async fn an_mcp_tool_call_round_trips_through_the_gate() {
         Vec::new(),
         Effect::Deny,
     )));
-    let executor = ToolExecutorService::with_gate(Arc::clone(&registry), 4, deny);
+    let executor = ToolExecutorService::new(Arc::clone(&registry), 4, deny);
     let settled = execute_one(
         &executor,
         registry.as_ref(),
@@ -274,7 +274,7 @@ async fn a_dead_server_yields_an_honest_tool_failure() {
         vec![Rule::exact("mcp/demo/*", Effect::Allow)],
         Effect::Deny,
     )));
-    let executor = ToolExecutorService::with_gate(Arc::clone(&registry), 4, allow);
+    let executor = ToolExecutorService::new(Arc::clone(&registry), 4, allow);
     let settled = execute_one(
         &executor,
         registry.as_ref(),

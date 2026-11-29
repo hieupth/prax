@@ -12,7 +12,7 @@
 //! `/dev/shm` included), `/tmp` is a private tmpfs, and the process,
 //! IPC, and (unless opted in) network namespaces are unshared. The
 //! refusal rules do not change: a machine without the bwrap binary
-//! refuses to select the engine — at boot, at plugin prepare, and at
+//! refuses to select the engine — at boot, at engine selection, and at
 //! every preflight — instead of confining nothing while saying it does.
 //!
 //! # How enforcement reaches execution
@@ -459,9 +459,9 @@ mod tests {
     }
 
     /// RED (pc3): the refusal test — a machine without the binary
-    /// refuses the engine at selection, at plugin prepare, and at
-    /// preflight, instead of confining nothing. Runs everywhere; the
-    /// binary need not exist.
+    /// refuses the engine at selection, at boot, and at preflight,
+    /// instead of confining nothing. Runs everywhere; the binary need
+    /// not exist.
     #[test]
     fn bwrap_mode_refused_when_binary_absent() {
         let config = config_with(absent_path());

@@ -197,7 +197,7 @@ async fn spawn_gateway_with(
     ));
 
     let executor: Arc<dyn ToolExecutor> =
-        Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+        Arc::new(ToolExecutorService::ungated(Arc::clone(&registry), 2));
     let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
     let driver = Arc::new(ReactDriver::new(
         Arc::clone(&sessions),
@@ -1327,7 +1327,7 @@ fn state_rig(
 
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let executor: Arc<dyn ToolExecutor> =
-        Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+        Arc::new(ToolExecutorService::ungated(Arc::clone(&registry), 2));
     let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
     let mut driver = ReactDriver::new(
         Arc::clone(&sessions),
@@ -2144,7 +2144,7 @@ fn rewind_rig() -> RewindRig {
         .register(rewind_tool)
         .expect("the rewind tool registers");
     let executor: Arc<dyn ToolExecutor> =
-        Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+        Arc::new(ToolExecutorService::ungated(Arc::clone(&registry), 2));
     RewindRig {
         fixtures: GatewayFixtures {
             store: Some(store),
@@ -2611,7 +2611,7 @@ async fn a_turn_through_a_bound_agent_self_heals_an_open_predecessor() {
     let agents = Arc::new(AgentRegistryService::new(Arc::clone(&sessions)));
     let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryService::new());
     let executor: Arc<dyn ToolExecutor> =
-        Arc::new(ToolExecutorService::new(Arc::clone(&registry), 2));
+        Arc::new(ToolExecutorService::ungated(Arc::clone(&registry), 2));
     let prompt: Arc<dyn SystemPrompt> = Arc::new(SystemPromptService::new("Prax".to_owned()));
     let driver = Arc::new(ReactDriver::new(
         Arc::clone(&sessions),

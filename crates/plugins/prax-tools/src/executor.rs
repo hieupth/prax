@@ -35,10 +35,9 @@ pub struct ToolExecutorService {
     /// The pre-dispatch policy boundary: EVERY resolved call passes it
     /// here, before any dispatch — a policy Deny must bind every
     /// registered tool (e.g. an mcp one), not only one tool's own guard
-    /// chain. `None` is the bare-test-rig construction ([`new`]): the
-    /// dispatch runs ungated, and no shipped boot ever builds that.
-    ///
-    /// [`new`]: ToolExecutorService::new
+    /// chain. `None` is the bare-test-rig construction
+    /// ([`ungated`](Self::ungated)): the dispatch runs ungated, and no
+    /// shipped boot ever builds that.
     gate: Option<Arc<dyn PolicyGate>>,
     /// The operator's hooks (`prax.toml [hooks]`), shared by every
     /// dispatch. `None` — the bare-test-rig and hook-less boot — leaves
@@ -56,26 +55,14 @@ impl std::fmt::Debug for ToolExecutorService {
 }
 
 impl ToolExecutorService {
-    /// Build over the registry seam and parallelism bound, UNGATED.
-    /// Bare test rigs only: this is the explicit-construction path for
-    /// code that mounts no policy at all — the dispatch runs ungated.
-    /// Every shipped boot uses [`with_gate`](Self::with_gate).
+    /// Build over the registry seam, the parallelism bound, and the
+    /// executor-level policy gate: every resolved call is checked
+    /// against the gate BEFORE its tool runs. THE constructor — the
+    /// gate is wired when the executor is built, so it cannot silently
+    /// miss, and no production path can build an ungated executor by
+    /// accident.
     #[must_use]
-    pub fn new(registry: Arc<dyn ToolRegistry>, max_parallel: usize) -> Self {
-        Self {
-            registry,
-            max_parallel: max_parallel.max(1),
-            gate: None,
-            hooks: None,
-        }
-    }
-
-    /// Like [`new`](Self::new) with the executor-level policy gate set:
-    /// every resolved call is checked against it BEFORE its tool runs.
-    /// The shipped boot's constructor — the gate is wired when the
-    /// executor is built, so it cannot silently miss.
-    #[must_use]
-    pub fn with_gate(
+    pub fn new(
         registry: Arc<dyn ToolRegistry>,
         max_parallel: usize,
         gate: Arc<dyn PolicyGate>,
@@ -84,6 +71,19 @@ impl ToolExecutorService {
             registry,
             max_parallel: max_parallel.max(1),
             gate: Some(gate),
+            hooks: None,
+        }
+    }
+
+    /// Build UNGATED. Bare test rigs only: the explicit-construction
+    /// path for code that mounts no policy at all — the dispatch runs
+    /// ungated. No shipped boot ever calls this.
+    #[must_use]
+    pub fn ungated(registry: Arc<dyn ToolRegistry>, max_parallel: usize) -> Self {
+        Self {
+            registry,
+            max_parallel: max_parallel.max(1),
+            gate: None,
             hooks: None,
         }
     }

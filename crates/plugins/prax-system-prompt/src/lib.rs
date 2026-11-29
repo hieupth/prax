@@ -121,6 +121,9 @@ impl Plugin for SystemPromptPlugin {
         // coercion and fail to typecheck.
         let prompt = std::sync::Arc::clone(&input.service);
         let prompt: std::sync::Arc<dyn prax_contract::prompt::SystemPrompt> = prompt;
+        // MIGRATION(S8): the agent-loop plugin's apply is this seat's
+        // only reader; S8 constructs the assembler in the composition
+        // root and deletes the seat.
         let _publication = ctx
             .provide(std::sync::Arc::new(
                 prax_contract::prompt::SystemPromptSlot { prompt },

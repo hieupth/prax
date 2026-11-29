@@ -424,3 +424,79 @@ async fn a_shut_down_stack_kills_a_busy_mcp_server() {
         "the parked call fails honestly once the server is gone: {outcome_text}"
     );
 }
+
+// ---------- the FAIL path releases too ----------
+
+/// RED guard for the fail-path teardown: a boot that fails AFTER the
+/// manager spawned its server children (the blocked bind fires last,
+/// after the whole step set) must not leave the child alive — the
+/// shutdown list runs on the failed boot's release, and the server
+/// process is gone within the deadline. The clean-shutdown sibling
+/// above pins the lived-in stack; this one pins the half-built one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_boot_kills_its_spawned_mcp_server() {
+    let _gate = SERIAL.lock().await;
+    let dir = boot_dir("mcp-failed-boot");
+    let pid_file = dir.join("server.pid");
+    // The plain fake script writes no pid; prepend the pid line the
+    // probe reads (the mcp-shutdown test's pattern).
+    let mut script = String::from("printf '%s\\n' \"$$\" > \"$PRAX_FAKE_MCP_PID_FILE\"\n");
+    script.push_str(FAKE_SERVER_SCRIPT);
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PRAX_FAKE_MCP_PID_FILE".to_owned(),
+        pid_file.display().to_string(),
+    );
+    let squatter = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("squatter");
+    let port = squatter.local_addr().expect("addr").port();
+    // SERVE posture: the gateway bind is the boot's LAST fallible
+    // step, and the occupied port makes it refuse — after the whole
+    // step set and the post-boot mounting built over the spawned
+    // server.
+    let serve = StackConfig {
+        gateway: true,
+        permissive: false,
+        workspace: dir.clone(),
+        data_dir: dir.join("data"),
+        port,
+        token: None,
+    };
+    let Err(error) = BootStackBuilder::new(serve)
+        .with_mcp_servers(vec![prax_mcp_manager::ServerSpec {
+            name: "demo".to_owned(),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            env,
+            inherit_env: false,
+        }])
+        .build()
+        .await
+    else {
+        panic!("the blocked bind must fail the boot");
+    };
+    assert!(error.contains("cannot bind"), "the bind refusal: {error}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            break text.trim().parse().expect("the pid");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the fake server never wrote its pid"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+    // The boot's fail path releases BEFORE returning, so by the time
+    // the error is in hand the child is normally already gone; the
+    // deadline loop is the guard — with the release removed the child
+    // survives past this point and the assertion names it.
+    while proc_entry.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the MCP server outlived the FAILED boot: pid {pid}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    drop(squatter);
+}

@@ -186,6 +186,8 @@ impl Plugin for BuiltinToolsPlugin {
             .map_err(|_| missing("an effect ledger (`prax/checkpoint-policy`)"))?;
         // Optional on purpose: without a gateway there is nobody to ask,
         // and `ask` verdicts deny by default — the safe direction.
+        // MIGRATION(S9a): the gateway state moves into the composition
+        // root and hands this decider in as a constructor argument.
         let decider = ctx
             .try_service::<prax_contract::approval::ApprovalDeciderService>()
             .ok()

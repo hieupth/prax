@@ -115,7 +115,7 @@ fn two_task_calls_in_one_batch_overlap() {
     let registry = ToolRegistryService::new();
     let task_impl: Arc<dyn prax_tools::registry::ToolImpl> = Arc::new(task);
     registry.register(task_impl).expect("task registers");
-    let executor_service = ToolExecutorService::new(Arc::new(registry), 2);
+    let executor_service = ToolExecutorService::ungated(Arc::new(registry), 2);
 
     let batch = ToolBatch {
         agent: AgentId(uuid::Uuid::new_v4()),
