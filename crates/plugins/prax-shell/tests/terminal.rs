@@ -957,20 +957,31 @@ fn a_tree_killed_escapee_is_reaped_not_left_a_lingering_zombie() {
     // then adopted by prax as a zombie nobody reaps).
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     let mut lingering = false;
+    let mut seen = "gone";
     loop {
         match stat_state(pid) {
-            None => break,                 // reaped (or the pid recycled away): no lingering entry
-            Some('Z') => lingering = true, // keep polling: the reaper may lag briefly
+            None => break, // reaped (or the pid recycled away): no lingering entry
+            // A zombie while the reaper lags is not lingering: a killed
+            // process sits in Z until its parent waits. Only one that is
+            // STILL Z at the deadline counts.
+            Some('Z') => {}
             Some(_) if !cmdline_contains(pid, &marker) => {
                 // The pid was recycled to a stranger; ours is gone.
                 break;
             }
             Some(_) => {
                 lingering = true; // alive with our marker: never killed at all
+                seen = "alive — the engine never killed it";
                 break;
             }
         }
         if std::time::Instant::now() >= deadline {
+            // The wait is over and the entry is STILL a zombie: the
+            // engine killed it but nothing ever reaped it.
+            if stat_state(pid) == Some('Z') {
+                lingering = true;
+                seen = "left as a zombie past the deadline";
+            }
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -978,6 +989,6 @@ fn a_tree_killed_escapee_is_reaped_not_left_a_lingering_zombie() {
     let _ = Command::new("pkill").arg("-f").arg(&marker).status();
     assert!(
         !lingering,
-        "a tree-killed escapee must be reaped by the engine, not left as a lingering zombie (pid {pid})"
+        "a tree-killed escapee must be reaped by the engine — found {seen} (pid {pid})"
     );
 }

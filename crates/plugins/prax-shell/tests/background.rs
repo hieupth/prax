@@ -484,3 +484,70 @@ fn dropping_the_registry_kills_a_completed_tasks_detached_descendant() {
         "a completed task's detached descendant must die at registry drop"
     );
 }
+
+/// RED (two stacks in one process — the trace-proven flake): a sibling
+/// engine's kill pass adopted and killed this registry's held task's
+/// detached descendant the moment the task completed. The session of a
+/// task the registry still holds — finished tasks included — is the
+/// registry's own record; another stack's sweep has no business with its
+/// descendant. Only this registry's own release (kill, eviction, drop)
+/// sweeps it, each after its own kill pass.
+#[test]
+fn another_engines_sweep_leaves_a_held_tasks_detached_descendant_alive() {
+    let marker = format!("PRAX_HELD_{}", uuid::Uuid::new_v4().simple());
+    let task_agent = agent();
+    let registry = registry();
+    let task_id = registry
+        .spawn(
+            &task_agent,
+            &format!("{marker}=1; ( sleep 30; sleep 30 ) & disown; exit"),
+        )
+        .expect("the task spawns");
+    until(
+        Duration::from_secs(10),
+        || {
+            registry
+                .snapshot(&task_agent, &task_id)
+                .expect("tracked")
+                .status
+                != BackgroundTaskStatus::Running
+        },
+        "observe the task complete",
+    );
+    until(
+        Duration::from_secs(10),
+        || live_matches(&marker) >= 1,
+        "see the detached descendant outlive its completed task",
+    );
+    // A SECOND engine in the same process — the shape every boot test
+    // and prax-user-sim hosts. Its command's exit sweep is exactly the
+    // foreign pass the trace showed adopting the descendant.
+    let bystander = Arc::new(TerminalService::default());
+    let outcome = bystander
+        .run(&agent(), "true", Duration::from_secs(5))
+        .expect("the bystander command runs");
+    assert_eq!(outcome.exit_code, Some(0), "the bystander command ran");
+    assert!(
+        live_matches(&marker) >= 1,
+        "another engine's sweep must leave a held task's detached descendant \
+         alive — the registry still holds the task"
+    );
+    // This registry's own release still reaches it: the drop sweeps
+    // every recorded session, finished tasks included.
+    drop(registry);
+    let mut alive = live_matches(&marker) > 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        alive = live_matches(&marker) > 0;
+    }
+    if alive {
+        // Only reachable when the drop sweep is missing: stop the leaked
+        // descendant before failing, so a red run leaves nothing behind.
+        let _ = Command::new("pkill").arg("-f").arg(&marker).status();
+    }
+    assert!(
+        !alive,
+        "the holding registry's own drop must still reap the descendant"
+    );
+}

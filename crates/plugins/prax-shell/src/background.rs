@@ -125,11 +125,14 @@ impl BackgroundTaskRegistry {
     /// the approved bound-effect decision (no task outlives its
     /// registry with no kill path), regardless of status: a COMPLETED
     /// task's detached descendant must not outlive prax just because
-    /// its leader exited first, while an unrelated later command would
-    /// kill it. One batched pass over /proc for the whole registry; the
-    /// recorded start times make a reaped or recycled leader's pid
-    /// harmless. Best-effort — a poisoned lock at teardown means the
-    /// reaper threads are the last writers; release never panics.
+    /// its leader exited first. While the registry holds the task, no
+    /// other stack's sweep may take it, so this sweep — after which
+    /// every claim is released — is the guaranteed kill path for
+    /// everything still held. One batched pass over /proc for the whole
+    /// registry; the recorded start times make a reaped or recycled
+    /// leader's pid harmless. Best-effort — a poisoned lock at teardown
+    /// means the reaper threads are the last writers; release never
+    /// panics.
     ///
     /// The boot's shutdown list runs this at the ordered teardown
     /// point; the `Drop` runs the same sweep again over a registry
@@ -202,10 +205,13 @@ fn reap(entry: &TaskEntry, mut child: std::process::Child) {
                     };
                 }
                 drop(state);
-                // The leader's session leaves the live book with the
-                // task's Running life; its session is no longer exempt
-                // from a kill pass's adoption rule.
-                unregister_leader_session(entry.pid);
+                // The leader's session STAYS claimed here: the registry
+                // still holds the task (finished tasks included), so its
+                // detached descendant must not be adopted by another
+                // stack's kill pass mid-window. The claim is released
+                // where the task itself leaves the registry — at kill,
+                // at eviction, and at the registry's release, each after
+                // its own sweep.
                 return;
             }
             Ok(None) => {}
@@ -218,7 +224,6 @@ fn reap(entry: &TaskEntry, mut child: std::process::Child) {
                     state.status = BackgroundTaskStatus::Completed { exit_code: None };
                 }
                 drop(state);
-                unregister_leader_session(entry.pid);
                 return;
             }
         }
@@ -252,10 +257,15 @@ impl BackgroundRegistry for BackgroundTaskRegistry {
                         entry.state.lock().expect("task state lock poisoned").status
                             != BackgroundTaskStatus::Running
                     })
-                    .map(|(id, _)| *id);
+                    .map(|(id, entry)| (*id, entry.pid));
                 match oldest_finished {
-                    Some(oldest) => {
+                    Some((oldest, oldest_pid)) => {
                         state.tasks.remove(&oldest);
+                        // The evicted task leaves the registry: its
+                        // session's claim goes with it. The entry is
+                        // finished, so any detached descendant it leaves
+                        // behind falls to the janitor rule from here on.
+                        unregister_leader_session(oldest_pid);
                     }
                     None => return Err(BackgroundSpawnFailure::Full(TASK_CAP)),
                 }
@@ -285,7 +295,9 @@ impl BackgroundRegistry for BackgroundTaskRegistry {
             let start_time = process_starttime(child.id());
             // The booking (unlike the gate) must outlive this call: the
             // task's session stays exempt from other kills' adoption
-            // rule until the task leaves Running or the registry drops.
+            // rule while the registry holds the task — finished tasks
+            // included — and the claim is released where the task leaves
+            // the registry: at kill, at eviction, or at release.
             register_leader_session(child.id());
             (child, start_time)
         };
